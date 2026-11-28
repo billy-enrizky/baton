@@ -53,6 +53,12 @@ pub struct TerminalAgent {
     pub args: Vec<String>,
     #[serde(default)]
     pub label: Option<String>,
+    /// Working directory for this agent. A relative path resolves against the
+    /// project directory.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -88,6 +94,59 @@ pub fn is_safe_terminal_agent_id(id: &str) -> bool {
 /// shell, so control characters and empty values are the only refusals.
 pub fn is_safe_terminal_command(command: &str) -> bool {
     !command.trim().is_empty() && !command.chars().any(char::is_control)
+}
+
+/// Environment names go straight into the child, so they keep the POSIX shape.
+pub fn is_safe_environment_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+pub fn is_safe_environment_value(value: &str) -> bool {
+    !value.contains('\0')
+}
+
+pub fn is_safe_terminal_cwd(cwd: &str) -> bool {
+    !cwd.trim().is_empty() && !cwd.chars().any(char::is_control)
+}
+
+impl TerminalAgent {
+    /// The environment entries this agent may add. A bad name or a value with a
+    /// NUL is dropped rather than failing the launch.
+    pub fn environment(&self) -> Vec<(String, String)> {
+        self.env
+            .iter()
+            .filter(|(name, value)| {
+                is_safe_environment_name(name) && is_safe_environment_value(value)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// Resolves the agent's working directory against the project directory.
+    pub fn working_directory(&self, project: &Path) -> Result<PathBuf> {
+        let Some(cwd) = self.cwd.as_deref() else {
+            return Ok(project.to_path_buf());
+        };
+        if !is_safe_terminal_cwd(cwd) {
+            anyhow::bail!("working directory is not a usable path");
+        }
+        let path = if Path::new(cwd).is_absolute() {
+            PathBuf::from(cwd)
+        } else {
+            project.join(cwd)
+        };
+        if !path.is_dir() {
+            anyhow::bail!("{} is not a directory", path.display());
+        }
+        Ok(path)
+    }
 }
 
 impl TerminalConfig {
@@ -729,6 +788,74 @@ mod tests {
                 "/bin/sh".to_string(),
                 vec!["-c".to_string(), "true".to_string()]
             ))
+        );
+    }
+
+    #[test]
+    fn terminal_agent_reads_environment_and_working_directory() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        let file: BatonConfigFile = serde_json::from_value(serde_json::json!({
+            "terminal": {"agents": [{
+                "id": "a",
+                "command": "/bin/sh",
+                "cwd": "sub",
+                "env": {"FOO": "bar", "1BAD": "x", "A=B": "y", "OK_2": "z"}
+            }]}
+        }))
+        .unwrap();
+        let agent = file.terminal.agent("a").unwrap();
+
+        assert_eq!(
+            agent.environment(),
+            vec![
+                ("FOO".to_string(), "bar".to_string()),
+                ("OK_2".to_string(), "z".to_string())
+            ]
+        );
+        assert_eq!(
+            agent.working_directory(home.path()).unwrap(),
+            home.path().join("sub")
+        );
+    }
+
+    #[test]
+    fn terminal_agent_refuses_a_bad_working_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let missing: BatonConfigFile = serde_json::from_value(serde_json::json!({
+            "terminal": {"agents": [{"id": "a", "command": "/bin/sh", "cwd": "missing"}]}
+        }))
+        .unwrap();
+        assert!(missing
+            .terminal
+            .agent("a")
+            .unwrap()
+            .working_directory(home.path())
+            .is_err());
+
+        let control: BatonConfigFile = serde_json::from_value(serde_json::json!({
+            "terminal": {"agents": [{"id": "a", "command": "/bin/sh", "cwd": "bad\u{7}"}]}
+        }))
+        .unwrap();
+        assert!(control
+            .terminal
+            .agent("a")
+            .unwrap()
+            .working_directory(home.path())
+            .is_err());
+
+        let absolute: BatonConfigFile = serde_json::from_value(serde_json::json!({
+            "terminal": {"agents": [{"id": "a", "command": "/bin/sh", "cwd": "/tmp"}]}
+        }))
+        .unwrap();
+        assert_eq!(
+            absolute
+                .terminal
+                .agent("a")
+                .unwrap()
+                .working_directory(home.path())
+                .unwrap(),
+            std::path::PathBuf::from("/tmp")
         );
     }
 }

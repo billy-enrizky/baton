@@ -356,6 +356,9 @@ pub struct ProviderSessionRow {
     pub model: Option<String>,
     pub rollout_path: Option<String>,
     pub updated_at: String,
+    /// The named profile that opened this native session, if any. A turn with
+    /// a different profile must not resume it.
+    pub profile: Option<String>,
     /// Highest turn this provider's native session has already seen.
     pub covered_turn: i64,
 }
@@ -561,7 +564,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -885,6 +888,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
         "covered_turn",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(db, "provider_sessions", "profile", "TEXT")?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "turns", "owner_grant_id", "TEXT")?;
     ensure_column(db, "recent_files", "seq", "INTEGER NOT NULL DEFAULT 0")?;
@@ -2598,16 +2602,53 @@ impl BatonStore {
         model: Option<String>,
         rollout_path: Option<String>,
     ) -> Result<()> {
+        self.upsert_provider_session_with_profile(
+            thread_id,
+            provider,
+            native_session_id,
+            model,
+            rollout_path,
+            None,
+        )
+    }
+
+    /// Records the profile that opened the native session. A later turn with a
+    /// different profile must clear this row instead of resuming it.
+    pub fn upsert_provider_session_with_profile(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        native_session_id: &str,
+        model: Option<String>,
+        rollout_path: Option<String>,
+        profile: Option<&str>,
+    ) -> Result<()> {
         let provider = provider.into();
         self.write_execute(
-            r#"INSERT INTO provider_sessions (thread_id, provider, native_session_id, model, rollout_path, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+            r#"INSERT INTO provider_sessions (thread_id, provider, native_session_id, model, rollout_path, profile, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (thread_id, provider) DO UPDATE SET
                  native_session_id = excluded.native_session_id,
                  model = COALESCE(excluded.model, model),
                  rollout_path = COALESCE(excluded.rollout_path, rollout_path),
+                 profile = excluded.profile,
                  updated_at = excluded.updated_at"#,
-            params![thread_id, provider.as_str(), native_session_id, model, rollout_path, now_iso()],
+            params![thread_id, provider.as_str(), native_session_id, model, rollout_path, profile, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    /// Drops one provider's native session without touching the other
+    /// providers or the thread's messages.
+    pub fn clear_provider_session(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+    ) -> Result<()> {
+        let provider = provider.into();
+        self.write_execute(
+            "DELETE FROM provider_sessions WHERE thread_id = ? AND provider = ?",
+            params![thread_id, provider.as_str()],
         )?;
         Ok(())
     }
@@ -2635,7 +2676,7 @@ impl BatonStore {
         let provider = provider.into();
         self.db
             .query_row(
-                "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn FROM provider_sessions WHERE thread_id = ? AND provider = ?",
+                "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile FROM provider_sessions WHERE thread_id = ? AND provider = ?",
                 params![thread_id, provider.as_str()],
                 |row| {
                     let provider: String = row.get(1)?;
@@ -2646,6 +2687,7 @@ impl BatonStore {
                         model: row.get(3)?,
                         rollout_path: row.get(4)?,
                         updated_at: row.get(5)?,
+                        profile: row.get(7)?,
                         covered_turn: row.get(6)?,
                     })
                 },
@@ -2723,7 +2765,7 @@ impl BatonStore {
 
     pub fn list_provider_sessions(&self, thread_id: &str) -> Result<Vec<ProviderSessionRow>> {
         let mut statement = self.db.prepare(
-            "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn FROM provider_sessions WHERE thread_id = ? ORDER BY provider",
+            "SELECT thread_id, provider, native_session_id, model, rollout_path, updated_at, covered_turn, profile FROM provider_sessions WHERE thread_id = ? ORDER BY provider",
         )?;
         let rows = statement
             .query_map(params![thread_id], |row| {
@@ -2735,6 +2777,7 @@ impl BatonStore {
                     model: row.get(3)?,
                     rollout_path: row.get(4)?,
                     updated_at: row.get(5)?,
+                    profile: row.get(7)?,
                     covered_turn: row.get(6)?,
                 })
             })?

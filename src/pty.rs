@@ -1,0 +1,324 @@
+//! One shared PTY for terminal surfaces. A session owns one child process on a
+//! pseudo terminal, drains its output into a bounded scrollback, and answers
+//! the three operations a surface needs: write, resize, and snapshot.
+
+use anyhow::{bail, Context, Result};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+/// Newest bytes kept for a session. Older output is dropped and the snapshot
+/// reports that it happened, so a chatty command cannot grow without bound.
+pub const PTY_SCROLLBACK_BYTES: usize = 1024 * 1024;
+
+const READ_CHUNK: usize = 8192;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtySnapshot {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+    pub finished: bool,
+}
+
+impl PtySnapshot {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtyExit {
+    pub code: i32,
+    pub signal: Option<String>,
+}
+
+impl PtyExit {
+    pub fn success(&self) -> bool {
+        self.signal.is_none() && self.code == 0
+    }
+}
+
+struct Buffer {
+    bytes: VecDeque<u8>,
+    truncated: bool,
+    finished: bool,
+}
+
+impl Buffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.bytes.extend(chunk.iter().copied());
+        while self.bytes.len() > PTY_SCROLLBACK_BYTES {
+            self.bytes.pop_front();
+            self.truncated = true;
+        }
+    }
+}
+
+pub struct PtySession {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    buffer: Arc<Mutex<Buffer>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl PtySession {
+    pub fn open(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
+        if program.trim().is_empty() {
+            bail!("pty program cannot be empty");
+        }
+        if cols == 0 || rows == 0 {
+            bail!("pty size must be at least 1x1");
+        }
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| anyhow::anyhow!("cannot open pty: {error}"))?;
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        command.cwd(cwd);
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|error| anyhow::anyhow!("cannot start {program} on a pty: {error}"))?;
+        drop(pair.slave);
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|error| anyhow::anyhow!("cannot read pty output: {error}"))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|error| anyhow::anyhow!("cannot write to the pty: {error}"))?;
+        let buffer = Arc::new(Mutex::new(Buffer {
+            bytes: VecDeque::new(),
+            truncated: false,
+            finished: false,
+        }));
+        let sink = Arc::clone(&buffer);
+        let handle = std::thread::spawn(move || {
+            let mut chunk = [0u8; READ_CHUNK];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => sink.lock().unwrap().push(&chunk[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    // The slave closed. Unix reports that as EIO, not EOF.
+                    Err(_) => break,
+                }
+            }
+            sink.lock().unwrap().finished = true;
+        });
+        Ok(Self {
+            master: pair.master,
+            writer,
+            child,
+            buffer,
+            reader: Some(handle),
+        })
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        self.writer
+            .write_all(data)
+            .context("cannot write to the pty")?;
+        self.writer.flush().context("cannot flush the pty")
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        if cols == 0 || rows == 0 {
+            bail!("pty size must be at least 1x1");
+        }
+        self.master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| anyhow::anyhow!("cannot resize the pty: {error}"))
+    }
+
+    pub fn snapshot(&self) -> PtySnapshot {
+        let guard = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        PtySnapshot {
+            bytes: guard.bytes.iter().copied().collect(),
+            truncated: guard.truncated,
+            finished: guard.finished,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<PtyExit>> {
+        match self.child.try_wait() {
+            Ok(Some(status)) => Ok(Some(PtyExit {
+                code: status.exit_code() as i32,
+                signal: status.signal().map(str::to_string),
+            })),
+            Ok(None) => Ok(None),
+            Err(error) => Err(error).context("cannot poll the pty child"),
+        }
+    }
+
+    pub fn kill(&mut self) -> Result<()> {
+        self.child
+            .kill()
+            .map_err(|error| anyhow::anyhow!("cannot stop the pty child: {error}"))
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        // Ending the child closes the slave side, so the reader sees EIO and
+        // returns before the join below.
+        let _ = self.child.kill();
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn sh(script: &str) -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+        )
+    }
+
+    fn open(program: &str, args: &[String]) -> PtySession {
+        PtySession::open(
+            program,
+            args,
+            Path::new("/tmp"),
+            &[("TERM".to_string(), "xterm-256color".to_string())],
+            80,
+            24,
+        )
+        .unwrap()
+    }
+
+    fn wait_for(session: &PtySession, needle: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session.snapshot().text().contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn wait_finished(session: &PtySession) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session.snapshot().finished {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_pty_runs_a_command_and_reports_its_output_and_exit_code() {
+        let (program, args) = sh("printf hello-pty");
+        let mut session = open(&program, &args);
+
+        assert!(wait_finished(&session), "{:?}", session.snapshot());
+        let snapshot = session.snapshot();
+        assert!(snapshot.text().contains("hello-pty"), "{snapshot:?}");
+        assert!(!snapshot.truncated);
+        let exit = session.try_wait().unwrap().expect("exit status");
+        assert_eq!(exit.code, 0);
+        assert!(exit.success());
+    }
+
+    #[test]
+    fn a_pty_echoes_written_bytes() {
+        let mut session = open("/bin/cat", &[]);
+        session.write(b"ping-pty\n").unwrap();
+
+        assert!(wait_for(&session, "ping-pty"), "{:?}", session.snapshot());
+        session.kill().unwrap();
+    }
+
+    #[test]
+    fn a_pty_bounds_its_scrollback_and_reports_truncation() {
+        let (program, args) = sh("head -c 2097152 /dev/zero | tr '\\0' 'x'");
+        let mut session = open(&program, &args);
+
+        assert!(wait_finished(&session), "output did not finish");
+        let snapshot = session.snapshot();
+        assert!(snapshot.truncated, "scrollback did not report truncation");
+        assert_eq!(snapshot.bytes.len(), PTY_SCROLLBACK_BYTES);
+        assert!(snapshot.bytes.iter().all(|byte| *byte == b'x'));
+        let exit = session.try_wait().unwrap().expect("exit status");
+        assert!(exit.success(), "{exit:?}");
+    }
+
+    #[test]
+    fn a_pty_resizes_and_keeps_working() {
+        let mut session = open("/bin/cat", &[]);
+        session.resize(120, 40).unwrap();
+        session.write(b"after-resize\n").unwrap();
+
+        assert!(
+            wait_for(&session, "after-resize"),
+            "{:?}",
+            session.snapshot()
+        );
+        session.kill().unwrap();
+    }
+
+    #[test]
+    fn a_pty_kills_a_long_running_command() {
+        let (program, args) = sh("sleep 30");
+        let mut session = open(&program, &args);
+        session.kill().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exit = None;
+        while Instant::now() < deadline {
+            if let Some(status) = session.try_wait().unwrap() {
+                exit = Some(status);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(exit.is_some(), "the killed child never reported an exit");
+        assert!(wait_finished(&session));
+    }
+
+    #[test]
+    fn a_pty_refuses_an_empty_program_and_a_zero_size() {
+        let empty = PtySession::open("", &[], Path::new("/tmp"), &[], 80, 24);
+        assert!(empty.is_err());
+        let zero = PtySession::open("/bin/cat", &[], Path::new("/tmp"), &[], 0, 24);
+        assert!(zero.is_err());
+    }
+}

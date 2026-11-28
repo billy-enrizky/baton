@@ -118,6 +118,22 @@ pub fn active_profile_entry(
     Some((name.as_str(), auth))
 }
 
+/// A profile entry addressed by name, independent of the global active choice.
+/// Used by a thread pin; a deleted or unsafe name returns None and the caller
+/// falls back to the provider entry.
+pub fn profile_entry<'a>(
+    file: &'a BatonConfigFile,
+    provider: ProviderId,
+    name: &str,
+) -> Option<(&'a str, &'a ProviderAuthFile)> {
+    if !is_safe_profile_name(name) {
+        return None;
+    }
+    let profiles = file.profiles.get(provider.as_str())?;
+    let (stored_name, auth) = profiles.get_key_value(name)?;
+    Some((stored_name.as_str(), auth))
+}
+
 /// Every selectable profile for a provider, in stable order. Unsafe names are
 /// omitted because the picker renders them.
 pub fn profile_names(file: &BatonConfigFile, provider: ProviderId) -> Vec<String> {
@@ -192,6 +208,41 @@ pub fn provider_auth_entry_mut(
 /// Writes a billing mode to the entry the resolver will read.
 pub fn set_provider_mode(file: &mut BatonConfigFile, provider: ProviderId, mode: AuthMode) {
     provider_auth_entry_mut(file, provider).mode = Some(mode);
+}
+
+/// Writes a billing mode for a thread pin. `None` keeps the global active
+/// entry, `Some("")` targets the provider entry, and `Some(name)` targets that
+/// profile. A deleted profile falls back to the provider entry.
+pub fn set_provider_mode_for_profile(
+    file: &mut BatonConfigFile,
+    provider: ProviderId,
+    profile: Option<&str>,
+    mode: AuthMode,
+) {
+    match profile {
+        None => set_provider_mode(file, provider, mode),
+        Some("") => {
+            file.providers
+                .entry(provider.as_str().to_string())
+                .or_default()
+                .mode = Some(mode);
+        }
+        Some(name) => {
+            let entry = file
+                .profiles
+                .get_mut(provider.as_str())
+                .and_then(|profiles| profiles.get_mut(name));
+            match entry {
+                Some(entry) => entry.mode = Some(mode),
+                None => {
+                    file.providers
+                        .entry(provider.as_str().to_string())
+                        .or_default()
+                        .mode = Some(mode);
+                }
+            }
+        }
+    }
 }
 
 /// A program and its fixed arguments are executed directly, never through a
@@ -525,6 +576,30 @@ pub fn resolve_provider_config(
     resolve_provider_config_with_source(provider, home, cwd, claude_dir, codex_home, opencode_dir).0
 }
 
+/// Resolves one provider with an explicit profile pin. `Some("")` forces the
+/// provider entry, `Some(name)` forces that profile, and `None` keeps the
+/// global active profile.
+pub fn resolve_provider_config_pinned(
+    provider: ProviderId,
+    home: &Path,
+    cwd: &Path,
+    claude_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    opencode_dir: Option<&Path>,
+    profile: Option<&str>,
+) -> EffectiveProviderConfig {
+    resolve_provider_config_with_source_and_profile(
+        provider,
+        home,
+        cwd,
+        claude_dir,
+        codex_home,
+        opencode_dir,
+        profile,
+    )
+    .0
+}
+
 pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
     let (config, key_source) =
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
@@ -547,11 +622,37 @@ fn resolve_provider_config_with_source(
     codex_home: Option<&Path>,
     opencode_dir: Option<&Path>,
 ) -> (EffectiveProviderConfig, ApiKeySource) {
+    resolve_provider_config_with_source_and_profile(
+        provider,
+        home,
+        cwd,
+        claude_dir,
+        codex_home,
+        opencode_dir,
+        None,
+    )
+}
+
+fn resolve_provider_config_with_source_and_profile(
+    provider: ProviderId,
+    home: &Path,
+    cwd: &Path,
+    claude_dir: Option<&Path>,
+    codex_home: Option<&Path>,
+    opencode_dir: Option<&Path>,
+    profile_override: Option<&str>,
+) -> (EffectiveProviderConfig, ApiKeySource) {
     let file = load_config_file(home);
     let harness = read_harness_config(provider, Some(cwd), claude_dir, codex_home, opencode_dir);
-    let active = file
-        .as_ref()
-        .and_then(|file| active_profile_entry(file, provider));
+    let active = match profile_override {
+        Some("") => None,
+        Some(name) => file
+            .as_ref()
+            .and_then(|file| profile_entry(file, provider, name)),
+        None => file
+            .as_ref()
+            .and_then(|file| active_profile_entry(file, provider)),
+    };
     let file_provider = active.map(|(_, auth)| auth.clone()).or_else(|| {
         file.as_ref()
             .and_then(|file| file.providers.get(provider.as_str()))
@@ -901,6 +1002,55 @@ mod tests {
             describe_auth_with_profile(config),
             "api (PROFILE_KEY) [profile work]"
         );
+    }
+
+    #[test]
+    fn a_pinned_profile_overrides_the_global_choice() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{
+                "codex": {"mode": "subscription", "api_key": "base-key"},
+                "activeProfiles": {"codex": "personal"},
+                "profiles": {"codex": {
+                    "work": {"mode": "api", "api_key": "work-key", "apiKeyEnv": "WORK_KEY"},
+                    "personal": {"mode": "api", "api_key": "personal-key", "apiKeyEnv": "PERSONAL_KEY"}
+                }}
+            }"#,
+        )
+        .unwrap();
+        for name in ["claude-empty", "codex-empty", "opencode-empty"] {
+            std::fs::create_dir_all(home.path().join(name)).unwrap();
+        }
+        let resolve = |profile: Option<&str>| {
+            resolve_provider_config_pinned(
+                ProviderId::Codex,
+                home.path(),
+                home.path(),
+                Some(&home.path().join("claude-empty")),
+                Some(&home.path().join("codex-empty")),
+                Some(&home.path().join("opencode-empty")),
+                profile,
+            )
+        };
+
+        let work = resolve(Some("work"));
+        assert_eq!(work.profile.as_deref(), Some("work"));
+        assert_eq!(work.api_key.as_deref(), Some("work-key"));
+        assert_eq!(work.api_key_env_name, "WORK_KEY");
+
+        let personal = resolve(None);
+        assert_eq!(personal.profile.as_deref(), Some("personal"));
+        assert_eq!(personal.api_key.as_deref(), Some("personal-key"));
+
+        let default = resolve(Some(""));
+        assert_eq!(default.profile, None);
+        assert_eq!(default.mode, AuthMode::Subscription);
+        assert_eq!(default.api_key.as_deref(), Some("base-key"));
+
+        let missing = resolve(Some("ghost"));
+        assert_eq!(missing.profile, None);
+        assert_eq!(missing.mode, AuthMode::Subscription);
     }
 
     #[test]

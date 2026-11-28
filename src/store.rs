@@ -564,7 +564,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -638,6 +638,13 @@ CREATE TABLE IF NOT EXISTS provider_sessions (
   rollout_path TEXT,
   updated_at TEXT NOT NULL,
   covered_turn INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (thread_id, provider)
+);
+CREATE TABLE IF NOT EXISTS thread_profiles (
+  thread_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, provider)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -1542,6 +1549,10 @@ impl BatonStore {
                 now,
                 now,
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO thread_profiles (thread_id, provider, profile, updated_at) SELECT ?, provider, profile, ? FROM thread_profiles WHERE thread_id = ?",
+            params![&id, &now, source_id],
         )?;
         for message in messages {
             tx.execute(
@@ -2636,6 +2647,42 @@ impl BatonStore {
             params![thread_id, provider.as_str(), native_session_id, model, rollout_path, profile, now_iso()],
         )?;
         Ok(())
+    }
+
+    /// Pins one provider's profile for this thread. An empty name means the
+    /// provider entry; a missing row means "follow the global active profile".
+    pub fn set_thread_profile(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        profile: &str,
+    ) -> Result<()> {
+        let provider = provider.into();
+        self.write_execute(
+            r#"INSERT INTO thread_profiles (thread_id, provider, profile, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (thread_id, provider) DO UPDATE SET
+                 profile = excluded.profile,
+                 updated_at = excluded.updated_at"#,
+            params![thread_id, provider.as_str(), profile, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_thread_profile(
+        &self,
+        thread_id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+    ) -> Result<Option<String>> {
+        let provider = provider.into();
+        self.db
+            .query_row(
+                "SELECT profile FROM thread_profiles WHERE thread_id = ? AND provider = ?",
+                params![thread_id, provider.as_str()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     /// Drops one provider's native session without touching the other

@@ -34,6 +34,7 @@ pub enum EngineCommand {
         request_id: u64,
     },
     ReadRateLimits {
+        thread_id: String,
         cwd: String,
         provider: ProviderId,
         request_id: u64,
@@ -790,10 +791,17 @@ pub async fn run_engine(
                 });
             }
             EngineCommand::ReadRateLimits {
+                thread_id,
                 cwd,
                 provider,
                 request_id,
             } => {
+                let profile = store
+                    .lock()
+                    .unwrap()
+                    .get_thread_profile(&thread_id, provider)
+                    .ok()
+                    .flatten();
                 let home = home.clone();
                 let adapters = adapters.clone();
                 let adapter_indices = adapter_indices.clone();
@@ -805,6 +813,7 @@ pub async fn run_engine(
                         &adapter_indices,
                         &cwd,
                         provider,
+                        profile.as_deref(),
                     )
                     .await;
                     let (info, error) = match result {
@@ -1041,8 +1050,20 @@ async fn load_provider_models(
             .ok_or_else(|| anyhow::anyhow!("thread not found: {thread_id}"))?
             .cwd
     };
-    let config = resolve_config(home, std::path::Path::new(&cwd));
-    let profile = config.for_provider(provider).profile.clone();
+    let pinned = store
+        .lock()
+        .unwrap()
+        .get_thread_profile(thread_id, provider)?;
+    let provider_config = crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        std::path::Path::new(&cwd),
+        None,
+        None,
+        None,
+        pinned.as_deref(),
+    );
+    let profile = provider_config.profile.clone();
     let profile = profile.as_deref();
     let cached = crate::models::read_cached_catalog_for(home, provider, profile);
     if provider == ProviderId::Claude {
@@ -1055,7 +1076,7 @@ async fn load_provider_models(
     }
     let input = ModelListInput {
         cwd,
-        auth_env: provider_auth_env(config.for_provider(provider)),
+        auth_env: provider_auth_env(&provider_config),
     };
     for adapter in adapters {
         if let Ok(mut adapter) = adapter.try_lock() {
@@ -1092,9 +1113,18 @@ async fn load_provider_rate_limits(
     adapter_indices: &HashMap<ProviderId, usize>,
     cwd: &str,
     provider: ProviderId,
+    profile: Option<&str>,
 ) -> Result<Option<RateLimitInfo>> {
-    let config = resolve_config(home, std::path::Path::new(cwd));
-    let auth_env = provider_auth_env(config.for_provider(provider));
+    let config = crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        std::path::Path::new(cwd),
+        None,
+        None,
+        None,
+        profile,
+    );
+    let auth_env = provider_auth_env(&config);
     let index = adapter_indices
         .get(&provider)
         .copied()
@@ -1191,7 +1221,35 @@ async fn execute_turn(
         .ok_or_else(|| anyhow::anyhow!("no adapter for {provider}"))?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
-    let provider_config = config.for_provider(provider);
+    let (stored_pin, session_profile) = {
+        let store = store.lock().unwrap();
+        let pinned = store.get_thread_profile(thread_id, provider)?;
+        let session = if pinned.is_none() {
+            store
+                .get_provider_session(thread_id, provider)?
+                .and_then(|session| session.profile)
+        } else {
+            None
+        };
+        (pinned, session)
+    };
+    let requested_pin = stored_pin.as_deref().or(session_profile.as_deref());
+    let provider_config = crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        std::path::Path::new(&cwd),
+        None,
+        None,
+        None,
+        requested_pin,
+    );
+    let effective_pin = provider_config.profile.as_deref().unwrap_or("");
+    if stored_pin.as_deref() != Some(effective_pin) {
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(thread_id, provider, effective_pin)?;
+    }
     let turn_profile = provider_config.profile.clone();
     let model = thread_model.clone().unwrap_or_else(|| provider_config.model.clone());
     let memories = store
@@ -1199,7 +1257,7 @@ async fn execute_turn(
         .unwrap()
         .list_memories(&crate::memory::project_key(&cwd))?;
     let prompt_text = crate::memory::expand_memories(&memories, text);
-    let auth_env = provider_auth_env(provider_config);
+    let auth_env = provider_auth_env(&provider_config);
 
     let (prior_messages, turn, session) = {
         let store = store.lock().unwrap();
@@ -1261,12 +1319,15 @@ async fn execute_turn(
         store.lock().unwrap().rename_thread(thread_id, &title)?;
     }
 
-    let secrets = crate::redact::collect(
-        config
-            .providers
-            .values()
-            .filter_map(|provider| provider.api_key.as_deref()),
-    );
+    let mut secret_values: Vec<&str> = config
+        .providers
+        .values()
+        .filter_map(|provider| provider.api_key.as_deref())
+        .collect();
+    if let Some(key) = provider_config.api_key.as_deref() {
+        secret_values.push(key);
+    }
+    let secrets = crate::redact::collect(secret_values);
     let mut prompt = prompt_text.clone();
     // A native session has already read the turns up to its marker. Sending it
     // again would spend cache and repeat context, so only unseen turns travel.
@@ -1912,6 +1973,38 @@ mod tests {
         }
     }
 
+    async fn run_capture_turn(
+        store: &Arc<Mutex<BatonStore>>,
+        home: &std::path::Path,
+        adapters: &[SharedAdapter],
+        adapter_indices: &HashMap<ProviderId, usize>,
+        thread_id: &str,
+        text: &str,
+    ) -> Result<()> {
+        let home_path = home.to_path_buf();
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            store,
+            &home_path,
+            adapters,
+            adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            thread_id,
+            text,
+            PermissionMode::Default,
+            false,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn memories_expand_for_the_harness_but_the_raw_prompt_is_stored() {
         let home = tempfile::tempdir().unwrap();
@@ -2196,6 +2289,9 @@ mod tests {
             store
                 .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
                 .unwrap();
+            store
+                .set_thread_profile(&thread.id, ProviderId::Codex, "personal")
+                .unwrap();
         }
 
         let captured = Arc::new(Mutex::new(None));
@@ -2252,6 +2348,255 @@ mod tests {
             .unwrap();
         assert_eq!(session.native_session_id, "new-personal");
         assert_eq!(session.profile.as_deref(), Some("personal"));
+    }
+
+    #[tokio::test]
+    async fn a_thread_keeps_its_profile_after_the_global_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let write_config = |active: &str| {
+            std::fs::write(
+                home.path().join("config.json"),
+                format!(
+                    r#"{{"activeProfiles":{{"codex":"{active}"}},"profiles":{{"codex":{{"work":{{"mode":"subscription"}},"personal":{{"mode":"subscription"}}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        };
+        write_config("work");
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread_a = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "thread a".into(),
+                cwd: cwd.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("a-session".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread_a.id,
+            "first",
+        )
+        .await
+        .expect("first turn");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&thread_a.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_provider_session(&thread_a.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("work")
+        );
+
+        write_config("personal");
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread_a.id,
+            "second",
+        )
+        .await
+        .expect("second turn keeps the pin");
+
+        let thread_b = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "thread b".into(),
+                cwd: cwd.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread_b.id,
+            "third",
+        )
+        .await
+        .expect("new thread turn");
+
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store
+                .get_thread_profile(&thread_a.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the existing thread keeps its account"
+        );
+        assert_eq!(
+            store
+                .get_provider_session(&thread_a.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            store
+                .get_thread_profile(&thread_b.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("personal"),
+            "a new thread adopts the new global profile"
+        );
+        assert_eq!(
+            store
+                .get_provider_session(&thread_b.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("personal")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_legacy_session_profile_is_adopted_and_pinned() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "legacy profile".into(),
+                cwd: cwd.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_profile(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "legacy-work",
+                    Some("m".into()),
+                    None,
+                    Some("work"),
+                )
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("legacy-work".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            false,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::RESUME_INTRO),
+            "a legacy profile is adopted instead of starting a new session: {prompt}"
+        );
+        assert!(prompt.contains("first question"), "{prompt}");
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store
+                .get_thread_profile(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the legacy session's profile becomes the pin"
+        );
+        assert_eq!(
+            store
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("work")
+        );
     }
 
     #[tokio::test]
@@ -3389,6 +3734,7 @@ mod tests {
         ));
         command_sender
             .send(EngineCommand::ReadRateLimits {
+                thread_id: thread.id.clone(),
                 cwd: thread.cwd.clone(),
                 provider: ProviderId::Codex,
                 request_id: 9,

@@ -2730,11 +2730,23 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                 }
             };
-            let resolved = resolve_config(&home, Path::new(&thread.cwd));
+            let pin = match store.get_thread_profile(&thread.id, provider)? {
+                Some(profile) => Some(profile),
+                None => session.profile.clone(),
+            };
+            let provider_config = config::resolve_provider_config_pinned(
+                provider,
+                &home,
+                Path::new(&thread.cwd),
+                None,
+                None,
+                None,
+                pin.as_deref(),
+            );
             crate::provider_runtime::ensure_session_profile(
                 provider,
                 &session,
-                resolved.for_provider(provider).profile.as_deref(),
+                provider_config.profile.as_deref(),
             )?;
             let command = resume::build(provider, &session.native_session_id, fork)?;
             if print {
@@ -2743,7 +2755,7 @@ fn main_result(started: Instant) -> Result<()> {
             }
             let mut process = std::process::Command::new(&command.program);
             process.args(&command.args).current_dir(&thread.cwd);
-            for (key, value) in config::provider_auth_env(resolved.for_provider(provider)) {
+            for (key, value) in config::provider_auth_env(&provider_config) {
                 process.env(key, value);
             }
             let status = process

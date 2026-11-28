@@ -69,7 +69,7 @@ To keep more than one account or gateway for the same harness, define named prof
 }
 ```
 
-`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, and `/profile codex default` clears the choice. The banner and `/status` name the active profile. A switch applies to the next turn and waits for running work to finish; it clears the current thread's native session so a session opened under the old account is not resumed. `baton resume`, a native fork, and a native rewind refuse a session from another profile. Profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved for the provider entry.
+`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, and `/profile codex default` clears the choice. Each thread pins the profile it first used for a provider, so changing the global profile affects new threads while an existing thread keeps its account; `/profile` retargets the current thread. The banner and `/status` name the pinned profile. A switch applies to the next turn and waits for running work to finish; it clears the current thread's native session so a session opened under the old account is not resumed. `baton resume`, a native fork, and a native rewind refuse a session from another profile. Profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved for the provider entry.
 
 Baton reads a provider-neutral variable when you set `apiKeyEnv`. The child still receives the harness-native variable:
 

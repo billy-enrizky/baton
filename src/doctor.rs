@@ -15,6 +15,8 @@ pub struct ProviderCheck {
     pub provider: ProviderId,
     pub executable: Option<PathBuf>,
     pub model: String,
+    /// The named profile that supplied the auth entry, if any.
+    pub profile: Option<String>,
     pub auth_mode: String,
     pub permission_mode: String,
     pub config_file: Option<PathBuf>,
@@ -78,6 +80,7 @@ fn build_with_lookup(
             provider: *provider,
             executable: lookup(provider_executable(*provider)),
             model: effective.model.clone(),
+            profile: effective.profile.clone(),
             auth_mode: effective.mode.as_str().to_string(),
             permission_mode: effective.permission_mode.as_str().to_string(),
             config_file: provider_config_file(*provider),
@@ -236,10 +239,11 @@ pub fn render(report: &DoctorReport) -> String {
             .map(|path| format!("ready ({})", path.display()))
             .unwrap_or_else(|| "missing".to_string());
         lines.push(format!(
-            "  {}: {} · model={} · auth={} · mode={} · {}",
+            "  {}: {} · model={} · profile={} · auth={} · mode={} · {}",
             provider.provider,
             status,
             provider.model,
+            provider.profile.as_deref().unwrap_or("default"),
             provider.auth_mode,
             provider.permission_mode,
             provider.config_state()
@@ -283,6 +287,7 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
                 "installed": provider.installed(),
                 "executable": provider.executable.as_ref().map(|path| path.display().to_string()),
                 "model": provider.model,
+                "profile": provider.profile,
                 "auth_mode": provider.auth_mode,
                 "permission_mode": provider.permission_mode,
                 "config_file": provider.config_file.as_ref().map(|path| path.display().to_string()),
@@ -437,6 +442,7 @@ mod tests {
                     provider: ProviderId::Codex,
                     executable: Some(PathBuf::from("/usr/local/bin/codex")),
                     model: "gpt-6.1-sol".into(),
+                    profile: Some("work".into()),
                     auth_mode: "subscription".into(),
                     permission_mode: "default".into(),
                     config_file: Some(PathBuf::from("/home/billy/.codex/config.toml")),
@@ -445,6 +451,7 @@ mod tests {
                     provider: ProviderId::Antigravity,
                     executable: None,
                     model: "gemini-3.8-flash-high".into(),
+                    profile: None,
                     auth_mode: "subscription".into(),
                     permission_mode: "default".into(),
                     config_file: None,
@@ -472,7 +479,9 @@ mod tests {
         assert!(text.contains("ready: codex"));
         assert!(text.contains("missing: antigravity"));
         assert!(text.contains("codex: ready (/usr/local/bin/codex)"));
+        assert!(text.contains("profile=work"), "{text}");
         assert!(text.contains("antigravity: missing"));
+        assert!(text.contains("profile=default"), "{text}");
         assert!(text.contains("processes: 1 tracked"));
         assert!(text.contains("warnings:"));
     }
@@ -485,7 +494,9 @@ mod tests {
         assert_eq!(value["db"]["thread_count"], 3);
         assert_eq!(value["providers"][0]["provider"], "codex");
         assert_eq!(value["providers"][0]["installed"], true);
+        assert_eq!(value["providers"][0]["profile"], "work");
         assert_eq!(value["providers"][1]["installed"], false);
+        assert_eq!(value["providers"][1]["profile"], serde_json::Value::Null);
         assert_eq!(value["next_action"], "ready; start with `baton` or `baton exec`");
         assert_eq!(value["ready"], serde_json::json!(["codex"]));
         assert_eq!(value["missing"], serde_json::json!(["antigravity"]));

@@ -556,12 +556,17 @@ impl McpServer {
                     .store
                     .fork_thread_through_turn_with_audit(&thread.id, &title, turn, &audit)?;
                 if let Some((native_provider, native_id, model)) = native_session.as_ref() {
-                    self.store.upsert_provider_session(
+                    let profile = self
+                        .store
+                        .get_provider_session(&thread.id, *native_provider)?
+                        .and_then(|session| session.profile);
+                    self.store.upsert_provider_session_with_profile(
                         &forked.id,
                         *native_provider,
                         native_id,
                         Some(model.clone()),
                         None,
+                        profile.as_deref(),
                     )?;
                 }
                 Ok(json!({

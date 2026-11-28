@@ -17254,10 +17254,34 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         return false;
     }
     state.banner_cache.borrow_mut().take();
-    state.notice = Some(match selection {
+    let after = selection.map(str::to_string);
+    let existing = state
+        .store
+        .lock()
+        .unwrap()
+        .get_provider_session(&state.thread.id, provider)
+        .ok()
+        .flatten();
+    let should_clear = state.thread.current_provider == provider
+        && existing
+            .as_ref()
+            .is_some_and(|session| session.profile.as_deref() != after.as_deref());
+    let mut notice = match selection {
         Some(name) => format!("{provider} profile set to {name}"),
         None => format!("{provider} profile set to default"),
-    });
+    };
+    if should_clear {
+        match state
+            .store
+            .lock()
+            .unwrap()
+            .clear_provider_session(&state.thread.id, provider)
+        {
+            Ok(()) => notice.push_str("; native session cleared"),
+            Err(error) => notice.push_str(&format!("; cannot clear the native session: {error}")),
+        }
+    }
+    state.notice = Some(notice);
     true
 }
 
@@ -33720,6 +33744,57 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(config.get("activeProfiles").is_none(), "{config}");
+    }
+
+    #[test]
+    fn switching_the_profile_clears_the_current_native_session() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session_with_profile(
+                &state.thread.id,
+                ProviderId::Codex,
+                "native-work",
+                None,
+                None,
+                Some("work"),
+            )
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex personal",
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("codex profile set to personal; native session cleared"),
+            "{notice}"
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get_provider_session(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .is_none(),
+            "the old profile's native session must not survive the switch"
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "personal");
     }
 
     #[test]

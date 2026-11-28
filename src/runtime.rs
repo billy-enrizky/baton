@@ -1192,6 +1192,7 @@ async fn execute_turn(
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
     let provider_config = config.for_provider(provider);
+    let turn_profile = provider_config.profile.clone();
     let model = thread_model.clone().unwrap_or_else(|| provider_config.model.clone());
     let memories = store
         .lock()
@@ -1210,7 +1211,14 @@ async fn execute_turn(
         }
         let provider = current.current_provider;
         let prior = store.list_messages(thread_id)?;
-        let session = store.get_provider_session(thread_id, provider)?;
+        let mut session = store.get_provider_session(thread_id, provider)?;
+        if session
+            .as_ref()
+            .is_some_and(|row| row.profile.as_deref() != turn_profile.as_deref())
+        {
+            store.clear_provider_session(thread_id, provider)?;
+            session = None;
+        }
         let audit = crate::audit::event(
             crate::audit::HOST_ENGINE_ACTOR,
             &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
@@ -1380,6 +1388,7 @@ async fn execute_turn(
     let interrupted_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tools_slot: Arc<Mutex<Vec<ToolRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let profile_for_forwarder = turn_profile.clone();
     let outcome_for_thread = outcome_slot.clone();
     let failure_for_thread = failure_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
@@ -1405,12 +1414,13 @@ async fn execute_turn(
                     rollout_path,
                 } => {
                     if let Ok(store) = store_for_forwarder.lock() {
-                        let _ = store.upsert_provider_session(
+                        let _ = store.upsert_provider_session_with_profile(
                             &event_thread_id,
                             provider,
                             native_session_id,
                             Some(model_for_forwarder.clone()),
                             rollout_path.clone(),
+                            profile_for_forwarder.as_deref(),
                         );
                     }
                     let _ = tui_sender.send((event_thread_id.clone(), event));
@@ -1518,12 +1528,13 @@ async fn execute_turn(
                 store.add_usage(thread_id, turn, provider, Some(&model), &usage)?;
             }
             if let Some(native_session_id) = outcome.native_session_id.as_ref() {
-                store.upsert_provider_session(
+                store.upsert_provider_session_with_profile(
                     thread_id,
                     provider,
                     native_session_id,
                     Some(model.clone()),
                     outcome.rollout_path.clone(),
+                    turn_profile.as_deref(),
                 )?;
                 store.mark_provider_session_covered(thread_id, provider, turn)?;
             }
@@ -2128,6 +2139,119 @@ mod tests {
             .unwrap()
             .covered_turn;
         assert_eq!(covered, 3, "a completed turn advances the marker");
+    }
+
+    #[tokio::test]
+    async fn a_session_from_another_profile_is_not_resumed() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"personal"},"profiles":{"codex":{"personal":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "profile handoff".into(),
+                cwd: cwd.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        {
+            let store = store.lock().unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    Some("m"),
+                    "first question",
+                )
+                .unwrap();
+            store
+                .add_message(
+                    &thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    Some("m"),
+                    "first answer",
+                )
+                .unwrap();
+            store
+                .upsert_provider_session_with_profile(
+                    &thread.id,
+                    ProviderId::Codex,
+                    "old-work",
+                    Some("m".into()),
+                    None,
+                    Some("work"),
+                )
+                .unwrap();
+            store
+                .mark_provider_session_covered(&thread.id, ProviderId::Codex, 1)
+                .unwrap();
+        }
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: Some("new-personal".into()),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            false,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.contains(crate::handoff::NEW_HARNESS_INTRO),
+            "a different profile starts a new native session: {prompt}"
+        );
+        assert!(
+            !prompt.contains(crate::handoff::RESUME_INTRO),
+            "the old profile's native session must not be resumed: {prompt}"
+        );
+        assert!(
+            prompt.contains("first question") && prompt.contains("first answer"),
+            "the new session receives the full handoff: {prompt}"
+        );
+        let session = store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.native_session_id, "new-personal");
+        assert_eq!(session.profile.as_deref(), Some("personal"));
     }
 
     #[tokio::test]

@@ -137,6 +137,23 @@ pub fn build_opencode_adapter_with_recorder(
 
 /// Fork a provider-native session when the provider supports it. Returns the
 /// provider, new native session id, and model used for the fork.
+/// A native session belongs to the account that opened it. A fork, rewind, or
+/// resume under a different profile must not reuse that session id.
+pub fn ensure_session_profile(
+    provider: ProviderId,
+    session: &crate::store::ProviderSessionRow,
+    current_profile: Option<&str>,
+) -> Result<()> {
+    if session.profile.as_deref() != current_profile {
+        anyhow::bail!(
+            "the {provider} session was opened with profile {}, but the active profile is {}; switch the profile or start a new session",
+            session.profile.as_deref().unwrap_or("default"),
+            current_profile.unwrap_or("default")
+        );
+    }
+    Ok(())
+}
+
 pub async fn fork_native_session(
     store: &BatonStore,
     home: &Path,
@@ -144,6 +161,14 @@ pub async fn fork_native_session(
     through_turn: Option<i64>,
     recorder: ProcessRecorder,
 ) -> Result<Option<(ProviderId, String, String)>> {
+    if let Some(session) = store.get_provider_session(&source.id, source.current_provider)? {
+        let resolved = resolve_config(home, Path::new(&source.cwd));
+        let current = resolved
+            .for_provider(source.current_provider)
+            .profile
+            .as_deref();
+        ensure_session_profile(source.current_provider, &session, current)?;
+    }
     match source.current_provider {
         ProviderId::Codex => Ok(fork_codex_session(store, home, source, through_turn, recorder)
             .await?
@@ -232,6 +257,11 @@ pub async fn rewind_to_turn(
         });
     }
     let provider = source.current_provider;
+    if let Some(session) = store.get_provider_session(&source.id, provider)? {
+        let resolved = resolve_config(home, Path::new(&source.cwd));
+        let current = resolved.for_provider(provider).profile.as_deref();
+        ensure_session_profile(provider, &session, current)?;
+    }
     let reverted = revert_native_session(store, home, source, turn, recorder).await?;
     if !reverted {
         anyhow::bail!("{provider} did not confirm native rewind");
@@ -413,6 +443,33 @@ mod tests {
     use super::*;
     use crate::store::NewThread;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_native_session_requires_the_active_profile() {
+        let session = crate::store::ProviderSessionRow {
+            thread_id: "t".to_string(),
+            provider: crate::types::ProviderKey::from_stored("codex"),
+            native_session_id: "s".to_string(),
+            model: None,
+            rollout_path: None,
+            updated_at: "now".to_string(),
+            profile: Some("work".to_string()),
+            covered_turn: 0,
+        };
+        assert!(ensure_session_profile(ProviderId::Codex, &session, Some("work")).is_ok());
+        let error = ensure_session_profile(ProviderId::Codex, &session, Some("personal"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("opened with profile work"), "{error}");
+        assert!(error.contains("active profile is personal"), "{error}");
+
+        let default = crate::store::ProviderSessionRow {
+            profile: None,
+            ..session
+        };
+        assert!(ensure_session_profile(ProviderId::Codex, &default, None).is_ok());
+        assert!(ensure_session_profile(ProviderId::Codex, &default, Some("work")).is_err());
+    }
 
     #[tokio::test]
     async fn native_fork_rejects_unsupported_providers_and_missing_sessions() {

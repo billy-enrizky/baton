@@ -2909,7 +2909,7 @@ fn run_schedule(home: &Path, cwd: &Path, command: cli::ScheduleCommand) -> Resul
             json,
         } => {
             let expression = schedule::parse(&cron)?;
-            let next = schedule::next_after(&expression, chrono::Utc::now())?;
+            let next = schedule::next_after_in(&expression, chrono::Local::now())?;
             let next_run_at = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let thread = match thread.as_deref() {
                 Some(thread_id) => resolve_thread(&store, thread_id)?,
@@ -3057,7 +3057,7 @@ fn run_schedule(home: &Path, cwd: &Path, command: cli::ScheduleCommand) -> Resul
                 false
             } else {
                 let expression = schedule::parse(&row.expression)?;
-                let next = schedule::next_after(&expression, chrono::Utc::now())?;
+                let next = schedule::next_after_in(&expression, chrono::Local::now())?;
                 let next_run_at = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
                 if store.resume_schedule(&row.id, &next_run_at)? {
                     let audit = cli_audit_event(

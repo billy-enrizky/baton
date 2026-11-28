@@ -555,7 +555,7 @@ pub enum Commands {
 pub enum ScheduleCommand {
     /// Add a cron schedule that posts a turn into a thread
     Add {
-        /// Cron expression in UTC: minute hour day month weekday
+        /// Cron expression in the host's local time: minute hour day month weekday
         #[arg(long)]
         cron: String,
         /// Prompt to post on each run

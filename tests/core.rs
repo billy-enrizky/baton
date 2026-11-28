@@ -1242,6 +1242,66 @@ fn store_provider_sessions_per_provider() {
 }
 
 #[test]
+fn store_provider_sessions_record_and_clear_the_profile() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "profiles".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Codex,
+            "native-work",
+            Some("m".into()),
+            None,
+            Some("work"),
+        )
+        .unwrap();
+    let codex = store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(codex.native_session_id, "native-work");
+    assert_eq!(codex.profile.as_deref(), Some("work"));
+    assert_eq!(
+        store.list_provider_sessions(&thread.id).unwrap()[0]
+            .profile
+            .as_deref(),
+        Some("work")
+    );
+
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Codex,
+            "native-default",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let codex = store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .unwrap();
+    assert_eq!(codex.native_session_id, "native-default");
+    assert_eq!(codex.profile, None, "a default write clears the profile");
+
+    store
+        .clear_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap();
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn store_rewind_truncates_and_clears_sessions() {
     let store = BatonStore::memory().unwrap();
     let thread = store

@@ -1038,12 +1038,16 @@ fn main_result(started: Instant) -> Result<()> {
             }
             let forked = store.fork_thread_through_turn(&source.id, &title, turn)?;
             if let Some((native_provider, native_id, model)) = native_session.as_ref() {
-                store.upsert_provider_session(
+                let profile = store
+                    .get_provider_session(&source.id, *native_provider)?
+                    .and_then(|session| session.profile);
+                store.upsert_provider_session_with_profile(
                     &forked.id,
                     *native_provider,
                     native_id,
                     Some(model.clone()),
                     None,
+                    profile.as_deref(),
                 )?;
             }
             if json {
@@ -2726,12 +2730,17 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                 }
             };
+            let resolved = resolve_config(&home, Path::new(&thread.cwd));
+            crate::provider_runtime::ensure_session_profile(
+                provider,
+                &session,
+                resolved.for_provider(provider).profile.as_deref(),
+            )?;
             let command = resume::build(provider, &session.native_session_id, fork)?;
             if print {
                 println!("{}", command.shell_line());
                 return Ok(());
             }
-            let resolved = resolve_config(&home, Path::new(&thread.cwd));
             let mut process = std::process::Command::new(&command.program);
             process.args(&command.args).current_dir(&thread.cwd);
             for (key, value) in config::provider_auth_env(resolved.for_provider(provider)) {

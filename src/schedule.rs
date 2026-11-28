@@ -4,11 +4,13 @@
 //! accepts `*`, a number, a list, an inclusive range, and an optional step
 //! (`*/15`, `1-5/2`). Weekdays are 0 for Sunday through 6 for Saturday.
 //! Day-of-month and day-of-week follow the traditional cron OR rule when both
-//! are restricted. Schedules are evaluated in UTC so a host and its clients
-//! agree on the next run without a timezone database.
+//! are restricted. A schedule fires on the host's local wall clock, and the
+//! stored next-run instant is always UTC so clients can compare it as text.
 
 use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc,
+};
 
 #[derive(Clone, Debug)]
 pub struct CronSchedule {
@@ -107,7 +109,53 @@ pub fn parse(expression: &str) -> Result<CronSchedule> {
     })
 }
 
+/// The cron wall clock is the host's civil time, so a schedule written for
+/// 09:00 fires at 09:00 wherever the host is, including across a clock change.
+/// Results are returned in UTC for storage and string comparison.
+pub fn next_after_in<Tz>(schedule: &CronSchedule, after: DateTime<Tz>) -> Result<DateTime<Utc>>
+where
+    Tz: TimeZone,
+{
+    let mut naive = next_naive_after(schedule, after.naive_local())?;
+    let deadline = naive + Duration::days(366 * 5);
+    for _ in 0..64 {
+        match after.timezone().from_local_datetime(&naive) {
+            LocalResult::Single(resolved) => return Ok(resolved.with_timezone(&Utc)),
+            LocalResult::Ambiguous(first, second) => {
+                let earliest = if first <= second { first } else { second };
+                return Ok(earliest.with_timezone(&Utc));
+            }
+            // A clock change skipped this wall-clock minute. Move to the next
+            // matching minute instead of firing at a time that does not exist.
+            LocalResult::None => {
+                naive = next_naive_after(schedule, naive)?;
+                if naive > deadline {
+                    break;
+                }
+            }
+        }
+    }
+    bail!("cron expression has no occurrence in the next five years")
+}
+
+/// Renders a stored UTC timestamp in the host's local time for display. An
+/// unparsable value is returned unchanged so a row never disappears.
+pub fn local_stamp(text: &str) -> String {
+    match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(value) => value
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M %Z")
+            .to_string(),
+        Err(_) => text.to_string(),
+    }
+}
+
 pub fn next_after(schedule: &CronSchedule, after: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    let naive = next_naive_after(schedule, after.naive_utc())?;
+    Ok(Utc.from_utc_datetime(&naive))
+}
+
+fn next_naive_after(schedule: &CronSchedule, after: NaiveDateTime) -> Result<NaiveDateTime> {
     let mut candidate = (after + Duration::minutes(1))
         .with_second(0)
         .and_then(|time| time.with_nanosecond(0))
@@ -135,7 +183,7 @@ pub fn next_after(schedule: &CronSchedule, after: DateTime<Utc>) -> Result<DateT
     bail!("cron expression has no occurrence in the next five years")
 }
 
-fn day_matches(schedule: &CronSchedule, time: DateTime<Utc>) -> bool {
+fn day_matches(schedule: &CronSchedule, time: NaiveDateTime) -> bool {
     let day = schedule.days.matches(time.day());
     let weekday = schedule
         .weekdays
@@ -148,7 +196,7 @@ fn day_matches(schedule: &CronSchedule, time: DateTime<Utc>) -> bool {
     }
 }
 
-fn first_of_next_month(time: DateTime<Utc>) -> Result<DateTime<Utc>> {
+fn first_of_next_month(time: NaiveDateTime) -> Result<NaiveDateTime> {
     let (year, month) = if time.month() == 12 {
         (time.year() + 1, 1)
     } else {
@@ -156,19 +204,17 @@ fn first_of_next_month(time: DateTime<Utc>) -> Result<DateTime<Utc>> {
     };
     NaiveDate::from_ymd_opt(year, month, 1)
         .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .map(|naive| naive.and_utc())
         .ok_or_else(|| anyhow::anyhow!("cron candidate crossed the supported date range"))
 }
 
-fn next_day_start(time: DateTime<Utc>) -> Result<DateTime<Utc>> {
-    time.date_naive()
+fn next_day_start(time: NaiveDateTime) -> Result<NaiveDateTime> {
+    time.date()
         .succ_opt()
         .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .map(|naive| naive.and_utc())
         .ok_or_else(|| anyhow::anyhow!("cron candidate crossed the supported date range"))
 }
 
-fn next_hour_start(time: DateTime<Utc>) -> Result<DateTime<Utc>> {
+fn next_hour_start(time: NaiveDateTime) -> Result<NaiveDateTime> {
     time.with_minute(0)
         .and_then(|time| time.with_second(0))
         .map(|time| time + Duration::hours(1))
@@ -273,5 +319,45 @@ mod tests {
         ] {
             assert!(parse(expression).is_err(), "{expression}");
         }
+    }
+
+    #[test]
+    fn next_after_in_uses_the_zone_wall_clock() {
+        use chrono::FixedOffset;
+        let zone = FixedOffset::east_opt(5 * 3600 + 1800).expect("a fixed offset");
+        let after = zone
+            .with_ymd_and_hms(2026, 11, 28, 8, 0, 0)
+            .single()
+            .expect("a fixed offset resolves every wall time");
+        let schedule = parse("0 9 * * *").unwrap();
+
+        let next = next_after_in(&schedule, after).unwrap();
+
+        assert_eq!(
+            next.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-11-28T03:30:00Z",
+            "09:00 at +05:30 is 03:30Z"
+        );
+    }
+
+    #[test]
+    fn next_after_keeps_the_utc_wall_clock_for_utc_references() {
+        let after = Utc
+            .with_ymd_and_hms(2026, 11, 28, 8, 0, 0)
+            .single()
+            .unwrap();
+        let next = next_after(&parse("0 9 * * *").unwrap(), after).unwrap();
+        assert_eq!(
+            next.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "2026-11-28T09:00:00Z"
+        );
+    }
+
+    #[test]
+    fn local_stamp_renders_local_time_and_passes_bad_values_through() {
+        let stamp = local_stamp("2026-11-28T14:00:00.000Z");
+        assert!(stamp.contains("2026-11-28"), "{stamp}");
+        assert_ne!(stamp, "2026-11-28T14:00:00.000Z");
+        assert_eq!(local_stamp("not a timestamp"), "not a timestamp");
     }
 }

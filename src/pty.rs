@@ -269,6 +269,17 @@ mod tests {
         false
     }
 
+    fn wait_exit(session: &mut PtySession) -> PtyExit {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(exit) = session.try_wait().unwrap() {
+                return exit;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the child never reported an exit status");
+    }
+
     #[test]
     fn a_pty_runs_a_command_and_reports_its_output_and_exit_code() {
         let (program, args) = sh("printf hello-pty");
@@ -278,7 +289,7 @@ mod tests {
         let snapshot = session.snapshot();
         assert!(snapshot.text().contains("hello-pty"), "{snapshot:?}");
         assert!(!snapshot.truncated);
-        let exit = session.try_wait().unwrap().expect("exit status");
+        let exit = wait_exit(&mut session);
         assert_eq!(exit.code, 0);
         assert!(exit.success());
     }
@@ -302,7 +313,7 @@ mod tests {
         assert!(snapshot.truncated, "scrollback did not report truncation");
         assert_eq!(snapshot.bytes.len(), PTY_SCROLLBACK_BYTES);
         assert!(snapshot.bytes.iter().all(|byte| *byte == b'x'));
-        let exit = session.try_wait().unwrap().expect("exit status");
+        let exit = wait_exit(&mut session);
         assert!(exit.success(), "{exit:?}");
     }
 

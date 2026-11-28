@@ -1038,7 +1038,7 @@ fn handle_host_schedule(store: &Arc<Mutex<BatonStore>>, home: &Path, args: &[Str
                     return;
                 }
             };
-            let next = match crate::schedule::next_after(&expression, chrono::Utc::now()) {
+            let next = match crate::schedule::next_after_in(&expression, chrono::Local::now()) {
                 Ok(next) => next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 Err(error) => {
                     eprintln!("baton: {error}");
@@ -1164,7 +1164,7 @@ fn handle_host_schedule(store: &Arc<Mutex<BatonStore>>, home: &Path, args: &[Str
                     return;
                 }
             };
-            let next = match crate::schedule::next_after(&expression, chrono::Utc::now()) {
+            let next = match crate::schedule::next_after_in(&expression, chrono::Local::now()) {
                 Ok(next) => next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 Err(error) => {
                     eprintln!("baton: {error}");
@@ -2399,6 +2399,7 @@ pub fn fire_due_schedules(
     pool: &EnginePool,
 ) -> anyhow::Result<()> {
     let now = chrono::Utc::now();
+    let now_local = chrono::Local::now();
     let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let due = store.lock().unwrap().due_schedules_at(&now_text)?;
     for row in due {
@@ -2416,7 +2417,7 @@ pub fn fire_due_schedules(
                 continue;
             }
         };
-        let next = match crate::schedule::next_after(&expression, now) {
+        let next = match crate::schedule::next_after_in(&expression, now_local) {
             Ok(next) => next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
             Err(error) => {
                 let retry = (now + chrono::Duration::hours(1))

@@ -25,7 +25,7 @@ Costs belong to the harness provider: a subscription for the harness login, or u
 baton
 ```
 
-The TUI opens in the configured default session mode, which is orchestrate until you change the global default with `/settings` or `"defaultMode": "single"` in `config.json`. `/orchestrate off` changes only the current thread. Run `baton doctor` to see every harness binary, its auth mode, the Baton config files, database size, thread count, and tracked provider processes. For subscription billing, run `baton login <provider>` once for each harness you want to use, or type `/login` inside the workspace. API-key setups can skip the login.
+The TUI opens in the configured default session mode, which is orchestrate until you change the global default with `/settings` or `"defaultMode": "single"` in `config.json`. `/orchestrate off` changes only the current thread. Run `baton doctor` to see every harness binary, its active profile, auth mode, the Baton config files, database size, thread count, and tracked provider processes. For subscription billing, run `baton login <provider>` once for each harness you want to use, or type `/login` inside the workspace. API-key setups can skip the login.
 
 ## Provider login
 

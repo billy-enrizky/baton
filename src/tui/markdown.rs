@@ -16,13 +16,12 @@ fn inline_code_style() -> Style {
     Style::default().fg(COLORS.secondary).bg(COLORS.code_bg)
 }
 
-fn flush_text(
-    spans: &mut Vec<Span<'static>>,
-    text: &mut String,
-    style: &mut Option<Style>,
-) {
+fn flush_text(spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Option<Style>) {
     if !text.is_empty() {
-        spans.push(Span::styled(std::mem::take(text), style.unwrap_or_default()));
+        spans.push(Span::styled(
+            std::mem::take(text),
+            style.unwrap_or_default(),
+        ));
     }
     *style = None;
 }
@@ -75,11 +74,7 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
             if let Some(end) = after.find("**") {
                 push_plain(&mut spans, &plain, base);
                 plain.clear();
-                push_plain(
-                    &mut spans,
-                    &after[..end],
-                    base.add_modifier(Modifier::BOLD),
-                );
+                push_plain(&mut spans, &after[..end], base.add_modifier(Modifier::BOLD));
                 rest = &after[end + 2..];
                 continue;
             }
@@ -104,8 +99,7 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                     push_plain(
                         &mut spans,
                         label,
-                        base.fg(COLORS.secondary)
-                            .add_modifier(Modifier::UNDERLINED),
+                        base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED),
                     );
                     push_plain(&mut spans, &format!(" ({url})"), base.fg(COLORS.muted));
                     rest = &after[url_start + url_end + 1..];
@@ -126,7 +120,10 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
 
 fn heading(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
-    let level = trimmed.chars().take_while(|character| *character == '#').count();
+    let level = trimmed
+        .chars()
+        .take_while(|character| *character == '#')
+        .count();
     if !(1..=6).contains(&level) {
         return None;
     }
@@ -290,10 +287,7 @@ fn table_row(
         .iter()
         .enumerate()
         .map(|(index, width)| {
-            cell_lines(
-                cells.get(index).map(String::as_str).unwrap_or(""),
-                *width,
-            )
+            cell_lines(cells.get(index).map(String::as_str).unwrap_or(""), *width)
         })
         .collect::<Vec<_>>();
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
@@ -304,14 +298,8 @@ fn table_row(
             if column > 0 {
                 spans.push(Span::styled(" │ ", Style::default().fg(COLORS.border)));
             }
-            let text = wrapped[column]
-                .get(row)
-                .map(String::as_str)
-                .unwrap_or("");
-            spans.push(Span::styled(
-                pad_cell(text, *width, aligns[column]),
-                style,
-            ));
+            let text = wrapped[column].get(row).map(String::as_str).unwrap_or("");
+            spans.push(Span::styled(pad_cell(text, *width, aligns[column]), style));
         }
         lines.push(Line::from(spans));
     }
@@ -369,7 +357,12 @@ fn render_table(
     }
     lines.push(Line::styled(separator, Style::default().fg(COLORS.border)));
     for row in rows {
-        lines.extend(table_row(row, &widths, aligns, Style::default().fg(COLORS.text)));
+        lines.extend(table_row(
+            row,
+            &widths,
+            aligns,
+            Style::default().fg(COLORS.text),
+        ));
     }
     Some(lines)
 }
@@ -542,7 +535,10 @@ mod tests {
 
     #[test]
     fn strips_markdown_markers_and_styles_code() {
-        let lines = render("# Title\n\n- one **bold** and `code`\n\n```rust\nlet x = 1;\n```", 80);
+        let lines = render(
+            "# Title\n\n- one **bold** and `code`\n\n```rust\nlet x = 1;\n```",
+            80,
+        );
         let rendered = text(&lines);
         assert!(rendered.contains("Title"));
         assert!(!rendered.contains('#'));
@@ -560,7 +556,11 @@ mod tests {
         let lines = render("alpha beta gamma delta", 8);
         assert!(lines.len() > 1);
         assert!(lines.iter().all(|line| {
-            line.spans.iter().map(|span| span.content.chars().count()).sum::<usize>() <= 8
+            line.spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+                <= 8
         }));
         assert_eq!(text(&lines).replace('\n', ""), "alpha beta gamma delta");
     }
@@ -575,15 +575,21 @@ mod tests {
         assert!(rendered.contains("Name"), "{rendered}");
         assert!(rendered.contains("alpha"), "{rendered}");
         assert!(rendered.contains("beta"), "{rendered}");
-        assert!(rendered.contains("alpha │     1"), "right alignment: {rendered}");
+        assert!(
+            rendered.contains("alpha │     1"),
+            "right alignment: {rendered}"
+        );
         assert!(rendered.contains("│"), "{rendered}");
         assert!(rendered.contains("┼"), "{rendered}");
         assert!(!rendered.contains("| ---"), "{rendered}");
         assert!(rendered.contains("after"), "{rendered}");
         assert!(
-            lines
+            lines.iter().all(|line| line
+                .spans
                 .iter()
-                .all(|line| line.spans.iter().map(|span| span.content.chars().count()).sum::<usize>() <= 40),
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+                <= 40),
             "every table row stays within the width"
         );
     }
@@ -599,7 +605,11 @@ mod tests {
         assert!(rendered.contains("one two"), "{rendered}");
         assert!(rendered.contains("three"), "{rendered}");
         assert!(lines.iter().all(|line| {
-            line.spans.iter().map(|span| span.content.chars().count()).sum::<usize>() <= 24
+            line.spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+                <= 24
         }));
     }
 

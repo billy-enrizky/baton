@@ -311,6 +311,7 @@ def main() -> int:
                 "down": b"\x1b[B",
                 "left": b"\x1b[D",
                 "right": b"\x1b[C",
+                "f6": b"\x1b[17~",
             }.get(key, key.encode())
             os.write(master, sequence)
             pump(master, 0.3, transcript)

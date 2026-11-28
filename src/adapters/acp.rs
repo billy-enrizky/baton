@@ -1314,10 +1314,50 @@ mod tests {
         antigravity_model_family, antigravity_question_prompts, antigravity_question_response,
         approval_decision_or_cancel, handle_session_update, permission_choices,
         pick_permission_option, question_answers_or_cancel, read_acp_client_text_file,
-        xai_question_prompts, xai_question_response, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        xai_question_prompts, xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::types::{ApprovalDecision, QuestionAnswer, QuestionPrompt};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_changed_auth_signature_restarts_the_acp_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let peers: Arc<Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let spawns_for = spawns.clone();
+        let peers_for = peers.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            peers_for.lock().unwrap().push((server_read, server_write));
+            Ok(halves)
+        });
+        let mut adapter = AcpAdapter::new(crate::types::ProviderId::Antigravity, spawner);
+        let first = vec![("GEMINI_API_KEY".to_string(), "first".to_string())];
+        let second = vec![("GEMINI_API_KEY".to_string(), "second".to_string())];
+
+        adapter.ensure_runtime(&first).await.unwrap();
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "a stable signature reuses"
+        );
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "a new key respawns");
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "the new signature is stable"
+        );
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 3, "switching back respawns");
+    }
 
     #[test]
     fn acp_usage_updates_report_used_and_context_size() {

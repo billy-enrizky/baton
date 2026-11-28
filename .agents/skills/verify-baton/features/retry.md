@@ -2,9 +2,9 @@
 
 ## Sub-features
 - `/retry` opens a picker of failed and unverified turns in the current thread.
-- Each row shows the turn number, phase, provider/model, and stored prompt preview. Same-harness rows show session coverage; cross-harness rows show the switch instruction. The selected row detail adds the bounded error preview.
+- Each row shows the turn number, phase, provider/model, and stored prompt preview. Same-harness rows show session coverage; cross-harness rows say the retry runs on the current harness with a handoff. The selected row detail adds the bounded error preview.
 - `/retry <turn>` opens the picker on that row, and the slash completion list uses the same eligible rows.
-- Enter submits the stored first user message as one new turn on the failed turn's harness, which must match the current provider. It uses the effective current model and permission mode, without a handoff preview. Orchestrate mode does not turn this into a coordinator run.
+- Enter submits the stored first user message as one new turn with the effective current model and permission mode. A turn from the current harness sends directly; a turn from another harness opens the same redacted handoff preview a normal send uses, and Enter there confirms or `n` sends without the handoff. Orchestrate mode does not turn this into a coordinator run.
 - The completion list keeps an exact `/retry <turn>` first, so `/retry 1` does not become `/retry 10`; a highlighted row from bare `/retry ` is still honored.
 - Prompt and error previews replace terminal control characters before rendering.
 - Completed, interrupted, open, missing, or promptless turns are refused.
@@ -35,11 +35,11 @@ orchestration rows, the original failed rows and errors, and a clean `/quit`.
 
 ## Gotchas
 - A retry is a new turn, not a rewrite of the failed turn. The original row and message stay in history.
-- The failed turn's provider must match the durable current provider. The retry uses the effective current model and permission mode. After a provider switch, switch back before retrying.
+- A retry always runs on the durable current provider, whichever harness produced the failed turn, and uses the effective current model and permission mode.
 - Only `failed` and `unverified` turns are eligible. An `interrupted` turn is a deliberate stop and is not offered.
-- The prompt is sent without a cross-provider handoff preview because it stays on the same thread and harness.
-- A retry on another harness is refused. Switch the thread back to the failed turn's harness first.
-- The picker names the durable current harness, effective model, and permission mode, and labels the action as one turn. A provider mismatch is refused. A provider or effective-model change while the picker is open is revalidated before submit.
+- A same-harness retry keeps the native session and sends the stored prompt. A cross-harness retry previews the redacted handoff first, so the new harness receives the unseen history rather than one bare prompt.
+- Declining the handoff on a cross-harness retry sends the raw prompt and says so in the notice.
+- The picker names the durable current harness, effective model, and permission mode, and labels the action as one turn. A provider or effective-model change while the picker is open is revalidated before submit.
 - A dead orchestration owner is reconciled before the retry guard. A running run with no owner stays blocked because Baton cannot prove that a legacy process is gone.
 - A failed turn with no first user message is not listed, and a direct `/retry <turn>` says that no stored prompt exists.
 - The probe covers a present native session and asserts the provider receives its id and the row shows its covered turn. With no native session, the row says `no session; prompt only`; the unit test covers that presenter. A session that covers a later turn is refused so an old prompt cannot run inside later context.

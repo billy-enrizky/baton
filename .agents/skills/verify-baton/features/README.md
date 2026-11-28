@@ -4,7 +4,7 @@ Use these files with `../SKILL.md`. Each journey is written for an agent that ha
 
 | Feature | Surface | Proof |
 |---|---|---|
-| Doctor | CLI | `baton doctor` next action, six providers, readiness, database count |
+| Doctor | CLI | `baton doctor` next action, six providers, readiness, active profile, database count |
 | TUI status | TUI | `/status` shows thread, effective permissions with the selected mode and provider default, phase, queue, adapter lifecycle, and the cached rate-limit plan with window percentages and a `/limits` refresh hint |
 | Queued follow-ups | TUI | `/queue` opens the queue; Enter sends, `e` edits, `d` deletes, `c` twice clears, and Ctrl+Up/Ctrl+Down reorder; every action persists through the store |
 | Slash choices | TUI | typing a command argument lists valid choices or its syntax, filters them, and completes with Tab or Enter; `slash_sweep.py` runs every registered command plus argument variants and prints its own case count, and `slash_probe.py` covers `/quit` and the cross-command journeys |

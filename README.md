@@ -857,7 +857,7 @@ Baton sends no telemetry and has no hosted service. Prompts go to the harness yo
 
 ### 15.1 doctor
 
-`baton doctor` is the first stop. It lists each harness binary, its effective model and auth, the config files, database size, thread count, tracked processes, and a next action.
+`baton doctor` is the first stop. It lists each harness binary, its effective model, active profile, and auth, the config files, database size, thread count, tracked processes, and a next action.
 
 ### 15.2 Common problems
 

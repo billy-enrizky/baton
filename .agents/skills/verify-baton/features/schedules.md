@@ -18,7 +18,7 @@ Non-goals:
 
 - Adding or removing a schedule while a detached host owns the store. The TUI manages the store it owns, and a socket path is the next slice.
 - Per-schedule enable flags beyond pause and resume.
-- Local timezones, DST policy, or missed-run catch-up.
+- A configurable missed-run policy, or a DST policy beyond resolving a skipped wall time to the next matching minute.
 - Notifications, retries, or a per-schedule concurrency limit.
 
 ## Sub-features
@@ -27,7 +27,7 @@ Non-goals:
 - `baton schedule list [--json]` shows the id, next run, thread, expression, prompt preview, and enabled state.
 - `baton schedule remove <id> [--json]` accepts a unique id prefix, deletes the row, and writes a `schedule.remove` audit row.
 - `baton schedule pause <id> [--json]` accepts a unique id prefix, clears the enabled flag, and writes a `schedule.pause` audit row. A paused row never appears in the due query and cannot win a claim.
-- `baton schedule resume <id> [--json]` parses the stored expression, recomputes the next UTC occurrence from the current time, sets the enabled flag, and writes a `schedule.resume` audit row. A long pause therefore does not replay a missed tick.
+- `baton schedule resume <id> [--json]` parses the stored expression, recomputes the next occurrence on the host's local wall clock and stores it as a UTC instant, sets the enabled flag, and writes a `schedule.resume` audit row. A long pause therefore does not replay a missed tick.
 - At the `baton serve` host terminal, `schedule add --thread <id> --cron "<expr>" --prompt "<text>"`, `schedule list`, `schedule pause <id>`, `schedule resume <id>`, and `schedule remove <id>` manage the live host's rows. A quoted prompt or cron may contain spaces. The host writes `schedule.add`, `schedule.pause`, `schedule.resume`, or `schedule.remove` with actor `host_terminal`.
 - The expression supports `*`, a number, a list, a range, and a step in each of the five fields. Weekdays are 0 for Sunday through 6 for Saturday. Day-of-month and day-of-week use the traditional OR rule when both are restricted.
 - `baton serve` checks due schedules every second. A due row is claimed with a compare-and-set on its `next_run_at`; only the winner fires.
@@ -101,6 +101,8 @@ The live integration test starts a host against a real SQLite store and a fake h
 - `schedule::tests::lists_and_ranges_select_values`
 - `schedule::tests::day_of_month_or_weekday_matches_the_traditional_rule`
 - `schedule::tests::invalid_expressions_are_refused`
+- `schedule::tests::next_after_in_uses_the_zone_wall_clock`, `schedule::tests::next_after_keeps_the_utc_wall_clock_for_utc_references`, and `schedule::tests::local_stamp_renders_local_time_and_passes_bad_values_through`
+- The CLI probe: add `0 9 * * *` to a fresh home, read `next_run_at`, and require that it ends with `Z` and renders as 09:00 in the host's zone
 - `store::tests::schedules_round_trip_and_claim_once`
 - `store::tests::a_schedule_claim_requires_the_expected_due_time`
 - `serve::tests::fire_due_schedules_submits_and_advances`
@@ -129,4 +131,4 @@ The live integration test starts a host against a real SQLite store and a fake h
 
 - A host with stdin closed cannot use the host terminal commands. The socket and TUI management paths remain.
 - The TUI add form accepts a thread id prefix rather than a picker.
-- Cron is UTC only; there is no local timezone, missed-run catch-up, notification, or retry.
+- The cron wall clock is the host's local time. `next_after_in` resolves each matching minute in the zone, skips a wall time a clock change removed, and picks the earliest instant when a wall time repeats. The next run is stored as UTC and shown in local time in `/schedule`. A long outage coalesces to one run, not one per missed tick. There is no notification or retry policy.

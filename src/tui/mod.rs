@@ -5474,7 +5474,7 @@ fn submit_schedule_add(
         }
     };
     let expression = crate::schedule::parse(cron).map_err(|error| error.to_string())?;
-    let next = crate::schedule::next_after(&expression, chrono::Utc::now())
+    let next = crate::schedule::next_after_in(&expression, chrono::Local::now())
         .map_err(|error| error.to_string())?;
     let next_run_at = next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let row = store
@@ -5730,7 +5730,7 @@ fn apply_schedule_verb(
                 Ok(expression) => expression,
                 Err(error) => return error.to_string(),
             };
-            let next = match crate::schedule::next_after(&expression, chrono::Utc::now()) {
+            let next = match crate::schedule::next_after_in(&expression, chrono::Local::now()) {
                 Ok(next) => next.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 Err(error) => return error.to_string(),
             };
@@ -16709,7 +16709,7 @@ fn draw_schedule_picker(
             format!(
                 "{cursor} {state} {}  next {}  thread {}  {}  {}",
                 &row.id[..8.min(row.id.len())],
-                row.next_run_at,
+                crate::schedule::local_stamp(&row.next_run_at),
                 &row.thread_id[..8.min(row.thread_id.len())],
                 row.expression,
                 prompt
@@ -28326,6 +28326,10 @@ mod tests {
         assert!(text.contains("0 9 * * 1-5"), "{text}");
         assert!(text.contains("check the tests"), "{text}");
         assert!(text.contains("p pause/resume"), "{text}");
+        assert!(
+            text.contains(&crate::schedule::local_stamp("2026-11-30T09:00:00.000Z")),
+            "the row must show the next run in local time: {text}"
+        );
 
         handle_key(
             &mut state,

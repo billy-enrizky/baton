@@ -70,6 +70,12 @@ pub struct TerminalConfig {
     pub shell: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Working directory for the configured shell, relative to the project or
+    /// absolute.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// Launchable terminal programs addressed by id, for example `/term lazygit`.
     #[serde(default)]
     pub agents: Vec<TerminalAgent>,
@@ -116,40 +122,55 @@ pub fn is_safe_terminal_cwd(cwd: &str) -> bool {
     !cwd.trim().is_empty() && !cwd.chars().any(char::is_control)
 }
 
+/// Keeps only the entries a child may receive. A bad name or a value with a
+/// NUL is dropped rather than failing the launch.
+pub fn filtered_environment(env: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(name, value)| is_safe_environment_name(name) && is_safe_environment_value(value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+/// Resolves a configured working directory against the project directory. A
+/// relative path is project-scoped, an absolute one is used as given, and the
+/// result must already be a directory.
+pub fn resolve_terminal_directory(cwd: Option<&str>, project: &Path) -> Result<PathBuf> {
+    let Some(cwd) = cwd else {
+        return Ok(project.to_path_buf());
+    };
+    if !is_safe_terminal_cwd(cwd) {
+        anyhow::bail!("working directory is not a usable path");
+    }
+    let path = if Path::new(cwd).is_absolute() {
+        PathBuf::from(cwd)
+    } else {
+        project.join(cwd)
+    };
+    if !path.is_dir() {
+        anyhow::bail!("{} is not a directory", path.display());
+    }
+    Ok(path)
+}
+
 impl TerminalAgent {
-    /// The environment entries this agent may add. A bad name or a value with a
-    /// NUL is dropped rather than failing the launch.
     pub fn environment(&self) -> Vec<(String, String)> {
-        self.env
-            .iter()
-            .filter(|(name, value)| {
-                is_safe_environment_name(name) && is_safe_environment_value(value)
-            })
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect()
+        filtered_environment(&self.env)
     }
 
-    /// Resolves the agent's working directory against the project directory.
     pub fn working_directory(&self, project: &Path) -> Result<PathBuf> {
-        let Some(cwd) = self.cwd.as_deref() else {
-            return Ok(project.to_path_buf());
-        };
-        if !is_safe_terminal_cwd(cwd) {
-            anyhow::bail!("working directory is not a usable path");
-        }
-        let path = if Path::new(cwd).is_absolute() {
-            PathBuf::from(cwd)
-        } else {
-            project.join(cwd)
-        };
-        if !path.is_dir() {
-            anyhow::bail!("{} is not a directory", path.display());
-        }
-        Ok(path)
+        resolve_terminal_directory(self.cwd.as_deref(), project)
     }
 }
 
 impl TerminalConfig {
+    pub fn environment(&self) -> Vec<(String, String)> {
+        filtered_environment(&self.env)
+    }
+
+    pub fn working_directory(&self, project: &Path) -> Result<PathBuf> {
+        resolve_terminal_directory(self.cwd.as_deref(), project)
+    }
+
     pub fn configured_shell(&self) -> Option<(String, Vec<String>)> {
         let shell = self.shell.as_deref()?;
         if !is_safe_terminal_command(shell) {
@@ -856,6 +877,29 @@ mod tests {
                 .working_directory(home.path())
                 .unwrap(),
             std::path::PathBuf::from("/tmp")
+        );
+    }
+
+    #[test]
+    fn terminal_shell_carries_cwd_and_env() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        let file: BatonConfigFile = serde_json::from_value(serde_json::json!({
+            "terminal": {
+                "shell": "/bin/sh",
+                "cwd": "sub",
+                "env": {"SHELL_ENV": "shell-env", "bad-name": "x"}
+            }
+        }))
+        .unwrap();
+
+        assert_eq!(
+            file.terminal.environment(),
+            vec![("SHELL_ENV".to_string(), "shell-env".to_string())]
+        );
+        assert_eq!(
+            file.terminal.working_directory(home.path()).unwrap(),
+            home.path().join("sub")
         );
     }
 }

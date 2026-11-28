@@ -45,6 +45,8 @@ set, and a configured agent is addressed by id, for example `/term lazygit`:
   "terminal": {
     "shell": "/bin/zsh",
     "args": ["-l"],
+    "cwd": ".",
+    "env": { "EDITOR": "hx" },
     "agents": [
       {
         "id": "lazygit",
@@ -61,10 +63,10 @@ set, and a configured agent is addressed by id, for example `/term lazygit`:
 
 Agent ids are ASCII letters, digits, `_`, and `-`, starting with a letter or
 digit. A program runs directly, never through a shell, and an id or command
-with control characters is ignored. `cwd` may be absolute or relative to the
-project directory, and it must exist; a relative path that is not a directory
-produces a notice instead of a pane. `env` names keep the POSIX shape and a
-value containing a NUL is dropped. The completion list after `/term ` offers
+with control characters is ignored. The shell and every agent share the same rules for `cwd` and `env`: a `cwd`
+may be absolute or relative to the project directory and must exist, and a
+relative path that is not a directory produces a notice instead of a pane.
+`env` names keep the POSIX shape and a value containing a NUL is dropped. The completion list after `/term ` offers
 every valid agent. A configured agent is launch-only: it renders in the pane,
 and Baton keeps no protocol, thread, or model state for it.
 
@@ -114,8 +116,19 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --command "/term probe" --expect "agent-ran" --expect "terminal · exited 0"
 ```
 
-An agent with a relative working directory and an environment value has a run
-as well, with a project that contains that directory:
+A configured shell with a relative working directory and an environment value
+has a run as well, with a project that contains that directory:
+
+```sh
+home=$(mktemp -d); project=$(mktemp -d); mkdir -p "$project/sub"
+printf '%s' '{"terminal":{"shell":"/bin/sh","args":["-c","printf %s\\ in\\ %s \"$SHELL_ENV\" \"${PWD##*/}\""],"cwd":"sub","env":{"SHELL_ENV":"shell-env"}}}' \
+  > "$home/config.json"
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton --home "$home" --cwd "$project" \
+  --command "/term" --expect "shell-env in sub" --expect "terminal · exited 0"
+```
+
+The agent variant is the same run with an `agents` entry and `/term probe`:
 
 ```sh
 home=$(mktemp -d); project=$(mktemp -d); mkdir -p "$project/sub"

@@ -39,16 +39,23 @@ pub struct TerminalPane {
 
 impl TerminalPane {
     pub fn open(program: &str, args: &[String], cwd: &Path, cols: u16, rows: u16) -> Result<Self> {
+        Self::open_with_env(program, args, cwd, &[], cols, rows)
+    }
+
+    /// `env` is added after `TERM`, so a caller may override the terminal type.
+    pub fn open_with_env(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        env: &[(String, String)],
+        cols: u16,
+        rows: u16,
+    ) -> Result<Self> {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let session = PtySession::open(
-            program,
-            args,
-            cwd,
-            &[("TERM".to_string(), "xterm-256color".to_string())],
-            cols,
-            rows,
-        )?;
+        let mut environment = vec![("TERM".to_string(), "xterm-256color".to_string())];
+        environment.extend(env.iter().cloned());
+        let session = PtySession::open(program, args, cwd, &environment, cols, rows)?;
         Ok(Self {
             session,
             parser: vt100::Parser::new(nonzero(rows), nonzero(cols), TERMINAL_SCROLLBACK_LINES),

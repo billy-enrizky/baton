@@ -18,7 +18,8 @@ use crate::checkpoints::{
     diff_checkpoint_against_worktree, restore_thread_checkpoint, RestoreConsent,
 };
 use crate::config::{
-    describe_auth, load_config_file_strict, resolve_config, resolve_config_in, save_config_file,
+    describe_auth, describe_auth_with_profile, load_config_file_strict, resolve_config,
+    resolve_config_in, save_config_file,
 };
 use crate::handoff::git_branch_label;
 use crate::inbox::{self, InboxItem};
@@ -150,6 +151,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "permission mode: default|acceptEdits|bypassPermissions|plan",
     ),
     ("/auth", "billing mode: /auth [provider [subscription|api]]"),
+    (
+        "/profile",
+        "named provider profiles: /profile [provider [name|default]]",
+    ),
     ("/login", "sign in to a harness: /login [provider]"),
     (
         "/roles",
@@ -838,6 +843,13 @@ enum Overlay {
         selected: usize,
     },
     AuthProviderPicker {
+        provider: ProviderId,
+        selected: usize,
+    },
+    ProfileProviderPicker {
+        selected: usize,
+    },
+    ProfilePicker {
         provider: ProviderId,
         selected: usize,
     },
@@ -4372,7 +4384,7 @@ fn is_complete_command(input: &str) -> bool {
     }
     let mut parts = input.split_whitespace();
     match (parts.next(), parts.next(), parts.next()) {
-        (Some("/auth" | "/switch" | "/login"), Some(value), None) => {
+        (Some("/auth" | "/profile" | "/switch" | "/login"), Some(value), None) => {
             ProviderId::parse(value).is_some()
         }
         (Some("/git"), Some("review" | "merge"), None) => true,
@@ -4404,6 +4416,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
         ("/mode", _) => Some("mode default|acceptEdits|bypassPermissions|plan"),
         ("/auth", _) => Some("auth [<provider> [subscription|api]]"),
+        ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
         ("/login", _) => Some("login [<provider>]"),
         ("/new", _) => Some("new [title]"),
         ("/fork", _) => Some("fork [--turn N] [title]"),
@@ -4684,6 +4697,35 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         command,
                         &format!("{} {mode}", provider.as_str()),
                         format!("{provider} billing {mode}"),
+                    );
+                }
+            }
+        }
+        "/profile" => {
+            let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+            for provider in PROVIDERS {
+                let active =
+                    crate::config::active_profile_entry(&file, provider).map(|(name, _)| name);
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    provider.as_str(),
+                    format!("{} profile · {}", provider, active.unwrap_or("default")),
+                );
+                for name in crate::config::profile_names(&file, provider) {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("{} {name}", provider.as_str()),
+                        format!("use the {name} profile for {provider}"),
+                    );
+                }
+                if active.is_some() {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("{} default", provider.as_str()),
+                        format!("return {provider} to its default entry"),
                     );
                 }
             }
@@ -8598,6 +8640,56 @@ fn handle_key(
                 state.overlay = Overlay::AuthProviderPicker { provider, selected };
             }
         },
+        Overlay::ProfileProviderPicker { mut selected } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                selected = (selected + PROVIDERS.len() - 1) % PROVIDERS.len();
+                state.overlay = Overlay::ProfileProviderPicker { selected };
+            }
+            KeyCode::Down => {
+                selected = (selected + 1) % PROVIDERS.len();
+                state.overlay = Overlay::ProfileProviderPicker { selected };
+            }
+            KeyCode::Enter => {
+                if let Some(provider) = PROVIDERS.get(selected).copied() {
+                    open_profile_picker(state, provider);
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProfileProviderPicker { selected };
+            }
+        },
+        Overlay::ProfilePicker {
+            provider,
+            mut selected,
+        } => {
+            let (rows, _) = profile_rows(&state.home, provider);
+            let count = rows.len().max(1);
+            selected = selected.min(count - 1);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+                KeyCode::Enter => {
+                    let name = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    if !apply_profile(state, provider, &name) {
+                        state.overlay = Overlay::ProfilePicker { provider, selected };
+                    }
+                }
+                _ => {
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+            }
+        }
         Overlay::LoginPicker { mut selected } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -11870,12 +11962,17 @@ fn handle_command(
             let provider_default = resolved
                 .for_provider(state.thread.current_provider)
                 .permission_mode;
+            let profile = resolved
+                .for_provider(state.thread.current_provider)
+                .profile
+                .clone();
             let mut text = format!(
-                "thread: {} {}\nprovider: {}/{}\neffort: {}\nsession: {}\npermissions: {}\n{}",
+                "thread: {} {}\nprovider: {}/{}\nprofile: {}\neffort: {}\nsession: {}\npermissions: {}\n{}",
                 &state.thread.id[..8.min(state.thread.id.len())],
                 state.thread.title,
                 state.thread.current_provider,
                 state.thread.current_model.as_deref().unwrap_or("-"),
+                profile.as_deref().unwrap_or("default"),
                 state
                     .thread
                     .reasoning_effort
@@ -12628,6 +12725,34 @@ fn handle_command(
                         };
                     }
                     None => state.notice = Some("unknown provider".into()),
+                },
+            }
+        }
+        "/profile" => {
+            if args.len() > 2 {
+                state.notice = Some(format!("usage: /{}", profile_usage()));
+                return;
+            }
+            match (
+                args.first().map(String::as_str),
+                args.get(1).map(String::as_str),
+            ) {
+                (None, _) => {
+                    let selected = PROVIDERS
+                        .iter()
+                        .position(|provider| *provider == state.thread.current_provider)
+                        .unwrap_or(0);
+                    state.overlay = Overlay::ProfileProviderPicker { selected };
+                }
+                (Some(provider), Some(name)) => match ProviderId::parse(provider) {
+                    Some(provider) => {
+                        apply_profile(state, provider, name);
+                    }
+                    None => state.notice = Some(format!("usage: /{}", profile_usage())),
+                },
+                (Some(provider), None) => match ProviderId::parse(provider) {
+                    Some(provider) => open_profile_picker(state, provider),
+                    None => state.notice = Some(format!("usage: /{}", profile_usage())),
                 },
             }
         }
@@ -14649,6 +14774,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RunPicker { runs, .. } => runs.len().min(8) + 4,
             Overlay::ModePicker { .. } => 7,
             Overlay::AuthProviderPicker { .. } => 5,
+            Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::ProfilePicker { provider, .. } => {
+                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+                crate::config::profile_names(&file, *provider).len() + 5
+            }
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -14850,6 +14980,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::AuthProviderPicker { provider, selected } => {
                 draw_auth_provider_picker(frame, chunks[2], state, *provider, *selected)
+            }
+            Overlay::ProfileProviderPicker { selected } => {
+                draw_profile_provider_picker(frame, chunks[2], state, *selected)
+            }
+            Overlay::ProfilePicker { provider, selected } => {
+                draw_profile_picker(frame, chunks[2], state, *provider, *selected)
             }
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::OrchestratePicker { selected } => {
@@ -15360,7 +15496,7 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
                 "{cursor} {marker} {} · {} · {}",
                 provider_label(*provider),
                 provider_config.model,
-                describe_auth(provider_config)
+                describe_auth_with_profile(provider_config)
             ),
             style,
         ));
@@ -17048,10 +17184,7 @@ fn apply_auth_mode(
             return false;
         }
     };
-    file.providers
-        .entry(provider.as_str().to_string())
-        .or_default()
-        .mode = Some(mode);
+    crate::config::set_provider_mode(&mut file, provider, mode);
     if let Err(error) = save_config_file(&state.home, &file) {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
@@ -17059,6 +17192,103 @@ fn apply_auth_mode(
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{provider} billing set to {}", mode.as_str()));
     true
+}
+
+fn profile_usage() -> String {
+    let providers = PROVIDERS
+        .iter()
+        .map(|provider| provider.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("profile <{providers}> [<name>|default]")
+}
+
+/// The rows the scoped picker shows, with the active profile when one applies.
+/// The default entry is always first so the picker can always return to it.
+fn profile_rows(home: &std::path::Path, provider: ProviderId) -> (Vec<String>, Option<String>) {
+    let file = crate::config::load_config_file(home).unwrap_or_default();
+    let mut rows = vec!["default".to_string()];
+    rows.extend(crate::config::profile_names(&file, provider));
+    let active =
+        crate::config::active_profile_entry(&file, provider).map(|(name, _)| name.to_string());
+    (rows, active)
+}
+
+fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
+    let (rows, active) = profile_rows(&state.home, provider);
+    let selected = active
+        .as_ref()
+        .and_then(|name| rows.iter().position(|row| row == name))
+        .unwrap_or(0);
+    state.overlay = Overlay::ProfilePicker { provider, selected };
+}
+
+fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool {
+    if state.running || state.orchestration_pending {
+        state.notice = Some("wait for the current work to finish before switching profiles".into());
+        return false;
+    }
+    let mut file = match load_config_file_strict(&state.home) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => {
+            state.notice = Some(format!("cannot read config: {error}"));
+            return false;
+        }
+    };
+    let selection = if name == "default" { None } else { Some(name) };
+    if let Err(error) = crate::config::set_active_profile(&mut file, provider, selection) {
+        let names = crate::config::profile_names(&file, provider);
+        let choices = if names.is_empty() {
+            format!(
+                "no profiles for {provider}; add profiles.{} in config.json",
+                provider.as_str()
+            )
+        } else {
+            format!("choices: default, {}", names.join(", "))
+        };
+        state.notice = Some(format!("{error}; {choices}"));
+        return false;
+    }
+    if let Err(error) = save_config_file(&state.home, &file) {
+        state.notice = Some(format!("cannot save config: {error}"));
+        return false;
+    }
+    state.banner_cache.borrow_mut().take();
+    state.notice = Some(match selection {
+        Some(name) => format!("{provider} profile set to {name}"),
+        None => format!("{provider} profile set to default"),
+    });
+    true
+}
+
+fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
+    let mode = auth.mode.map(|mode| mode.as_str()).unwrap_or("auto");
+    let mut parts = vec![format!("mode {mode}")];
+    let env = auth
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(env) = env {
+        parts.push(format!(
+            "key {}",
+            crate::sanitize::sanitize_terminal_text(env)
+        ));
+    } else if auth
+        .api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty())
+    {
+        parts.push("key set".to_string());
+    }
+    if auth
+        .api_base_url
+        .as_deref()
+        .is_some_and(|base| !base.trim().is_empty())
+    {
+        parts.push("custom endpoint".to_string());
+    }
+    parts.join(" · ")
 }
 
 fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -17406,9 +17636,14 @@ fn draw_auth_provider_picker(
 ) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let config = resolved.for_provider(provider);
+    let profile = config
+        .profile
+        .as_deref()
+        .map(|name| format!(" · profile {name}"))
+        .unwrap_or_default();
     let mut lines = vec![Line::styled(
         format!(
-            "{} billing · ↑↓ select · enter apply · esc close",
+            "{} billing{profile} · ↑↓ select · enter apply · esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -17441,6 +17676,113 @@ fn draw_auth_provider_picker(
         };
         lines.push(Line::styled(
             format!("{cursor} {marker} {label} · {detail}"),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_provider_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    selected: usize,
+) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let count = PROVIDERS.len();
+    let selected = selected.min(count.saturating_sub(1));
+    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
+    let position = format!(" · {}/{}", selected + 1, count);
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("profiles{position} · ↑↓ select · enter choose · esc close"),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
+        let active =
+            crate::config::active_profile_entry(&file, *provider).map(|(name, _)| name.to_string());
+        let marker = if active.is_some() { "●" } else { " " };
+        let detail = match &active {
+            Some(name) => format!("profile {name}"),
+            None => "default".to_string(),
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {marker} {} · {detail}", provider_label(*provider)),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    provider: ProviderId,
+    selected: usize,
+) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let (rows, active) = profile_rows(&state.home, provider);
+    let count = rows.len().max(1);
+    let selected = selected.min(count - 1);
+    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
+    let position = format!(" · {}/{}", selected + 1, count);
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "{} profile{position} · ↑↓ select · enter apply · esc close",
+            provider_label(provider)
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let auth = if row == "default" {
+            file.providers.get(provider.as_str())
+        } else {
+            file.profiles
+                .get(provider.as_str())
+                .and_then(|profiles| profiles.get(row))
+        };
+        let detail = auth
+            .map(describe_auth_entry)
+            .unwrap_or_else(|| "not configured".to_string());
+        let is_active = match (&active, row.as_str()) {
+            (Some(name), row) => name == row,
+            (None, row) => row == "default",
+        };
+        let marker = if is_active { "●" } else { " " };
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {marker} {row} · {detail}"),
             style,
         ));
     }
@@ -20462,6 +20804,11 @@ impl TuiState {
         } else {
             COLORS.muted
         };
+        let profile_suffix = provider_config
+            .profile
+            .as_deref()
+            .map(|name| format!(" · profile: {name}"))
+            .unwrap_or_default();
         let mut lines = vec![
             Line::from(vec![
                 Span::styled(
@@ -20515,7 +20862,7 @@ impl TuiState {
                     Style::default().fg(permission_color),
                 ),
                 Span::styled(
-                    format!(" · billing: {auth}"),
+                    format!(" · billing: {auth}{profile_suffix}"),
                     Style::default().fg(auth_color),
                 ),
             ]),
@@ -21223,6 +21570,9 @@ mod tests {
         for input in [
             "/auth",
             "/auth ",
+            "/profile",
+            "/profile ",
+            "/profile codex",
             "/login",
             "/login ",
             "/model ",
@@ -21232,7 +21582,12 @@ mod tests {
         ] {
             assert!(is_complete_command(input), "{input:?} must run on Enter");
         }
-        for input in ["/au", "/auth codex api extra", "/git review approve now"] {
+        for input in [
+            "/au",
+            "/auth codex api extra",
+            "/profile codex work extra",
+            "/git review approve now",
+        ] {
             assert!(
                 !is_complete_command(input),
                 "{input:?} must keep completing"
@@ -21245,7 +21600,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        for command in ["/switch ", "/auth ", "/login ", "/multi "] {
+        for command in ["/switch ", "/auth ", "/profile ", "/login ", "/multi "] {
             state.input = command.to_string();
             let rendered = suggestions_for(&state)
                 .into_iter()
@@ -30074,6 +30429,20 @@ mod tests {
         state.overlay = Overlay::SwitchPicker { selected: 1 };
         check(&mut state, "switch", "switch harness · enter select");
 
+        state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
+        check(&mut state, "profiles", "profiles · 2/6");
+
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"api"}}}}"#,
+        )
+        .unwrap();
+        state.overlay = Overlay::ProfilePicker {
+            provider: ProviderId::Codex,
+            selected: 1,
+        };
+        check(&mut state, "profile", "codex profile · 2/2");
+
         state.overlay = Overlay::LoginPicker { selected: 1 };
         check(&mut state, "login", "codex · run codex login");
 
@@ -33155,6 +33524,259 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             r#"{"codex":{"mode":"subscription"}}"#,
             "opening the scoped picker must not rewrite config.json"
+        );
+    }
+
+    #[test]
+    fn profile_query_opens_the_scoped_picker_and_paints_one_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        let original = r#"{"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api","api_key":"profile-key","apiKeyEnv":"PROFILE_KEY"}}},"activeProfiles":{"codex":"work"}}"#;
+        std::fs::write(&path, original).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/profile codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(
+            state.input.is_empty(),
+            "Enter must run the query, not complete it: {}",
+            state.input
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 2
+            }
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        for value in [
+            "codex profile · 3/3",
+            "default ·",
+            "personal · mode subscription",
+            "work · mode api · key PROFILE_KEY",
+            "● work",
+            "enter apply",
+        ] {
+            assert!(text.contains(value), "missing {value}: {text}");
+        }
+        assert_eq!(text.matches('❯').count(), 1, "{text}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original,
+            "opening the profile picker must not rewrite config.json"
+        );
+    }
+
+    #[test]
+    fn profile_picker_enter_switches_the_active_profile_and_status_names_it() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"work":{"mode":"api","api_key":"profile-key"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/profile codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 0
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("codex profile set to work"), "{notice}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "work");
+
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("profile: work"), "{text}");
+        handle_command(&mut state, &store, &engine_command_sender, "/status");
+        let status = state.notice.as_deref().unwrap_or("");
+        assert!(status.contains("profile: work"), "{status}");
+    }
+
+    #[test]
+    fn profile_command_refuses_unknown_and_unsafe_names_and_clears_to_default() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"work":{"mode":"api","api_key":"profile-key"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex ghost",
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("has no profile ghost"), "{notice}");
+        assert!(notice.contains("choices: default, work"), "{notice}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "work");
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex ../work",
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("profile names use"), "{notice}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "work");
+
+        handle_command(&mut state, &store, &engine_command_sender, "/profile nope");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("usage: /profile"),
+            "{}",
+            state.notice.as_deref().unwrap_or("")
+        );
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex default",
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("codex profile set to default"),
+            "{}",
+            state.notice.as_deref().unwrap_or("")
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(config["activeProfiles"].get("codex").is_none(), "{config}");
+    }
+
+    #[test]
+    fn profile_switch_refuses_while_work_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"work":{"mode":"api","api_key":"profile-key"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex work",
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("wait for the current work"), "{notice}");
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(config.get("activeProfiles").is_none(), "{config}");
+    }
+
+    #[test]
+    fn profile_completion_offers_every_provider_and_named_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api"}},"antigravity":{"lab":{"mode":"api"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+
+        state.input = "/profile ".to_string();
+        let offered = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        for value in [
+            "/profile codex",
+            "/profile codex work",
+            "/profile codex personal",
+            "/profile antigravity lab",
+        ] {
+            assert!(offered.contains(&value.to_string()), "{value}: {offered:?}");
+        }
+        for provider in PROVIDERS {
+            let value = format!("/profile {}", provider.as_str());
+            assert!(offered.contains(&value), "{value}: {offered:?}");
+        }
+
+        state.input = "/profile codex ".to_string();
+        let offered = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(offered.contains(&"/profile codex work".to_string()));
+        assert!(offered.contains(&"/profile codex personal".to_string()));
+        assert!(
+            !offered.contains(&"/profile codex default".to_string()),
+            "default is offered only when a named profile is active: {offered:?}"
+        );
+
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"work":{"mode":"api"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        state.suggestion_cache.borrow_mut().take();
+        let offered = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(
+            offered.contains(&"/profile codex default".to_string()),
+            "{offered:?}"
         );
     }
 

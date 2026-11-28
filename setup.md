@@ -55,6 +55,22 @@ Each provider can run on its harness login or an API key. `/auth` opens a scroll
 
 Set the key in the environment or `~/.baton/config.json`; Baton also reads Claude and Codex settings. A config-file key wins over a harness key, which wins over the environment variable. Run `baton secret check` to see which source supplied each key without printing it; `--json` emits one row per provider. Then choose the API row. A missing key keeps the picker open with the exact variable name. The CLI form is `baton auth <provider> api`; `/auth <provider>` opens a two-row picker for that harness with the current mode marked, and it writes nothing until you choose a row. `/auth` and `/auth <provider>` remain readable while work is running; changing a mode waits until the turn or orchestration ends.
 
+To keep more than one account or gateway for the same harness, define named profiles and switch with `/profile`. The provider entry stays the default:
+
+```json
+{
+  "codex": { "mode": "subscription" },
+  "activeProfiles": { "codex": "work" },
+  "profiles": {
+    "codex": {
+      "work": { "mode": "api", "api_key_env": "WORK_OPENAI_KEY" }
+    }
+  }
+}
+```
+
+`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, and `/profile codex default` clears the choice. The banner and `/status` name the active profile. A switch applies to the next turn and waits for running work to finish. Profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved for the provider entry.
+
 Baton reads a provider-neutral variable when you set `apiKeyEnv`. The child still receives the harness-native variable:
 
 ```json

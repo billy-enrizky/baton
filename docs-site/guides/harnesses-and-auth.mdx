@@ -76,6 +76,24 @@ Set `apiKeyEnv` to give Baton a provider-neutral variable name. The harness stil
 
 Antigravity runs `agy acp` and appends `/v1beta`, so its base URL is the endpoint root. Do not add `/v1`. Grok uses the OpenAI-compatible `/v1` base. Cursor rejects a custom endpoint; use `cursor-agent login`. OpenCode keeps its own provider settings in `opencode.json`.
 
+## Keep more than one account
+
+A named profile is an alternate auth entry for the same harness. Define it under `profiles.<provider>.<name>`, select it with `activeProfiles.<provider>`, and switch from the TUI with `/profile`.
+
+```json
+{
+  "codex": { "mode": "subscription" },
+  "activeProfiles": { "codex": "work" },
+  "profiles": {
+    "codex": {
+      "work": { "mode": "api", "api_key_env": "WORK_OPENAI_KEY" }
+    }
+  }
+}
+```
+
+`/profile` opens a provider picker, `/profile codex` lists `default` and every named profile, and `/profile codex default` clears the choice. The banner and `/status` name the active profile, and `/auth` writes the mode to the active entry. A switch applies to the next turn and waits for running work to finish. The model cache keeps one list per provider and profile. Profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit; `default` is reserved for the provider entry.
+
 ## Check what is installed
 
 ```sh

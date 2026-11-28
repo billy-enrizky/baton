@@ -81,15 +81,32 @@ fn cleaned_models(models: impl IntoIterator<Item = String>) -> Vec<String> {
 }
 
 pub fn model_cache_path(home: &Path, provider: ProviderId) -> PathBuf {
-    home.join("model-cache")
-        .join(format!("{}.json", provider.as_str()))
+    model_cache_path_for(home, provider, None)
+}
+
+/// A named profile can point at a different gateway or account, so its live
+/// model list gets its own cache file instead of mixing with the default one.
+pub fn model_cache_path_for(home: &Path, provider: ProviderId, profile: Option<&str>) -> PathBuf {
+    let stem = match profile.filter(|name| crate::config::is_safe_profile_name(name)) {
+        Some(profile) => format!("{}-{profile}", provider.as_str()),
+        None => provider.as_str().to_string(),
+    };
+    home.join("model-cache").join(format!("{stem}.json"))
 }
 
 /// The last full live listing for this provider. A symlink, a directory, an
 /// oversized file, or invalid JSON yields an empty cache instead of an error:
 /// the picker still opens with the static catalog.
 pub fn read_cached_catalog(home: &Path, provider: ProviderId) -> Vec<String> {
-    let path = model_cache_path(home, provider);
+    read_cached_catalog_for(home, provider, None)
+}
+
+pub fn read_cached_catalog_for(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Vec<String> {
+    let path = model_cache_path_for(home, provider, profile);
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Vec::new();
     };
@@ -118,6 +135,15 @@ pub fn read_cached_catalog(home: &Path, provider: ProviderId) -> Vec<String> {
 /// Replace the cache with a live listing. The caller decides when a listing is
 /// full enough to replace the previous one; this function only writes.
 pub fn write_cached_catalog(home: &Path, provider: ProviderId, models: &[String]) -> Result<()> {
+    write_cached_catalog_for(home, provider, None, models)
+}
+
+pub fn write_cached_catalog_for(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+    models: &[String],
+) -> Result<()> {
     let cleaned = cleaned_models(models.iter().cloned());
     if cleaned.is_empty() {
         return Ok(());
@@ -130,8 +156,14 @@ pub fn write_cached_catalog(home: &Path, provider: ProviderId, models: &[String]
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
-    let path = model_cache_path(home, provider);
-    let temp = directory.join(format!(".{}.{}.tmp", provider.as_str(), std::process::id()));
+    let path = model_cache_path_for(home, provider, profile);
+    let temp = directory.join(format!(
+        ".{}.{}.tmp",
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or(provider.as_str()),
+        std::process::id()
+    ));
     let payload = format!(
         "{}\n",
         serde_json::to_string_pretty(&serde_json::json!({ "models": cleaned }))?
@@ -309,6 +341,39 @@ mod tests {
                 "a symlink is ignored"
             );
         }
+    }
+
+    #[test]
+    fn model_cache_separates_named_profiles() {
+        let home = tempfile::tempdir().unwrap();
+        write_cached_catalog(home.path(), ProviderId::Codex, &["base-model".to_string()]).unwrap();
+        write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["gateway-model".to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["base-model".to_string()]
+        );
+        assert_eq!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("work")),
+            vec!["gateway-model".to_string()]
+        );
+        assert_eq!(
+            model_cache_path_for(home.path(), ProviderId::Codex, Some("work"))
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("codex-work.json")
+        );
+        assert_eq!(
+            model_cache_path_for(home.path(), ProviderId::Codex, Some("../escape")),
+            model_cache_path(home.path(), ProviderId::Codex),
+            "an unsafe profile name cannot escape the cache directory"
+        );
     }
 
     #[cfg(unix)]

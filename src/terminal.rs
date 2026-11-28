@@ -12,6 +12,13 @@ use std::path::Path;
 /// Rows kept above the live screen so long output stays reachable.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyCursor {
+    pub row: u16,
+    pub col: u16,
+    pub anchor: Option<(u16, u16)>,
+}
+
 pub struct TerminalPane {
     session: PtySession,
     parser: vt100::Parser,
@@ -20,6 +27,7 @@ pub struct TerminalPane {
     exit: Option<PtyExit>,
     lost_output: bool,
     scroll: usize,
+    copy: Option<CopyCursor>,
 }
 
 impl TerminalPane {
@@ -42,6 +50,7 @@ impl TerminalPane {
             exit: None,
             lost_output: false,
             scroll: 0,
+            copy: None,
         })
     }
 
@@ -66,6 +75,78 @@ impl TerminalPane {
             self.exit = self.session.try_wait()?;
         }
         Ok(())
+    }
+
+    pub fn enter_copy_mode(&mut self) {
+        let (row, col) = self.parser.screen().cursor_position();
+        self.copy = Some(CopyCursor {
+            row: row.min(self.rows.saturating_sub(1)),
+            col: col.min(self.cols.saturating_sub(1)),
+            anchor: None,
+        });
+    }
+
+    pub fn leave_copy_mode(&mut self) {
+        self.copy = None;
+    }
+
+    pub fn copy_mode(&self) -> Option<&CopyCursor> {
+        self.copy.as_ref()
+    }
+
+    /// Moves the copy cursor inside the grid; deltas clamp at the edges.
+    pub fn copy_move(&mut self, row_delta: i32, col_delta: i32) {
+        let (rows, cols) = (self.rows, self.cols);
+        if let Some(cursor) = self.copy.as_mut() {
+            cursor.row = clamp_step(cursor.row, row_delta, rows);
+            cursor.col = clamp_step(cursor.col, col_delta, cols);
+        }
+    }
+
+    pub fn copy_toggle_anchor(&mut self) {
+        if let Some(cursor) = self.copy.as_mut() {
+            cursor.anchor = match cursor.anchor {
+                Some(_) => None,
+                None => Some((cursor.row, cursor.col)),
+            };
+        }
+    }
+
+    /// The selection in document order, or the cursor line when no anchor is
+    /// set. Trailing spaces are trimmed per line.
+    pub fn copy_selection(&self) -> String {
+        let Some(cursor) = self.copy.as_ref() else {
+            return String::new();
+        };
+        match cursor.anchor {
+            Some(anchor) => self.grid_text(anchor, (cursor.row, cursor.col)),
+            None => self.grid_text((cursor.row, 0), (cursor.row, self.cols.saturating_sub(1))),
+        }
+    }
+
+    fn grid_text(&self, from: (u16, u16), to: (u16, u16)) -> String {
+        let (start, end) = if from <= to { (from, to) } else { (to, from) };
+        let screen = self.parser.screen();
+        let mut result = String::new();
+        for row in start.0..=end.0 {
+            let first = if row == start.0 { start.1 } else { 0 };
+            let last = if row == end.0 {
+                end.1
+            } else {
+                self.cols.saturating_sub(1)
+            };
+            let mut line = String::new();
+            for col in first..=last {
+                if let Some(cell) = screen.cell(row, col) {
+                    line.push_str(cell.contents());
+                }
+            }
+            result.push_str(line.trim_end());
+            if row != end.0 {
+                result.push('\n');
+            }
+        }
+        result
     }
 
     /// Moves the view up to `lines` rows of history, clamped to what exists.
@@ -151,7 +232,19 @@ impl TerminalPane {
                 if contents.is_empty() {
                     continue;
                 }
-                let cell_style = cell_style(cell);
+                let mut cell_style = cell_style(cell);
+                if let Some(cursor) = self.copy.as_ref() {
+                    let position = (row, col);
+                    let highlighted = position == (cursor.row, cursor.col)
+                        || cursor.anchor.is_some_and(|anchor| {
+                            let start = anchor.min((cursor.row, cursor.col));
+                            let end = anchor.max((cursor.row, cursor.col));
+                            position >= start && position <= end
+                        });
+                    if highlighted {
+                        cell_style = cell_style.add_modifier(Modifier::REVERSED);
+                    }
+                }
                 if cell_style != style && !text.is_empty() {
                     spans.push(Span::styled(std::mem::take(&mut text), style));
                 }
@@ -201,6 +294,11 @@ impl TerminalPane {
     pub fn kill(&mut self) {
         let _ = self.session.kill();
     }
+}
+
+fn clamp_step(value: u16, delta: i32, limit: u16) -> u16 {
+    let moved = i32::from(value) + delta;
+    moved.clamp(0, i32::from(limit.saturating_sub(1))) as u16
 }
 
 fn nonzero(value: u16) -> NonZeroU16 {
@@ -492,5 +590,64 @@ mod tests {
     fn capture_visible_is_empty_before_the_child_writes() {
         let pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 40, 8).unwrap();
         assert_eq!(pane.capture_visible(), "");
+    }
+
+    #[test]
+    fn copy_mode_starts_inside_the_grid_and_clamps_movement() {
+        let (program, args) = sh("printf 'alpha\nbeta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        pane.enter_copy_mode();
+        let start = pane.copy_mode().cloned().expect("copy mode");
+        assert!(start.row < 8 && start.col < 20, "{start:?}");
+
+        pane.copy_move(-100, -100);
+        let corner = pane.copy_mode().cloned().expect("copy mode");
+        assert_eq!((corner.row, corner.col), (0, 0));
+        pane.copy_move(-1, -1);
+        let corner = pane.copy_mode().cloned().expect("copy mode");
+        assert_eq!((corner.row, corner.col), (0, 0));
+
+        pane.copy_move(100, 100);
+        let corner = pane.copy_mode().cloned().expect("copy mode");
+        assert_eq!((corner.row, corner.col), (7, 19));
+    }
+
+    #[test]
+    fn copy_selection_reads_in_document_order() {
+        let (program, args) = sh("printf 'alpha\nbeta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        pane.copy_toggle_anchor();
+        pane.copy_move(1, 3);
+        assert_eq!(pane.copy_selection(), "alpha\nbeta");
+
+        pane.copy_toggle_anchor();
+        pane.copy_toggle_anchor();
+        pane.copy_move(-1, -3);
+        assert_eq!(
+            pane.copy_selection(),
+            "alpha\nbeta",
+            "a selection anchored below the cursor must read the same"
+        );
+    }
+
+    #[test]
+    fn copy_selection_without_an_anchor_takes_the_line() {
+        let (program, args) = sh("printf 'alpha\nbeta\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        pane.enter_copy_mode();
+        pane.copy_move(-100, -100);
+        pane.copy_move(1, 0);
+        assert_eq!(pane.copy_selection(), "beta");
     }
 }

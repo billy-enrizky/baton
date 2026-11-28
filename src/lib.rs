@@ -26,6 +26,7 @@ pub mod orchestrate;
 pub mod paths;
 pub mod process;
 pub mod provider_runtime;
+pub mod pty;
 pub mod redact;
 pub mod resume;
 pub mod roles;

@@ -46,7 +46,14 @@ set, and a configured agent is addressed by id, for example `/term lazygit`:
     "shell": "/bin/zsh",
     "args": ["-l"],
     "agents": [
-      { "id": "lazygit", "command": "lazygit", "args": [], "label": "Lazy git" }
+      {
+        "id": "lazygit",
+        "command": "lazygit",
+        "args": [],
+        "label": "Lazy git",
+        "cwd": "subdir",
+        "env": { "GIT_PAGER": "less -R" }
+      }
     ]
   }
 }
@@ -54,7 +61,10 @@ set, and a configured agent is addressed by id, for example `/term lazygit`:
 
 Agent ids are ASCII letters, digits, `_`, and `-`, starting with a letter or
 digit. A program runs directly, never through a shell, and an id or command
-with control characters is ignored. The completion list after `/term ` offers
+with control characters is ignored. `cwd` may be absolute or relative to the
+project directory, and it must exist; a relative path that is not a directory
+produces a notice instead of a pane. `env` names keep the POSIX shape and a
+value containing a NUL is dropped. The completion list after `/term ` offers
 every valid agent. A configured agent is launch-only: it renders in the pane,
 and Baton keeps no protocol, thread, or model state for it.
 
@@ -102,6 +112,18 @@ printf '%s' '{"terminal":{"agents":[{"id":"probe","command":"/bin/echo","args":[
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" \
   --command "/term probe" --expect "agent-ran" --expect "terminal · exited 0"
+```
+
+An agent with a relative working directory and an environment value has a run
+as well, with a project that contains that directory:
+
+```sh
+home=$(mktemp -d); project=$(mktemp -d); mkdir -p "$project/sub"
+printf '%s' '{"terminal":{"agents":[{"id":"probe","command":"/bin/sh","args":["-c","printf %s\\ in\\ %s \"$PROBE_ENV\" \"${PWD##*/}\""],"cwd":"sub","env":{"PROBE_ENV":"env-ran"}}]}}' \
+  > "$home/config.json"
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton --home "$home" --cwd "$project" \
+  --command "/term probe" --expect "env-ran in sub" --expect "terminal · exited 0"
 ```
 
 Search has its own run as well:

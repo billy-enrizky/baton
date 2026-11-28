@@ -12317,14 +12317,35 @@ fn handle_command(
         "/term" => {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             let terminal = crate::config::load_terminal_config(&state.home);
-            let (program, program_args) = if args.is_empty() {
-                terminal.configured_shell().unwrap_or_else(terminal_shell)
+            let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
+                let (program, program_args) =
+                    terminal.configured_shell().unwrap_or_else(terminal_shell);
+                (program, program_args, cwd.clone(), Vec::new())
             } else if let Some(agent) = terminal.agent(&args[0]) {
-                (agent.command.clone(), agent.args.clone())
+                let directory = match agent.working_directory(&cwd) {
+                    Ok(directory) => directory,
+                    Err(error) => {
+                        state.notice = Some(format!("cannot start {}: {error}", agent.id));
+                        return;
+                    }
+                };
+                (
+                    agent.command.clone(),
+                    agent.args.clone(),
+                    directory,
+                    agent.environment(),
+                )
             } else {
-                (args[0].clone(), args[1..].to_vec())
+                (args[0].clone(), args[1..].to_vec(), cwd.clone(), Vec::new())
             };
-            match crate::terminal::TerminalPane::open(&program, &program_args, &cwd, 80, 24) {
+            match crate::terminal::TerminalPane::open_with_env(
+                &program,
+                &program_args,
+                &pane_cwd,
+                &pane_env,
+                80,
+                24,
+            ) {
                 Ok(pane) => {
                     state.overlay = Overlay::Terminal {
                         pane: Box::new(pane),
@@ -40663,6 +40684,47 @@ exit 1
                 .any(|suggestion| suggestion.insert == "/term probe"
                     && suggestion.description.contains("Probe agent")),
             "{suggestions:?}"
+        );
+    }
+
+    #[test]
+    fn term_runs_a_configured_agent_with_env_and_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        let config = serde_json::json!({
+            "terminal": {"agents": [{
+                "id": "probe",
+                "command": "/bin/sh",
+                "args": ["-c", "printf '%s in %s' \"$PROBE_ENV\" \"${PWD##*/}\""],
+                "cwd": "sub",
+                "env": {"PROBE_ENV": "env-ran"}
+            }]}
+        });
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/term probe");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("env-ran in sub") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("env-ran in sub"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         );
     }
 }

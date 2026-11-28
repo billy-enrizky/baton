@@ -6702,6 +6702,52 @@ fn handle_key(
             ));
             return;
         }
+        if key.code == KeyCode::F(6) {
+            if pane.copy_mode().is_some() {
+                pane.leave_copy_mode();
+            } else {
+                pane.enter_copy_mode();
+            }
+            return;
+        }
+        if pane.copy_mode().is_some() {
+            match key.code {
+                KeyCode::Esc => pane.leave_copy_mode(),
+                KeyCode::Char('v') => pane.copy_toggle_anchor(),
+                KeyCode::Char('y') => {
+                    let text = pane.copy_selection();
+                    if text.trim().is_empty() {
+                        state.notice = Some("nothing to copy from this line".into());
+                        return;
+                    }
+                    let lines = text.lines().count();
+                    match crate::clipboard::copy(&text) {
+                        Ok(()) => {
+                            pane.leave_copy_mode();
+                            state.notice =
+                                Some(format!("copied {lines} line(s) from the terminal"));
+                        }
+                        Err(error) => {
+                            state.notice = Some(format!("cannot copy from the terminal: {error}"))
+                        }
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => pane.copy_move(-1, 0),
+                KeyCode::Down | KeyCode::Char('j') => pane.copy_move(1, 0),
+                KeyCode::Left | KeyCode::Char('h') => pane.copy_move(0, -1),
+                KeyCode::Right | KeyCode::Char('l') => pane.copy_move(0, 1),
+                KeyCode::PageUp => {
+                    pane.scroll_up(10);
+                    pane.copy_move(-10, 0);
+                }
+                KeyCode::PageDown => {
+                    pane.scroll_down(10);
+                    pane.copy_move(10, 0);
+                }
+                _ => {}
+            }
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             match key.code {
                 KeyCode::PageUp => {
@@ -14290,7 +14336,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         return;
     }
     if let Overlay::Terminal { pane } = &state.overlay {
-        draw_terminal(frame, area, pane);
+        draw_terminal(frame, area, pane, state.notice.as_deref());
         return;
     }
     if let Some(multi) = &state.multi {
@@ -19223,7 +19269,12 @@ fn draw_rewind_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_terminal(frame: &mut ratatui::Frame, area: Rect, pane: &crate::terminal::TerminalPane) {
+fn draw_terminal(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    pane: &crate::terminal::TerminalPane,
+    notice: Option<&str>,
+) {
     let (cols, rows) = pane.size();
     let mut header = match pane.exit() {
         Some(exit) if exit.success() => {
@@ -19260,10 +19311,24 @@ fn draw_terminal(frame: &mut ratatui::Frame, area: Rect, pane: &crate::terminal:
         height: 1,
         ..area
     };
-    let hint = if pane.exit().is_some() {
-        "the child exited; ctrl+g closes this pane"
-    } else {
-        "keys go to the child, including ctrl+c"
+    // The pane covers the composer and the notice area, so a copy result would
+    // otherwise be invisible. The footer carries the latest notice.
+    let hint = match pane.copy_mode() {
+        Some(cursor) => format!(
+            "copy · {},{} · arrows or hjkl move · v select · y copy · esc cancel",
+            cursor.row.saturating_add(1),
+            cursor.col.saturating_add(1)
+        ),
+        None => match notice {
+            Some(notice) if !notice.trim().is_empty() => {
+                crate::sanitize::sanitize_terminal_text(notice)
+                    .chars()
+                    .take(area.width as usize)
+                    .collect::<String>()
+            }
+            _ if pane.exit().is_some() => "the child exited; ctrl+g closes this pane".to_string(),
+            _ => "keys go to the child, including ctrl+c · f6 copies".to_string(),
+        },
     };
     frame.render_widget(
         Paragraph::new(Line::styled(hint, Style::default().fg(COLORS.muted))),
@@ -40311,6 +40376,73 @@ exit 1
             Some("the terminal screen is empty")
         );
         assert!(state.input.is_empty());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn f6_copy_mode_copies_the_line_with_y() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/term /bin/echo copy-me",
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("copy-me") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::F(6)),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed when copy mode started");
+        };
+        assert!(pane.copy_mode().is_some(), "f6 did not start copy mode");
+
+        // The child's cursor sits on the empty line below its output, so the
+        // test moves onto the text before copying, as a user would.
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('y')),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed when copying");
+        };
+        assert!(pane.copy_mode().is_none(), "copy mode did not end");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("line(s) from the terminal"),
+            "notice: {:?}",
+            state.notice
+        );
+
         handle_key(
             &mut state,
             &store,

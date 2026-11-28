@@ -8,7 +8,7 @@ use crate::adapters::opencode::{OpenCodeAdapter, OpenCodeChild, OpenCodeSpawner}
 use crate::adapters::{
     BatonAdapter, CodexAdapter, ForkSessionInput, RevertSessionInput, TransportHalves,
 };
-use crate::config::{provider_auth_env, resolve_config};
+use crate::config::provider_auth_env;
 use crate::process::{self, ProcessRecorder};
 use crate::runtime::{SharedAdapter, SharedStore};
 use crate::store::{BatonStore, ThreadRow};
@@ -137,6 +137,31 @@ pub fn build_opencode_adapter_with_recorder(
 
 /// Fork a provider-native session when the provider supports it. Returns the
 /// provider, new native session id, and model used for the fork.
+/// The provider config for a native operation: the thread pin when present,
+/// otherwise the session's profile, otherwise the global active profile.
+fn pinned_provider_config(
+    store: &BatonStore,
+    home: &Path,
+    source: &ThreadRow,
+    provider: ProviderId,
+) -> Result<crate::config::EffectiveProviderConfig> {
+    let pin = match store.get_thread_profile(&source.id, provider)? {
+        Some(profile) => Some(profile),
+        None => store
+            .get_provider_session(&source.id, provider)?
+            .and_then(|session| session.profile),
+    };
+    Ok(crate::config::resolve_provider_config_pinned(
+        provider,
+        home,
+        Path::new(&source.cwd),
+        None,
+        None,
+        None,
+        pin.as_deref(),
+    ))
+}
+
 /// A native session belongs to the account that opened it. A fork, rewind, or
 /// resume under a different profile must not reuse that session id.
 pub fn ensure_session_profile(
@@ -162,12 +187,12 @@ pub async fn fork_native_session(
     recorder: ProcessRecorder,
 ) -> Result<Option<(ProviderId, String, String)>> {
     if let Some(session) = store.get_provider_session(&source.id, source.current_provider)? {
-        let resolved = resolve_config(home, Path::new(&source.cwd));
-        let current = resolved
-            .for_provider(source.current_provider)
-            .profile
-            .as_deref();
-        ensure_session_profile(source.current_provider, &session, current)?;
+        let current = pinned_provider_config(store, home, source, source.current_provider)?;
+        ensure_session_profile(
+            source.current_provider,
+            &session,
+            current.profile.as_deref(),
+        )?;
     }
     match source.current_provider {
         ProviderId::Codex => Ok(fork_codex_session(store, home, source, through_turn, recorder)
@@ -195,8 +220,7 @@ async fn fork_opencode_session(
     let session = store
         .get_provider_session(&source.id, ProviderId::OpenCode)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
-    let resolved = resolve_config(home, Path::new(&source.cwd));
-    let provider_config = resolved.for_provider(ProviderId::OpenCode);
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
     let model = source
         .current_model
         .clone()
@@ -211,7 +235,7 @@ async fn fork_opencode_session(
                 native_session_id: session.native_session_id,
                 rollout_path: session.rollout_path,
             },
-            auth_env: provider_auth_env(provider_config),
+            auth_env: provider_auth_env(&provider_config),
             last_turn_id: None,
         })
         .await;
@@ -258,9 +282,8 @@ pub async fn rewind_to_turn(
     }
     let provider = source.current_provider;
     if let Some(session) = store.get_provider_session(&source.id, provider)? {
-        let resolved = resolve_config(home, Path::new(&source.cwd));
-        let current = resolved.for_provider(provider).profile.as_deref();
-        ensure_session_profile(provider, &session, current)?;
+        let current = pinned_provider_config(store, home, source, provider)?;
+        ensure_session_profile(provider, &session, current.profile.as_deref())?;
     }
     let reverted = revert_native_session(store, home, source, turn, recorder).await?;
     if !reverted {
@@ -316,7 +339,7 @@ pub async fn revert_opencode_session(
         .get_provider_session(&source.id, ProviderId::OpenCode)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no opencode session"))?;
     let message_id = opencode_revert_message_id(store, &source.id, from_turn)?;
-    let resolved = resolve_config(home, Path::new(&source.cwd));
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::OpenCode)?;
     let adapter =
         build_opencode_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
@@ -327,7 +350,7 @@ pub async fn revert_opencode_session(
                 rollout_path: session.rollout_path,
             },
             before_turn_id: message_id,
-            auth_env: provider_auth_env(resolved.for_provider(ProviderId::OpenCode)),
+            auth_env: provider_auth_env(&provider_config),
         })
         .await;
     let _ = adapter.dispose().await;
@@ -376,7 +399,7 @@ pub async fn revert_codex_session(
     let before_turn_id = turn
         .provider_turn_id
         .ok_or_else(|| anyhow::anyhow!("turn {from_turn} has no codex provider turn id"))?;
-    let resolved = resolve_config(home, Path::new(&source.cwd));
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
     let adapter = build_codex_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
     let mut adapter = adapter.lock().await;
     let result = adapter
@@ -386,7 +409,7 @@ pub async fn revert_codex_session(
                 rollout_path: session.rollout_path,
             },
             before_turn_id,
-            auth_env: provider_auth_env(resolved.for_provider(ProviderId::Codex)),
+            auth_env: provider_auth_env(&provider_config),
         })
         .await;
     let _ = adapter.dispose().await;
@@ -409,8 +432,7 @@ pub async fn fork_codex_session(
     let session = store
         .get_provider_session(&source.id, ProviderId::Codex)?
         .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
-    let resolved = resolve_config(home, Path::new(&source.cwd));
-    let provider_config = resolved.for_provider(ProviderId::Codex);
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
     let model = source
         .current_model
         .clone()
@@ -429,7 +451,7 @@ pub async fn fork_codex_session(
                 native_session_id: session.native_session_id,
                 rollout_path: session.rollout_path,
             },
-            auth_env: provider_auth_env(provider_config),
+            auth_env: provider_auth_env(&provider_config),
             last_turn_id,
         })
         .await;

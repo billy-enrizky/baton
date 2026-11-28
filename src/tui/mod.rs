@@ -4480,6 +4480,25 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 }
             }
         }
+        "/term" => {
+            for agent in crate::config::load_terminal_config(&state.home).agents.iter() {
+                if !crate::config::is_safe_terminal_agent_id(&agent.id)
+                    || !crate::config::is_safe_terminal_command(&agent.command)
+                {
+                    continue;
+                }
+                let description = agent
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| agent.command.clone());
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    &agent.id,
+                    format!("agent · {description}"),
+                );
+            }
+        }
         "/switch" => {
             for provider in PROVIDERS {
                 push_suggestion(
@@ -12297,8 +12316,11 @@ fn handle_command(
         }
         "/term" => {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
+            let terminal = crate::config::load_terminal_config(&state.home);
             let (program, program_args) = if args.is_empty() {
-                terminal_shell()
+                terminal.configured_shell().unwrap_or_else(terminal_shell)
+            } else if let Some(agent) = terminal.agent(&args[0]) {
+                (agent.command.clone(), agent.args.clone())
             } else {
                 (args[0].clone(), args[1..].to_vec())
             };
@@ -40547,6 +40569,100 @@ exit 1
             &store,
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn term_uses_the_configured_shell() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"shell":"/bin/echo","args":["shell-ran"]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/term");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("shell-ran") && screen.contains("exited 0") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("shell-ran"), "{screen}");
+        assert!(screen.contains("exited 0"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn term_runs_a_configured_agent_by_id() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"agents":[{"id":"probe","command":"/bin/echo","args":["agent-ran"]}]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/term probe");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("agent-ran") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("agent-ran"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn term_completion_lists_configured_agents() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"terminal":{"agents":[{"id":"probe","command":"/bin/echo","label":"Probe agent"}]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/term ".to_string();
+
+        let suggestions = suggestions_for(&state);
+
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.insert == "/term probe"
+                    && suggestion.description.contains("Probe agent")),
+            "{suggestions:?}"
         );
     }
 }

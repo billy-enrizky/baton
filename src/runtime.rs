@@ -1042,13 +1042,15 @@ async fn load_provider_models(
             .cwd
     };
     let config = resolve_config(home, std::path::Path::new(&cwd));
-    let cached = crate::models::read_cached_catalog(home, provider);
+    let profile = config.for_provider(provider).profile.clone();
+    let profile = profile.as_deref();
+    let cached = crate::models::read_cached_catalog_for(home, provider, profile);
     if provider == ProviderId::Claude {
         let models = crate::harness_config::read_claude_model_catalog(
             &crate::paths::claude_global_settings_dir(),
         );
         if !models.is_empty() {
-            return Ok(finish_catalog(home, provider, models, cached));
+            return Ok(finish_catalog(home, provider, profile, models, cached));
         }
     }
     let input = ModelListInput {
@@ -1064,7 +1066,7 @@ async fn load_provider_models(
                 )
                 .await;
                 return match models {
-                    Ok(Ok(models)) => Ok(finish_catalog(home, provider, models, cached)),
+                    Ok(Ok(models)) => Ok(finish_catalog(home, provider, profile, models, cached)),
                     Ok(Err(error)) => Ok(cached_catalog(provider, cached, error.to_string())),
                     Err(_) => Ok(cached_catalog(
                         provider,
@@ -1113,11 +1115,12 @@ async fn load_provider_rate_limits(
 fn finish_catalog(
     home: &std::path::Path,
     provider: ProviderId,
+    profile: Option<&str>,
     live: Vec<String>,
     cached: Vec<String>,
 ) -> crate::models::ModelCatalog {
     if !live.is_empty() && live.len() >= cached.len() {
-        let _ = crate::models::write_cached_catalog(home, provider, &live);
+        let _ = crate::models::write_cached_catalog_for(home, provider, profile, &live);
     }
     let cached_only = cached
         .iter()
@@ -1656,6 +1659,7 @@ mod tests {
         let catalog = finish_catalog(
             home.path(),
             ProviderId::Codex,
+            None,
             vec!["gpt-6.1-sol".to_string()],
             cached,
         );

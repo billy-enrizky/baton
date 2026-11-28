@@ -9,6 +9,7 @@
 - The completion list paints one cursor. On an untouched `/auth ` list, Enter opens the bare picker; after Up or Down, Enter completes the highlighted row instead of running the bare command.
 - `/auth` and `/auth <provider>` stay readable while work is running, but a write refuses until it ends. `/auth <provider> <mode> extra` is a usage error rather than a silent partial write.
 - `ProviderAuthFile` and `EffectiveProviderConfig` have a manual `Debug` that prints `api_key` as `[redacted]`. Serialization still writes the real value to `config.json`, where it belongs.
+- When a provider has an active profile, `/auth` reads that profile's mode and key and writes the mode back to the same entry. The scoped header names the profile. Profiles themselves are selected by `/profile`; see `profile.md`.
 
 ## Problem statement
 
@@ -18,7 +19,7 @@ The picker had twelve rows but a fixed nine-line box. Grok, OpenCode, and Antigr
 
 Goals: one view that lists every provider and mode, names the key variable, refuses unavailable API mode without losing the picker, and never overwrites a malformed config. The selected row must stay visible for all twelve choices. The route into the picker must honor both an explicit completion selection and the bare command, and it must not silently change the billing source while a turn or orchestration is live. The CLI and TUI must share the strict read-modify-write behavior and the same provider list.
 
-Non-goals: provider login, named profiles, endpoint editing, key entry, keychain integration, cost estimation, or changing the harness-native environment variable.
+Non-goals: provider login, endpoint editing, key entry, keychain integration, cost estimation, or changing the harness-native environment variable. Named profiles are in scope for selection through `/profile`, not for creation or editing here.
 
 ## Proposed architecture
 
@@ -46,7 +47,7 @@ cargo test --locked --lib slash_suggestions_paint_one_cursor
 cargo test --locked --test harness auth_cli_keeps_a_malformed_config_and_names_every_provider
 ```
 
-The tests prove that a tall terminal shows every provider and a short one scrolls with the selected row visible, only one row carries the selection cursor, a keyed API choice writes `config.json` and closes the picker, a missing key keeps the picker open with the variable name, a malformed config is refused without a write, and `/auth <provider>` opens the scoped picker with the current mode marked while leaving `config.json` byte-identical. `arrow_selected_auth_completion_completes_instead_of_running_bare_auth`, `slash_suggestions_paint_one_cursor`, and `auth_refuses_a_running_turn_and_extra_arguments` cover the completion route and guards. `auth_cli_keeps_a_malformed_config_and_names_every_provider` covers the CLI write and usage list.
+The tests prove that a tall terminal shows every provider and a short one scrolls with the selected row visible, only one row carries the selection cursor, a keyed API choice writes `config.json` and closes the picker, a missing key keeps the picker open with the variable name, a malformed config is refused without a write, and `/auth <provider>` opens the scoped picker with the current mode marked while leaving `config.json` byte-identical. `arrow_selected_auth_completion_completes_instead_of_running_bare_auth`, `slash_suggestions_paint_one_cursor`, and `auth_refuses_a_running_turn_and_extra_arguments` cover the completion route and guards. `auth_cli_keeps_a_malformed_config_and_names_every_provider` covers the CLI write and usage list. `a_profile_switch_moves_the_auth_write_target_and_survives_a_save` and `auth_cli_writes_the_active_profile_entry_and_reports_it` prove that an active profile receives the mode write while the default entry stays untouched.
 
 ### PTY
 ```sh
@@ -61,5 +62,6 @@ The probe filters `/auth antigravity `, requires both billing choices and one cu
 
 - A key can be set in `config.json`, the harness config, or the environment. The picker reads the resolved value and names the configured source variable, so it does not guess where a missing key should live.
 - A live turn already resolved its auth environment. The write helper refuses until the turn and any orchestration end, so the banner and the child process cannot disagree. Read-only `/auth` queries still work.
+- A profile switch is refused under the same guard. The switch applies to the next turn; a running turn keeps the credential it resolved.
 - `load_config_file_strict` rejects malformed JSON. The picker stays open so the user can fix the file instead of losing its contents.
 - `config.json` contains plaintext keys by design and is written with owner-only permissions (0600) after the directory is created with 0700. The picker and notices print only variable names and presence, never values. `ProviderAuthFile` and `EffectiveProviderConfig` redact keys in `Debug`; only serialization writes the real key.

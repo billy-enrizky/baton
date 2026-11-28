@@ -57,6 +57,7 @@ COMMANDS = [
     ("/pin", ["pin ·", "New thread"]),
     ("/inbox", ["inbox empty"]),
     ("/questions", ["no open worker questions"]),
+    ("/term /bin/echo sweep-term", ["terminal · exited 0", "sweep-term"]),
     ("/open", ["threads ·"]),
     ("/runs", ["no active orchestration runs"]),
     ("/checkpoints", ["no checkpoints yet"]),
@@ -210,7 +211,12 @@ def main() -> int:
                     forbidden.append(f"{command}: {value}")
             if command == "/exit":
                 break
-            os.write(master, b"\x1b")
+            if command.startswith("/term"):
+                # Esc belongs to the child here, so close the pane the way a
+                # user does.
+                os.write(master, b"\x07")
+            else:
+                os.write(master, b"\x1b")
             pump(master, 0.4, transcript)
         pump(master, 1.0, transcript)
         deadline = time.time() + 3.0

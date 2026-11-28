@@ -44,6 +44,7 @@ pub mod status;
 pub mod store;
 pub mod sync;
 pub mod tasks;
+pub mod terminal;
 pub mod tui;
 pub mod types;
 pub mod usage;

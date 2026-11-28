@@ -1109,6 +1109,7 @@ where
     let mut content_length = None;
     let mut authorization = None;
     let mut mcp_session = None;
+    let mut accept = None;
     let mut expect_continue = false;
     let mut header_bytes = 0usize;
     loop {
@@ -1167,6 +1168,7 @@ where
             }
             "authorization" => authorization = Some(value.trim().to_string()),
             "mcp-session-id" => mcp_session = Some(value.trim().to_string()),
+            "accept" => accept = Some(value.trim().to_string()),
             "expect" => expect_continue = value.trim().eq_ignore_ascii_case("100-continue"),
             _ => {}
         }
@@ -1341,6 +1343,7 @@ where
             .await;
         }
     }
+    let format = HttpFormat::negotiate(accept.as_deref());
     let response = server
         .lock()
         .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?
@@ -1369,16 +1372,69 @@ where
             } else {
                 None
             };
+            let payload = serde_json::to_string(&response)?;
             write_http_response_with_session(
                 &mut write,
                 "200 OK",
-                "application/json",
-                serde_json::to_string(&response)?.as_bytes(),
+                format.content_type(),
+                &format.body(&payload),
                 session.as_deref(),
             )
             .await
         }
         None => write_http_response(&mut write, "202 Accepted", "application/json", b"").await,
+    }
+}
+
+/// What the client asked to receive. A single JSON-RPC response is framed as a
+/// JSON body by default, or as one `event: message` frame when the client
+/// accepts an event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpFormat {
+    Json,
+    EventStream,
+}
+
+impl HttpFormat {
+    fn negotiate(accept: Option<&str>) -> Self {
+        let Some(accept) = accept else {
+            return Self::Json;
+        };
+        let accepts = accept.split(',').any(|entry| {
+            entry
+                .split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"))
+        });
+        if accepts {
+            Self::EventStream
+        } else {
+            Self::Json
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::EventStream => "text/event-stream",
+        }
+    }
+
+    fn body(self, payload: &str) -> Vec<u8> {
+        match self {
+            Self::Json => payload.as_bytes().to_vec(),
+            Self::EventStream => {
+                let mut body = String::from("event: message\n");
+                for line in payload.lines() {
+                    body.push_str("data: ");
+                    body.push_str(line);
+                    body.push('\n');
+                }
+                body.push('\n');
+                body.into_bytes()
+            }
+        }
     }
 }
 
@@ -1787,6 +1843,18 @@ mod tests {
     }
 
     fn http_post(auth: Option<&str>, body: &str, session: Option<&str>) -> String {
+        http_post_accept(auth, body, session, None)
+    }
+
+    fn http_post_accept(
+        auth: Option<&str>,
+        body: &str,
+        session: Option<&str>,
+        accept: Option<&str>,
+    ) -> String {
+        let accept = accept
+            .map(|value| format!("Accept: {value}\r\n"))
+            .unwrap_or_default();
         let auth = auth
             .map(|value| format!("Authorization: {value}\r\n"))
             .unwrap_or_default();
@@ -1794,7 +1862,7 @@ mod tests {
             .map(|value| format!("Mcp-Session-Id: {value}\r\n"))
             .unwrap_or_default();
         format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{auth}{session}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{auth}{session}{accept}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
     }
@@ -1879,6 +1947,74 @@ mod tests {
         .await;
         assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
         assert!(malformed.contains("-32700"), "{malformed}");
+    }
+
+    #[tokio::test]
+    async fn http_frames_the_response_as_an_event_stream_when_accepted() {
+        let server = Arc::new(Mutex::new(server()));
+        let sessions: HttpSessions = Arc::new(Mutex::new(HashMap::new()));
+        let token = "a".repeat(64);
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}
+        })
+        .to_string();
+
+        let streamed = http_request(
+            server.clone(),
+            &token,
+            sessions.clone(),
+            &http_post_accept(
+                Some(&format!("Bearer {token}")),
+                &initialize,
+                None,
+                Some("application/json, text/event-stream"),
+            ),
+        )
+        .await;
+        assert!(streamed.starts_with("HTTP/1.1 200"), "{streamed}");
+        assert!(
+            streamed
+                .to_ascii_lowercase()
+                .contains("content-type: text/event-stream"),
+            "{streamed}"
+        );
+        let body = streamed.split("\r\n\r\n").nth(1).expect("a body");
+        assert!(body.starts_with("event: message\n"), "{body}");
+        let data = body
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("a data line");
+        let value: Value = serde_json::from_str(data).expect("the data line is JSON");
+        assert!(value.get("result").is_some(), "{value}");
+        assert!(
+            http_session(&streamed).is_some(),
+            "the session header survives SSE framing"
+        );
+
+        let plain = http_request(
+            server.clone(),
+            &token,
+            sessions,
+            &http_post_accept(
+                Some(&format!("Bearer {token}")),
+                &initialize,
+                None,
+                Some("application/json"),
+            ),
+        )
+        .await;
+        assert!(
+            plain
+                .to_ascii_lowercase()
+                .contains("content-type: application/json"),
+            "{plain}"
+        );
+        let body = plain.split("\r\n\r\n").nth(1).expect("a body");
+        assert!(!body.starts_with("event:"), "{body}");
+        serde_json::from_str::<Value>(body).expect("the JSON body parses directly");
     }
 
     #[tokio::test]

@@ -6681,6 +6681,27 @@ fn handle_key(
             state.notice = Some("terminal closed".into());
             return;
         }
+        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            let captured = pane.capture_visible();
+            if captured.trim().is_empty() {
+                state.notice = Some("the terminal screen is empty".into());
+                return;
+            }
+            let lines = captured.lines().count();
+            let existing = state.input.trim_end().to_string();
+            let block = format!("terminal output:\n```\n{captured}\n```");
+            let next = if existing.is_empty() {
+                block
+            } else {
+                format!("{existing}\n{block}")
+            };
+            state.overlay = Overlay::None;
+            state.set_input(next);
+            state.notice = Some(format!(
+                "inserted {lines} terminal line(s) into the composer"
+            ));
+            return;
+        }
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             match key.code {
                 KeyCode::PageUp => {
@@ -40222,5 +40243,79 @@ exit 1
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         );
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn ctrl_y_inserts_the_terminal_output_into_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/term /bin/echo capture-me",
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("capture-me") {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(seen, "the child never wrote to the pane");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.input.contains("capture-me"), "{}", state.input);
+        assert!(state.input.contains("```"), "{}", state.input);
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("inserted"),
+            "notice: {:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn ctrl_y_on_an_empty_terminal_keeps_the_pane_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/cat");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        );
+
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("the terminal screen is empty")
+        );
+        assert!(state.input.is_empty());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
     }
 }

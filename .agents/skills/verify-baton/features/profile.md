@@ -8,7 +8,7 @@
 - The current row carries `●`, only the selected row carries `❯`, and the header shows the position and the total.
 - Completion after `/profile ` offers every harness. Completion after `/profile <provider> ` offers every named profile, plus `default` only while a named profile is active.
 - The banner, `/status`, `baton auth`, and `baton secret check` name the active profile. `/auth` and `baton auth` read the active entry and write the mode back to it.
-- A profile switch is refused while a turn or orchestration runs. A switch applies to the next turn.
+- A profile switch is refused while a turn or orchestration runs. A switch applies to the next turn. A persistent Codex or ACP runtime restarts when the effective key or endpoint changes, so the new profile cannot reuse a connection opened with the old credential.
 - An unsafe or missing active name resolves the provider entry, so a hand-edited config still allows a turn.
 - The live model cache is keyed by provider and profile, so a gateway profile cannot show the default account's list.
 
@@ -68,7 +68,7 @@ cargo test --locked --lib model_cache_separates_named_profiles
 cargo test --locked --test harness auth_cli_writes_the_active_profile_entry_and_reports_it
 ```
 
-`an_active_profile_supplies_the_effective_provider_entry` proves the profile mode, key, variable, and name win. `a_missing_or_unsafe_active_profile_falls_back_to_the_provider_entry` covers a missing name, a traversal name, and an empty name. `a_profile_switch_moves_the_auth_write_target_and_survives_a_save` proves a mode write lands on the active entry and survives a save. `set_active_profile_requires_a_defined_safe_profile` covers the write guards. The five TUI tests cover the picker rows, one cursor, Enter switching, status and banner naming, direct selection, clearing, unsafe and unknown refusals, the running guard, and completion. `model_cache_separates_named_profiles` proves the cache file split and the unsafe-name fallback. `auth_cli_writes_the_active_profile_entry_and_reports_it` proves the CLI write and the `[profile work]` report.
+`an_active_profile_supplies_the_effective_provider_entry` proves the profile mode, key, variable, and name win. `a_missing_or_unsafe_active_profile_falls_back_to_the_provider_entry` covers a missing name, a traversal name, and an empty name. `a_profile_switch_moves_the_auth_write_target_and_survives_a_save` proves a mode write lands on the active entry and survives a save. `set_active_profile_requires_a_defined_safe_profile` covers the write guards. The five TUI tests cover the picker rows, one cursor, Enter switching, status and banner naming, direct selection, clearing, unsafe and unknown refusals, the running guard, and completion. `model_cache_separates_named_profiles` proves the cache file split and the unsafe-name fallback. `auth_cli_writes_the_active_profile_entry_and_reports_it` proves the CLI write and the `[profile work]` report. `a_changed_auth_signature_restarts_the_acp_runtime` and `a_changed_auth_signature_restarts_the_codex_runtime` prove a stable signature reuses its runtime and a changed key respawns it.
 
 ### PTY
 ```sh

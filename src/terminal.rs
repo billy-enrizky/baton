@@ -12,6 +12,12 @@ use std::path::Path;
 /// Rows kept above the live screen so long output stays reachable.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchState {
+    pub query: String,
+    pub typing: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyCursor {
     pub row: u16,
@@ -28,6 +34,7 @@ pub struct TerminalPane {
     lost_output: bool,
     scroll: usize,
     copy: Option<CopyCursor>,
+    search: Option<SearchState>,
 }
 
 impl TerminalPane {
@@ -51,6 +58,7 @@ impl TerminalPane {
             lost_output: false,
             scroll: 0,
             copy: None,
+            search: None,
         })
     }
 
@@ -88,10 +96,108 @@ impl TerminalPane {
 
     pub fn leave_copy_mode(&mut self) {
         self.copy = None;
+        self.search = None;
     }
 
     pub fn copy_mode(&self) -> Option<&CopyCursor> {
         self.copy.as_ref()
+    }
+
+    pub fn start_search(&mut self) {
+        self.search = Some(SearchState {
+            query: String::new(),
+            typing: true,
+        });
+    }
+
+    /// The query while the user is typing it.
+    pub fn search_input(&self) -> Option<&str> {
+        self.search
+            .as_ref()
+            .filter(|state| state.typing)
+            .map(|state| state.query.as_str())
+    }
+
+    /// The retained query, whether or not the user is typing.
+    pub fn search_query(&self) -> Option<&str> {
+        self.search.as_ref().map(|state| state.query.as_str())
+    }
+
+    pub fn search_push(&mut self, character: char) {
+        if let Some(state) = self.search.as_mut() {
+            if state.typing {
+                state.query.push(character);
+            }
+        }
+    }
+
+    pub fn search_backspace(&mut self) {
+        if let Some(state) = self.search.as_mut() {
+            if state.typing {
+                state.query.pop();
+            }
+        }
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search = None;
+    }
+
+    /// Searches older than the current view, case-sensitively, and moves the
+    /// view and cursor to the first match. Returns false when nothing matched.
+    pub fn find_next(&mut self) -> bool {
+        let Some(query) = self
+            .search
+            .as_ref()
+            .map(|state| state.query.clone())
+            .filter(|query| !query.is_empty())
+        else {
+            return false;
+        };
+        let start = self.scroll.saturating_add(1);
+        let last = self.parser.screen().scrollback_len();
+        for offset in start..=last {
+            self.parser.screen_mut().set_scrollback(offset);
+            if let Some((row, col)) = self.find_in_view(&query) {
+                self.scroll = offset;
+                if let Some(cursor) = self.copy.as_mut() {
+                    cursor.row = row;
+                    cursor.col = col;
+                    cursor.anchor = None;
+                }
+                if let Some(state) = self.search.as_mut() {
+                    state.typing = false;
+                }
+                return true;
+            }
+        }
+        self.parser.screen_mut().set_scrollback(self.scroll);
+        false
+    }
+
+    fn find_in_view(&self, needle: &str) -> Option<(u16, u16)> {
+        let screen = self.parser.screen();
+        for row in 0..self.rows {
+            let mut text = String::new();
+            let mut starts: Vec<u16> = Vec::new();
+            for col in 0..self.cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    continue;
+                }
+                starts.push(col);
+                text.push_str(contents);
+            }
+            if let Some(byte) = text.find(needle) {
+                let character = text[..byte].chars().count();
+                let col = starts.get(character).copied().unwrap_or(0);
+                return Some((row, col));
+            }
+        }
+        None
     }
 
     /// Moves the copy cursor inside the grid; deltas clamp at the edges.
@@ -649,5 +755,77 @@ mod tests {
         pane.copy_move(-100, -100);
         pane.copy_move(1, 0);
         assert_eq!(pane.copy_selection(), "beta");
+    }
+
+    fn paged_pane() -> TerminalPane {
+        let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+        pane
+    }
+
+    #[test]
+    fn search_moves_the_view_to_an_older_match() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        for character in "line-30".chars() {
+            pane.search_push(character);
+        }
+
+        assert!(pane.find_next(), "the history contains line-30");
+        assert!(
+            pane.scroll_offset() > 0,
+            "the view did not move into history"
+        );
+        assert_eq!(pane.search_input(), None, "typing did not end");
+        assert_eq!(pane.search_query(), Some("line-30"));
+        assert!(
+            rendered_text(&pane).contains("line-30"),
+            "{:?}",
+            rendered_text(&pane)
+        );
+        let cursor = pane.copy_mode().cloned().expect("copy mode");
+        assert_eq!(cursor.col, 0, "the cursor did not land on the match start");
+    }
+
+    #[test]
+    fn search_without_a_match_keeps_the_view() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        for character in "zzz-not-there".chars() {
+            pane.search_push(character);
+        }
+        let before = pane.scroll_offset();
+
+        assert!(!pane.find_next());
+        assert_eq!(pane.scroll_offset(), before, "a miss moved the view");
+        assert!(pane.search_input().is_some(), "typing ended on a miss");
+    }
+
+    #[test]
+    fn search_input_pushes_and_pops_characters() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        pane.search_push('a');
+        pane.search_push('b');
+        assert_eq!(pane.search_input(), Some("ab"));
+        pane.search_backspace();
+        assert_eq!(pane.search_input(), Some("a"));
+    }
+
+    #[test]
+    fn leaving_copy_mode_clears_the_search() {
+        let mut pane = paged_pane();
+        pane.enter_copy_mode();
+        pane.start_search();
+        pane.search_push('x');
+
+        pane.leave_copy_mode();
+
+        assert_eq!(pane.search_query(), None);
     }
 }

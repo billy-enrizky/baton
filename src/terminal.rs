@@ -1,0 +1,335 @@
+//! An interactive terminal pane: one PTY session rendered through a VT parser,
+//! with keystrokes encoded back to the child and a resize forwarded to both.
+
+use crate::pty::{PtyExit, PtySession};
+use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use std::num::NonZeroU16;
+use std::path::Path;
+
+pub struct TerminalPane {
+    session: PtySession,
+    parser: vt100::Parser,
+    rows: u16,
+    cols: u16,
+    exit: Option<PtyExit>,
+    lost_output: bool,
+}
+
+impl TerminalPane {
+    pub fn open(program: &str, args: &[String], cwd: &Path, cols: u16, rows: u16) -> Result<Self> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let session = PtySession::open(
+            program,
+            args,
+            cwd,
+            &[("TERM".to_string(), "xterm-256color".to_string())],
+            cols,
+            rows,
+        )?;
+        Ok(Self {
+            session,
+            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
+            rows,
+            cols,
+            exit: None,
+            lost_output: false,
+        })
+    }
+
+    /// Feeds new child output to the parser and records the exit status once.
+    pub fn pump(&mut self) -> Result<()> {
+        let (bytes, truncated) = self.session.take_output();
+        if truncated {
+            // The pane fell behind and lost bytes, so the parsed screen no
+            // longer describes the child. Reset rather than show a gap.
+            self.parser = vt100::Parser::new(nonzero(self.rows), nonzero(self.cols), 0);
+        }
+        self.lost_output = truncated;
+        if !bytes.is_empty() {
+            self.parser.process(&bytes);
+        }
+        if self.exit.is_none() {
+            self.exit = self.session.try_wait()?;
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        if cols == self.cols && rows == self.rows {
+            return Ok(());
+        }
+        self.session.resize(cols, rows)?;
+        let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
+            return Ok(());
+        };
+        self.parser.screen_mut().set_size(rows, cols);
+        self.rows = rows.get();
+        self.cols = cols.get();
+        Ok(())
+    }
+
+    /// Writes one keystroke. Returns `false` when the key has no terminal
+    /// encoding or the child already exited, so the caller can ignore it.
+    pub fn write_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if self.exit.is_some() {
+            return Ok(false);
+        }
+        let Some(bytes) = encode_key(key) else {
+            return Ok(false);
+        };
+        self.session.write(&bytes)?;
+        Ok(true)
+    }
+
+    /// Writes pasted text verbatim. Returns `false` once the child exited.
+    pub fn write_text(&mut self, text: &str) -> Result<bool> {
+        if self.exit.is_some() {
+            return Ok(false);
+        }
+        self.session.write(text.as_bytes())?;
+        Ok(true)
+    }
+
+    pub fn render(&self) -> Vec<Line<'static>> {
+        let screen = self.parser.screen();
+        let mut lines = Vec::with_capacity(self.rows as usize);
+        for row in 0..self.rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut text = String::new();
+            let mut style = Style::default();
+            for col in 0..self.cols {
+                let Some(cell) = screen.cell(row, col) else {
+                    continue;
+                };
+                let contents = cell.contents();
+                if contents.is_empty() {
+                    continue;
+                }
+                let cell_style = cell_style(cell);
+                if cell_style != style && !text.is_empty() {
+                    spans.push(Span::styled(std::mem::take(&mut text), style));
+                }
+                style = cell_style;
+                text.push_str(contents);
+            }
+            if !text.is_empty() {
+                spans.push(Span::styled(text, style));
+            }
+            lines.push(Line::from(spans));
+        }
+        lines
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        (self.cols, self.rows)
+    }
+
+    pub fn exit(&self) -> Option<&PtyExit> {
+        self.exit.as_ref()
+    }
+
+    pub fn lost_output(&self) -> bool {
+        self.lost_output
+    }
+
+    pub fn kill(&mut self) {
+        let _ = self.session.kill();
+    }
+}
+
+fn nonzero(value: u16) -> NonZeroU16 {
+    NonZeroU16::new(value.max(1)).expect("clamped to at least one")
+}
+
+fn cell_style(cell: &vt100::Cell) -> Style {
+    let mut style = Style::default()
+        .fg(terminal_color(cell.fgcolor()))
+        .bg(terminal_color(cell.bgcolor()));
+    if cell.bold() {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    if cell.underline() {
+        style = style.add_modifier(Modifier::UNDERLINED);
+    }
+    if cell.inverse() {
+        style = style.add_modifier(Modifier::REVERSED);
+    }
+    style
+}
+
+fn terminal_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+/// Encodes a key press as the bytes a terminal would send. `None` means the key
+/// has no terminal meaning for this pane.
+pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let mut bytes = match key.code {
+        KeyCode::Char(character) if ctrl => {
+            let lower = character.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() {
+                vec![(lower as u8) - b'a' + 1]
+            } else if character == ' ' {
+                vec![0]
+            } else {
+                return None;
+            }
+        }
+        KeyCode::Char(character) => {
+            let mut buffer = [0u8; 4];
+            character.encode_utf8(&mut buffer).as_bytes().to_vec()
+        }
+        KeyCode::Enter => b"\r".to_vec(),
+        KeyCode::Tab => b"\t".to_vec(),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => b"\x1b[A".to_vec(),
+        KeyCode::Down => b"\x1b[B".to_vec(),
+        KeyCode::Right => b"\x1b[C".to_vec(),
+        KeyCode::Left => b"\x1b[D".to_vec(),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        KeyCode::Insert => b"\x1b[2~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::PageUp => b"\x1b[5~".to_vec(),
+        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        KeyCode::F(number) => function_key(number)?,
+        _ => return None,
+    };
+    if alt && matches!(key.code, KeyCode::Char(_)) {
+        bytes.insert(0, 0x1b);
+    }
+    Some(bytes)
+}
+
+fn function_key(number: u8) -> Option<Vec<u8>> {
+    let sequence: &[u8] = match number {
+        1 => b"\x1bOP",
+        2 => b"\x1bOQ",
+        3 => b"\x1bOR",
+        4 => b"\x1bOS",
+        5 => b"\x1b[15~",
+        6 => b"\x1b[17~",
+        7 => b"\x1b[18~",
+        8 => b"\x1b[19~",
+        9 => b"\x1b[20~",
+        10 => b"\x1b[21~",
+        11 => b"\x1b[23~",
+        12 => b"\x1b[24~",
+        _ => return None,
+    };
+    Some(sequence.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn modified(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    fn sh(script: &str) -> (String, Vec<String>) {
+        (
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+        )
+    }
+
+    fn pump_until_exit(pane: &mut TerminalPane) -> PtyExit {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            pane.pump().unwrap();
+            if let Some(exit) = pane.exit() {
+                return exit.clone();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the pane never saw an exit");
+    }
+
+    #[test]
+    fn keys_encode_as_terminal_bytes() {
+        assert_eq!(encode_key(key(KeyCode::Char('a'))), Some(b"a".to_vec()));
+        assert_eq!(
+            encode_key(modified(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(vec![3])
+        );
+        assert_eq!(
+            encode_key(modified(KeyCode::Char('x'), KeyModifiers::ALT)),
+            Some(b"\x1bx".to_vec())
+        );
+        assert_eq!(encode_key(key(KeyCode::Enter)), Some(b"\r".to_vec()));
+        assert_eq!(encode_key(key(KeyCode::Backspace)), Some(vec![0x7f]));
+        assert_eq!(encode_key(key(KeyCode::Up)), Some(b"\x1b[A".to_vec()));
+        assert_eq!(encode_key(key(KeyCode::F(5))), Some(b"\x1b[15~".to_vec()));
+        assert_eq!(encode_key(key(KeyCode::Null)), None);
+        assert_eq!(encode_key(key(KeyCode::F(13))), None);
+    }
+
+    #[test]
+    fn a_pane_renders_command_output() {
+        let (program, args) = sh("printf hello-pane");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
+
+        let exit = pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        assert!(exit.success(), "{exit:?}");
+        let text = pane
+            .render()
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("hello-pane"), "{text}");
+    }
+
+    #[test]
+    fn a_pane_accepts_keys_while_running_and_refuses_them_after_exit() {
+        let mut pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 60, 10).unwrap();
+        assert!(pane.write_key(key(KeyCode::Char('x'))).unwrap());
+
+        pane.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && pane.exit().is_none() {
+            pane.pump().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(pane.exit().is_some(), "the killed child never exited");
+        assert!(!pane.write_key(key(KeyCode::Char('y'))).unwrap());
+    }
+
+    #[test]
+    fn a_pane_resize_updates_both_sides() {
+        let mut pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 60, 10).unwrap();
+        pane.resize(100, 30).unwrap();
+
+        assert_eq!(pane.size(), (100, 30));
+        assert_eq!(pane.render().len(), 30);
+        pane.kill();
+    }
+}

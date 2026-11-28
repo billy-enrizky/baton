@@ -1,0 +1,57 @@
+# Terminal pane
+
+## What it is
+
+`/term` opens an interactive terminal inside Baton. `src/terminal.rs` renders
+one `PtySession` through a VT parser and encodes keystrokes back to the child.
+
+## Sub-features
+
+- `/term` starts `$SHELL`, or `/bin/sh` when it is unset, in the thread's
+  project directory. `/term <command...>` runs that command instead.
+- The pane owns every key while it is open, Ctrl+C included, so a shell sees
+  its own interrupts instead of Baton arming a quit. Ctrl+G closes the pane and
+  releases the child.
+- Ctrl+G, not Ctrl+], because crossterm decodes the Ctrl+] byte as `Ctrl+5` and
+  the Ctrl+\ byte as `Ctrl+4`. The chord has to be one the parser names
+  correctly; the PTY probe proves the real binary closes on `0x07`.
+- Output is parsed by `vt100`, so colours, bold, underline, inverse, carriage
+  returns, and cursor moves render as they would in a terminal. The grid is
+  redrawn from the parser each frame.
+- Pasted text goes to the child verbatim. Mouse events stay with Baton.
+- The child's exit is reported in the header (`terminal · exited 0`) and the
+  pane stays open so its last output is readable until Ctrl+G.
+- The event loop resizes the pty and the parser from the real terminal size
+  every frame, so a resize reaches the child.
+- If the pane falls behind and the pending output window overflows, the parser
+  is reset rather than rendering a gap, and the header says the screen was
+  reset.
+
+## Proof
+
+```sh
+cargo test --locked --lib terminal:: -- --nocapture
+```
+
+Four tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+unencodable keys), rendering command output, refusing keys after exit, and
+resizing both sides.
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton \
+  --command "/term /bin/echo sweep-term" \
+  --expect "terminal · exited 0" --expect "sweep-term"
+```
+
+The probe runs the real binary, requires the header and the child's output, and
+closes the pane with Ctrl+G before quitting.
+
+`scripts/slash_sweep.py` carries the same case, and closes `/term` with Ctrl+G
+rather than Esc because Esc belongs to the child.
+
+## What it does not do (yet)
+
+- No scrollback browsing inside the pane; the parser keeps the live screen.
+- No split panes, context insert, or per-project command configuration.
+- The arbitrary-CLI-agent row still needs a config-declared command.

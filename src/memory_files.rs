@@ -8,6 +8,24 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_MEMORY_FILES: usize = 200;
 const MAX_RULE_DEPTH: usize = 8;
+const MAX_NESTED_INSTRUCTION_FILES: usize = 100;
+const MAX_NESTED_DIRECTORIES: usize = 2_000;
+const MAX_NESTED_DEPTH: usize = 6;
+const NESTED_SKIP_DIRECTORIES: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".worktrees",
+    ".next",
+    ".venv",
+    ".cache",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    "venv",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryEnvironment {
@@ -354,6 +372,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             ));
         }
     }
+    let nested_rows = nested_instruction_rows(&root, &fallbacks, &mut warnings);
     let mut auto_rows = vec![MemoryRow {
         label: "Auto-memory".to_string(),
         detail: auto_memory_detail(&auto_memory),
@@ -403,21 +422,28 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         },
     });
 
+    let mut sections = vec![
+        MemorySection {
+            title: "Claude Code",
+            rows: claude_rows,
+        },
+        MemorySection {
+            title: "Codex",
+            rows: codex_rows,
+        },
+    ];
+    if !nested_rows.is_empty() {
+        sections.push(MemorySection {
+            title: "Nested instructions",
+            rows: nested_rows,
+        });
+    }
+    sections.push(MemorySection {
+        title: "Auto memory",
+        rows: auto_rows,
+    });
     MemoryListing {
-        sections: vec![
-            MemorySection {
-                title: "Claude Code",
-                rows: claude_rows,
-            },
-            MemorySection {
-                title: "Codex",
-                rows: codex_rows,
-            },
-            MemorySection {
-                title: "Auto memory",
-                rows: auto_rows,
-            },
-        ],
+        sections,
         auto_memory,
         warnings,
     }
@@ -756,6 +782,148 @@ fn read_settings(path: &Path, label: &str, warnings: &mut Vec<String>) -> (Optio
             (None, true)
         }
     }
+}
+
+struct NestedScan {
+    files: Vec<PathBuf>,
+    directories: usize,
+    truncated: bool,
+    depth_limited: bool,
+    directory_limited: bool,
+}
+
+/// Lists instruction files below the working directory, which both harnesses
+/// read when work enters that directory. The scan is bounded at every level so
+/// opening `/memory` in a large repository stays cheap.
+fn nested_instruction_rows(
+    root: &Path,
+    fallbacks: &[String],
+    warnings: &mut Vec<String>,
+) -> Vec<MemoryRow> {
+    let mut scan = NestedScan {
+        files: Vec::new(),
+        directories: 0,
+        truncated: false,
+        depth_limited: false,
+        directory_limited: false,
+    };
+    walk_nested_instructions(root, fallbacks, 0, &mut scan, warnings);
+    if scan.truncated {
+        warnings.push(format!(
+            "nested instruction list stopped at {MAX_NESTED_INSTRUCTION_FILES} files"
+        ));
+    }
+    if scan.depth_limited {
+        warnings.push(format!(
+            "nested instruction scan stopped at depth {MAX_NESTED_DEPTH}"
+        ));
+    }
+    if scan.directory_limited {
+        warnings.push(format!(
+            "nested instruction scan stopped at {MAX_NESTED_DIRECTORIES} directories"
+        ));
+    }
+    scan.files
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(root).unwrap_or(&path).to_path_buf();
+            let directory = relative
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            let detail = if name == "CLAUDE.md" {
+                format!("Claude reads this when work enters {directory}")
+            } else {
+                format!("Codex reads this when work enters {directory}")
+            };
+            memory_path_row(&relative.display().to_string(), path.clone(), &detail)
+        })
+        .collect()
+}
+
+fn walk_nested_instructions(
+    directory: &Path,
+    fallbacks: &[String],
+    depth: usize,
+    scan: &mut NestedScan,
+    warnings: &mut Vec<String>,
+) {
+    if scan.truncated || scan.directory_limited {
+        return;
+    }
+    if depth > MAX_NESTED_DEPTH {
+        scan.depth_limited = true;
+        return;
+    }
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            warnings.push(format!("cannot read {}: {error}", directory.display()));
+            return;
+        }
+    };
+    let mut entries = entries
+        .filter_map(std::result::Result::ok)
+        .collect::<Vec<_>>();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        if scan.truncated || scan.directory_limited {
+            return;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                warnings.push(format!("cannot inspect {}: {error}", path.display()));
+                continue;
+            }
+        };
+        // Never follow a link: a linked directory can leave the project or
+        // loop back into it.
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if name.starts_with('.') || NESTED_SKIP_DIRECTORIES.contains(&name.as_str()) {
+                continue;
+            }
+            scan.directories += 1;
+            if scan.directories > MAX_NESTED_DIRECTORIES {
+                scan.directory_limited = true;
+                return;
+            }
+            walk_nested_instructions(&path, fallbacks, depth + 1, scan, warnings);
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        // The working directory's own files already have rows above.
+        if depth == 0 {
+            continue;
+        }
+        if !is_nested_instruction_name(&name, fallbacks) {
+            continue;
+        }
+        if scan.files.len() >= MAX_NESTED_INSTRUCTION_FILES {
+            scan.truncated = true;
+            return;
+        }
+        scan.files.push(path);
+    }
+}
+
+fn is_nested_instruction_name(name: &str, fallbacks: &[String]) -> bool {
+    name == "CLAUDE.md" || name == "AGENTS.md" || fallbacks.iter().any(|fallback| fallback == name)
 }
 
 fn collect_markdown_files(root: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
@@ -1942,5 +2110,144 @@ mod tests {
             project_path,
             std::fs::canonicalize(&worktree).unwrap().join("CLAUDE.md")
         );
+    }
+
+    fn nested_rows(listing: &MemoryListing) -> Vec<(String, String)> {
+        listing
+            .sections
+            .iter()
+            .find(|section| section.title == "Nested instructions")
+            .map(|section| {
+                section
+                    .rows
+                    .iter()
+                    .map(|row| (row.label.clone(), row.detail.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn nested_instructions_are_listed_below_the_working_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::create_dir_all(project.join("crates").join("core")).unwrap();
+        std::fs::write(project.join("src").join("CLAUDE.md"), "nested").unwrap();
+        std::fs::write(
+            project.join("crates").join("core").join("AGENTS.md"),
+            "nested",
+        )
+        .unwrap();
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+        let rows = nested_rows(&listing);
+
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|(label, detail)| {
+            label == "src/CLAUDE.md" && detail.contains("Claude reads this when work enters src")
+        }));
+        assert!(rows.iter().any(|(label, detail)| {
+            label == "crates/core/AGENTS.md" && detail.contains("Codex reads this when work enters")
+        }));
+    }
+
+    #[test]
+    fn nested_scan_skips_hidden_and_build_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        for directory in [".git", "node_modules/pkg", "target/debug", ".worktrees/w"] {
+            let path = project.join(directory);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("CLAUDE.md"), "ignored").unwrap();
+        }
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+
+        assert!(nested_rows(&listing).is_empty());
+    }
+
+    #[test]
+    fn nested_scan_stops_at_the_depth_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let deep = project.join("a/b/c/d/e/f");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("CLAUDE.md"), "listed").unwrap();
+        let too_deep = project.join("a/b/c/d/e/f/g");
+        std::fs::create_dir_all(&too_deep).unwrap();
+        std::fs::write(too_deep.join("CLAUDE.md"), "not listed").unwrap();
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+        let rows = nested_rows(&listing);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "a/b/c/d/e/f/CLAUDE.md");
+        assert!(
+            listing
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("stopped at depth 6")),
+            "warnings: {:?}",
+            listing.warnings
+        );
+    }
+
+    #[test]
+    fn nested_scan_stops_at_the_file_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        for index in 0..=MAX_NESTED_INSTRUCTION_FILES {
+            let directory = project.join(format!("dir{index:03}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("CLAUDE.md"), "nested").unwrap();
+        }
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+
+        assert_eq!(nested_rows(&listing).len(), MAX_NESTED_INSTRUCTION_FILES);
+        assert!(
+            listing.warnings.iter().any(|warning| warning
+                .contains(&format!("stopped at {MAX_NESTED_INSTRUCTION_FILES} files"))),
+            "warnings: {:?}",
+            listing.warnings
+        );
+    }
+
+    #[test]
+    fn nested_scan_omits_the_working_directory_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "project").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "agents").unwrap();
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+
+        assert!(nested_rows(&listing).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_scan_does_not_follow_symlinked_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("CLAUDE.md"), "outside").unwrap();
+        symlink(&outside, project.join("linked")).unwrap();
+        let env = environment(temp.path());
+
+        let listing = discover(&project, &env);
+
+        assert!(nested_rows(&listing).is_empty());
     }
 }

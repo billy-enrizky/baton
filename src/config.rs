@@ -46,9 +46,74 @@ pub struct NotificationsConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TerminalAgent {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TerminalConfig {
+    /// Program opened by a bare `/term`. Falls back to `$SHELL`.
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Launchable terminal programs addressed by id, for example `/term lazygit`.
+    #[serde(default)]
+    pub agents: Vec<TerminalAgent>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Agent ids address an entry from `/term` and from the completion list, so
+/// they stay short and ASCII.
+pub fn is_safe_terminal_agent_id(id: &str) -> bool {
+    let mut characters = id.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    characters.all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
+
+/// A program and its fixed arguments are executed directly, never through a
+/// shell, so control characters and empty values are the only refusals.
+pub fn is_safe_terminal_command(command: &str) -> bool {
+    !command.trim().is_empty() && !command.chars().any(char::is_control)
+}
+
+impl TerminalConfig {
+    pub fn configured_shell(&self) -> Option<(String, Vec<String>)> {
+        let shell = self.shell.as_deref()?;
+        if !is_safe_terminal_command(shell) {
+            return None;
+        }
+        Some((shell.to_string(), self.args.clone()))
+    }
+
+    pub fn agent(&self, id: &str) -> Option<&TerminalAgent> {
+        self.agents.iter().find(|agent| {
+            agent.id == id
+                && is_safe_terminal_agent_id(&agent.id)
+                && is_safe_terminal_command(&agent.command)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    #[serde(default)]
+    pub terminal: TerminalConfig,
     #[serde(default, flatten)]
     pub providers: BTreeMap<String, ProviderAuthFile>,
     #[serde(default, rename = "defaultModels")]
@@ -132,10 +197,19 @@ pub fn default_models() -> BTreeMap<String, String> {
     ])
 }
 
-
-
 pub fn notifications(home: &Path) -> NotificationsConfig {
-    load_config_file(home).map(|file| file.notifications).unwrap_or_default()
+    load_config_file(home)
+        .map(|file| file.notifications)
+        .unwrap_or_default()
+}
+
+/// The terminal section of the user config. A missing or unreadable file is an
+/// empty section rather than an error, because `/term` still has to open a
+/// shell without one.
+pub fn load_terminal_config(home: &Path) -> TerminalConfig {
+    load_config_file(home)
+        .map(|file| file.terminal)
+        .unwrap_or_default()
 }
 
 pub fn config_path(home: &Path) -> PathBuf {
@@ -190,8 +264,7 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
 }
 
 pub fn save_config_file(home: &Path, file: &BatonConfigFile) -> Result<()> {
-    std::fs::create_dir_all(home)
-        .with_context(|| format!("cannot create {}", home.display()))?;
+    std::fs::create_dir_all(home).with_context(|| format!("cannot create {}", home.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -282,7 +355,13 @@ fn resolve_provider_config_with_source(
         .as_ref()
         .and_then(|auth| auth.mode)
         .or(harness.auth_mode)
-        .or_else(|| if ambient_key { Some(AuthMode::Api) } else { None })
+        .or_else(|| {
+            if ambient_key {
+                Some(AuthMode::Api)
+            } else {
+                None
+            }
+        })
         .unwrap_or(AuthMode::Subscription);
 
     let file_key = file_provider
@@ -357,9 +436,7 @@ pub fn pick_default_provider(
 
 pub fn get_default_provider(home: &Path) -> Option<ProviderId> {
     let file = load_config_file(home)?;
-    file.default_provider
-        .as_deref()
-        .and_then(ProviderId::parse)
+    file.default_provider.as_deref().and_then(ProviderId::parse)
 }
 
 pub fn resolve_config(home: &Path, cwd: &Path) -> EffectiveConfig {
@@ -524,10 +601,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_claude_when_nothing_is_installed() {
-        assert_eq!(
-            pick_default_provider(None, &[], &[]),
-            ProviderId::Claude
-        );
+        assert_eq!(pick_default_provider(None, &[], &[]), ProviderId::Claude);
     }
 
     #[test]
@@ -595,5 +669,66 @@ mod tests {
         let text = format!("{effective:?}");
         assert!(!text.contains("sk-debug-secret-123456"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn terminal_config_parses_a_shell_and_agents() {
+        let json = r#"{"terminal":{"shell":"/bin/zsh","args":["-l"],"agents":[{"id":"lazygit","command":"lazygit","args":["--path","x"],"label":"Lazy git"}]}}"#;
+        let file: BatonConfigFile = serde_json::from_str(json).unwrap();
+
+        assert_eq!(
+            file.terminal.configured_shell(),
+            Some(("/bin/zsh".to_string(), vec!["-l".to_string()]))
+        );
+        let agent = file.terminal.agent("lazygit").unwrap();
+        assert_eq!(agent.command, "lazygit");
+        assert_eq!(agent.args, vec!["--path".to_string(), "x".to_string()]);
+        assert_eq!(agent.label.as_deref(), Some("Lazy git"));
+    }
+
+    #[test]
+    fn terminal_config_refuses_unsafe_values() {
+        let json = r#"{"terminal":{"shell":"   ","agents":[
+            {"id":"../evil","command":"/bin/sh"},
+            {"id":"control","command":"/bin/sh\u0007"},
+            {"id":"","command":"/bin/sh"},
+            {"id":"ok","command":"/bin/cat"}
+        ]}}"#;
+        let file: BatonConfigFile = serde_json::from_str(json).unwrap();
+
+        assert_eq!(file.terminal.configured_shell(), None);
+        assert!(file.terminal.agent("../evil").is_none());
+        assert!(file.terminal.agent("control").is_none());
+        assert!(file.terminal.agent("").is_none());
+        assert!(file.terminal.agent("ok").is_some());
+    }
+
+    #[test]
+    fn terminal_config_keeps_unknown_keys() {
+        let json = r#"{"terminal":{"shell":"/bin/sh","future":{"keep":true},"agents":[{"id":"a","command":"/bin/sh","note":"x"}]}}"#;
+        let file: BatonConfigFile = serde_json::from_str(json).unwrap();
+
+        let saved = serde_json::to_string(&file).unwrap();
+        assert!(saved.contains("future"), "{saved}");
+        assert!(saved.contains("\"note\":\"x\""), "{saved}");
+    }
+
+    #[test]
+    fn load_terminal_config_defaults_without_a_file() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(load_terminal_config(home.path()).shell, None);
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","true"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_terminal_config(home.path()).configured_shell(),
+            Some((
+                "/bin/sh".to_string(),
+                vec!["-c".to_string(), "true".to_string()]
+            ))
+        );
     }
 }

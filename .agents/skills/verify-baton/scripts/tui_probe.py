@@ -330,6 +330,11 @@ def main() -> int:
         (evidence / "screen.txt").write_text(joined + "\n")
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         debug("screen captured")
+        if args.command.startswith("/term"):
+            # The pane owns every key except ctrl+g, which is how a user closes
+            # it. Without this, the teardown below types into the child.
+            os.write(master, b"\x07")
+            pump(master, 0.5, transcript)
         for _ in range(args.after_escape):
             os.write(master, b"\x1b")
             pump(master, 0.4, transcript)

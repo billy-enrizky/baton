@@ -43,7 +43,9 @@ impl PtyExit {
 
 struct Buffer {
     bytes: VecDeque<u8>,
+    pending: Vec<u8>,
     truncated: bool,
+    pending_truncated: bool,
     finished: bool,
 }
 
@@ -53,6 +55,14 @@ impl Buffer {
         while self.bytes.len() > PTY_SCROLLBACK_BYTES {
             self.bytes.pop_front();
             self.truncated = true;
+        }
+        // A consumer that pumps every frame never reaches the cap; a stalled
+        // one loses the oldest bytes and is told so, so it can reset.
+        self.pending.extend_from_slice(chunk);
+        if self.pending.len() > PTY_SCROLLBACK_BYTES {
+            let excess = self.pending.len() - PTY_SCROLLBACK_BYTES;
+            self.pending.drain(..excess);
+            self.pending_truncated = true;
         }
     }
 }
@@ -110,7 +120,9 @@ impl PtySession {
             .map_err(|error| anyhow::anyhow!("cannot write to the pty: {error}"))?;
         let buffer = Arc::new(Mutex::new(Buffer {
             bytes: VecDeque::new(),
+            pending: Vec::new(),
             truncated: false,
+            pending_truncated: false,
             finished: false,
         }));
         let sink = Arc::clone(&buffer);
@@ -167,6 +179,19 @@ impl PtySession {
             truncated: guard.truncated,
             finished: guard.finished,
         }
+    }
+
+    /// Drains output a consumer has not seen yet. The second value reports that
+    /// the pending window overflowed, which means the consumer fell behind and
+    /// must discard its view rather than render a gap.
+    pub fn take_output(&mut self) -> (Vec<u8>, bool) {
+        let mut guard = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bytes = std::mem::take(&mut guard.pending);
+        let truncated = std::mem::replace(&mut guard.pending_truncated, false);
+        (bytes, truncated)
     }
 
     pub fn try_wait(&mut self) -> Result<Option<PtyExit>> {
@@ -312,6 +337,19 @@ mod tests {
         }
         assert!(exit.is_some(), "the killed child never reported an exit");
         assert!(wait_finished(&session));
+    }
+
+    #[test]
+    fn a_pty_hands_each_byte_to_one_consumer_once() {
+        let (program, args) = sh("printf drained");
+        let mut session = open(&program, &args);
+        assert!(wait_finished(&session), "output did not finish");
+
+        let (first, truncated) = session.take_output();
+        assert!(!truncated);
+        assert!(String::from_utf8_lossy(&first).contains("drained"));
+        let (second, _) = session.take_output();
+        assert!(second.is_empty(), "output was handed out twice");
     }
 
     #[test]

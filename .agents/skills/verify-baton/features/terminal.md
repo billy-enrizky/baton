@@ -21,6 +21,8 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
   returns, and cursor moves render as they would in a terminal. The grid is
   redrawn from the parser each frame.
 - F6 starts copy mode at the child's cursor. Arrows or hjkl move, PageUp and PageDown scroll, `v` sets or clears the anchor, `y` copies the selection (or the cursor line when nothing is anchored) through the shared clipboard bridge, and Esc cancels. Highlighting is reverse video over the selection, and the footer shows the row and column.
+- Inside copy mode, `/` starts a case-sensitive search for older output. Typing narrows it, Enter finds the next older match and moves the view and cursor to it, `n` repeats, and Esc cancels. The footer shows the query, and leaving copy mode clears it.
+- The search walks history offsets from the current view toward the oldest row and locates the match by cell, so a wide glyph does not shift the highlight. A miss leaves the view exactly where it was.
 - The pane draws full screen, so it covers the composer's notice area. The footer carries the latest notice, which is how a copy confirmation is visible at all.
 - Ctrl+Y carries the visible screen into the composer as a fenced block and closes the pane, so a failing command's output becomes the next prompt without copying through the terminal. Trailing blank rows are dropped, and an empty screen keeps the pane open with a notice.
 - Pasted text goes to the child verbatim. Mouse events stay with Baton.
@@ -38,12 +40,14 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 cargo test --locked --lib terminal:: -- --nocapture
 ```
 
-Twelve tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+Sixteen tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
 unencodable keys), rendering command output, refusing keys after exit, resizing
 both sides, scrolling through history and back to live, clamping the offset to
 available history, returning to live before a keystroke is written, capturing
 the visible screen without trailing blank rows, the empty-screen capture, copy
-mode bounds, selection order, and the line fallback.
+mode bounds, selection order, the line fallback, search hitting an older match,
+search missing without moving the view, search typing, and clearing search when
+copy mode ends.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
@@ -64,6 +68,16 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --expect "copied 1 line(s) from the terminal"
 ```
 
+Search has its own run as well:
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton \
+  --command "/term /usr/bin/seq 1 200" \
+  --key f6 --key / --key 1 --key 0 --key 0 --key enter \
+  --expect "/100 · n next"
+```
+
 `scripts/slash_sweep.py` carries the same case, and closes `/term` with Ctrl+G
 rather than Esc because Esc belongs to the child.
 
@@ -81,6 +95,5 @@ offset, and an insert that leaves the pane open.
 
 ## What it does not do (yet)
 
-- No search inside the scrollback.
 - No split panes and no per-project command configuration.
 - The arbitrary-CLI-agent row still needs a config-declared command.

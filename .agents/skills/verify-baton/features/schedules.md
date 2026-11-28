@@ -16,8 +16,8 @@ Goals:
 
 Non-goals:
 
-- Adding or removing a schedule from any client while a host owns the store. The host terminal commands cover the attached host; a socket or TUI path is the next slice.
-- A TUI schedule view, pause/resume, or per-schedule enable flags.
+- Adding or removing a schedule while a detached host owns the store. The TUI manages the store it owns, and a socket path is the next slice.
+- Per-schedule enable flags beyond pause and resume.
 - Local timezones, DST policy, or missed-run catch-up.
 - Notifications, retries, or a per-schedule concurrency limit.
 
@@ -32,7 +32,7 @@ Non-goals:
 - The expression supports `*`, a number, a list, a range, and a step in each of the five fields. Weekdays are 0 for Sunday through 6 for Saturday. Day-of-month and day-of-week use the traditional OR rule when both are restricted.
 - `baton serve` checks due schedules every second. A due row is claimed with a compare-and-set on its `next_run_at`; only the winner fires.
 - `/schedule` opens a TUI view of every row with its on or off state, id, next run, thread, expression, and prompt. `p` pauses or resumes the selected row, `d` removes it after a second press, and Enter opens its thread. `/schedule pause <id>`, `/schedule resume <id>`, and `/schedule remove <id>` act directly. Each real change writes an audit row as `tui`.
-- `/schedule add` opens a three-field form: an optional thread id prefix, the cron, and the prompt. A blank thread uses the active one. Tab cycles fields, Enter advances and then submits, and Esc cancels. An invalid expression, an empty prompt, or an unknown or ambiguous thread prefix shows an error in the form and changes nothing. A successful add inserts the row, writes `schedule.add` as `tui`, and opens the refreshed view; a failed audit deletes the row.
+- `/schedule add [thread]` opens a three-field form: the thread, the cron, and the prompt. A full id or unique prefix in the command resolves into the thread field before the form opens, an unknown or ambiguous prefix is refused with a notice, and a blank field uses the active thread. Typing `/schedule add ` completes every thread by id and title. Tab cycles fields, Enter advances and then submits, and Esc cancels. An invalid expression, an empty prompt, or an unknown or ambiguous thread prefix shows an error in the form and changes nothing. A successful add inserts the row, writes `schedule.add` as `tui`, and opens the refreshed view; a failed audit deletes the row.
 - A claimed run writes `schedule.trigger` with actor `scheduler`, confirmation `host_schedule`, the schedule id as the target, and the thread id. A failed audit write skips the run instead of starting an unaudited turn.
 - Each fire computes the next occurrence from the current time, so an outage that passed several occurrences produces one run when the host returns and then moves to the next future occurrence. Missed ticks are not replayed.
 - An invalid stored expression, or one whose next occurrence cannot be computed, moves the row forward one hour with `defer_schedule` instead of `claim_schedule`. The tick is consumed so the row cannot spin, but `last_run_at` stays empty because no run happened.
@@ -107,6 +107,7 @@ The live integration test starts a host against a real SQLite store and a fake h
 - `serve::tests::fire_due_schedules_skips_an_archived_thread`
 - `serve::tests::fire_due_schedules_coalesces_a_long_outage_to_one_run`
 - `serve::tests::fire_due_schedules_defers_an_invalid_expression_without_recording_a_run`
+- `schedule_add_prefills_a_resolved_thread`, `schedule_add_refuses_an_unknown_thread`, and `schedule_add_completion_lists_threads`, plus the PTY probe that requires `no single thread matches` for an unknown reference
 - `tests/schedule_cli.rs::schedule_add_list_remove_and_audit`
 - `tests/schedule_cli.rs::schedule_add_refuses_an_invalid_expression`
 - `tests/schedule_cli.rs::schedule_pause_and_resume_skip_due_runs`

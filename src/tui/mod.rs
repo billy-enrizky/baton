@@ -4538,6 +4538,16 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 "remove",
                 "remove a schedule by id",
             );
+            if state.input.starts_with("/schedule add") {
+                for thread in all_thread_choices(&state.store).into_iter().take(20) {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("add {}", thread.full_id),
+                        format!("schedule · {}", thread.title),
+                    );
+                }
+            }
         }
         "/pane" => {
             push_suggestion(&mut suggestions, command, "close", "close the second pane");
@@ -6509,6 +6519,23 @@ fn push_git_plan(
             open_git_push_picker(state, store);
         }
     }
+}
+
+/// Resolves a full id or a unique prefix for a form field, without opening the
+/// thread. An ambiguous prefix is refused rather than guessed.
+fn resolve_thread_reference(store: &Arc<Mutex<BatonStore>>, reference: &str) -> Option<String> {
+    let guard = store.lock().unwrap();
+    if let Ok(Some(thread)) = guard.get_thread(reference) {
+        return Some(thread.id);
+    }
+    let mut matches = guard
+        .list_threads(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|thread| thread.id.starts_with(reference))
+        .map(|thread| thread.id);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
@@ -13106,9 +13133,20 @@ fn handle_command(
         }
         "/schedule" => match args.first().map(String::as_str) {
             None | Some("list") if args.len() <= 1 => open_schedule_picker(state, store),
-            Some("add") if args.len() == 1 => {
+            Some("add") if args.len() <= 2 => {
+                let thread = match args.get(1) {
+                    Some(reference) => match resolve_thread_reference(store, reference) {
+                        Some(id) => id,
+                        None => {
+                            state.notice =
+                                Some(format!("no single thread matches \"{reference}\""));
+                            return;
+                        }
+                    },
+                    None => String::new(),
+                };
                 state.overlay = Overlay::ScheduleAdd {
-                    thread: String::new(),
+                    thread,
                     cron: String::new(),
                     prompt: String::new(),
                     field: 0,
@@ -13116,7 +13154,8 @@ fn handle_command(
                 };
             }
             Some("add") => {
-                state.notice = Some("use /schedule add, then type the cron and prompt".into());
+                state.notice =
+                    Some("use /schedule add [thread], then type the cron and prompt".into());
             }
             Some(verb @ ("pause" | "resume" | "remove")) => {
                 if args.len() != 2 {
@@ -40772,6 +40811,77 @@ exit 1
             &store,
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn schedule_add_prefills_a_resolved_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/schedule add {}", &id[..8]),
+        );
+
+        let Overlay::ScheduleAdd { thread, .. } = &state.overlay else {
+            panic!("expected the schedule form");
+        };
+        assert_eq!(thread, &id, "the prefix was not resolved into the field");
+    }
+
+    #[test]
+    fn schedule_add_refuses_an_unknown_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/schedule add no-such-thread",
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("no single thread matches"),
+            "notice: {:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn schedule_add_completion_lists_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let id = state.thread.id.clone();
+        state.input = "/schedule add ".to_string();
+
+        let suggestions = suggestions_for(&state);
+
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.insert == format!("/schedule add {id}")),
+            "{suggestions:?}"
+        );
+        assert!(
+            suggestions
+                .iter()
+                .any(|suggestion| suggestion.description.starts_with("schedule ·")),
+            "{suggestions:?}"
         );
     }
 }

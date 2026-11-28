@@ -20,6 +20,8 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - Output is parsed by `vt100`, so colours, bold, underline, inverse, carriage
   returns, and cursor moves render as they would in a terminal. The grid is
   redrawn from the parser each frame.
+- F6 starts copy mode at the child's cursor. Arrows or hjkl move, PageUp and PageDown scroll, `v` sets or clears the anchor, `y` copies the selection (or the cursor line when nothing is anchored) through the shared clipboard bridge, and Esc cancels. Highlighting is reverse video over the selection, and the footer shows the row and column.
+- The pane draws full screen, so it covers the composer's notice area. The footer carries the latest notice, which is how a copy confirmation is visible at all.
 - Ctrl+Y carries the visible screen into the composer as a fenced block and closes the pane, so a failing command's output becomes the next prompt without copying through the terminal. Trailing blank rows are dropped, and an empty screen keeps the pane open with a notice.
 - Pasted text goes to the child verbatim. Mouse events stay with Baton.
 - The child's exit is reported in the header (`terminal · exited 0`) and the
@@ -36,11 +38,12 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 cargo test --locked --lib terminal:: -- --nocapture
 ```
 
-Nine tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+Twelve tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
 unencodable keys), rendering command output, refusing keys after exit, resizing
 both sides, scrolling through history and back to live, clamping the offset to
 available history, returning to live before a keystroke is written, capturing
-the visible screen without trailing blank rows, and the empty-screen capture.
+the visible screen without trailing blank rows, the empty-screen capture, copy
+mode bounds, selection order, and the line fallback.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
@@ -50,7 +53,16 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
 ```
 
 The probe runs the real binary, requires the header and the child's output, and
-closes the pane with Ctrl+G before quitting.
+closes the pane with Ctrl+G before quitting. Copy mode has its own end-to-end
+run:
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton \
+  --command "/term /bin/echo copy-me" \
+  --key f6 --key up --key y \
+  --expect "copied 1 line(s) from the terminal"
+```
 
 `scripts/slash_sweep.py` carries the same case, and closes `/term` with Ctrl+G
 rather than Esc because Esc belongs to the child.
@@ -69,6 +81,6 @@ offset, and an insert that leaves the pane open.
 
 ## What it does not do (yet)
 
-- No copy mode or search inside the scrollback; the browser is read-only.
+- No search inside the scrollback.
 - No split panes and no per-project command configuration.
 - The arbitrary-CLI-agent row still needs a config-declared command.

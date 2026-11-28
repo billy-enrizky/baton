@@ -12320,7 +12320,14 @@ fn handle_command(
             let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
                 let (program, program_args) =
                     terminal.configured_shell().unwrap_or_else(terminal_shell);
-                (program, program_args, cwd.clone(), Vec::new())
+                let directory = match terminal.working_directory(&cwd) {
+                    Ok(directory) => directory,
+                    Err(error) => {
+                        state.notice = Some(format!("cannot open a terminal: {error}"));
+                        return;
+                    }
+                };
+                (program, program_args, directory, terminal.environment())
             } else if let Some(agent) = terminal.agent(&args[0]) {
                 let directory = match agent.working_directory(&cwd) {
                     Ok(directory) => directory,
@@ -40720,6 +40727,46 @@ exit 1
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(screen.contains("env-ran in sub"), "{screen}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn term_uses_configured_shell_env_and_cwd() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("sub")).unwrap();
+        let config = serde_json::json!({
+            "terminal": {
+                "shell": "/bin/sh",
+                "args": ["-c", "printf '%s in %s' \"$SHELL_ENV\" \"${PWD##*/}\""],
+                "cwd": "sub",
+                "env": {"SHELL_ENV": "shell-env"}
+            }
+        });
+        std::fs::write(home.path().join("config.json"), config.to_string()).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/term");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("shell-env in sub") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("shell-env in sub"), "{screen}");
         handle_key(
             &mut state,
             &store,

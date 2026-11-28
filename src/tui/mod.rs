@@ -1641,6 +1641,14 @@ fn resume_tui<W: std::io::Write>(
 /// scrolling does not shift an existing selection.
 fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if let Overlay::Terminal { pane } = &mut state.overlay {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => pane.scroll_up(3),
+            MouseEventKind::ScrollDown => pane.scroll_down(3),
+            _ => {}
+        }
+        return;
+    }
     let input_index = input_index_at(state, mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -6672,6 +6680,19 @@ fn handle_key(
             state.overlay = Overlay::None;
             state.notice = Some("terminal closed".into());
             return;
+        }
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::PageUp => {
+                    pane.scroll_up(10);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    pane.scroll_down(10);
+                    return;
+                }
+                _ => {}
+            }
         }
         if let Err(error) = pane.write_key(key) {
             state.notice = Some(format!("cannot write to the terminal: {error}"));
@@ -19195,6 +19216,12 @@ fn draw_terminal(frame: &mut ratatui::Frame, area: Rect, pane: &crate::terminal:
     };
     if pane.lost_output() {
         header.push_str(" · output dropped and the screen was reset");
+    }
+    if pane.scroll_offset() > 0 {
+        header.push_str(&format!(
+            " · scrollback {} lines · shift+pageup/down · typing returns to live",
+            pane.scroll_offset()
+        ));
     }
     let header_area = Rect { height: 1, ..area };
     frame.render_widget(
@@ -40128,5 +40155,72 @@ exit 1
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         );
+    }
+
+    #[test]
+    fn shift_page_up_scrolls_the_terminal_and_typing_returns_to_live() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/sh");
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+
+        handle_paste(&mut state, "for i in $(seq 1 120); do echo zz$i; done\n");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("zz120") {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            seen,
+            "the shell never printed the history used by this test"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while scrolling");
+        };
+        assert!(
+            pane.scroll_offset() > 0,
+            "shift+pageup did not move the view"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('a')),
+        );
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while typing");
+        };
+        assert_eq!(
+            pane.scroll_offset(),
+            0,
+            "typing must return the view to the live screen"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
     }
 }

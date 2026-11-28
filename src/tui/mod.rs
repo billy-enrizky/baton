@@ -133,6 +133,10 @@ const LOGO_ROWS: [&str; 6] = [
 const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/help", "show common paths or every command"),
     (
+        "/term",
+        "open an interactive terminal in the project directory: /term [command...]",
+    ),
+    (
         "/switch",
         "switch to a single harness: /switch <provider> [model]",
     ),
@@ -712,6 +716,9 @@ struct TranscriptPoint {
 
 enum Overlay {
     None,
+    Terminal {
+        pane: Box<crate::terminal::TerminalPane>,
+    },
     Help {
         scroll: usize,
     },
@@ -1561,6 +1568,12 @@ pub fn run_tui(
                 _ => {}
             }
         }
+        if let Overlay::Terminal { pane } = &mut state.overlay {
+            let size = terminal.size()?;
+            let rows = size.height.saturating_sub(2).max(1);
+            let _ = pane.resize(size.width.max(1), rows);
+            let _ = pane.pump();
+        }
         spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
         terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
     }
@@ -1683,6 +1696,12 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
 /// line because Enter saves them.
 fn handle_paste(state: &mut TuiState, text: &str) {
     if text.is_empty() {
+        return;
+    }
+    if let Overlay::Terminal { pane } = &mut state.overlay {
+        if let Err(error) = pane.write_text(text) {
+            state.notice = Some(format!("cannot paste into the terminal: {error}"));
+        }
         return;
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -4329,6 +4348,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
     match (command, action) {
         ("/switch", _) => Some("switch <provider> [model]"),
         ("/model", _) => Some("model <id>"),
+        ("/term", _) => Some("term [command...]"),
         ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
         ("/mode", _) => Some("mode default|acceptEdits|bypassPermissions|plan"),
         ("/auth", _) => Some("auth [<provider> [subscription|api]]"),
@@ -6642,6 +6662,22 @@ fn handle_key(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
+    if let Overlay::Terminal { pane } = &mut state.overlay {
+        // Ctrl+G belongs to Baton; every other key, Ctrl+C included, belongs
+        // to the child, so this runs before the global chords below. Ctrl+] and
+        // Ctrl+\ are unusable here because crossterm reports them as Ctrl+5
+        // and Ctrl+4, which is the same byte a shell sees.
+        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            pane.kill();
+            state.overlay = Overlay::None;
+            state.notice = Some("terminal closed".into());
+            return;
+        }
+        if let Err(error) = pane.write_key(key) {
+            state.notice = Some(format!("cannot write to the terminal: {error}"));
+        }
+        return;
+    }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if state.running {
             let _ = engine_command_sender.send(EngineCommand::Interrupt {
@@ -6874,6 +6910,9 @@ fn handle_key(
     }
 
     match std::mem::replace(&mut state.overlay, Overlay::None) {
+        // Unreachable: the terminal route at the top of this function returns
+        // before the overlay is taken.
+        Overlay::Terminal { .. } => {}
         Overlay::Help { mut scroll } => {
             let max = help_lines().len().saturating_sub(HELP_VIEW_ROWS);
             let mut keep = true;
@@ -12140,6 +12179,25 @@ fn handle_command(
                 }
             }
         }
+        "/term" => {
+            let cwd = std::path::PathBuf::from(&state.thread.cwd);
+            let (program, program_args) = if args.is_empty() {
+                terminal_shell()
+            } else {
+                (args[0].clone(), args[1..].to_vec())
+            };
+            match crate::terminal::TerminalPane::open(&program, &program_args, &cwd, 80, 24) {
+                Ok(pane) => {
+                    state.overlay = Overlay::Terminal {
+                        pane: Box::new(pane),
+                    };
+                    state.notice = Some(format!("terminal · {program} · ctrl+g close"));
+                }
+                Err(error) => {
+                    state.notice = Some(format!("cannot open a terminal: {error}"));
+                }
+            }
+        }
         "/switch" => {
             let target = args.first().map(String::as_str);
             match target.and_then(ProviderId::parse) {
@@ -14189,6 +14247,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         draw_floating_request(frame, area, state);
         return;
     }
+    if let Overlay::Terminal { pane } = &state.overlay {
+        draw_terminal(frame, area, pane);
+        return;
+    }
     if let Some(multi) = &state.multi {
         draw_multi(frame, area, multi);
         draw_floating_request(frame, area, state);
@@ -14227,6 +14289,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     } else {
         match &state.overlay {
             Overlay::None => 0,
+            // Unreachable: the terminal draws full screen and returns earlier.
+            Overlay::Terminal { .. } => 0,
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
@@ -14399,6 +14463,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         draw_question(frame, chunks[2], state, question);
     } else {
         match &state.overlay {
+            Overlay::Terminal { .. } => {}
             Overlay::RewindPicker { selected, native } => {
                 draw_rewind_picker(frame, chunks[2], state, *selected, *native)
             }
@@ -19114,6 +19179,63 @@ fn draw_rewind_picker(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_terminal(frame: &mut ratatui::Frame, area: Rect, pane: &crate::terminal::TerminalPane) {
+    let (cols, rows) = pane.size();
+    let mut header = match pane.exit() {
+        Some(exit) if exit.success() => {
+            format!("terminal · exited 0 · {cols}x{rows} · ctrl+g close")
+        }
+        Some(exit) => format!(
+            "terminal · exited {} · {cols}x{rows} · ctrl+g close",
+            exit.code
+        ),
+        None => format!("terminal · running · {cols}x{rows} · ctrl+g close"),
+    };
+    if pane.lost_output() {
+        header.push_str(" · output dropped and the screen was reset");
+    }
+    let header_area = Rect { height: 1, ..area };
+    frame.render_widget(
+        Paragraph::new(Line::styled(header, Style::default().fg(COLORS.muted))),
+        header_area,
+    );
+    let body = Rect {
+        y: area.y + 1,
+        height: area.height.saturating_sub(2),
+        ..area
+    };
+    frame.render_widget(Paragraph::new(pane.render()), body);
+    let footer = Rect {
+        y: area.y + area.height.saturating_sub(1),
+        height: 1,
+        ..area
+    };
+    let hint = if pane.exit().is_some() {
+        "the child exited; ctrl+g closes this pane"
+    } else {
+        "keys go to the child, including ctrl+c"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::styled(hint, Style::default().fg(COLORS.muted))),
+        footer,
+    );
+}
+
+fn terminal_shell() -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        ("cmd.exe".to_string(), Vec::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        (shell, Vec::new())
+    }
 }
 
 fn draw_retry_picker(
@@ -39918,5 +40040,93 @@ exit 1
             state.notice
         );
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn the_terminal_command_opens_a_pane_and_ctrl_g_closes_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/cat");
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('h')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('i')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("hi") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("hi"), "{screen}");
+        assert!(screen.contains("terminal · running"), "{screen}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.notice.as_deref(), Some("terminal closed"));
+    }
+
+    #[test]
+    fn the_terminal_pane_keeps_ctrl_c_for_the_child() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/cat");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+
+        assert!(!state.quit, "ctrl+c must not arm a quit inside the pane");
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+        assert!(
+            !state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("press ctrl+c again"),
+            "notice: {:?}",
+            state.notice
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
     }
 }

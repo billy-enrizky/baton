@@ -1302,6 +1302,74 @@ fn store_provider_sessions_record_and_clear_the_profile() {
 }
 
 #[test]
+fn store_pins_a_thread_profile_per_provider() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "thread profiles".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap(),
+        None
+    );
+    store
+        .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+        .unwrap();
+    store
+        .set_thread_profile(&thread.id, ProviderId::Claude, "personal")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some("work")
+    );
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("personal"),
+        "the pin is per provider"
+    );
+    store
+        .set_thread_profile(&thread.id, ProviderId::Codex, "")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some(""),
+        "an empty pin means the provider entry"
+    );
+
+    let forked = store.fork_thread(&thread.id, "fork").unwrap();
+    assert_eq!(
+        store
+            .get_thread_profile(&forked.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some(""),
+        "a fork inherits the source pin"
+    );
+    assert_eq!(
+        store
+            .get_thread_profile(&forked.id, ProviderId::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("personal")
+    );
+}
+
+#[test]
 fn store_rewind_truncates_and_clears_sessions() {
     let store = BatonStore::memory().unwrap();
     let thread = store

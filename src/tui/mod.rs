@@ -19,7 +19,7 @@ use crate::checkpoints::{
 };
 use crate::config::{
     describe_auth, describe_auth_with_profile, load_config_file_strict, resolve_config,
-    resolve_config_in, save_config_file,
+    save_config_file,
 };
 use crate::handoff::git_branch_label;
 use crate::inbox::{self, InboxItem};
@@ -4704,13 +4704,16 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/profile" => {
             let file = crate::config::load_config_file(&state.home).unwrap_or_default();
             for provider in PROVIDERS {
-                let active =
-                    crate::config::active_profile_entry(&file, provider).map(|(name, _)| name);
+                let active = effective_profile_choice(state, &file, provider);
                 push_suggestion(
                     &mut suggestions,
                     command,
                     provider.as_str(),
-                    format!("{} profile · {}", provider, active.unwrap_or("default")),
+                    format!(
+                        "{} profile · {}",
+                        provider,
+                        active.as_deref().unwrap_or("default")
+                    ),
                 );
                 for name in crate::config::profile_names(&file, provider) {
                     push_suggestion(
@@ -8663,7 +8666,7 @@ fn handle_key(
             provider,
             mut selected,
         } => {
-            let (rows, _) = profile_rows(&state.home, provider);
+            let (rows, _) = profile_rows(state, provider);
             let count = rows.len().max(1);
             selected = selected.min(count - 1);
             match key.code {
@@ -11952,20 +11955,18 @@ fn handle_command(
                 .unwrap_or_default();
             let turn_count = turns.len();
             let latest = turns.into_iter().last();
-            let resolved = resolve_config_in(
+            let profile = thread_profile(state, state.thread.current_provider);
+            let provider_config = crate::config::resolve_provider_config_pinned(
+                state.thread.current_provider,
                 &state.home,
                 std::path::Path::new(&state.thread.cwd),
                 Some(&state.memory_environment.config_dir),
                 Some(&state.memory_environment.codex_home),
                 None,
+                profile.as_deref(),
             );
-            let provider_default = resolved
-                .for_provider(state.thread.current_provider)
-                .permission_mode;
-            let profile = resolved
-                .for_provider(state.thread.current_provider)
-                .profile
-                .clone();
+            let provider_default = provider_config.permission_mode;
+            let profile = provider_config.profile.clone();
             let mut text = format!(
                 "thread: {} {}\nprovider: {}/{}\nprofile: {}\neffort: {}\nsession: {}\npermissions: {}\n{}",
                 &state.thread.id[..8.min(state.thread.id.len())],
@@ -13560,6 +13561,7 @@ fn handle_command(
                     state.limits_refreshing = Some(provider);
                     state.limits_error = None;
                     let _ = engine_command_sender.send(EngineCommand::ReadRateLimits {
+                        thread_id: state.thread.id.clone(),
                         cwd: state.thread.cwd.clone(),
                         provider,
                         request_id: state.limits_request_id,
@@ -15330,8 +15332,7 @@ fn open_model_picker(
     // The live catalog request targets this thread, so it has to exist first.
     // A new thread is only persisted on submit.
     let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-    let configured = resolved.for_provider(provider).model.clone();
+    let configured = thread_provider_config(state, provider).model;
     let current = if provider == state.thread.current_provider {
         state.thread.current_model.clone()
     } else {
@@ -15472,12 +15473,17 @@ fn provider_label(provider: ProviderId) -> String {
 
 fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let current_config = thread_provider_config(state, state.thread.current_provider);
     let mut lines: Vec<Line> = vec![Line::styled(
         "switch harness · enter select · esc cancel",
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate() {
-        let provider_config = resolved.for_provider(*provider);
+        let provider_config = if *provider == state.thread.current_provider {
+            &current_config
+        } else {
+            resolved.for_provider(*provider)
+        };
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -15516,15 +15522,11 @@ fn draw_model_picker(
     selected: usize,
     filter: &str,
 ) {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let configured = thread_provider_config(state, provider).model;
     let selected_model = if state.thread.current_provider == provider {
-        state
-            .thread
-            .current_model
-            .clone()
-            .unwrap_or_else(|| resolved.for_provider(provider).model.clone())
+        state.thread.current_model.clone().unwrap_or(configured)
     } else {
-        resolved.for_provider(provider).model.clone()
+        configured
     };
     let filtered = model_filter_indices(models, filter);
     let visible = filtered.len().min(8);
@@ -17168,8 +17170,16 @@ fn apply_auth_mode(
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-    let provider_config = resolved.for_provider(provider);
+    let profile = thread_profile(state, provider);
+    let provider_config = crate::config::resolve_provider_config_pinned(
+        provider,
+        &state.home,
+        std::path::Path::new(&state.thread.cwd),
+        None,
+        None,
+        None,
+        profile.as_deref(),
+    );
     if mode == crate::config::AuthMode::Api && provider_config.api_key.is_none() {
         state.notice = Some(format!(
             "no API key for {provider}. Set {} in the environment, the harness config, or config.json.",
@@ -17184,7 +17194,7 @@ fn apply_auth_mode(
             return false;
         }
     };
-    crate::config::set_provider_mode(&mut file, provider, mode);
+    crate::config::set_provider_mode_for_profile(&mut file, provider, profile.as_deref(), mode);
     if let Err(error) = save_config_file(&state.home, &file) {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
@@ -17192,6 +17202,32 @@ fn apply_auth_mode(
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{provider} billing set to {}", mode.as_str()));
     true
+}
+
+fn thread_profile(state: &TuiState, provider: ProviderId) -> Option<String> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .get_thread_profile(&state.thread.id, provider)
+        .ok()
+        .flatten()
+}
+
+fn thread_provider_config(
+    state: &TuiState,
+    provider: ProviderId,
+) -> crate::config::EffectiveProviderConfig {
+    let profile = thread_profile(state, provider);
+    crate::config::resolve_provider_config_pinned(
+        provider,
+        &state.home,
+        std::path::Path::new(&state.thread.cwd),
+        None,
+        None,
+        None,
+        profile.as_deref(),
+    )
 }
 
 fn profile_usage() -> String {
@@ -17205,17 +17241,34 @@ fn profile_usage() -> String {
 
 /// The rows the scoped picker shows, with the active profile when one applies.
 /// The default entry is always first so the picker can always return to it.
-fn profile_rows(home: &std::path::Path, provider: ProviderId) -> (Vec<String>, Option<String>) {
-    let file = crate::config::load_config_file(home).unwrap_or_default();
+fn effective_profile_choice(
+    state: &TuiState,
+    file: &crate::config::BatonConfigFile,
+    provider: ProviderId,
+) -> Option<String> {
+    if state.thread.current_provider != provider {
+        return crate::config::active_profile_entry(file, provider)
+            .map(|(name, _)| name.to_string());
+    }
+    match thread_profile(state, provider) {
+        Some(profile) if profile.is_empty() => None,
+        Some(profile) => Some(profile),
+        None => {
+            crate::config::active_profile_entry(file, provider).map(|(name, _)| name.to_string())
+        }
+    }
+}
+
+fn profile_rows(state: &TuiState, provider: ProviderId) -> (Vec<String>, Option<String>) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
     let mut rows = vec!["default".to_string()];
     rows.extend(crate::config::profile_names(&file, provider));
-    let active =
-        crate::config::active_profile_entry(&file, provider).map(|(name, _)| name.to_string());
+    let active = effective_profile_choice(state, &file, provider);
     (rows, active)
 }
 
 fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
-    let (rows, active) = profile_rows(&state.home, provider);
+    let (rows, active) = profile_rows(state, provider);
     let selected = active
         .as_ref()
         .and_then(|name| rows.iter().position(|row| row == name))
@@ -17253,6 +17306,18 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
+    let pin_error = if state.thread.current_provider == provider {
+        let pin = selection.unwrap_or("");
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, provider, pin)
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
     state.banner_cache.borrow_mut().take();
     let after = selection.map(str::to_string);
     let existing = state
@@ -17280,6 +17345,9 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
             Ok(()) => notice.push_str("; native session cleared"),
             Err(error) => notice.push_str(&format!("; cannot clear the native session: {error}")),
         }
+    }
+    if let Some(error) = pin_error {
+        notice.push_str(&format!("; cannot pin this thread: {error}"));
     }
     state.notice = Some(notice);
     true
@@ -17317,6 +17385,7 @@ fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
 
 fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let current_config = thread_provider_config(state, state.thread.current_provider);
     let count = PROVIDERS.len() * 2;
     let selected = selected.min(count.saturating_sub(1));
     let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
@@ -17331,7 +17400,11 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         Style::default().fg(COLORS.muted),
     )];
     for (index, (provider, mode)) in auth_choices().enumerate().skip(start).take(visible) {
-        let config = resolved.for_provider(provider);
+        let config = if provider == state.thread.current_provider {
+            &current_config
+        } else {
+            resolved.for_provider(provider)
+        };
         let is_api = mode == crate::config::AuthMode::Api;
         let marker = if config.mode == mode { "●" } else { " " };
         let detail = if is_api {
@@ -17658,8 +17731,13 @@ fn draw_auth_provider_picker(
     provider: ProviderId,
     selected: usize,
 ) {
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-    let config = resolved.for_provider(provider);
+    let config = if provider == state.thread.current_provider {
+        thread_provider_config(state, provider)
+    } else {
+        resolve_config(&state.home, std::path::Path::new(&state.thread.cwd))
+            .for_provider(provider)
+            .clone()
+    };
     let profile = config
         .profile
         .as_deref()
@@ -17730,8 +17808,7 @@ fn draw_profile_provider_picker(
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
-        let active =
-            crate::config::active_profile_entry(&file, *provider).map(|(name, _)| name.to_string());
+        let active = effective_profile_choice(state, &file, *provider);
         let marker = if active.is_some() { "●" } else { " " };
         let detail = match &active {
             Some(name) => format!("profile {name}"),
@@ -17764,7 +17841,7 @@ fn draw_profile_picker(
     selected: usize,
 ) {
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let (rows, active) = profile_rows(&state.home, provider);
+    let (rows, active) = profile_rows(state, provider);
     let count = rows.len().max(1);
     let selected = selected.min(count - 1);
     let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
@@ -20797,13 +20874,12 @@ impl TuiState {
                 return lines.clone();
             }
         }
-        let resolved = resolve_config(&self.home, std::path::Path::new(&self.thread.cwd));
+        let provider_config = thread_provider_config(self, provider);
         let model = self
             .thread
             .current_model
             .clone()
-            .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
-        let provider_config = resolved.for_provider(provider);
+            .unwrap_or_else(|| provider_config.model.clone());
         let home = std::env::var("HOME").unwrap_or_default();
         let cwd = if !home.is_empty() && self.thread.cwd.starts_with(&home) {
             self.thread.cwd.replacen(&home, "~", 1)
@@ -29748,10 +29824,12 @@ mod tests {
         handle_command(&mut state, &store, &engine_command_sender, "/limits");
         match receiver.try_recv().expect("rate-limit read command") {
             EngineCommand::ReadRateLimits {
+                thread_id,
                 cwd,
                 provider,
                 request_id,
             } => {
+                assert_eq!(thread_id, state.thread.id);
                 assert_eq!(cwd, state.thread.cwd);
                 assert_eq!(provider, ProviderId::Codex);
                 assert_eq!(request_id, 1);
@@ -33643,6 +33721,16 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["activeProfiles"]["codex"], "work");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("work"),
+            "the current thread is pinned to the selected profile"
+        );
 
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("profile: work"), "{text}");
@@ -33795,6 +33883,43 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config["activeProfiles"]["codex"], "personal");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("personal"),
+            "the current thread is pinned to the new profile"
+        );
+    }
+
+    #[test]
+    fn a_thread_pinned_to_default_marks_the_default_row() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "")
+            .unwrap();
+        state.overlay = Overlay::ProfilePicker {
+            provider: ProviderId::Codex,
+            selected: 0,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("● default"), "{text}");
+        assert!(!text.contains("● work"), "{text}");
+        assert!(text.contains("codex profile · 1/2"), "{text}");
     }
 
     #[test]

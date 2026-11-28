@@ -11,6 +11,7 @@
 - Repeatable `--allow-tool` exposes only the named tools and refuses every other name with `-32003`
 - `--tls-cert` and `--tls-key` serve HTTPS; the key must be mode 0600, and TLS conflicts with `--trusted-overlay`
 - An HTTP `initialize` returns an `Mcp-Session-Id`; later POSTs must send it, and `DELETE /mcp` ends it
+- A POST response is framed as one `event: message` SSE frame when the client's `Accept` header includes `text/event-stream`; JSON stays the default, and a notification keeps its empty 202
 - A missing session id is 400, an unknown or ended id is 404, and at most 1,024 sessions stay live
 - A session expires after 30 minutes without a request; activity refreshes it, and expired sessions no longer block capacity
 - On Unix, SIGHUP reloads the token file; a valid replacement takes effect and an invalid one keeps the current token
@@ -37,6 +38,7 @@ error, stderr is empty, and the server exits 0.
 
 ## Gotchas
 - MCP stdio is one JSON object per line, not Content-Length framing.
+- The SSE framing is one frame per response, then the connection closes. There is no long-lived stream, no server-initiated messages, and no `Last-Event-ID` resume.
 - `tools/call` wraps the payload as pretty-printed JSON inside `content[0].text`.
   Parse that string before asserting fields.
 - Run `baton mcp` with the project cwd. `baton_threads` without `all` filters by

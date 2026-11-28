@@ -1,0 +1,88 @@
+# Provider profiles
+
+## Sub-features
+- A named profile is an alternate provider entry under `profiles.<provider>.<name>` in `~/.baton/config.json`. `activeProfiles.<provider>` selects it; the provider entry stays the default.
+- `/profile` opens a provider picker with `default` or the active profile beside every harness. Enter opens that harness's scoped picker.
+- `/profile <provider>` opens the scoped picker directly. Rows are `default` first, then every safe profile name in stable order, with the effective mode, key variable, and custom endpoint in the row detail.
+- `/profile <provider> <name>` switches without a picker. `/profile <provider> default` clears the selection.
+- The current row carries `●`, only the selected row carries `❯`, and the header shows the position and the total.
+- Completion after `/profile ` offers every harness. Completion after `/profile <provider> ` offers every named profile, plus `default` only while a named profile is active.
+- The banner, `/status`, `baton auth`, and `baton secret check` name the active profile. `/auth` and `baton auth` read the active entry and write the mode back to it.
+- A profile switch is refused while a turn or orchestration runs. A switch applies to the next turn.
+- An unsafe or missing active name resolves the provider entry, so a hand-edited config still allows a turn.
+- The live model cache is keyed by provider and profile, so a gateway profile cannot show the default account's list.
+
+## Problem statement
+
+A user with two accounts or two gateways had to edit `~/.baton/config.json` and restart Baton to change which key a harness read. The file had one `ProviderAuthFile` per provider and no name space, so a work key and a personal key could not coexist, and `/auth` could only flip the one entry.
+
+## Goals and non-goals
+
+Goals: store alternate auth entries by name, select one per provider without editing JSON, name the selected entry in every surface that describes billing, keep `/auth` writes honest when a profile is active, and refuse unsafe names before they reach the file system. A malformed config stays untouched. A profile never changes the harness-native environment variable contract.
+
+Non-goals: creating, renaming, or deleting a profile from the TUI; entering a key or endpoint in the TUI; a per-thread profile (the `threads` and `provider_sessions` schema change); per-profile `defaultModels`; keychain integration; provider login. Profiles are hand-authored in `config.json` for now.
+
+## Config shape
+
+```json
+{
+  "codex": { "mode": "subscription" },
+  "activeProfiles": { "codex": "work" },
+  "profiles": {
+    "codex": {
+      "work": { "mode": "api", "api_key_env": "WORK_OPENAI_KEY" }
+    }
+  }
+}
+```
+
+`profiles` and `activeProfiles` are omitted from a write when empty. Profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit. `default` is reserved for the provider entry, so a profile cannot use that name. `apiKeyEnv` and `apiBaseUrl` keep their camel-case aliases, and serialization keeps the existing `api_key_env` spelling for that field.
+
+A profile entry is complete on its own. It does not inherit a missing field from the provider entry; a missing mode falls through to the harness config and the ambient key exactly as a default entry does.
+
+## Proposed architecture
+
+`config::active_profile_entry` returns the `(name, entry)` pair only when the name is safe and present. `resolve_provider_config_with_source` uses that entry ahead of the provider entry and records the name in `EffectiveProviderConfig.profile`. `profile_names` filters the picker list. `set_active_profile` validates and writes the name, or removes it for `default`. `provider_auth_entry_mut` and `set_provider_mode` make `/auth` and `baton auth` write the entry the resolver will read.
+
+The TUI has two overlays. `ProfileProviderPicker` chooses a harness; `ProfilePicker` chooses `default` or a named profile. Both window around the selection and paint one cursor. `apply_profile` owns the running guard, the strict config load, the write, and the banner-cache invalidation. The command handler and picker Enter both call it, so neither route bypasses the guard.
+
+`models::model_cache_path_for` appends the safe profile name to the provider file name, and the runtime passes `EffectiveProviderConfig.profile` to the cache read and write.
+
+## Alternatives considered
+
+- A flat picker of every provider and profile was rejected because a provider picker then a profile list is the submenu the command promises.
+- Keying auth by `provider/name` inside the existing provider map was rejected because the provider map is flattened at the top level and a slash could collide with a future provider name.
+- Inheriting missing profile fields from the default entry was rejected because the result is ambiguous: a profile with only a key would silently keep the default subscription mode and ignore that key.
+- Writing an empty `activeProfiles` entry for `default` was rejected because a missing name already means default and an empty name is unsafe.
+- Failing resolution when the active name is missing was rejected because a hand-edited config would block every turn; the picker and the fallback should recover.
+- Applying a profile change to a running turn was rejected because the turn already resolved its environment.
+- Per-thread profiles in this slice were rejected because the schema change touches every resolver call site; the ledger records that remainder.
+
+## Verification paths
+
+### Unit
+```sh
+cargo test --locked --lib profile
+cargo test --locked --lib a_profile_switch_moves_the_auth_write_target_and_survives_a_save
+cargo test --locked --lib model_cache_separates_named_profiles
+cargo test --locked --test harness auth_cli_writes_the_active_profile_entry_and_reports_it
+```
+
+`an_active_profile_supplies_the_effective_provider_entry` proves the profile mode, key, variable, and name win. `a_missing_or_unsafe_active_profile_falls_back_to_the_provider_entry` covers a missing name, a traversal name, and an empty name. `a_profile_switch_moves_the_auth_write_target_and_survives_a_save` proves a mode write lands on the active entry and survives a save. `set_active_profile_requires_a_defined_safe_profile` covers the write guards. The five TUI tests cover the picker rows, one cursor, Enter switching, status and banner naming, direct selection, clearing, unsafe and unknown refusals, the running guard, and completion. `model_cache_separates_named_profiles` proves the cache file split and the unsafe-name fallback. `auth_cli_writes_the_active_profile_entry_and_reports_it` proves the CLI write and the `[profile work]` report.
+
+### PTY
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/slash_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence/profile-probe
+```
+
+The probe requires the `/profile ` completion to offer `/profile codex work` and one cursor, opens `/profile codex` with `default` and `work` rows and the `PROBE_PROFILE_KEY` detail, presses Down and Enter, requires the `codex profile set to work` notice and the persisted `activeProfiles.codex`, switches the thread to Codex, requires the banner to name `profile: work`, requires `/status` to name it, and clears it with `/profile codex default`.
+
+## Risks and mitigations
+
+- A profile can point at a different account. The switch is refused while work runs and the docs say it applies to the next turn, so a live child process keeps the credential it started with.
+- A profile can point at a different gateway. The model cache is split by profile; `defaultModels` remains provider-keyed and the ledger records that remainder.
+- The config file contains plaintext keys by design and keeps the 0600 file and 0700 directory. Picker rows print the variable name, never the key.
+- A hand-edited name can contain control characters. `profile_names` filters unsafe names from the picker and resolution ignores them, so the TUI never paints them.
+- Two threads cannot use different profiles until the thread schema records the choice. The ledger row remains Partial with that exact remainder.

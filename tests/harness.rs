@@ -266,7 +266,16 @@ fn resolve_config_precedence() {
     );
     save_config_file(
         home.path(),
-        &baton::config::BatonConfigFile { notifications: Default::default(), terminal: Default::default(), providers, default_models: None, default_provider: None, default_mode: None },
+        &baton::config::BatonConfigFile {
+            notifications: Default::default(),
+            terminal: Default::default(),
+            profiles: Default::default(),
+            active_profiles: Default::default(),
+            providers,
+            default_models: None,
+            default_provider: None,
+            default_mode: None,
+        },
     )
     .unwrap();
     assert!(load_config_file(home.path()).is_some());
@@ -331,6 +340,7 @@ fn provider_config_accepts_camel_case_key_env_and_base_url() {
 fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
     let config = baton::config::EffectiveProviderConfig {
         provider: baton::types::ProviderId::Antigravity,
+        profile: None,
         mode: AuthMode::Api,
         api_key: Some("ica-key".into()),
         api_key_env_name: "CODEX_ICA_API_KEY".into(),
@@ -465,4 +475,43 @@ fn auth_cli_keeps_a_malformed_config_and_names_every_provider() {
     for provider in ["claude", "codex", "cursor", "grok", "opencode", "antigravity"] {
         assert!(stderr.contains(provider), "{provider} missing: {stderr}");
     }
+}
+
+#[test]
+fn auth_cli_writes_the_active_profile_entry_and_reports_it() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join("config.json");
+    std::fs::write(
+        &path,
+        r#"{"profiles":{"codex":{"work":{"mode":"subscription","api_key":"profile-key"}}},"activeProfiles":{"codex":"work"}}"#,
+    )
+    .unwrap();
+    let written = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .args(["auth", "codex", "api"])
+        .output()
+        .unwrap();
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&written.stdout);
+    assert!(stdout.contains("codex billing set to api"), "{stdout}");
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(value["profiles"]["codex"]["work"]["mode"], "api");
+    assert!(
+        value.get("codex").is_none(),
+        "the default entry must stay untouched: {value}"
+    );
+
+    let queried = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .args(["auth", "codex"])
+        .output()
+        .unwrap();
+    assert!(queried.status.success());
+    let stdout = String::from_utf8_lossy(&queried.stdout);
+    assert!(stdout.contains("[profile work]"), "{stdout}");
 }

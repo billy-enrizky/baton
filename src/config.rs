@@ -96,6 +96,104 @@ pub fn is_safe_terminal_agent_id(id: &str) -> bool {
     characters.all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
 }
 
+/// A profile name addresses `profiles.<provider>.<name>` and keeps the same
+/// short ASCII shape as a terminal agent id. `default` is reserved for the
+/// provider entry.
+pub fn is_safe_profile_name(name: &str) -> bool {
+    is_safe_terminal_agent_id(name) && name != "default"
+}
+
+/// The active profile entry for a provider. A name that is unsafe or missing
+/// from `profiles` is ignored, so a hand-edited config still resolves to the
+/// provider entry instead of failing every turn.
+pub fn active_profile_entry(
+    file: &BatonConfigFile,
+    provider: ProviderId,
+) -> Option<(&str, &ProviderAuthFile)> {
+    let name = file.active_profiles.get(provider.as_str())?;
+    if !is_safe_profile_name(name) {
+        return None;
+    }
+    let auth = file.profiles.get(provider.as_str())?.get(name)?;
+    Some((name.as_str(), auth))
+}
+
+/// Every selectable profile for a provider, in stable order. Unsafe names are
+/// omitted because the picker renders them.
+pub fn profile_names(file: &BatonConfigFile, provider: ProviderId) -> Vec<String> {
+    file.profiles
+        .get(provider.as_str())
+        .map(|profiles| {
+            profiles
+                .keys()
+                .filter(|name| is_safe_profile_name(name))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Selects a named profile or returns the provider to its default entry. The
+/// profile must already exist; Baton never invents one while writing.
+pub fn set_active_profile(
+    file: &mut BatonConfigFile,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Result<()> {
+    match profile {
+        None => {
+            file.active_profiles.remove(provider.as_str());
+            Ok(())
+        }
+        Some(name) => {
+            if name == "default" {
+                anyhow::bail!("default names the provider entry; clear the profile instead");
+            }
+            if !is_safe_profile_name(name) {
+                anyhow::bail!(
+                    "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit"
+                );
+            }
+            let exists = file
+                .profiles
+                .get(provider.as_str())
+                .is_some_and(|profiles| profiles.contains_key(name));
+            if !exists {
+                anyhow::bail!("{provider} has no profile {name}");
+            }
+            file.active_profiles
+                .insert(provider.as_str().to_string(), name.to_string());
+            Ok(())
+        }
+    }
+}
+
+/// The provider entry a writer targets: the active profile when one applies,
+/// otherwise the provider entry. This keeps `/auth` and `baton auth` from
+/// changing a mode the active profile never reads.
+pub fn provider_auth_entry_mut(
+    file: &mut BatonConfigFile,
+    provider: ProviderId,
+) -> &mut ProviderAuthFile {
+    if let Some(name) = active_profile_entry(file, provider).map(|(name, _)| name.to_string()) {
+        if let Some(entry) = file
+            .profiles
+            .get_mut(provider.as_str())
+            .and_then(|profiles| profiles.get_mut(&name))
+        {
+            return entry;
+        }
+    }
+    file.providers
+        .entry(provider.as_str().to_string())
+        .or_default()
+}
+
+/// Writes a billing mode to the entry the resolver will read.
+pub fn set_provider_mode(file: &mut BatonConfigFile, provider: ProviderId, mode: AuthMode) {
+    provider_auth_entry_mut(file, provider).mode = Some(mode);
+}
+
 /// A program and its fixed arguments are executed directly, never through a
 /// shell, so control characters and empty values are the only refusals.
 pub fn is_safe_terminal_command(command: &str) -> bool {
@@ -194,6 +292,17 @@ pub struct BatonConfigFile {
     pub notifications: NotificationsConfig,
     #[serde(default)]
     pub terminal: TerminalConfig,
+    /// Alternate auth entries addressed by `/profile`. The outer key is the
+    /// provider and the inner key is the profile name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub profiles: BTreeMap<String, BTreeMap<String, ProviderAuthFile>>,
+    /// The profile each provider uses. A missing name means the provider entry.
+    #[serde(
+        default,
+        rename = "activeProfiles",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub active_profiles: BTreeMap<String, String>,
     #[serde(default, flatten)]
     pub providers: BTreeMap<String, ProviderAuthFile>,
     #[serde(default, rename = "defaultModels")]
@@ -207,6 +316,8 @@ pub struct BatonConfigFile {
 #[derive(Clone)]
 pub struct EffectiveProviderConfig {
     pub provider: ProviderId,
+    /// The named profile that supplied this entry, if any.
+    pub profile: Option<String>,
     pub mode: AuthMode,
     pub api_key: Option<String>,
     /// Source variable name for the key, which may be a provider-neutral name
@@ -221,6 +332,7 @@ impl std::fmt::Debug for EffectiveProviderConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EffectiveProviderConfig")
             .field("provider", &self.provider)
+            .field("profile", &self.profile)
             .field("mode", &self.mode)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("api_key_env_name", &self.api_key_env_name)
@@ -263,6 +375,8 @@ impl ApiKeySource {
 #[derive(Debug, Clone)]
 pub struct ProviderSecret {
     pub provider: ProviderId,
+    /// The named profile that supplied this entry, if any.
+    pub profile: Option<String>,
     pub mode: AuthMode,
     pub key_source: ApiKeySource,
     pub key_variable: String,
@@ -340,6 +454,29 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
             }
         }
     }
+    for (name, profiles) in &file.profiles {
+        let Some(provider) = ProviderId::parse(name) else {
+            continue;
+        };
+        if crate::models::capabilities(provider).custom_base_url {
+            continue;
+        }
+        if let Some((profile, _)) = profiles
+            .iter()
+            .find(|(_, auth)| auth.api_base_url.is_some())
+        {
+            match provider {
+                ProviderId::Cursor => anyhow::bail!(
+                    "Cursor profile {profile} sets apiBaseUrl, but Cursor does not support a custom endpoint; remove it and run `cursor-agent login`"
+                ),
+                _ => anyhow::bail!(
+                    "{} profile {profile} sets apiBaseUrl, but {} does not support a custom endpoint; remove it",
+                    provider,
+                    provider
+                ),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -393,6 +530,7 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
     ProviderSecret {
         provider,
+        profile: config.profile.clone(),
         mode: config.mode,
         key_source,
         key_variable: config.api_key_env_name,
@@ -411,10 +549,14 @@ fn resolve_provider_config_with_source(
 ) -> (EffectiveProviderConfig, ApiKeySource) {
     let file = load_config_file(home);
     let harness = read_harness_config(provider, Some(cwd), claude_dir, codex_home, opencode_dir);
-    let file_provider = file
+    let active = file
         .as_ref()
-        .and_then(|file| file.providers.get(provider.as_str()))
-        .cloned();
+        .and_then(|file| active_profile_entry(file, provider));
+    let file_provider = active.map(|(_, auth)| auth.clone()).or_else(|| {
+        file.as_ref()
+            .and_then(|file| file.providers.get(provider.as_str()))
+            .cloned()
+    });
     let env_key_name = file_provider
         .as_ref()
         .and_then(|auth| auth.api_key_env.clone())
@@ -466,6 +608,7 @@ fn resolve_provider_config_with_source(
 
     let effective = EffectiveProviderConfig {
         provider,
+        profile: active.map(|(name, _)| name.to_string()),
         mode,
         api_key,
         api_key_env_name: env_key_name,
@@ -594,6 +737,14 @@ pub fn auth_signature(env_additions: &[(String, String)]) -> String {
     entries.join(";")
 }
 
+/// Host-facing description that names the active profile when one applies.
+pub fn describe_auth_with_profile(auth: &EffectiveProviderConfig) -> String {
+    match auth.profile.as_deref() {
+        Some(name) => format!("{} [profile {name}]", describe_auth(auth)),
+        None => describe_auth(auth),
+    }
+}
+
 pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
     match auth.mode {
         AuthMode::Subscription => "subscription (harness login)".to_string(),
@@ -696,6 +847,7 @@ mod tests {
 
         let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::ConfigFile);
+        assert_eq!(secret.profile, None);
         assert!(secret.key_present);
         assert_eq!(secret.key_variable, "BATON_TEST_SECRET_CONFIG_KEY");
         assert!(!format!("{secret:?}").contains("config-secret-value"));
@@ -719,6 +871,149 @@ mod tests {
     }
 
     #[test]
+    fn an_active_profile_supplies_the_effective_provider_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{
+                "codex": {"mode": "subscription", "apiKeyEnv": "BASE_KEY"},
+                "activeProfiles": {"codex": "work"},
+                "profiles": {"codex": {"work": {"mode": "api", "api_key": "profile-key", "apiKeyEnv": "PROFILE_KEY"}}}
+            }"#,
+        )
+        .unwrap();
+        for name in ["claude-empty", "codex-empty", "opencode-empty"] {
+            std::fs::create_dir_all(home.path().join(name)).unwrap();
+        }
+        let resolved = resolve_config_in(
+            home.path(),
+            home.path(),
+            Some(&home.path().join("claude-empty")),
+            Some(&home.path().join("codex-empty")),
+            Some(&home.path().join("opencode-empty")),
+        );
+        let config = resolved.for_provider(ProviderId::Codex);
+        assert_eq!(config.profile.as_deref(), Some("work"));
+        assert_eq!(config.mode, AuthMode::Api);
+        assert_eq!(config.api_key.as_deref(), Some("profile-key"));
+        assert_eq!(config.api_key_env_name, "PROFILE_KEY");
+        assert_eq!(
+            describe_auth_with_profile(config),
+            "api (PROFILE_KEY) [profile work]"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_unsafe_active_profile_falls_back_to_the_provider_entry() {
+        let home = tempfile::tempdir().unwrap();
+        for active in ["ghost", "../work", ""] {
+            std::fs::write(
+                config_path(home.path()),
+                format!(
+                    r#"{{
+                        "codex": {{"mode": "subscription", "api_key": "base-key"}},
+                        "activeProfiles": {{"codex": "{active}"}},
+                        "profiles": {{"codex": {{"work": {{"mode": "api", "api_key": "profile-key"}}}}}}
+                    }}"#
+                ),
+            )
+            .unwrap();
+            let resolved = resolve_config_in(home.path(), home.path(), None, None, None);
+            let config = resolved.for_provider(ProviderId::Codex);
+            assert_eq!(config.profile, None, "{active:?} must not apply");
+            assert_eq!(config.mode, AuthMode::Subscription);
+            assert_eq!(config.api_key.as_deref(), Some("base-key"));
+        }
+    }
+
+    #[test]
+    fn a_profile_switch_moves_the_auth_write_target_and_survives_a_save() {
+        let mut file: BatonConfigFile = serde_json::from_str(
+            r#"{
+                "codex": {"mode": "api", "api_key": "base-key"},
+                "profiles": {"codex": {"work": {"mode": "subscription"}}}
+            }"#,
+        )
+        .unwrap();
+        set_active_profile(&mut file, ProviderId::Codex, Some("work")).unwrap();
+        set_provider_mode(&mut file, ProviderId::Codex, AuthMode::Subscription);
+        assert_eq!(file.providers["codex"].mode, Some(AuthMode::Api));
+        assert_eq!(
+            file.profiles["codex"]["work"].mode,
+            Some(AuthMode::Subscription)
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        save_config_file(home.path(), &file).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path(home.path())).unwrap())
+                .unwrap();
+        assert_eq!(saved["activeProfiles"]["codex"], "work");
+        assert_eq!(saved["profiles"]["codex"]["work"]["mode"], "subscription");
+
+        set_active_profile(&mut file, ProviderId::Codex, None).unwrap();
+        set_provider_mode(&mut file, ProviderId::Codex, AuthMode::Subscription);
+        assert_eq!(file.providers["codex"].mode, Some(AuthMode::Subscription));
+        assert!(!file.active_profiles.contains_key("codex"));
+    }
+
+    #[test]
+    fn set_active_profile_requires_a_defined_safe_profile() {
+        let mut file: BatonConfigFile =
+            serde_json::from_str(r#"{"profiles": {"codex": {"work": {"mode": "api"}}}}"#).unwrap();
+        let unsafe_name = set_active_profile(&mut file, ProviderId::Codex, Some("../work"))
+            .unwrap_err()
+            .to_string();
+        assert!(unsafe_name.contains("profile names use"), "{unsafe_name}");
+        let missing = set_active_profile(&mut file, ProviderId::Codex, Some("ghost"))
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("has no profile ghost"), "{missing}");
+        set_active_profile(&mut file, ProviderId::Codex, Some("work")).unwrap();
+        assert_eq!(file.active_profiles["codex"], "work");
+        assert_eq!(
+            profile_names(&file, ProviderId::Codex),
+            vec!["work".to_string()]
+        );
+    }
+
+    #[test]
+    fn default_is_reserved_for_the_provider_entry() {
+        let mut file: BatonConfigFile = serde_json::from_str(
+            r#"{"activeProfiles":{"codex":"default"},"profiles":{"codex":{"default":{"mode":"api"}}}}"#,
+        )
+        .unwrap();
+        assert!(active_profile_entry(&file, ProviderId::Codex).is_none());
+        assert!(profile_names(&file, ProviderId::Codex).is_empty());
+        let error = set_active_profile(&mut file, ProviderId::Codex, Some("default"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("default names the provider entry"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn profile_endpoints_follow_the_harness_capability() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"profiles": {"cursor": {"work": {"apiBaseUrl": "https://example.test"}}}}"#,
+        )
+        .unwrap();
+        let error = validate_provider_overrides(home.path()).unwrap_err();
+        assert!(error.to_string().contains("Cursor profile work"), "{error}");
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"profiles": {"grok": {"work": {"apiBaseUrl": "https://example.test"}}}}"#,
+        )
+        .unwrap();
+        assert!(validate_provider_overrides(home.path()).is_ok());
+    }
+
+    #[test]
     fn debug_output_redacts_provider_keys() {
         let mut providers = BTreeMap::new();
         providers.insert(
@@ -739,6 +1034,7 @@ mod tests {
 
         let effective = EffectiveProviderConfig {
             provider: ProviderId::Codex,
+            profile: None,
             mode: AuthMode::Api,
             api_key: Some("sk-debug-secret-123456".to_string()),
             api_key_env_name: "OPENAI_API_KEY".to_string(),

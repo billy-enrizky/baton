@@ -1206,6 +1206,43 @@ mod rate_limit_tests {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_changed_auth_signature_restarts_the_codex_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let peers: Arc<Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let spawns_for = spawns.clone();
+        let peers_for = peers.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            peers_for.lock().unwrap().push((server_read, server_write));
+            Ok(halves)
+        });
+        let mut adapter = CodexAdapter::new(spawner);
+        let first = vec![("OPENAI_API_KEY".to_string(), "first".to_string())];
+        let second = vec![("OPENAI_API_KEY".to_string(), "second".to_string())];
+
+        adapter.ensure_runtime(&first).await.unwrap();
+        adapter.ensure_runtime(&first).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "a stable signature reuses"
+        );
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2, "a new key respawns");
+        adapter.ensure_runtime(&second).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "the new signature is stable"
+        );
+    }
+
     #[test]
     fn command_and_file_approvals_use_v2_decisions() {
         let params = json!({ "command": "cargo test" });

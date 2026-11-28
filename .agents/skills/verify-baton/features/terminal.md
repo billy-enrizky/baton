@@ -34,6 +34,30 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
   is reset rather than rendering a gap, and the header says the screen was
   reset.
 
+## Configuration
+
+The user config (`config.json` under the Baton home) can change what `/term`
+launches. A bare `/term` uses `terminal.shell` and `terminal.args` when they are
+set, and a configured agent is addressed by id, for example `/term lazygit`:
+
+```json
+{
+  "terminal": {
+    "shell": "/bin/zsh",
+    "args": ["-l"],
+    "agents": [
+      { "id": "lazygit", "command": "lazygit", "args": [], "label": "Lazy git" }
+    ]
+  }
+}
+```
+
+Agent ids are ASCII letters, digits, `_`, and `-`, starting with a letter or
+digit. A program runs directly, never through a shell, and an id or command
+with control characters is ignored. The completion list after `/term ` offers
+every valid agent. A configured agent is launch-only: it renders in the pane,
+and Baton keeps no protocol, thread, or model state for it.
+
 ## Proof
 
 ```sh
@@ -66,6 +90,18 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --command "/term /bin/echo copy-me" \
   --key f6 --key up --key y \
   --expect "copied 1 line(s) from the terminal"
+```
+
+A configured shell and a configured agent each have a run against a seeded
+home:
+
+```sh
+home=$(mktemp -d)
+printf '%s' '{"terminal":{"agents":[{"id":"probe","command":"/bin/echo","args":["agent-ran"]}]}}' \
+  > "$home/config.json"
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton --home "$home" \
+  --command "/term probe" --expect "agent-ran" --expect "terminal · exited 0"
 ```
 
 Search has its own run as well:

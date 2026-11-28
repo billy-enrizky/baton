@@ -34,6 +34,20 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
   is reset rather than rendering a gap, and the header says the screen was
   reset.
 
+## Beside the transcript
+
+`/term --split [command...]` places the terminal in the secondary pane instead
+of taking the whole screen, so the transcript and composer stay visible. The
+secondary pane shows the terminal first, then a diff, then a secondary thread.
+
+While the pane exists it owns every key, exactly like the full-screen pane, so
+typing does not reach the composer. Ctrl+Y still carries the screen into the
+composer and closes the pane, and Ctrl+G closes it and returns the keys.
+
+The split needs room: the layout uses a horizontal split at 100 columns or
+wider, a vertical split at 24 rows or taller, and falls back to the full
+transcript when neither fits, in which case the terminal is not drawn.
+
 ## Configuration
 
 The user config (`config.json` under the Baton home) can change what `/term`
@@ -116,6 +130,16 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --command "/term probe" --expect "agent-ran" --expect "terminal · exited 0"
 ```
 
+The split has its own run: `/term --split /bin/echo split-ran` must show both
+the child's output and the composer in one screen.
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
+  --binary target/debug/baton \
+  --command "/term --split /bin/echo split-ran" \
+  --expect "split-ran" --expect "Ask anything"
+```
+
 A configured shell with a relative working directory and an environment value
 has a run as well, with a project that contains that directory:
 
@@ -159,10 +183,11 @@ local_docs/verification/terminal-pane-state-machine/run.sh
 ```
 
 `terminal-pane-state-machine` models key ownership, close against the child, the
-scroll offset, the typing-returns-live rule, and the insert-closes-the-pane rule.
-Five mutants must fail: a close that leaks the child, a pane key that arms a
-quit, a scroll that passes the history bound, a keystroke that keeps the old
-offset, and an insert that leaves the pane open.
+scroll offset, the typing-returns-live rule, the insert-closes-the-pane rule,
+and focus returning to the composer. Six mutants must fail: a close that leaks
+the child, a pane key that arms a quit, a scroll that passes the history bound,
+a keystroke that keeps the old offset, an insert that leaves the pane open, and
+a close that keeps the keys.
 
 ## What it does not do (yet)
 

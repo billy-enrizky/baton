@@ -142,7 +142,9 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
             });
             continue;
         }
-        let Some(file) = files.last_mut() else { continue };
+        let Some(file) = files.last_mut() else {
+            continue;
+        };
         if line.starts_with("new file mode") {
             file.verb = "Added";
         } else if line.starts_with("deleted file mode") {
@@ -154,9 +156,7 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         } else if let Some(rest) = line.strip_prefix("@@") {
             let inner = rest.split("@@").next().unwrap_or(rest).trim();
             if let Some((old_start, new_start)) = parse_hunk_header(inner) {
-                file.hunks.push(DiffHunk {
-                    rows: Vec::new(),
-                });
+                file.hunks.push(DiffHunk { rows: Vec::new() });
                 file.old_line = old_start.max(1);
                 file.new_line = new_start.max(1);
                 continue;
@@ -397,7 +397,10 @@ fn push_hunk_rows(
             while offset < chars.len() {
                 let chunk: String = chars.iter().skip(offset).take(available).collect();
                 let mut spans = if offset == 0 {
-                    vec![number_prefix.clone(), Span::styled(sign.to_string(), content_style)]
+                    vec![
+                        number_prefix.clone(),
+                        Span::styled(sign.to_string(), content_style),
+                    ]
                 } else {
                     vec![Span::styled(
                         format!("{:width$}  ", "", width = gutter_width),
@@ -447,15 +450,28 @@ mod tests {
         assert_eq!(files[0].removed, 1);
         assert_eq!(files[0].hunks.len(), 1);
         assert_eq!(files[0].hunks[0].rows.len(), 4);
-        assert_eq!(files[0].hunks[0].rows[1].line_number, 2, "delete keeps the old number");
-        assert_eq!(files[0].hunks[0].rows[2].line_number, 2, "insert reuses the new-file number");
+        assert_eq!(
+            files[0].hunks[0].rows[1].line_number, 2,
+            "delete keeps the old number"
+        );
+        assert_eq!(
+            files[0].hunks[0].rows[2].line_number, 2,
+            "insert reuses the new-file number"
+        );
     }
 
     #[test]
     fn renders_codex_style_rows() {
         let lines = render_diff_lines(SAMPLE, 80);
-        let text: Vec<String> = lines.iter().map(|line| line.spans.iter().map(|span| span.content.clone()).collect()).collect();
-        assert!(text[0].starts_with("• Edited notes.txt (+2 -1)"), "header: {}", text[0]);
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.clone()).collect())
+            .collect();
+        assert!(
+            text[0].starts_with("• Edited notes.txt (+2 -1)"),
+            "header: {}",
+            text[0]
+        );
         // gutter: right-aligned number, space, sign, content
         assert_eq!(text[1], "1  context line");
         assert_eq!(text[2], "2 -old line");
@@ -497,14 +513,28 @@ mod tests {
     fn hunk_separator_and_wrapping() {
         let two_hunks = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-a\n+b\n@@ -10 +10 @@\n-c\n+d\n";
         let lines = render_diff_lines(two_hunks, 80);
-        let text: Vec<String> = lines.iter().map(|line| line.spans.iter().map(|span| span.content.clone()).collect()).collect();
-        assert!(text.iter().any(|line| line.ends_with("⋮")), "hunk separator rendered");
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.clone()).collect())
+            .collect();
+        assert!(
+            text.iter().any(|line| line.ends_with("⋮")),
+            "hunk separator rendered"
+        );
 
-        let long = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n+abcdefghijklmnopqrstuvwxyz\n";
+        let long =
+            "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n+abcdefghijklmnopqrstuvwxyz\n";
         let lines = render_diff_lines(long, 12);
-        let text: Vec<String> = lines.iter().map(|line| line.spans.iter().map(|span| span.content.clone()).collect()).collect();
+        let text: Vec<String> = lines
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.content.clone()).collect())
+            .collect();
         assert!(text[1].ends_with("+abcdefghi"), "first chunk: {}", text[1]);
-        assert!(text[2].starts_with("   "), "continuation keeps the gutter indent: {}", text[2]);
+        assert!(
+            text[2].starts_with("   "),
+            "continuation keeps the gutter indent: {}",
+            text[2]
+        );
         assert!(text[2].ends_with("jklmnopqr"), "second chunk: {}", text[2]);
     }
 

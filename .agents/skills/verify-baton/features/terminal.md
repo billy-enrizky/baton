@@ -15,6 +15,8 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - Ctrl+G, not Ctrl+], because crossterm decodes the Ctrl+] byte as `Ctrl+5` and
   the Ctrl+\ byte as `Ctrl+4`. The chord has to be one the parser names
   correctly; the PTY probe proves the real binary closes on `0x07`.
+- The pane keeps `TERMINAL_SCROLLBACK_LINES` (2,000) rows of history. Shift+PageUp and Shift+PageDown move ten rows, the mouse wheel moves three, and the offset is clamped to what actually exists.
+- A keystroke or a paste returns the view to the live screen before writing, so input can never go to a child whose output is off screen. The header names the offset while the view is scrolled.
 - Output is parsed by `vt100`, so colours, bold, underline, inverse, carriage
   returns, and cursor moves render as they would in a terminal. The grid is
   redrawn from the parser each frame.
@@ -33,9 +35,10 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 cargo test --locked --lib terminal:: -- --nocapture
 ```
 
-Four tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
-unencodable keys), rendering command output, refusing keys after exit, and
-resizing both sides.
+Seven tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+unencodable keys), rendering command output, refusing keys after exit, resizing
+both sides, scrolling through history and back to live, clamping the offset to
+available history, and returning to live before a keystroke is written.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
@@ -52,6 +55,6 @@ rather than Esc because Esc belongs to the child.
 
 ## What it does not do (yet)
 
-- No scrollback browsing inside the pane; the parser keeps the live screen.
+- No copy mode or search inside the scrollback; the browser is read-only.
 - No split panes, context insert, or per-project command configuration.
 - The arbitrary-CLI-agent row still needs a config-declared command.

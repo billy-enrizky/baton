@@ -9,6 +9,9 @@ use ratatui::text::{Line, Span};
 use std::num::NonZeroU16;
 use std::path::Path;
 
+/// Rows kept above the live screen so long output stays reachable.
+pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
+
 pub struct TerminalPane {
     session: PtySession,
     parser: vt100::Parser,
@@ -16,6 +19,7 @@ pub struct TerminalPane {
     cols: u16,
     exit: Option<PtyExit>,
     lost_output: bool,
+    scroll: usize,
 }
 
 impl TerminalPane {
@@ -32,11 +36,12 @@ impl TerminalPane {
         )?;
         Ok(Self {
             session,
-            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), 0),
+            parser: vt100::Parser::new(nonzero(rows), nonzero(cols), TERMINAL_SCROLLBACK_LINES),
             rows,
             cols,
             exit: None,
             lost_output: false,
+            scroll: 0,
         })
     }
 
@@ -46,7 +51,12 @@ impl TerminalPane {
         if truncated {
             // The pane fell behind and lost bytes, so the parsed screen no
             // longer describes the child. Reset rather than show a gap.
-            self.parser = vt100::Parser::new(nonzero(self.rows), nonzero(self.cols), 0);
+            self.parser = vt100::Parser::new(
+                nonzero(self.rows),
+                nonzero(self.cols),
+                TERMINAL_SCROLLBACK_LINES,
+            );
+            self.scroll = 0;
         }
         self.lost_output = truncated;
         if !bytes.is_empty() {
@@ -56,6 +66,31 @@ impl TerminalPane {
             self.exit = self.session.try_wait()?;
         }
         Ok(())
+    }
+
+    /// Moves the view up to `lines` rows of history, clamped to what exists.
+    pub fn scroll_up(&mut self, lines: usize) {
+        let available = self.parser.screen().scrollback_len();
+        self.scroll = self.scroll.saturating_add(lines).min(available);
+        self.parser.screen_mut().set_scrollback(self.scroll);
+    }
+
+    pub fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+        self.parser.screen_mut().set_scrollback(self.scroll);
+    }
+
+    /// Returns to the live screen. Typing calls this first, so a keystroke
+    /// never goes to a child whose output is off screen.
+    pub fn scroll_to_live(&mut self) {
+        if self.scroll != 0 {
+            self.scroll = 0;
+            self.parser.screen_mut().set_scrollback(0);
+        }
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.scroll
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
@@ -71,6 +106,9 @@ impl TerminalPane {
         self.parser.screen_mut().set_size(rows, cols);
         self.rows = rows.get();
         self.cols = cols.get();
+        let available = self.parser.screen().scrollback_len();
+        self.scroll = self.scroll.min(available);
+        self.parser.screen_mut().set_scrollback(self.scroll);
         Ok(())
     }
 
@@ -80,6 +118,7 @@ impl TerminalPane {
         if self.exit.is_some() {
             return Ok(false);
         }
+        self.scroll_to_live();
         let Some(bytes) = encode_key(key) else {
             return Ok(false);
         };
@@ -92,6 +131,7 @@ impl TerminalPane {
         if self.exit.is_some() {
             return Ok(false);
         }
+        self.scroll_to_live();
         self.session.write(text.as_bytes())?;
         Ok(true)
     }
@@ -266,6 +306,19 @@ mod tests {
         panic!("the pane never saw an exit");
     }
 
+    fn rendered_text(pane: &TerminalPane) -> String {
+        pane.render()
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn keys_encode_as_terminal_bytes() {
         assert_eq!(encode_key(key(KeyCode::Char('a'))), Some(b"a".to_vec()));
@@ -330,6 +383,72 @@ mod tests {
 
         assert_eq!(pane.size(), (100, 30));
         assert_eq!(pane.render().len(), 30);
+        pane.kill();
+    }
+
+    #[test]
+    fn a_pane_scrolls_back_through_history_and_returns_to_live() {
+        let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+
+        let exit = pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+        assert!(exit.success(), "{exit:?}");
+        let live = rendered_text(&pane);
+        assert!(live.contains("line-200"), "{live}");
+
+        pane.scroll_up(40);
+        assert!(pane.scroll_offset() > 0);
+        let scrolled = rendered_text(&pane);
+        assert_ne!(scrolled, live, "the view did not move");
+        assert!(!scrolled.contains("line-200"), "{scrolled}");
+
+        pane.scroll_to_live();
+        assert_eq!(pane.scroll_offset(), 0);
+        assert!(rendered_text(&pane).contains("line-200"));
+    }
+
+    #[test]
+    fn scrolling_is_clamped_to_available_history() {
+        let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        pane.scroll_up(100_000);
+        let clamped = pane.scroll_offset();
+        assert!(clamped > 0, "no history was reachable");
+        assert!(
+            clamped <= TERMINAL_SCROLLBACK_LINES,
+            "scroll offset {clamped} exceeded the configured history"
+        );
+        pane.scroll_up(10_000);
+        assert_eq!(pane.scroll_offset(), clamped, "the clamp moved");
+
+        pane.scroll_down(100_000);
+        assert_eq!(pane.scroll_offset(), 0);
+    }
+
+    #[test]
+    fn typing_returns_to_the_live_view_before_writing() {
+        let (program, args) =
+            sh("i=1; while [ $i -le 100 ]; do echo row-$i; i=$((i+1)); done; cat");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !rendered_text(&pane).contains("row-100") {
+            pane.pump().unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(rendered_text(&pane).contains("row-100"));
+
+        pane.scroll_up(20);
+        assert!(pane.scroll_offset() > 0);
+        assert!(pane.write_key(key(KeyCode::Char('x'))).unwrap());
+        assert_eq!(
+            pane.scroll_offset(),
+            0,
+            "typing must return the view to the live screen"
+        );
         pane.kill();
     }
 }

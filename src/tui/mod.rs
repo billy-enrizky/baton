@@ -6710,9 +6710,37 @@ fn handle_key(
             }
             return;
         }
+        if let Some(input) = pane.search_input().map(str::to_string) {
+            match key.code {
+                KeyCode::Esc => pane.clear_search(),
+                KeyCode::Backspace => pane.search_backspace(),
+                KeyCode::Enter => {
+                    if !pane.find_next() {
+                        state.notice = Some(format!("no match for \"{input}\""));
+                    }
+                }
+                KeyCode::Char(character)
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    pane.search_push(character);
+                }
+                _ => {}
+            }
+            return;
+        }
         if pane.copy_mode().is_some() {
             match key.code {
                 KeyCode::Esc => pane.leave_copy_mode(),
+                KeyCode::Char('/') => pane.start_search(),
+                KeyCode::Char('n') => {
+                    if pane.search_query().is_some() {
+                        if !pane.find_next() {
+                            state.notice = Some("no more matches".into());
+                        }
+                    } else {
+                        state.notice = Some("press / to search the scrollback".into());
+                    }
+                }
                 KeyCode::Char('v') => pane.copy_toggle_anchor(),
                 KeyCode::Char('y') => {
                     let text = pane.copy_selection();
@@ -19314,11 +19342,20 @@ fn draw_terminal(
     // The pane covers the composer and the notice area, so a copy result would
     // otherwise be invisible. The footer carries the latest notice.
     let hint = match pane.copy_mode() {
-        Some(cursor) => format!(
-            "copy · {},{} · arrows or hjkl move · v select · y copy · esc cancel",
-            cursor.row.saturating_add(1),
-            cursor.col.saturating_add(1)
-        ),
+        Some(cursor) => {
+            let position = format!(
+                "{},{}",
+                cursor.row.saturating_add(1),
+                cursor.col.saturating_add(1)
+            );
+            if let Some(input) = pane.search_input() {
+                format!("search: {input}▏ · enter find older · esc cancel")
+            } else if let Some(query) = pane.search_query() {
+                format!("copy · {position} · /{query} · n next · v select · y copy · esc exit")
+            } else {
+                format!("copy · {position} · / search · v select · y copy · esc exit")
+            }
+        }
         None => match notice {
             Some(notice) if !notice.trim().is_empty() => {
                 crate::sanitize::sanitize_terminal_text(notice)
@@ -40442,6 +40479,68 @@ exit 1
             "notice: {:?}",
             state.notice
         );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+    }
+
+    #[test]
+    fn slash_in_copy_mode_searches_the_scrollback() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term /bin/sh");
+        handle_paste(&mut state, "for i in $(seq 1 120); do echo zz$i; done\n");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Overlay::Terminal { pane } = &mut state.overlay {
+                pane.pump().unwrap();
+            }
+            let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("zz120") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::F(6)),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('/')),
+        );
+        for character in "zz10".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the pane closed while searching");
+        };
+        assert_eq!(pane.search_query(), Some("zz10"));
+        assert!(pane.scroll_offset() > 0, "search did not move into history");
 
         handle_key(
             &mut state,

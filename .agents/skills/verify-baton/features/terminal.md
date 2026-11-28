@@ -20,6 +20,7 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - Output is parsed by `vt100`, so colours, bold, underline, inverse, carriage
   returns, and cursor moves render as they would in a terminal. The grid is
   redrawn from the parser each frame.
+- Ctrl+Y carries the visible screen into the composer as a fenced block and closes the pane, so a failing command's output becomes the next prompt without copying through the terminal. Trailing blank rows are dropped, and an empty screen keeps the pane open with a notice.
 - Pasted text goes to the child verbatim. Mouse events stay with Baton.
 - The child's exit is reported in the header (`terminal · exited 0`) and the
   pane stays open so its last output is readable until Ctrl+G.
@@ -35,10 +36,11 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 cargo test --locked --lib terminal:: -- --nocapture
 ```
 
-Seven tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+Nine tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
 unencodable keys), rendering command output, refusing keys after exit, resizing
 both sides, scrolling through history and back to live, clamping the offset to
-available history, and returning to live before a keystroke is written.
+available history, returning to live before a keystroke is written, capturing
+the visible screen without trailing blank rows, and the empty-screen capture.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
@@ -53,8 +55,20 @@ closes the pane with Ctrl+G before quitting.
 `scripts/slash_sweep.py` carries the same case, and closes `/term` with Ctrl+G
 rather than Esc because Esc belongs to the child.
 
+## Formal
+
+```sh
+local_docs/verification/terminal-pane-state-machine/run.sh
+```
+
+`terminal-pane-state-machine` models key ownership, close against the child, the
+scroll offset, the typing-returns-live rule, and the insert-closes-the-pane rule.
+Five mutants must fail: a close that leaks the child, a pane key that arms a
+quit, a scroll that passes the history bound, a keystroke that keeps the old
+offset, and an insert that leaves the pane open.
+
 ## What it does not do (yet)
 
 - No copy mode or search inside the scrollback; the browser is read-only.
-- No split panes, context insert, or per-project command configuration.
+- No split panes and no per-project command configuration.
 - The arbitrary-CLI-agent row still needs a config-declared command.

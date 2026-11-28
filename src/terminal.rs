@@ -166,6 +166,26 @@ impl TerminalPane {
         lines
     }
 
+    /// The visible grid as plain text with trailing blank rows removed, so a
+    /// user can carry terminal output into the next prompt.
+    pub fn capture_visible(&self) -> String {
+        let screen = self.parser.screen();
+        let mut lines = Vec::with_capacity(self.rows as usize);
+        for row in 0..self.rows {
+            let mut text = String::new();
+            for col in 0..self.cols {
+                if let Some(cell) = screen.cell(row, col) {
+                    text.push_str(cell.contents());
+                }
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        while lines.last().is_some_and(|line| line.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
     pub fn size(&self) -> (u16, u16) {
         (self.cols, self.rows)
     }
@@ -450,5 +470,27 @@ mod tests {
             "typing must return the view to the live screen"
         );
         pane.kill();
+    }
+
+    #[test]
+    fn capture_visible_returns_the_screen_without_trailing_blank_rows() {
+        let (program, args) = sh("printf 'first\nsecond\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
+        pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+
+        let captured = pane.capture_visible();
+        assert!(captured.starts_with("first\nsecond"), "{captured:?}");
+        assert!(!captured.ends_with('\n'), "{captured:?}");
+        assert!(
+            !captured.lines().last().unwrap_or_default().is_empty(),
+            "trailing blank rows were kept: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn capture_visible_is_empty_before_the_child_writes() {
+        let pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 40, 8).unwrap();
+        assert_eq!(pane.capture_visible(), "");
     }
 }

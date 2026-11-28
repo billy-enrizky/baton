@@ -2,7 +2,7 @@
 
 ## Sub-features
 - Provider executable readiness
-- Effective model, auth mode, and permission mode
+- Effective model, provider profile, auth mode, and permission mode
 - Harness config file presence
 - Database path, size, and thread count
 - Tracked provider process health

@@ -983,6 +983,7 @@ struct HandoffPrompt {
     payload: String,
     unseen: usize,
     provider: ProviderId,
+    retry: bool,
     drain_queued: bool,
 }
 
@@ -9144,6 +9145,7 @@ fn handle_key(
                     engine_command_sender,
                     pending.prompt.clone(),
                     SubmitOptions {
+                        retry: pending.retry,
                         drain_queued: pending.drain_queued,
                         ..Default::default()
                     },
@@ -9159,6 +9161,7 @@ fn handle_key(
                     pending.prompt.clone(),
                     SubmitOptions {
                         skip_handoff: true,
+                        retry: pending.retry,
                         drain_queued: pending.drain_queued,
                         ..Default::default()
                     },
@@ -10952,6 +10955,7 @@ fn handoff_preview(
         payload,
         unseen: unseen.len(),
         provider: state.thread.current_provider,
+        retry: false,
         drain_queued: false,
     })
 }
@@ -11107,22 +11111,6 @@ fn retry_turn(
         }
         Ok(None) => {}
     }
-    if !choice.same_provider {
-        state.notice = Some(format!(
-            "turn {} used {}; switch back to {} before retrying",
-            choice.turn, choice.provider, choice.provider
-        ));
-        return;
-    }
-    if let Some(covered) = choice.session_covered_turn {
-        if covered > choice.turn {
-            state.notice = Some(format!(
-                "the native session already covers turn {covered}; retrying turn {} would run against later context",
-                choice.turn
-            ));
-            return;
-        }
-    }
     let prompt =
         match store
             .lock()
@@ -11142,6 +11130,32 @@ fn retry_turn(
                 return;
             }
         };
+    if !choice.same_provider {
+        // Retrying on another harness must not drop the thread's history, so it
+        // goes through the same redacted preview a normal send uses. When there
+        // is nothing unseen there is nothing to preview and the send is direct.
+        state.overlay = Overlay::None;
+        if let Some(mut pending) = handoff_preview(state, store, &prompt) {
+            pending.retry = true;
+            state.notice = Some(format!(
+                "retrying turn {} on {}/{} through the handoff preview",
+                choice.turn, choice.current_provider, choice.effective_model
+            ));
+            state.overlay = Overlay::HandoffPreview {
+                pending: Box::new(pending),
+            };
+            return;
+        }
+    }
+    if let Some(covered) = choice.session_covered_turn {
+        if covered > choice.turn {
+            state.notice = Some(format!(
+                "the native session already covers turn {covered}; retrying turn {} would run against later context",
+                choice.turn
+            ));
+            return;
+        }
+    }
     state.overlay = Overlay::None;
     let session_note = match choice.session_covered_turn {
         Some(covered) => format!("resuming the native session through turn {covered}"),
@@ -11155,8 +11169,6 @@ fn retry_turn(
         session_note,
         choice.permission_mode
     ));
-    // A retry stays on the same provider. A cross-provider retry would need the
-    // redacted handoff preview, so this slice refuses it instead of bypassing it.
     dispatch_submit(
         state,
         store,
@@ -19147,7 +19159,7 @@ fn draw_retry_picker(
     for (index, choice) in choices.iter().enumerate().skip(window_start).take(6) {
         let preview = retry_preview(&choice.prompt_preview, 72);
         let context = if !choice.same_provider {
-            format!("switch to {} to retry", choice.provider)
+            format!("retry on {} with a handoff", choice.current_provider)
         } else if let Some(covered) = choice.session_covered_turn {
             format!("session through turn {covered}")
         } else {
@@ -21921,7 +21933,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_refuses_a_turn_from_another_harness() {
+    fn retry_on_another_harness_opens_the_handoff_preview() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -21952,7 +21964,10 @@ mod tests {
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("current mode default"), "{screen}");
         assert!(screen.contains("claude/claude-test-model"), "{screen}");
-        assert!(screen.contains("switch to codex to retry"), "{screen}");
+        assert!(
+            screen.contains("retry on claude with a handoff"),
+            "{screen}"
+        );
 
         handle_key(
             &mut state,
@@ -21960,12 +21975,90 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        assert!(engine_command_receiver.try_recv().is_err());
-        assert!(state
-            .notice
-            .as_deref()
-            .unwrap_or("")
-            .contains("switch back to codex before retrying"));
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "nothing is sent before the handoff is confirmed"
+        );
+        let Overlay::HandoffPreview { pending } = &state.overlay else {
+            panic!("expected the handoff preview");
+        };
+        assert!(pending.retry, "the confirmed send stays a retry");
+        assert_eq!(pending.provider, state.thread.current_provider);
+        assert!(pending.unseen >= 1);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("through the handoff preview"),
+            "notice: {:?}",
+            state.notice
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let Ok(EngineCommand::Submit {
+            text,
+            retry,
+            skip_handoff,
+            ..
+        }) = engine_command_receiver.try_recv()
+        else {
+            panic!("expected a retry submit");
+        };
+        assert!(retry);
+        assert!(!skip_handoff, "the engine still builds the handoff payload");
+        assert_eq!(text, "codex prompt");
+    }
+
+    #[test]
+    fn retry_on_another_harness_can_be_sent_without_a_handoff() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        seed_terminal_turn_for(
+            &store,
+            &thread_id,
+            1,
+            "codex prompt",
+            TurnPhase::Failed,
+            Some("provider died"),
+            ProviderId::Codex,
+        );
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/retry");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::HandoffPreview { .. }));
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('n')),
+        );
+        let Ok(EngineCommand::Submit {
+            retry,
+            skip_handoff,
+            ..
+        }) = engine_command_receiver.try_recv()
+        else {
+            panic!("expected a retry submit");
+        };
+        assert!(retry);
+        assert!(skip_handoff);
+        assert_eq!(state.notice.as_deref(), Some("sending without a handoff"));
     }
 
     #[test]

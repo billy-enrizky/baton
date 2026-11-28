@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use adapters::{AcpAdapter, BatonAdapter, ClaudeAdapter};
-use config::{describe_auth, load_config_file, resolve_config, save_config_file};
+use config::{load_config_file, resolve_config, save_config_file};
 use runtime::{run_engine, EngineCommand, EngineEvent, SharedAdapter, SharedStore};
 use store::{BatonStore, ImportedMessage, NewThread};
 use types::{
@@ -2094,6 +2094,7 @@ fn main_result(started: Instant) -> Result<()> {
                         .map(|row| {
                             serde_json::json!({
                                 "provider": row.provider.as_str(),
+                                "profile": row.profile,
                                 "mode": row.mode.as_str(),
                                 "key_source": row.key_source.as_str(),
                                 "key_variable": row.key_variable,
@@ -2111,6 +2112,11 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                 } else {
                     for row in &rows {
+                        let profile = row
+                            .profile
+                            .as_deref()
+                            .map(|name| format!(" · profile {name}"))
+                            .unwrap_or_default();
                         if row.mode == config::AuthMode::Subscription {
                             let extra = if row.key_present {
                                 format!("; key also present from {}", row.key_source.as_str())
@@ -2118,13 +2124,12 @@ fn main_result(started: Instant) -> Result<()> {
                                 String::new()
                             };
                             println!(
-                                "{:<12} subscription · harness login{}",
+                                "{:<12} subscription · harness login{extra}{profile}",
                                 row.provider.as_str(),
-                                extra
                             );
                         } else {
                             println!(
-                                "{:<12} api · {:<14} · {} · {}",
+                                "{:<12} api · {:<14} · {} · {}{profile}",
                                 row.provider.as_str(),
                                 row.key_source.as_str(),
                                 row.key_variable,
@@ -2745,7 +2750,11 @@ fn main_result(started: Instant) -> Result<()> {
             match (provider, mode) {
                 (None, _) => {
                     for provider in ProviderId::all() {
-                        println!("{:<12} {}", provider, describe_auth(resolved.for_provider(*provider)));
+                        println!(
+                            "{:<12} {}",
+                            provider,
+                            config::describe_auth_with_profile(resolved.for_provider(*provider))
+                        );
                     }
                 }
                 (Some(provider), Some(mode)) => {
@@ -2768,17 +2777,17 @@ fn main_result(started: Instant) -> Result<()> {
                         );
                     }
                     let mut file = config::load_config_file_strict(&home)?.unwrap_or_default();
-                    file.providers
-                        .entry(provider.as_str().to_string())
-                        .or_default()
-                        .mode = Some(mode);
+                    config::set_provider_mode(&mut file, provider, mode);
                     save_config_file(&home, &file)?;
                     println!("{provider} billing set to {}", mode.as_str());
                 }
                 (Some(provider), None) => {
                     let parsed = ProviderId::parse(&provider)
                         .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
-                    println!("{provider}: {}", describe_auth(resolved.for_provider(parsed)));
+                    println!(
+                        "{provider}: {}",
+                        config::describe_auth_with_profile(resolved.for_provider(parsed))
+                    );
                 }
             }
             Ok(())

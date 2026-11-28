@@ -210,6 +210,15 @@ def main() -> int:
                 "defaultProvider": "claude",
                 "codex": {"apiKeyEnv": "CODEX_ICA_API_KEY"},
                 "grok": {"mode": "subscription", "apiKeyEnv": "XAI_API_KEY"},
+                "profiles": {
+                    "codex": {
+                        "work": {
+                            "mode": "api",
+                            "api_key": "probe-profile-key",
+                            "apiKeyEnv": "PROBE_PROFILE_KEY",
+                        }
+                    }
+                },
             }
         )
         + "\n"
@@ -536,6 +545,88 @@ def main() -> int:
             transcript, args.width, args.height
         ):
             missing.append("auth codex subscription notice")
+
+        os.write(master, b"/profile ")
+        pump(master, 0.8, transcript)
+        profile_completion = screen_text(transcript, args.width, args.height)
+        for value in ["/profile codex", "/profile codex work", "codex profile · default"]:
+            if value not in profile_completion:
+                missing.append(f"profile completion: {value}")
+        if profile_completion.count("❯") != 1:
+            missing.append("profile completion must paint one cursor")
+        (evidence / "profile-completion-screen.txt").write_text(
+            profile_completion + "\n"
+        )
+        os.write(master, b"\x1b")
+        if not wait_for_screen(
+            master,
+            "composer cleared",
+            3.0,
+            transcript,
+            args.width,
+            args.height,
+        ):
+            missing.append("profile completion did not clear from the composer")
+
+        os.write(master, b"/profile codex\r")
+        pump(master, 0.8, transcript)
+        profile_picker = screen_text(transcript, args.width, args.height)
+        for value in [
+            "codex profile · 1/2",
+            "default · mode subscription",
+            "work · mode api · key PROBE_PROFILE_KEY",
+            "enter apply",
+        ]:
+            if value not in profile_picker:
+                missing.append(f"profile picker: {value}")
+        (evidence / "profile-picker-screen.txt").write_text(profile_picker + "\n")
+        os.write(master, b"\x1b[B\r")
+        pump(master, 0.8, transcript)
+        profile_set = screen_text(transcript, args.width, args.height)
+        if "codex profile set to work" not in profile_set:
+            missing.append("codex profile set notice")
+        config_path = Path(home) / "config.json"
+        config = json.loads(config_path.read_text())
+        if config.get("activeProfiles", {}).get("codex") != "work":
+            missing.append("profile switch persisted activeProfiles.codex")
+        (evidence / "profile-set-screen.txt").write_text(profile_set + "\n")
+
+        os.write(master, b"/switch codex\r")
+        pump(master, 0.8, transcript)
+        profile_switched = screen_text(transcript, args.width, args.height)
+        if "single harness: codex" not in profile_switched:
+            missing.append("switch to codex after the profile change")
+        if "profile: work" not in profile_switched:
+            missing.append("banner does not name the active codex profile")
+        (evidence / "profile-switched-screen.txt").write_text(
+            profile_switched + "\n"
+        )
+
+        os.write(master, b"/status\r")
+        pump(master, 0.8, transcript)
+        profile_status = screen_text(transcript, args.width, args.height)
+        if "profile: work" not in profile_status:
+            missing.append("status does not name the active profile")
+        (evidence / "profile-status-screen.txt").write_text(profile_status + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+
+        os.write(master, b"/profile codex default\r")
+        pump(master, 0.8, transcript)
+        if "codex profile set to default" not in screen_text(
+            transcript, args.width, args.height
+        ):
+            missing.append("profile clear notice")
+        config = json.loads(config_path.read_text())
+        if config.get("activeProfiles", {}).get("codex") is not None:
+            missing.append("profile clear removed activeProfiles.codex")
+
+        os.write(master, b"/switch claude\r")
+        pump(master, 0.8, transcript)
+        if "single harness: claude" not in screen_text(
+            transcript, args.width, args.height
+        ):
+            missing.append("switch back to claude after the profile scenarios")
 
         os.write(master, b"/login\r")
         pump(master, 0.8, transcript)

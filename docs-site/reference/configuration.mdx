@@ -14,7 +14,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `~/.baton/config.json` | Provider overrides, default mode, and settings |
 | `~/.baton/roles.json` and `~/.baton/roles/<role>.md` | Role models, hooks, and prompts |
 | `~/.baton/worktrees/` | Orchestration and thread worktrees |
-| `~/.baton/model-cache/` | The last full model list for each harness |
+| `~/.baton/model-cache/` | The last full model list for each harness and named profile |
 | `baton.json` in a repository root | Shared worktree directories |
 
 `config.json` is written with owner-only permissions on Unix. `/auth` and `/settings` refuse a malformed file instead of replacing it, so a hand-edit error never deletes your keys.
@@ -45,8 +45,32 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `<provider>.mode` | `subscription` or `api` |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |
+| `profiles.<provider>.<name>` | A named alternate auth entry for that harness |
+| `activeProfiles.<provider>` | The named profile that harness uses; omit it for the provider entry |
 
 Unknown provider and notification fields survive a write.
+
+## Named profiles
+
+A profile is a complete provider entry. It does not inherit a missing field from the provider entry, so a profile that sets only a key still resolves its mode from the harness config and the ambient environment.
+
+```json
+{
+  "codex": { "mode": "subscription" },
+  "activeProfiles": { "codex": "work" },
+  "profiles": {
+    "codex": {
+      "work": { "mode": "api", "api_key_env": "WORK_OPENAI_KEY" }
+    }
+  }
+}
+```
+
+`/profile` opens a provider picker. `/profile codex` lists `default` and every profile; Enter applies the highlighted row. `/profile codex work` switches directly and `/profile codex default` clears the choice. Completion offers every provider after `/profile ` and every profile after `/profile codex `.
+
+The banner and `/status` name the active profile. `/auth` reads that profile and writes the billing mode back to it. A switch applies to the next turn and is refused while a turn or orchestration runs. Profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit; `default` is reserved for the provider entry. An unsafe or missing active name falls back to the provider entry instead of blocking every turn.
+
+The model cache is stored per provider and profile. `defaultModels` is still one model per harness, not per profile.
 
 ## Key lookup
 
@@ -56,7 +80,7 @@ A key resolves in this order:
 2. The harness's own settings.
 3. The environment variable.
 
-`baton secret check` names the winning source for every harness without printing the key.
+`baton secret check` names the winning source and active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
 
 ## Permission modes
 

@@ -407,6 +407,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/effort` | Pick a reasoning effort on Codex or Claude; `/effort default` clears it |
 | `/mode` | Pick a permission mode for harnesses that support it: `default`, `acceptEdits`, `bypassPermissions`, or `plan` |
 | `/auth` | Pick a billing mode for any harness; `/auth codex` scopes it. Queries stay available during work; writes wait until it ends |
+| `/profile` | Pick a named provider profile or return a harness to its default entry; the banner and `/status` name the active profile |
 | `/login` | Sign in to a harness; pick one from the list or run `/login codex` |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs |
 | `/goal` | Set, pause, resume, or clear the thread goal |
@@ -827,6 +828,8 @@ Roles choose the harness, model, effort, and prompt for planning, implementation
 ### 13.5 Harness config
 
 Baton reads Claude settings, Codex config, and the OpenCode model setting. A key resolves from `~/.baton/config.json` first, then the harness config, then the environment. `baton secret check` names the winning source for every harness without printing the key. `~/.baton/config.json` supplies provider overrides, including API keys and, for Grok or Antigravity, a custom endpoint. Keys can also come from the environment or the Claude or Codex config. An explicit `config.json` value wins. `/auth` shows which key variable Baton will read.
+
+A provider can hold several named auth entries. Put them under `profiles.<provider>.<name>`, select one with `activeProfiles.<provider>`, and switch with `/profile`. The provider entry stays the default, `/profile <provider> default` returns to it, and the model cache keeps one file per provider and profile. A switch applies to the next turn and is refused while work runs.
 
 ### 13.6 Terminal capabilities
 

@@ -16,6 +16,10 @@ const GH_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REVIEW_BODY_CHARS: usize = 20_000;
 const GIT_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+#[cfg(test)]
+const BUSY_SPAWN_ATTEMPTS: usize = 20;
+#[cfg(test)]
+const BUSY_SPAWN_DELAY: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatus {
@@ -1320,6 +1324,34 @@ fn live_remote_heads(
     Ok(heads)
 }
 
+// A test-only executable is written just before it runs, and another test's
+// fork can inherit that write handle until it execs. Only test builds retry
+// that transient ETXTBSY; a production spawn gets one attempt.
+#[cfg(not(test))]
+fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
+    command
+        .spawn()
+        .with_context(|| format!("cannot run {label}"))
+}
+
+#[cfg(test)]
+fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
+    let mut attempts = 0;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts < BUSY_SPAWN_ATTEMPTS =>
+            {
+                attempts += 1;
+                std::thread::sleep(BUSY_SPAWN_DELAY);
+            }
+            Err(error) => return Err(error).with_context(|| format!("cannot run {label}")),
+        }
+    }
+}
+
 pub(crate) fn run_command_with_timeout(
     mut command: Command,
     label: &str,
@@ -1331,9 +1363,7 @@ pub(crate) fn run_command_with_timeout(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("cannot run {label}"))?;
+    let mut child = spawn_child(&mut command, label)?;
     let mut stdout = child
         .stdout
         .take()
@@ -2494,6 +2524,30 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_busy_test_executable_is_retried_until_the_writer_closes() {
+        let repo = repo();
+        let script = fake_gh(repo.path(), "fake-gh-busy", "printf ready");
+        let handle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap();
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(handle);
+        });
+        let output = run_command_with_timeout(
+            Command::new(&script),
+            "busy fake gh",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        closer.join().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "ready");
     }
 
     #[test]

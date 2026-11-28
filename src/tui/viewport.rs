@@ -23,7 +23,9 @@ pub fn wrapped_rows(text: &str, cols: usize) -> usize {
 }
 
 pub fn message_height(message: &ViewportItem, cols: usize) -> usize {
-    1 + usize::from(message.has_label) + wrapped_rows(&message.text, cols) + usize::from(message.has_usage)
+    1 + usize::from(message.has_label)
+        + wrapped_rows(&message.text, cols)
+        + usize::from(message.has_usage)
 }
 
 pub fn window_messages<'a>(
@@ -40,7 +42,10 @@ pub fn window_messages<'a>(
         };
     }
 
-    let total_height: usize = messages.iter().map(|message| message_height(message, cols)).sum();
+    let total_height: usize = messages
+        .iter()
+        .map(|message| message_height(message, cols))
+        .sum();
 
     if scroll_offset == 0 {
         let mut visible: Vec<&ViewportItem> = Vec::new();

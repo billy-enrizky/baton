@@ -1083,6 +1083,13 @@ pub struct TuiState {
     open_tabs: Vec<OpenThreadTab>,
     background_runs: std::collections::HashMap<String, ThreadRunState>,
     secondary_tab: Option<String>,
+    /// A terminal shown beside the transcript. While it exists it owns every
+    /// key, so the composer is visible but unfocused.
+    secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
+    terminal_focus: bool,
+    /// The secondary terminal's drawn size, so the event loop can forward a
+    /// resize without recomputing the layout.
+    terminal_area: std::cell::Cell<(u16, u16)>,
     /// The last model-reported context window for each thread. Session-only:
     /// a harness that never reports one leaves the percentage unknown.
     context_windows: std::collections::HashMap<String, i64>,
@@ -1271,6 +1278,9 @@ pub fn run_tui(
         open_tabs,
         background_runs: std::collections::HashMap::new(),
         secondary_tab: None,
+        secondary_terminal: None,
+        terminal_focus: false,
+        terminal_area: std::cell::Cell::new((0, 0)),
         context_windows: std::collections::HashMap::new(),
         context_used: std::collections::HashMap::new(),
         secondary_split: 50,
@@ -1574,6 +1584,13 @@ pub fn run_tui(
             let _ = pane.resize(size.width.max(1), rows);
             let _ = pane.pump();
         }
+        if let Some(pane) = state.secondary_terminal.as_mut() {
+            let (width, height) = state.terminal_area.get();
+            if width > 0 && height > 2 {
+                let _ = pane.resize(width, height - 2);
+            }
+            let _ = pane.pump();
+        }
         spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
         terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
     }
@@ -1649,6 +1666,16 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
         }
         return;
     }
+    if state.terminal_focus {
+        if let Some(pane) = state.secondary_terminal.as_mut() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => pane.scroll_up(3),
+                MouseEventKind::ScrollDown => pane.scroll_down(3),
+                _ => {}
+            }
+        }
+        return;
+    }
     let input_index = input_index_at(state, mouse.column, mouse.row);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -1705,6 +1732,20 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
 fn handle_paste(state: &mut TuiState, text: &str) {
     if text.is_empty() {
         return;
+    }
+    if state.terminal_focus {
+        let outcome = state
+            .secondary_terminal
+            .as_mut()
+            .map(|pane| pane.write_text(text));
+        match outcome {
+            Some(Ok(_)) => return,
+            Some(Err(error)) => {
+                state.notice = Some(format!("cannot paste into the terminal: {error}"));
+                return;
+            }
+            None => state.terminal_focus = false,
+        }
     }
     if let Overlay::Terminal { pane } = &mut state.overlay {
         if let Err(error) = pane.write_text(text) {
@@ -3111,14 +3152,17 @@ fn start_orchestration(
     let (provider, model) = match coordinator {
         Some(coordinator) => coordinator,
         None => {
-            let planner =
-                match load_orchestration_coordinator(&home, &effective_goal, plan_path.as_deref()) {
-                    Ok(role) => role,
-                    Err(error) => {
-                        state.notice = Some(format!("cannot load roles: {error}"));
-                        return;
-                    }
-                };
+            let planner = match load_orchestration_coordinator(
+                &home,
+                &effective_goal,
+                plan_path.as_deref(),
+            ) {
+                Ok(role) => role,
+                Err(error) => {
+                    state.notice = Some(format!("cannot load roles: {error}"));
+                    return;
+                }
+            };
             (planner.provider, planner.model)
         }
     };
@@ -4481,16 +4525,22 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/term" => {
-            for agent in crate::config::load_terminal_config(&state.home).agents.iter() {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "--split",
+                "run the terminal beside the transcript",
+            );
+            for agent in crate::config::load_terminal_config(&state.home)
+                .agents
+                .iter()
+            {
                 if !crate::config::is_safe_terminal_agent_id(&agent.id)
                     || !crate::config::is_safe_terminal_command(&agent.command)
                 {
                     continue;
                 }
-                let description = agent
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| agent.command.clone());
+                let description = agent.label.clone().unwrap_or_else(|| agent.command.clone());
                 push_suggestion(
                     &mut suggestions,
                     command,
@@ -6710,133 +6760,168 @@ fn pane_switch_blocked_notice(state: &TuiState) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalOutcome {
+    Handled,
+    Closed,
+}
+
+/// Every key belongs to the terminal until the user closes it. The caller owns
+/// the pane's placement, so closing reports back instead of detaching here.
+fn terminal_key(
+    state: &mut TuiState,
+    pane: &mut crate::terminal::TerminalPane,
+    key: KeyEvent,
+) -> TerminalOutcome {
+    // Ctrl+G belongs to Baton; every other key, Ctrl+C included, belongs
+    // to the child, so this runs before the global chords below. Ctrl+] and
+    // Ctrl+\ are unusable here because crossterm reports them as Ctrl+5
+    // and Ctrl+4, which is the same byte a shell sees.
+    if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        state.notice = Some("terminal closed".into());
+        return TerminalOutcome::Closed;
+    }
+    if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        let captured = pane.capture_visible();
+        if captured.trim().is_empty() {
+            state.notice = Some("the terminal screen is empty".into());
+            return TerminalOutcome::Handled;
+        }
+        let lines = captured.lines().count();
+        let existing = state.input.trim_end().to_string();
+        let block = format!("terminal output:\n```\n{captured}\n```");
+        let next = if existing.is_empty() {
+            block
+        } else {
+            format!("{existing}\n{block}")
+        };
+        state.set_input(next);
+        state.notice = Some(format!(
+            "inserted {lines} terminal line(s) into the composer"
+        ));
+        return TerminalOutcome::Closed;
+    }
+    if key.code == KeyCode::F(6) {
+        if pane.copy_mode().is_some() {
+            pane.leave_copy_mode();
+        } else {
+            pane.enter_copy_mode();
+        }
+        return TerminalOutcome::Handled;
+    }
+    if let Some(input) = pane.search_input().map(str::to_string) {
+        match key.code {
+            KeyCode::Esc => pane.clear_search(),
+            KeyCode::Backspace => pane.search_backspace(),
+            KeyCode::Enter => {
+                if !pane.find_next() {
+                    state.notice = Some(format!("no match for \"{input}\""));
+                }
+            }
+            KeyCode::Char(character)
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                pane.search_push(character);
+            }
+            _ => {}
+        }
+        return TerminalOutcome::Handled;
+    }
+    if pane.copy_mode().is_some() {
+        match key.code {
+            KeyCode::Esc => pane.leave_copy_mode(),
+            KeyCode::Char('/') => pane.start_search(),
+            KeyCode::Char('n') => {
+                if pane.search_query().is_some() {
+                    if !pane.find_next() {
+                        state.notice = Some("no more matches".into());
+                    }
+                } else {
+                    state.notice = Some("press / to search the scrollback".into());
+                }
+            }
+            KeyCode::Char('v') => pane.copy_toggle_anchor(),
+            KeyCode::Char('y') => {
+                let text = pane.copy_selection();
+                if text.trim().is_empty() {
+                    state.notice = Some("nothing to copy from this line".into());
+                    return TerminalOutcome::Handled;
+                }
+                let lines = text.lines().count();
+                match crate::clipboard::copy(&text) {
+                    Ok(()) => {
+                        pane.leave_copy_mode();
+                        state.notice = Some(format!("copied {lines} line(s) from the terminal"));
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot copy from the terminal: {error}"))
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => pane.copy_move(-1, 0),
+            KeyCode::Down | KeyCode::Char('j') => pane.copy_move(1, 0),
+            KeyCode::Left | KeyCode::Char('h') => pane.copy_move(0, -1),
+            KeyCode::Right | KeyCode::Char('l') => pane.copy_move(0, 1),
+            KeyCode::PageUp => {
+                pane.scroll_up(10);
+                pane.copy_move(-10, 0);
+            }
+            KeyCode::PageDown => {
+                pane.scroll_down(10);
+                pane.copy_move(10, 0);
+            }
+            _ => {}
+        }
+        return TerminalOutcome::Handled;
+    }
+    if key.modifiers.contains(KeyModifiers::SHIFT) {
+        match key.code {
+            KeyCode::PageUp => {
+                pane.scroll_up(10);
+                return TerminalOutcome::Handled;
+            }
+            KeyCode::PageDown => {
+                pane.scroll_down(10);
+                return TerminalOutcome::Handled;
+            }
+            _ => {}
+        }
+    }
+    if let Err(error) = pane.write_key(key) {
+        state.notice = Some(format!("cannot write to the terminal: {error}"));
+    }
+    TerminalOutcome::Handled
+}
+
 fn handle_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
-    if let Overlay::Terminal { pane } = &mut state.overlay {
-        // Ctrl+G belongs to Baton; every other key, Ctrl+C included, belongs
-        // to the child, so this runs before the global chords below. Ctrl+] and
-        // Ctrl+\ are unusable here because crossterm reports them as Ctrl+5
-        // and Ctrl+4, which is the same byte a shell sees.
-        if key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if state.terminal_focus {
+        let Some(mut pane) = state.secondary_terminal.take() else {
+            state.terminal_focus = false;
+            return;
+        };
+        if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
+            state.secondary_terminal = Some(pane);
+        } else {
             pane.kill();
-            state.overlay = Overlay::None;
-            state.notice = Some("terminal closed".into());
-            return;
+            state.terminal_focus = false;
         }
-        if key.code == KeyCode::Char('y') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            let captured = pane.capture_visible();
-            if captured.trim().is_empty() {
-                state.notice = Some("the terminal screen is empty".into());
-                return;
-            }
-            let lines = captured.lines().count();
-            let existing = state.input.trim_end().to_string();
-            let block = format!("terminal output:\n```\n{captured}\n```");
-            let next = if existing.is_empty() {
-                block
-            } else {
-                format!("{existing}\n{block}")
-            };
-            state.overlay = Overlay::None;
-            state.set_input(next);
-            state.notice = Some(format!(
-                "inserted {lines} terminal line(s) into the composer"
-            ));
-            return;
-        }
-        if key.code == KeyCode::F(6) {
-            if pane.copy_mode().is_some() {
-                pane.leave_copy_mode();
-            } else {
-                pane.enter_copy_mode();
-            }
-            return;
-        }
-        if let Some(input) = pane.search_input().map(str::to_string) {
-            match key.code {
-                KeyCode::Esc => pane.clear_search(),
-                KeyCode::Backspace => pane.search_backspace(),
-                KeyCode::Enter => {
-                    if !pane.find_next() {
-                        state.notice = Some(format!("no match for \"{input}\""));
-                    }
-                }
-                KeyCode::Char(character)
-                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-                {
-                    pane.search_push(character);
-                }
-                _ => {}
-            }
-            return;
-        }
-        if pane.copy_mode().is_some() {
-            match key.code {
-                KeyCode::Esc => pane.leave_copy_mode(),
-                KeyCode::Char('/') => pane.start_search(),
-                KeyCode::Char('n') => {
-                    if pane.search_query().is_some() {
-                        if !pane.find_next() {
-                            state.notice = Some("no more matches".into());
-                        }
-                    } else {
-                        state.notice = Some("press / to search the scrollback".into());
-                    }
-                }
-                KeyCode::Char('v') => pane.copy_toggle_anchor(),
-                KeyCode::Char('y') => {
-                    let text = pane.copy_selection();
-                    if text.trim().is_empty() {
-                        state.notice = Some("nothing to copy from this line".into());
-                        return;
-                    }
-                    let lines = text.lines().count();
-                    match crate::clipboard::copy(&text) {
-                        Ok(()) => {
-                            pane.leave_copy_mode();
-                            state.notice =
-                                Some(format!("copied {lines} line(s) from the terminal"));
-                        }
-                        Err(error) => {
-                            state.notice = Some(format!("cannot copy from the terminal: {error}"))
-                        }
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k') => pane.copy_move(-1, 0),
-                KeyCode::Down | KeyCode::Char('j') => pane.copy_move(1, 0),
-                KeyCode::Left | KeyCode::Char('h') => pane.copy_move(0, -1),
-                KeyCode::Right | KeyCode::Char('l') => pane.copy_move(0, 1),
-                KeyCode::PageUp => {
-                    pane.scroll_up(10);
-                    pane.copy_move(-10, 0);
-                }
-                KeyCode::PageDown => {
-                    pane.scroll_down(10);
-                    pane.copy_move(10, 0);
-                }
-                _ => {}
-            }
-            return;
-        }
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
-            match key.code {
-                KeyCode::PageUp => {
-                    pane.scroll_up(10);
-                    return;
-                }
-                KeyCode::PageDown => {
-                    pane.scroll_down(10);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        if let Err(error) = pane.write_key(key) {
-            state.notice = Some(format!("cannot write to the terminal: {error}"));
+        return;
+    }
+    if matches!(state.overlay, Overlay::Terminal { .. }) {
+        let Overlay::Terminal { pane } = std::mem::replace(&mut state.overlay, Overlay::None)
+        else {
+            unreachable!("matched a terminal overlay")
+        };
+        let mut pane = pane;
+        if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
+            state.overlay = Overlay::Terminal { pane };
+        } else {
+            pane.kill();
         }
         return;
     }
@@ -9062,13 +9147,8 @@ fn handle_key(
                         .and_then(|index| matches.get(*index))
                         .cloned()
                     {
-                        if launch_picker_editor(
-                            state,
-                            store,
-                            "grep",
-                            &found.path,
-                            Some(found.line),
-                        ) {
+                        if launch_picker_editor(state, store, "grep", &found.path, Some(found.line))
+                        {
                             return;
                         }
                     } else {
@@ -11955,11 +12035,10 @@ fn handle_command(
                 entries = agent_entries(state);
             }
             for live in &state.live_subagents {
-                let duplicate = live.id.as_deref().is_some_and(|id| {
-                    entries
-                        .iter()
-                        .any(|entry| entry.id.as_deref() == Some(id))
-                });
+                let duplicate = live
+                    .id
+                    .as_deref()
+                    .is_some_and(|id| entries.iter().any(|entry| entry.id.as_deref() == Some(id)));
                 if !duplicate {
                     entries.push(live.clone());
                 }
@@ -12344,6 +12423,8 @@ fn handle_command(
         "/term" => {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             let terminal = crate::config::load_terminal_config(&state.home);
+            let split = args.first().map(String::as_str) == Some("--split");
+            let args = if split { &args[1..] } else { &args[..] };
             let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
                 let (program, program_args) =
                     terminal.configured_shell().unwrap_or_else(terminal_shell);
@@ -12381,10 +12462,18 @@ fn handle_command(
                 24,
             ) {
                 Ok(pane) => {
-                    state.overlay = Overlay::Terminal {
-                        pane: Box::new(pane),
-                    };
-                    state.notice = Some(format!("terminal · {program} · ctrl+g close"));
+                    if split {
+                        state.secondary_terminal = Some(Box::new(pane));
+                        state.terminal_focus = true;
+                        state.notice = Some(format!(
+                            "terminal in the secondary pane · {program} · ctrl+g closes"
+                        ));
+                    } else {
+                        state.overlay = Overlay::Terminal {
+                            pane: Box::new(pane),
+                        };
+                        state.notice = Some(format!("terminal · {program} · ctrl+g close"));
+                    }
                 }
                 Err(error) => {
                     state.notice = Some(format!("cannot open a terminal: {error}"));
@@ -14635,7 +14724,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
 
     draw_tabs(frame, chunks[0], state);
     let transcript_area = chunks[1];
-    let has_secondary_pane = state.secondary_tab.is_some() || state.secondary_diff.is_some();
+    let has_secondary_pane = state.secondary_tab.is_some()
+        || state.secondary_diff.is_some()
+        || state.secondary_terminal.is_some();
     let pane_split =
         has_secondary_pane && (transcript_area.width >= 100 || transcript_area.height >= 24);
     state
@@ -17896,7 +17987,10 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
             .border_style(Style::default().fg(COLORS.muted));
         frame.render_widget(
             Paragraph::new(vec![
-                Line::styled("no plan available for this thread", Style::default().fg(COLORS.muted)),
+                Line::styled(
+                    "no plan available for this thread",
+                    Style::default().fg(COLORS.muted),
+                ),
                 Line::styled("esc close", Style::default().fg(COLORS.muted)),
             ])
             .block(block),
@@ -17948,8 +18042,7 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
                     "in_progress" => ("▸", COLORS.accent),
                     _ => ("·", COLORS.muted),
                 };
-                let mut safe =
-                    crate::sanitize::sanitize_terminal_text(&entry.content).into_owned();
+                let mut safe = crate::sanitize::sanitize_terminal_text(&entry.content).into_owned();
                 if let Some(priority) = entry.priority.as_deref() {
                     safe.push_str(&format!(
                         " ({})",
@@ -19007,7 +19100,11 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
     }
     let (options_len, allow_custom, multi_select) = {
         let prompt = &question.questions[question.index];
-        (prompt.options.len(), prompt.allow_custom, prompt.multi_select)
+        (
+            prompt.options.len(),
+            prompt.allow_custom,
+            prompt.multi_select,
+        )
     };
     let row_count = options_len + usize::from(allow_custom);
     match key.code {
@@ -20025,6 +20122,11 @@ fn draw_secondary_pane(
     area: Rect,
     spinner_frame: usize,
 ) {
+    if let Some(pane) = &state.secondary_terminal {
+        state.terminal_area.set((area.width, area.height));
+        draw_terminal(frame, area, pane, state.notice.as_deref());
+        return;
+    }
     if let Some(diff) = &state.secondary_diff {
         draw_secondary_diff(frame, state, area, diff);
         return;
@@ -20903,6 +21005,9 @@ mod tests {
             open_tabs,
             background_runs: std::collections::HashMap::new(),
             secondary_tab: None,
+            secondary_terminal: None,
+            terminal_focus: false,
+            terminal_area: std::cell::Cell::new((0, 0)),
             context_windows: std::collections::HashMap::new(),
             context_used: std::collections::HashMap::new(),
             secondary_split: 50,
@@ -22781,10 +22886,7 @@ mod tests {
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("options: orchestrate · [single]"), "{text}");
         assert!(text.contains("permission mode · read-only"), "{text}");
-        assert!(
-            text.contains("api key · read-only"),
-            "{text}"
-        );
+        assert!(text.contains("api key · read-only"), "{text}");
     }
 
     #[test]
@@ -23946,7 +24048,10 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        assert!(receiver.try_recv().is_err(), "an empty selection must not answer");
+        assert!(
+            receiver.try_recv().is_err(),
+            "an empty selection must not answer"
+        );
         assert_eq!(state.questions.len(), 1);
 
         handle_key(
@@ -29311,13 +29416,21 @@ mod tests {
         handle_command(&mut state, &store, &engine_command_sender, "/limits");
         assert!(matches!(
             receiver.try_recv(),
-            Ok(EngineCommand::ReadRateLimits { provider: ProviderId::Codex, request_id: 1, .. })
+            Ok(EngineCommand::ReadRateLimits {
+                provider: ProviderId::Codex,
+                request_id: 1,
+                ..
+            })
         ));
         state.thread.current_provider = ProviderId::Claude;
         handle_command(&mut state, &store, &engine_command_sender, "/limits");
         assert!(matches!(
             receiver.try_recv(),
-            Ok(EngineCommand::ReadRateLimits { provider: ProviderId::Claude, request_id: 2, .. })
+            Ok(EngineCommand::ReadRateLimits {
+                provider: ProviderId::Claude,
+                request_id: 2,
+                ..
+            })
         ));
 
         apply_engine_event(
@@ -35106,7 +35219,10 @@ exit 1
         );
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(notice.contains("no open issues in example/repo"), "{notice}");
+        assert!(
+            notice.contains("no open issues in example/repo"),
+            "{notice}"
+        );
         assert!(notice.contains("/task <issue-number>"), "{notice}");
     }
 
@@ -38540,7 +38656,10 @@ exit 1
         state.thread.current_provider = ProviderId::Claude;
         state.thread.current_model = Some("thread-model".to_string());
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("orchestrate · thread claude/thread-model"), "{text}");
+        assert!(
+            text.contains("orchestrate · thread claude/thread-model"),
+            "{text}"
+        );
         assert!(!text.contains("coordinator claude/thread-model"), "{text}");
     }
 
@@ -39948,10 +40067,7 @@ exit 1
         );
         assert_eq!(state.live_subagents.len(), 1);
         assert_eq!(state.live_subagents[0].status, "done");
-        assert_eq!(
-            state.live_subagents[0].label,
-            "Explore · found the parser"
-        );
+        assert_eq!(state.live_subagents[0].label, "Explore · found the parser");
         handle_command(&mut state, &store, &sender, "/agents");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("done · live"), "{text}");
@@ -40883,5 +40999,103 @@ exit 1
                 .any(|suggestion| suggestion.description.starts_with("schedule ·")),
             "{suggestions:?}"
         );
+    }
+
+    #[test]
+    fn term_split_shows_the_terminal_beside_the_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/term --split /bin/echo split-ran",
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.terminal_focus, "the pane did not take the keys");
+        assert!(state.secondary_terminal.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Some(pane) = state.secondary_terminal.as_mut() {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("split-ran") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("split-ran"), "{screen}");
+        assert!(
+            screen.contains("Ask anything"),
+            "the transcript and composer must stay visible: {screen}"
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        );
+        assert!(state.secondary_terminal.is_none());
+        assert!(!state.terminal_focus);
+        assert_eq!(state.notice.as_deref(), Some("terminal closed"));
+    }
+
+    #[test]
+    fn term_split_owns_keys_and_ctrl_y_inserts_into_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/term --split /bin/cat",
+        );
+
+        for character in ['o', 'k'] {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        assert!(
+            state.input.is_empty(),
+            "typing reached the composer instead of the terminal"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut screen = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Some(pane) = state.secondary_terminal.as_mut() {
+                pane.pump().unwrap();
+            }
+            screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+            if screen.contains("ok") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(screen.contains("ok"), "{screen}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        );
+        assert!(state.secondary_terminal.is_none());
+        assert!(!state.terminal_focus);
+        assert!(state.input.contains("ok"), "{}", state.input);
+        assert!(state.input.contains("```"), "{}", state.input);
     }
 }

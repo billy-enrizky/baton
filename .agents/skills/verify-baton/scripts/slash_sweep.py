@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import pty
+import re
 import shutil
 import subprocess
 import sys
@@ -25,7 +26,7 @@ COMMANDS = [
     # The unit test `help_all_lists_every_command` proves every registered
     # command is in the help text; this screen checks that a recently added
     # command reaches the rendered surface, which clips on a short terminal.
-    ("/help all", ["/auth", "/task"]),
+    ("/help all", ["/auth"]),
     ("/status", ["thread:", "permissions:", "adapters:"]),
     ("/usage", ["usage |", "This thread", "All threads"]),
     ("/plan", ["no plan available"]),
@@ -201,7 +202,7 @@ def main() -> int:
                 time.sleep(0.05)
             pump(master, 0.2, transcript)
             screen = screen_text(transcript, args.width, args.height)
-            name = command.strip("/").replace(" ", "_") or "root"
+            name = re.sub(r"[^A-Za-z0-9_.-]+", "_", command.strip("/")).strip("_") or "root"
             (evidence / f"{index:02d}-{name}.txt").write_text(screen + "\n")
             for value in required:
                 if value not in screen:

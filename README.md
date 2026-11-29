@@ -281,7 +281,7 @@ One harness handles every turn. Use `/switch` to change it and `/model` to chang
 
 ### 4.3 Orchestrate mode
 
-Orchestrate is the default. A composer prompt becomes a goal, a planner splits it, and workers run in separate worktrees. Use a bare `/orchestrate` to switch modes or open a plan-only goal.
+Orchestrate is the default. A composer prompt becomes a goal, a planner splits it, and workers run in separate worktrees. Each worker checkout runs a trusted `baton.json` setup before its implementor hook and provider turn, so dependencies are ready even when `/multi --worktrees` fans out across harnesses. Use a bare `/orchestrate` to switch modes or open a plan-only goal.
 
 ### 4.4 Open an existing thread
 
@@ -292,7 +292,7 @@ baton threads
 
 `baton threads` lists each thread's short id, title, harness, effective profile, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
 
-`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton project remove <path>` removes only the registration; threads and their project identity stay. A repository can list setup commands in `baton.json` under `worktree.setup`. `baton project trust <path>` records the exact config bytes. A trusted setup runs automatically after `/task`, `/worktree`, or `baton task` creates a new checkout; an untrusted or changed config is skipped with a notice. `baton project setup <path>` remains the explicit path, prints each command, and asks for confirmation unless `--yes` is set. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
+`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton project remove <path>` removes only the registration; threads and their project identity stay. A repository can list setup commands in `baton.json` under `worktree.setup`. `baton project trust <path>` records the exact config bytes. A trusted setup runs automatically after `/task`, `/worktree`, or `baton task` creates a new checkout, and in every worker worktree created by orchestration, `/multi --worktrees`, or `baton spawn`; an untrusted or changed config is skipped. `baton project setup <path>` remains the explicit path, prints each command, and asks for confirmation unless `--yes` is set. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
 
 ### 4.5 Keep several threads open
 
@@ -429,7 +429,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/auth` | Pick a billing mode for any harness; `/auth codex` scopes it. Queries stay available during work; writes wait until it ends |
 | `/profile` | Pick a named provider profile or return a harness to its default entry; `n` clones, `e` edits the key variable, inline key, endpoint, or billing mode, `r` renames, and `d` deletes a named profile in the scoped picker; the banner and `/status` name the active profile |
 | `/login` | Sign in to a harness; pick one from the list or run `/login codex` |
-| `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs |
+| `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the thread goal |
 | `/settings` | Change the global default session mode and terminal bell, and inspect harness settings |
 | `/roles` | Inspect the four roles, models, and prompt sources |
@@ -476,7 +476,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 |---|---|
 | `/orchestrate on`, `/orchestrate off` | Switch this thread between orchestrate and single mode |
 | `/orchestrate --plan-only <goal>` | Preview the plan before workers start |
-| `/multi` | Fan one prompt across providers, or use isolated worktrees |
+| `/multi` | Fan one prompt across providers, or use isolated worktrees that each run a trusted repository setup |
 | `/questions` | List open worker questions and open the worker thread to answer |
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
 | `/agents` | Inspect subagent calls, live and persisted |

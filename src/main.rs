@@ -136,7 +136,14 @@ fn main_result(started: Instant) -> Result<()> {
             }
             return Ok(());
         }
-        cli::Commands::Exec { prompt, json, stream_json, no_review, no_handoff } => {
+        cli::Commands::Exec {
+            prompt,
+            json,
+            stream_json,
+            no_review,
+            no_handoff,
+            preview_handoff,
+        } => {
             if cli.mode.is_some() {
                 anyhow::bail!(
                     "--mode applies to the interactive TUI; use `baton orchestrate` for a non-interactive run"
@@ -176,6 +183,39 @@ fn main_result(started: Instant) -> Result<()> {
                 thread.reasoning_effort = requested_effort.clone();
                 thread
             };
+            if preview_handoff {
+                if is_new {
+                    eprintln!("no handoff needed for a new thread");
+                    return Ok(());
+                }
+                let target_provider = requested_provider.unwrap_or(thread.current_provider);
+                if let Some(hint) = doctor::missing_provider_hint(target_provider) {
+                    anyhow::bail!(hint);
+                }
+                let preview = {
+                    let guard = store.lock().unwrap();
+                    baton::handoff::preview_from_store(
+                        &guard,
+                        &thread,
+                        target_provider,
+                        &home,
+                        &prompt,
+                    )?
+                };
+                match preview {
+                    Some(preview) => {
+                        println!("{}", preview.payload);
+                        eprintln!(
+                            "handoff preview: {} unseen turn(s) for {target_provider}",
+                            preview.unseen
+                        );
+                    }
+                    None => eprintln!(
+                        "no handoff needed; {target_provider} has seen every prior turn"
+                    ),
+                }
+                return Ok(());
+            }
             if !is_new {
                 let guard = store.lock().unwrap();
                 if let Some(provider) = requested_provider {

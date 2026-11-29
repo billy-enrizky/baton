@@ -870,6 +870,18 @@ fn project_setup_runs_only_after_trust_and_records_an_audit_row() {
     let digest = value["config_sha256"].as_str().unwrap().to_string();
     assert_eq!(digest.len(), 64);
 
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed["projects"][0]["config"], "ready");
+    assert_eq!(listed["projects"][0]["trusted"], true);
+    assert_eq!(listed["projects"][0]["setup_commands"], 1);
+    assert_eq!(listed["projects"][0]["config_sha256"], digest);
+
     let no_yes = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args([
             "project",
@@ -956,6 +968,17 @@ fn project_setup_runs_only_after_trust_and_records_an_audit_row() {
     assert!(untrust.status.success());
     let value: serde_json::Value = serde_json::from_slice(&untrust.stdout).unwrap();
     assert_eq!(value["removed"], true);
+
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(
+        listed["projects"].as_array().unwrap().is_empty(),
+        "an untrusted project with no thread or registration disappears"
+    );
 }
 
 #[test]

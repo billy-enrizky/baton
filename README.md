@@ -292,6 +292,8 @@ baton threads
 
 `baton threads` lists each thread's short id, title, harness, effective profile, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
 
+`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
+
 ### 4.5 Keep several threads open
 
 Each thread you open stays in a tab strip above the transcript. The active tab is highlighted and shows its position, from `1:` to `9:`. Press Alt plus a number to jump to that tab, so you can move between an implementation thread, a review thread, and a side chat without going back to the picker.
@@ -437,7 +439,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | Command | What it does |
 |---|---|
 | `/threads`, `/open`, `/pin`, `/inbox` | List, open, pin, or triage threads; `/threads all` includes archived threads |
-| `/projects` | List recent projects across the local store, grouped by repository root; Enter opens the latest thread in the selected project |
+| `/projects` | List registered and recent projects across the local store, grouped by repository root; Enter opens the latest thread in the selected project, and a project with no thread yet reports how to start one |
 | `/snooze` | Hide this thread from `/inbox` for an hour, four hours, a day, a week, or until you wake it with `forever`; clear any snooze with `off`; a new failure or question after the snooze wakes it early |
 | `/snippets` | List, add, or remove prompt commands under `.baton/commands` or `--global` under `~/.baton/commands`; a template expands `{{args}}` and `{{cwd}}`, a project command shadows a user command with the same name, a template that starts with `!` runs as a shell command, and a `description` or `label` frontmatter key becomes the label shown in the list |
 | `/schedule` | Open the schedule view; `p` pauses or resumes the selected row, `d` removes it after a second press, and Enter opens its thread. `/schedule add` starts a thread, cron, and prompt form; a blank thread uses the current one |

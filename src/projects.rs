@@ -14,19 +14,19 @@ pub struct ProjectRow {
     pub name: String,
     pub threads: usize,
     pub last_active: String,
-    pub latest_thread: String,
-    pub latest_title: String,
+    pub latest_thread: Option<String>,
+    pub latest_title: Option<String>,
 }
 
-/// Groups every stored thread under its repository identity root. The store
-/// returns threads newest first, so the first thread of each group supplies
-/// the latest activity and the thread a picker opens.
+/// Groups every stored thread under its repository identity root and merges
+/// registered projects that have no thread yet. The store returns threads
+/// newest first, so the first thread of a group supplies its latest activity
+/// and the thread a picker opens.
 pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
     let limit = limit.clamp(1, MAX_LIMIT);
-    let threads = store.list_threads_all(None)?;
-    let mut rows: Vec<ProjectRow> = Vec::new();
-    let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for thread in threads {
+    let mut groups: std::collections::HashMap<String, ProjectRow> =
+        std::collections::HashMap::new();
+    for thread in store.list_threads_all(None)? {
         let root = thread
             .project_root
             .clone()
@@ -35,23 +35,50 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
                     .map(|path| path.to_string_lossy().to_string())
             })
             .unwrap_or_else(|| thread.cwd.clone());
-        if let Some(position) = positions.get(&root).copied() {
-            rows[position].threads += 1;
-            continue;
-        }
-        if rows.len() == limit {
-            continue;
-        }
-        positions.insert(root.clone(), rows.len());
-        rows.push(ProjectRow {
-            name: project_name(&root),
+        let name = project_name(&root);
+        let entry = groups.entry(root.clone()).or_insert_with(|| ProjectRow {
+            name,
             root,
-            threads: 1,
-            last_active: thread.updated_at,
-            latest_thread: thread.id,
-            latest_title: thread.title,
+            threads: 0,
+            last_active: String::new(),
+            latest_thread: None,
+            latest_title: None,
         });
+        entry.threads += 1;
+        if entry.latest_thread.is_none() {
+            entry.latest_thread = Some(thread.id);
+            entry.latest_title = Some(thread.title);
+            entry.last_active = thread.updated_at;
+        }
     }
+    for project in store.list_projects()? {
+        if let Some(entry) = groups.get_mut(&project.root) {
+            if project.last_opened_at > entry.last_active {
+                entry.last_active = project.last_opened_at;
+            }
+            continue;
+        }
+        groups.insert(
+            project.root.clone(),
+            ProjectRow {
+                root: project.root.clone(),
+                name: project.name.clone(),
+                threads: 0,
+                last_active: project.last_opened_at.clone(),
+                latest_thread: None,
+                latest_title: None,
+            },
+        );
+    }
+    let mut rows: Vec<ProjectRow> = groups.into_values().collect();
+    rows.sort_by(|left, right| {
+        right
+            .last_active
+            .cmp(&left.last_active)
+            .then_with(|| left.name.cmp(&right.name))
+            .then_with(|| left.root.cmp(&right.root))
+    });
+    rows.truncate(limit);
     Ok(rows)
 }
 
@@ -145,15 +172,18 @@ mod tests {
             "the repo root is canonical"
         );
         assert_eq!(rows[0].threads, 2, "the worktree shares the repo project");
-        assert_eq!(rows[0].latest_thread, newer);
-        assert_eq!(rows[0].latest_title, "newer");
+        assert_eq!(rows[0].latest_thread.as_deref(), Some(newer.as_str()));
+        assert_eq!(rows[0].latest_title.as_deref(), Some("newer"));
         assert_eq!(rows[1].root, other.path().to_string_lossy());
-        assert_eq!(rows[1].latest_thread, other_thread);
+        assert_eq!(
+            rows[1].latest_thread.as_deref(),
+            Some(other_thread.as_str())
+        );
         assert_eq!(rows[1].threads, 1);
 
         let limited = list(&store, 1).unwrap();
         assert_eq!(limited.len(), 1);
-        assert_eq!(limited[0].latest_thread, newer);
+        assert_eq!(limited[0].latest_thread.as_deref(), Some(newer.as_str()));
 
         // A cleaned linked worktree loses its directory, but its thread keeps
         // the repository identity stored when the thread was created.
@@ -164,9 +194,39 @@ mod tests {
         assert!(!worktree.exists());
         let after_cleanup = list(&store, 10).unwrap();
         assert_eq!(after_cleanup.len(), 2, "{after_cleanup:?}");
-        assert_eq!(after_cleanup[0].latest_thread, newer);
+        assert_eq!(
+            after_cleanup[0].latest_thread.as_deref(),
+            Some(newer.as_str())
+        );
         assert_eq!(after_cleanup[0].threads, 2);
         let _ = older;
+    }
+
+    #[test]
+    fn registered_projects_appear_without_threads_and_merge_with_threads() {
+        let registered = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let root = registered.path().to_string_lossy().to_string();
+        store
+            .upsert_project(&root, "registered", "2026-01-01T00:00:00.000Z")
+            .unwrap();
+
+        let rows = list(&store, 10).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].threads, 0);
+        assert_eq!(rows[0].latest_thread, None);
+        assert_eq!(rows[0].latest_title, None);
+        assert_eq!(rows[0].last_active, "2026-01-01T00:00:00.000Z");
+
+        let thread = thread(&store, "registered thread", registered.path());
+        let rows = list(&store, 10).unwrap();
+        assert_eq!(rows.len(), 1, "the thread joins the registered project");
+        assert_eq!(rows[0].threads, 1);
+        assert_eq!(rows[0].latest_thread.as_deref(), Some(thread.as_str()));
+        assert!(
+            rows[0].last_active.as_str() > "2026-01-01T00:00:00.000Z",
+            "the newer thread activity wins"
+        );
     }
 
     #[test]

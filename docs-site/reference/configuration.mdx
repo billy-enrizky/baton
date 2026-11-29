@@ -26,7 +26,10 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
   "defaultProvider": "claude",
   "defaultMode": "single",
   "notifications": { "bell": false },
-  "defaultModels": { "claude": "claude-sonnet-5-5" },
+  "defaultModels": {
+    "claude": "claude-sonnet-5-5",
+    "codex/work": "gateway-model"
+  },
   "codex": { "apiKeyEnv": "OPENAI_API_KEY" },
   "antigravity": {
     "mode": "api",
@@ -41,7 +44,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultProvider` | The harness a new thread starts on |
 | `defaultMode` | `orchestrate` or `single` |
 | `notifications.bell` | Ring on turn end, an approval, and a provider question |
-| `defaultModels` | Model per harness |
+| `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
 | `<provider>.mode` | `subscription` or `api` |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |
@@ -70,7 +73,7 @@ A profile is a complete provider entry. It does not inherit a missing field from
 
 The banner and `/status` name the active profile. `/auth` reads that profile and writes the billing mode back to it. A switch applies to the next turn and is refused while a turn or orchestration runs; a persistent harness connection restarts when the effective key or endpoint changes. Profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit; `default` is reserved for the provider entry. An unsafe or missing active name falls back to the provider entry instead of blocking every turn.
 
-Each thread pins the profile it first used for a provider. The pin wins over `activeProfiles`, so changing the global profile affects new threads while an existing thread keeps its account. `/profile` rewrites the current thread's pin and the global choice. A pin to a deleted profile falls back to the provider entry. A native session records the profile that opened it; switching profiles clears that thread's native session and starts a new one with a handoff, and `baton resume`, a native fork, and a native rewind refuse a session from another profile. The model cache is stored per provider and profile. `defaultModels` is still one model per harness, not per profile.
+Each thread pins the profile it first used for a provider. The pin wins over `activeProfiles`, so changing the global profile affects new threads while an existing thread keeps its account. A `defaultModels` entry keyed `<provider>/<profile>` overrides the provider default for that profile; a blank value falls back to the provider default. `/profile` rewrites the current thread's pin and the global choice. A pin to a deleted profile falls back to the provider entry. A native session records the profile that opened it; switching profiles clears that thread's native session and starts a new one with a handoff, and `baton resume`, a native fork, and a native rewind refuse a session from another profile. The model cache is stored per provider and profile. `defaultModels` is still one model per harness, not per profile.
 
 ## Key lookup
 

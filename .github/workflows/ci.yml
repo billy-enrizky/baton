@@ -281,6 +281,26 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/debt-selftest.sh"
+      # Pull requests stay on the Linux check so the one-minute feedback target
+      # is not spent on a second toolchain. Main pushes and merge groups compile
+      # the Windows target before a release tag can be cut.
+      - name: Windows cross-check setup
+        run: |
+          set -euo pipefail
+          if [ '${{ github.event_name }}' = "pull_request" ]; then
+            echo "pull request: Windows cross-check runs on main and merge groups"
+            exit 0
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          rustup target add x86_64-pc-windows-gnu
+      - name: Windows cross-check
+        run: |
+          set -euo pipefail
+          if [ '${{ github.event_name }}' = "pull_request" ]; then
+            exit 0
+          fi
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail

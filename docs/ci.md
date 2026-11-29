@@ -126,6 +126,9 @@ Every check below is a real command in `ci/`. `ci/selftest.sh` proves the workfl
 | Clippy debt | `ci/clippy-debt.sh` | Count of lint diagnostics, excluding compiler summary lines, must not exceed the baseline |
 | Self-test | `ci/selftest.sh` | Runs every workflow fixture, stale-base and Git typechange fixtures, the budget negative test, and the inventory floor, short-execution, and missing-total cases |
 | Debt self-test | `ci/debt-selftest.sh` | Runs in the check job and proves a format diff and a Clippy lint over a zero baseline both fail |
+| Windows compile check | `.github/workflows/ci.yml` (check job) | On `main`, `merge_group`, and `workflow_dispatch`, installs `gcc-mingw-w64-x86-64` and runs `cargo check --locked --target x86_64-pc-windows-gnu` under a 300-second budget. Pull requests skip it so the one-minute feedback target is not spent on a second toolchain. |
+
+The Windows compile check was added after release run 46239255673 failed the Windows archive on an unconditional tokio Unix import. A local run in `rust:1.100.0-bookworm` with `gcc-mingw-w64-x86-64` passed on the fixed tree in 19.97 seconds and failed with E0432 on the pre-fix commit `606a445`. It runs on non-PR events because the merge queue and the main push are the release path; PR feedback stays on the Linux check.
 
 Workflow invariants:
 

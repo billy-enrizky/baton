@@ -861,6 +861,51 @@ fn main_result(started: Instant) -> Result<()> {
                 None => mcp::run_stdio(server),
             }
         }
+        cli::Commands::Projects { json, limit } => {
+            let store = open_store(None)?;
+            let projects = baton::projects::list(&store, limit)?;
+            if json {
+                let values = projects
+                    .iter()
+                    .map(|project| {
+                        serde_json::json!({
+                            "path": project.root,
+                            "name": project.name,
+                            "threads": project.threads,
+                            "last_active": project.last_active,
+                            "latest_thread": project.latest_thread,
+                            "latest_title": project.latest_title,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "projects": values,
+                    }))?
+                );
+                return Ok(());
+            }
+            if projects.is_empty() {
+                println!("no projects yet. Run baton in a directory to start one.");
+                return Ok(());
+            }
+            for project in projects {
+                let name = baton::sanitize::sanitize_single_line(&project.name);
+                let root = baton::sanitize::sanitize_single_line(&project.root);
+                let title: String = baton::sanitize::sanitize_single_line(&project.latest_title)
+                    .chars()
+                    .take(40)
+                    .collect();
+                println!(
+                    "{name:<24} {:>3} threads  {}  {title}  {root}",
+                    project.threads,
+                    baton::schedule::local_stamp(&project.last_active)
+                );
+            }
+            Ok(())
+        }
         cli::Commands::Threads { json, all } => {
             let store = open_store(None)?;
             let threads = if all {

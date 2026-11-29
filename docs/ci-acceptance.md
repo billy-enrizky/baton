@@ -411,6 +411,14 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.3 installed feature smoke | Homebrew 0.4.3 passed the slash probe, the 50-command sweep, the Codex question probe, and the Antigravity approval plus question probe; the Cargo 0.4.3 binary passed the slash probe | Passed 2026-11-25 |
 | v0.4.3 formal gates | All 15 suites at `da9f3ef`; log `local_docs/verification/evidence/formal-da9f3ef-20261125-014211.log` | Passed 2026-11-25 |
 | Control warm dispatch after the tabs merge | Run 46042936828: whole run 74 seconds, Test job 59 seconds (7 cargo restore, 2 checkout, 2 setup, 38 Test); 995 library tests in 11.76 seconds, compile 22.30 seconds | Passed 2026-11-27; Test under one minute on the control dispatch |
+| v0.4.4 version bump | PR #463, PR run 46238974328: full suite, Test 64 seconds | Passed 2026-11-29 |
+| v0.4.4 Windows release build | PR #464, PR run 46240083597, main push 46240220522: the Unix-only tokio import is gated, and the Windows target builds | Passed 2026-11-29 |
+| v0.4.4 release assets and checksums | Release run [46240347779](https://github.com/billy-enrizky/baton/actions/runs/46240347779), tag `v0.4.4`, five archives plus `SHA256SUMS`; all five sums verified | Passed 2026-11-29 |
+| v0.4.4 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.4` | Passed 2026-11-29 |
+| v0.4.4 Homebrew formula | Tap commit `6865009`, `brew audit --strict --online`, upgrade, `brew test`, version 0.4.4 | Passed 2026-11-29 |
+| v0.4.4 curl install | Local `install.sh` into a clean `bin`, `baton 0.4.4`, no source fallback | Passed 2026-11-29 |
+| v0.4.4 installed feature smoke | Homebrew 0.4.4 passed the PTY slash probe, the 64-command sweep, the Codex question probe, and the Antigravity approval plus question probe; the curl 0.4.4 binary passed the PTY slash probe | Passed 2026-11-29 |
+| v0.4.4 Antigravity live turn | The ACP runtime reached the provider and the provider returned HTTP 422 `budget_exceeded` for `gemini-3.7-flash`; no provider process leaked | Blocked on provider credit |
 
 ## v0.4.0 release assets
 
@@ -467,6 +475,20 @@ Published 2026-11-25 from tag `v0.4.3` at `662bc0421139acca1110e1ddd51df61f65002
 | `baton-x86_64-unknown-linux-gnu.tar.gz` | `00622e3396bd8ad36114ef23a567021c99806f6cd5337ed48f4b09cda0b9ffa4` |
 
 The tap formula pins the four Unix archives to these values. The Homebrew 0.4.3 binary passed the slash probe, the 50-command sweep, the Codex question probe, and the Antigravity approval plus question probe. The Cargo 0.4.3 binary passed the slash probe. The curl 0.4.3 install reported `baton 0.4.3`.
+
+## v0.4.4 release assets
+
+Published 2026-11-29 from tag `v0.4.4` at `a09ad92f754b2a725baf217e63ecd8b39f2d7659`.
+
+| Asset | SHA-256 |
+|---|---|
+| `baton-aarch64-apple-darwin.tar.gz` | `440ec992faa47304705197b5ff18335d4a68edb60a8531d95822bb44f65674b1` |
+| `baton-aarch64-unknown-linux-gnu.tar.gz` | `92c25e4d5d49f4d79b4fdaf3d47dc8fb3eeb7778ee3c2c6208d9777d604fb328` |
+| `baton-x86_64-apple-darwin.tar.gz` | `ac2f095d6ceb4af01d859f7c38892e9fa1f3dee9ec49b0817c9799e858bdb69a` |
+| `baton-x86_64-pc-windows-msvc.zip` | `9825d5f301bad92557e02aa7dc944b95381ccaa62836c2cee34a24c26c075624` |
+| `baton-x86_64-unknown-linux-gnu.tar.gz` | `b1f98d6508a4419dba8d88658ac19a0825e3c1bc5b1b19ef0a6b246698e8f084` |
+
+The tap formula pins the four Unix archives to these values. The Homebrew 0.4.4 binary passed the PTY slash probe, the 64-command sweep, the Codex question probe, and the Antigravity approval plus question probe. The curl 0.4.4 binary passed the PTY slash probe. A live Antigravity turn reached the provider and returned HTTP 422 `budget_exceeded`, so the provider credit gate remains open.
 
 Installed performance on the 0.4.1 Homebrew binary: typing p50 7.9 ms and p95 8.0 ms, `/` suggestion p50 0.7 ms and p95 0.9 ms, and process start p50 20.5 ms on a 13.9 ms control spawn (ratio 1.34 against the 1.36 baseline).
 

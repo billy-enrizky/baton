@@ -1,4 +1,4 @@
-use baton::{activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files, grants, grep, inbox, mcp, orchestrate, paths, process, project_config, provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree};
+use baton::{activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files, grants, grep, inbox, mcp, orchestrate, paths, process, project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -621,18 +621,7 @@ fn main_result(started: Instant) -> Result<()> {
             }
             let plan = tasks::plan_task(&cwd, number)?;
             let worktree = tasks::create_worktree(&home, &plan)?;
-            if json {
-                let value = serde_json::json!({
-                    "number": plan.issue.number,
-                    "title": plan.issue.title,
-                    "url": plan.issue.url,
-                    "repo": plan.repo,
-                    "path": worktree.path.to_string_lossy(),
-                    "branch": worktree.branch,
-                    "base": worktree.base_ref,
-                });
-                println!("{}", serde_json::to_string_pretty(&value)?);
-            } else {
+            if !json {
                 let base = worktree.base_ref.chars().take(8).collect::<String>();
                 println!(
                     "task #{} at {} on branch {} from {}",
@@ -642,6 +631,25 @@ fn main_result(started: Instant) -> Result<()> {
                     base
                 );
                 println!("{}", plan.issue.url);
+            }
+            let setup_root =
+                worktree::project_identity_root(&plan.root).unwrap_or_else(|| plan.root.clone());
+            let setup = run_task_setup(&home, &setup_root, &worktree.path, json)?;
+            if json {
+                let value = serde_json::json!({
+                    "number": plan.issue.number,
+                    "title": plan.issue.title,
+                    "url": plan.issue.url,
+                    "repo": plan.repo,
+                    "path": worktree.path.to_string_lossy(),
+                    "branch": worktree.branch,
+                    "base": worktree.base_ref,
+                    "setup": setup.json,
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            }
+            if setup.failed {
+                anyhow::bail!("task setup failed");
             }
             return Ok(());
         }
@@ -3769,6 +3777,100 @@ fn project_audit(
         action,
         &payload,
     )
+}
+
+struct TaskSetup {
+    json: Option<Value>,
+    failed: bool,
+}
+
+fn run_task_setup(
+    home: &Path,
+    source_root: &Path,
+    worktree_path: &Path,
+    json: bool,
+) -> Result<TaskSetup> {
+    let store = open_store(None)?;
+    let decision = project_setup::trusted_setup(&store, source_root)?;
+    match decision {
+        project_setup::SetupDecision::NoConfig => Ok(TaskSetup {
+            json: None,
+            failed: false,
+        }),
+        project_setup::SetupDecision::Untrusted { sha256 } => {
+            let short = &sha256[..12.min(sha256.len())];
+            if !json {
+                println!("setup skipped: config {short} is not trusted");
+            }
+            Ok(TaskSetup {
+                json: Some(serde_json::json!({
+                    "status": "skipped",
+                    "reason": "untrusted",
+                    "config_sha256": sha256,
+                })),
+                failed: false,
+            })
+        }
+        project_setup::SetupDecision::Trusted(setup) => {
+            let short = &setup.sha256[..12.min(setup.sha256.len())];
+            if !json {
+                println!("setup: trusted config {short}");
+            }
+            let shell_bin = shell::default_shell();
+            let report =
+                project_setup::run(&shell_bin, worktree_path, &setup, |event| match event {
+                    project_setup::SetupProgress::Started { command, .. } => {
+                        if !json {
+                            println!("$ {command}");
+                        }
+                    }
+                    project_setup::SetupProgress::Finished { result, .. } => {
+                        if !json {
+                            if !result.output.is_empty() {
+                                print!("{}", result.output);
+                                if !result.output.ends_with('\n') {
+                                    println!();
+                                }
+                            }
+                            println!(
+                                "exit {}",
+                                result
+                                    .exit_code
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "signal".to_string())
+                            );
+                        }
+                    }
+                });
+            let warning = project_setup::write_audit(
+                &store,
+                home,
+                audit::LOCAL_CLI_ACTOR,
+                source_root,
+                &report,
+                Some(worktree_path),
+            );
+            if let Some(warning) = &warning {
+                eprintln!("warning: cannot write the task setup audit row: {warning}");
+            }
+            if !json {
+                println!("setup {}", report.status);
+            }
+            Ok(TaskSetup {
+                json: Some(serde_json::json!({
+                    "status": report.status,
+                    "config_sha256": report.sha256,
+                    "commands": report.commands.iter().map(|command| serde_json::json!({
+                        "index": command.index,
+                        "exit_code": command.exit_code,
+                        "truncated": command.truncated,
+                    })).collect::<Vec<_>>(),
+                    "audit_warning": warning,
+                })),
+                failed: report.status == "failed",
+            })
+        }
+    }
 }
 
 fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<()> {

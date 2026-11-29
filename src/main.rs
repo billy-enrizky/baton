@@ -3703,36 +3703,48 @@ fn audit_event_json(event: &store::AuditEventRow) -> serde_json::Value {
     })
 }
 
+fn project_root_for_add(path: PathBuf, cwd: &Path) -> Result<PathBuf> {
+    let requested = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(&path)
+    };
+    let canonical = requested
+        .canonicalize()
+        .with_context(|| format!("cannot resolve project path {}", requested.display()))?;
+    if !canonical.is_dir() {
+        anyhow::bail!("project path is not a directory: {}", canonical.display());
+    }
+    Ok(worktree::project_identity_root(&canonical).unwrap_or(canonical))
+}
+
+fn project_root_for_remove(path: PathBuf, cwd: &Path) -> PathBuf {
+    let requested = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(&path)
+    };
+    let requested = std::path::absolute(&requested).unwrap_or(requested);
+    let resolved = requested.canonicalize().unwrap_or(requested);
+    worktree::project_identity_root(&resolved).unwrap_or(resolved)
+}
+
 fn run_project(command: cli::ProjectCommand, cwd: &Path) -> Result<()> {
     match command {
         cli::ProjectCommand::Add { path, json } => {
-            let requested = if path.is_absolute() {
-                path
-            } else {
-                cwd.join(&path)
-            };
-            let canonical = requested
-                .canonicalize()
-                .with_context(|| format!("cannot resolve project path {}", requested.display()))?;
-            if !canonical.is_dir() {
-                anyhow::bail!("project path is not a directory: {}", canonical.display());
-            }
-            let root = worktree::project_identity_root(&canonical).unwrap_or(canonical);
-            let name = root
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| root.to_string_lossy().to_string());
+            let root = project_root_for_add(path, cwd)?;
+            let root_text = root.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let store = open_store(None)?;
-            let added = store.upsert_project(&root.to_string_lossy(), &name, &now)?;
+            let added = store.upsert_project(&root_text, &name, &now)?;
             if json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "schema_version": 1,
                         "added": added,
-                        "path": root.to_string_lossy(),
+                        "path": root_text,
                         "name": name,
                     }))?
                 );
@@ -3741,7 +3753,32 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path) -> Result<()> {
                     "{} {} | {}",
                     if added { "added" } else { "already added" },
                     sanitize::sanitize_single_line(&name),
-                    sanitize::sanitize_single_line(&root.to_string_lossy())
+                    sanitize::sanitize_single_line(&root_text)
+                );
+            }
+        }
+        cli::ProjectCommand::Remove { path, json } => {
+            let root = project_root_for_remove(path, cwd);
+            let root_text = root.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
+            let store = open_store(None)?;
+            let removed = store.remove_project(&root_text)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "removed": removed,
+                        "path": root_text,
+                        "name": name,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{} {} | {}",
+                    if removed { "removed" } else { "not registered" },
+                    sanitize::sanitize_single_line(&name),
+                    sanitize::sanitize_single_line(&root_text)
                 );
             }
         }

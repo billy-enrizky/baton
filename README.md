@@ -8,7 +8,8 @@ Baton is a terminal workspace for developers who use command-line coding agents 
 
 A harness is the coding agent CLI you already use, such as Codex, Claude Code, Cursor, Grok, OpenCode, or Antigravity. Baton drives the harness and keeps the thread, tools, and git history around it. It does not replace the harness or its subscription.
 
-Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
+Site: https://baton.openbrowser.me
+Docs: https://baton.openbrowser.me/docs
 
 <p align="center">
   <img src="site/media/switch.gif" alt="Baton terminal demo: /switch lists every harness, then opens each harness model list" width="820">
@@ -115,10 +116,17 @@ Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
   - 10.1 [Memory files](#101-memory-files)
   - 10.2 [Skills](#102-skills)
   - 10.3 [Governed memories](#103-governed-memories)
-- 11\. [MCP for other agents](#11-mcp-for-other-agents)
+- 11\. [MCP, host, and remote clients](#11-mcp-host-and-remote-clients)
   - 11.1 [Configure](#111-configure)
   - 11.2 [Tools](#112-tools)
   - 11.3 [JSON streams](#113-json-streams)
+  - 11.4 [Start a host](#114-start-a-host)
+  - 11.5 [Stdio protocol](#115-stdio-protocol)
+  - 11.6 [Pair a client](#116-pair-a-client)
+  - 11.7 [Manage grants](#117-manage-grants)
+  - 11.8 [Audit log](#118-audit-log)
+  - 11.9 [Attach from another terminal](#119-attach-from-another-terminal)
+  - 11.10 [Take over a host](#1110-take-over-a-host)
 - 12\. [Command-line reference](#12-command-line-reference)
   - 12.1 [Sessions and inspection](#121-sessions-and-inspection)
   - 12.2 [Turns and execution](#122-turns-and-execution)
@@ -645,7 +653,7 @@ Install and update copy the whole skill directory through a staging directory. S
 
 `$memories` in a prompt expands Baton's governed project and global notes. `baton memories` lists, adds, removes, or clears them for scripts.
 
-## 11. MCP for other agents
+## 11. MCP, host, and remote clients
 
 ### 11.1 Configure
 
@@ -670,30 +678,145 @@ chmod 600 ~/.baton/mcp-token
 baton mcp --http 127.0.0.1:8787 --token-file ~/.baton/mcp-token
 ```
 
-The endpoint is `POST /mcp`, `DELETE /mcp` ends a session, and `GET /health` answers a readiness object without a token. A successful `initialize` returns an `Mcp-Session-Id` header. Send that header on every later `POST /mcp`; a missing id gets 400, and an unknown or ended id gets 404. The server keeps at most 1,024 live sessions and answers 503 when full until a session ends, expires, or the server restarts. A session expires after 30 minutes without a request; any accepted request refreshes it, and an expired id gets 404. The token file must be a regular file with mode 0600 and a 32 to 512 character value without whitespace. For HTTPS, add `--tls-cert <pem> --tls-key <pem>`; the key must also be mode 0600. A non-loopback bind needs either TLS or the plain-HTTP `--trusted-overlay`, and the two flags cannot be combined. The token is read at startup. On Unix, replace the file and send SIGHUP to reload it without dropping the listener; an invalid file keeps the current token. On Windows, restart the server. Add `--read-only` to hide `baton_fork` and refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools; it cannot be combined with `--read-only`.
+The endpoint is `POST /mcp`. `DELETE /mcp` ends a session. `GET /health` answers a readiness object without a token.
 
-`baton serve` claims the local store for one host process, runs provider and turn recovery, and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead, and `--socket <path>` overrides the path. Every socket request except `ping` must carry a live grant id and secret with the scope its command needs: `read` for status, messages, approvals, and questions; `operate` for submit; `approve` for respond and answer. The peer uid must match the host. `baton grant list` shows grants without their secrets, `baton grant renew <id> [--days N]` extends a live grant without shortening its window or changing its secret, and `baton grant revoke <id>` deletes the client secret and refuses every later request. `baton audit list [--limit N] [--json]` shows the append-only audit log: actor, environment, target, action, scope, confirmation, payload digest, result, timestamp, and retention. The target names what changed, such as a grant id, thread id, request id, commit sha, or pull request number. The audit table rejects updates and deletes, and a grant mint or revoke commits with its audit row in one transaction. Every accepted turn writes a `turn.submit` row from the host engine, with the prompt left out of the digest, every approval answer writes an `approval.decide` row and every question answer writes a `question.answer` row before the provider receives them. An answer that cannot be recorded is sent as a denial or an empty answer. Successful git commits, pushes, pull request opens, reviews, and merges write `git.*` rows with the commit sha or pull request number, and a row that cannot be written is reported in the notice after the action lands. A saved global setting writes a `settings.write` row named by its key, and a row that cannot be written is reported after the setting saves. Starting an orchestration run and settling one write `orchestration.start` and `orchestration.settle` rows named by the run id, in the same transaction as the run change. Adding, removing, or clearing a governed memory writes a `memory.*` row named by the memory id or scope, in the same transaction as the memory change. MCP fork and queue clear also write audit rows, with the stdio spawner recorded as the confirming authority. Automatic run completion and abandonment, `baton default` and `baton auth` config writes, and hand-edited config files remain unaudited. A renewal writes a `grant.renew` audit row. At the terminal that started the host, type `pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]`. It mints a grant with the `read` and `operate` scopes by default, replaces those defaults when you pass any `--scope`, and expires after 30 days unless you pass another number. When the client must list and answer approval or question requests, pass `--scope read --scope approve`; the first `--scope` replaces the defaults. The ceiling is `default` unless you pass `--ceiling plan`, `default`, or `acceptEdits`; bypass is never grantable. `--project <path>` restricts the grant to that absolute project root; repeat it for several roots, or omit it to allow every project. A submit or interaction outside the allowlist is refused with `not_permitted`. `baton grant list --json` shows the stored roots. It prints a `baton://local#grant=<id>&secret=<secret>` URL on stdout and the grant id, scopes, and expiry on stderr. `renew <id> [--days N]` extends one live grant from that same terminal. The fragment carries the secret, so treat the whole URL as a credential. A host whose stdin is closed keeps serving without host commands. From another terminal, `baton attach --url <url> [--json]` sends one read-only `status` request over the socket and prints the host scope, thread count, and running turn count. `--thread <id>` reads that thread's status, `--messages` pages its stored messages from a resume cursor, and `--follow` polls until the thread is idle, so a paired client can watch a turn without the TUI. `--submit <text>` starts a turn on that thread, and the host starts or reuses one engine for that thread's project directory. A project directory that is missing or not a directory is refused with `wrong_project`, and a thread in bypass mode or above the grant ceiling is refused with `ceiling`. `--idempotency-key <key>` reuses a retry key; without it attach makes a fresh one. The first accepted submit stores its result, and a repeat with the same key returns that result with `replayed` set and starts no second turn. A stored result is replayed for seven days; after that a retry starts a new turn. A raw socket `submit` must send `args.idempotency_key` as a non-empty string of at most 128 characters. `--approvals` lists the host's pending approval requests, optionally filtered by `--thread`. `--respond <request> --choice <choice>` answers one with the `approve` scope and writes an `approval.decide` row named by the grant; a wrong or already answered request answers `not_found`, and a repeated key returns the stored answer with `replayed` set. `--questions` lists pending question requests. `--answer <request> --answers '<json>'` answers one, where the JSON object maps each prompt id to a string or an array of strings; prefix the value with `@` to read a file. A question answer writes a `question.answer` row named by the grant and only records option labels and counts, never custom text. Attach never starts an engine in the client process; the host starts or reuses one engine per project and keeps it until shutdown. The local socket and attach are available on macOS and Linux; Windows uses `baton serve --stdio`. On shutdown it stops recorded provider children with a verified command and start identity, cancels the turns, tasks, and runs it owns with the `host shut down` reason, reports the worktrees it leaves in place, settles turns and runs whose owner process stopped, then releases the claim. A second host is refused with exit code 3 and the owning process. While a host is live, CLI and MCP clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
+A successful `initialize` returns an `Mcp-Session-Id` header. Send that header on every later `POST /mcp`. A missing id gets 400. An unknown or ended id gets 404. The server keeps at most 1,024 live sessions and answers 503 when full until a session ends, expires, or the server restarts. A session expires after 30 minutes without a request. Any accepted request refreshes it. An expired id gets 404.
 
-With `--stdio`, the host accepts one newline-delimited JSON request per line. Responses carry the same `id`, and stdout carries no diagnostics:
+The token file must be a regular file with mode 0600 and a value of 32 to 512 characters without whitespace. For HTTPS, add `--tls-cert <pem> --tls-key <pem>`. The key must also be mode 0600. A non-loopback bind needs either TLS or the plain-HTTP `--trusted-overlay`. You cannot combine the two flags.
+
+Baton reads the token at startup. On Unix, replace the file and send SIGHUP to reload it without dropping the listener. An invalid file keeps the current token. On Windows, restart the server.
+
+Add `--read-only` to hide `baton_fork` and refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
+
+### 11.2 Tools
+
+The server exposes 15 tools: `baton_doctor`, `baton_status`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_activity`, `baton_memories`, and `baton_fork`.
+
+The server only reads state, except for `baton_queue` clear and `baton_fork`, which creates a new thread and leaves the source unchanged.
+
+### 11.3 JSON streams
+
+`baton exec --stream-json` and `baton orchestrate --stream-json` emit one compact JSON object per line. Events include provider and turn ids, text deltas, tool start and finish, approvals, provider questions, plan updates and removals, usage, and turn completion. Subagent start and finish events are also included. The stream ends with a `type: "result"` row.
+
+A `plan_updated` row carries `entries` with `content`, `status`, `priority`, an optional `kind` (`items`, `markdown`, or `file`), and an optional `explanation`. A file plan also carries `uri`. The row carries the reporting `turn_id` when the harness supplies one. Item plans omit `kind` and `uri` to keep the original wire shape.
+
+### 11.4 Start a host
+
+```sh
+baton serve [--stdio | --socket <path>]
+```
+
+`baton serve` claims the local store for one host process. It runs provider and turn recovery and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead. `--socket <path>` overrides the socket path.
+
+On shutdown, the host does the following:
+
+1. Stops recorded provider children with a verified command and start identity.
+2. Cancels the turns, tasks, and runs it owns with the `host shut down` reason.
+3. Reports the worktrees it leaves in place.
+4. Settles turns and runs whose owner process stopped.
+5. Releases the claim.
+
+Baton refuses a second host with exit code 3 and names the owning process. While a host is live, CLI and MCP clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
+
+### 11.5 Stdio protocol
+
+`--stdio` accepts one newline-delimited JSON request per line. The response echoes `id`, and stdout carries protocol lines only:
 
 ```json
 {"v":1,"kind":"request","id":7,"command":"status","args":{"thread":null}}
 {"v":1,"kind":"response","id":7,"ok":true,"result":{"scope":"host","threads":2,"running_turns":0}}
 ```
 
-`ping` returns `{"pong":true}`, `claim-info` returns the live claim row or `null`, and `status` returns host-wide counts or counts for one `thread` id. A malformed line or unsupported version answers `malformed_line` or `bad_version` with `id: null` and keeps the host alive. An unknown command answers `not_implemented`. Closing stdin stops the host and releases the claim.
+`ping` returns `{"pong":true}`. `claim-info` returns the live claim row or `null`. `status` returns host-wide counts or counts for one `thread` id.
 
-`baton host takeover --pid <pid>` reads the live claim, prints its pid and process start, and asks for `y` or `yes`. Confirmation replaces the claim, fences the old host out, stops provider children recorded under the old host generation, settles every open turn and running orchestration, releases the takeover claim, and leaves the store ready for a new `baton serve`. A wrong pid, a changed claim, a dead owner, a held write lock, or a declined prompt leaves the claim in place. The command does not signal the old host process.
+A malformed line or unsupported version answers `malformed_line` or `bad_version` with `id: null` and keeps the host alive. An unknown command answers `not_implemented`. Closing stdin stops the host and releases the claim. The [CLI reference](https://baton.openbrowser.me/docs/reference/cli) lists every stdio command.
 
-### 11.2 Tools
+### 11.6 Pair a client
 
-The server exposes 15 tools: `baton_doctor`, `baton_status`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_activity`, `baton_memories`, and `baton_fork`.
+At the terminal that started the host, run:
 
-It is read-only except for `baton_queue` clear and `baton_fork`, which creates a new thread and leaves the source unchanged.
+```sh
+pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
+```
 
-### 11.3 JSON streams
+The command mints a grant and prints a `baton://local#grant=<id>&secret=<secret>` URL on stdout. It prints the grant id, scopes, and expiry on stderr. The URL fragment carries the secret. Treat the whole URL as a credential and keep it out of public logs.
 
-`baton exec --stream-json` and `baton orchestrate --stream-json` emit one compact JSON object per line. Events include provider and turn ids, text deltas, tool start and finish, approvals, provider questions, plan updates and removals, usage, turn completion, subagent start and finish, and a final `type: "result"` row. A `plan_updated` row carries `entries` with `content`, `status`, `priority`, an optional `kind` (`items`, `markdown`, or `file`) and `uri` for a file plan, an optional `explanation`, and the reporting `turn_id` when the harness supplies one. Item plans omit `kind` and `uri` to keep the original wire shape.
+| Option | Default | Effect |
+| --- | --- | --- |
+| `--scope <s>` | `read` and `operate` | Any `--scope` replaces both defaults. To list and answer approvals or questions, pass `--scope read --scope approve`. |
+| `--expires-days N` | 30 days | Sets the grant lifetime. |
+| `--ceiling <mode>` | `default` | Accepts `plan`, `default`, or `acceptEdits`. `bypass` is never grantable. |
+| `--project <path>` | Every project | Restricts the grant to one absolute project root. Repeat the flag for several roots. A submit or interaction outside the allowlist answers `not_permitted`. |
+| `--label <name>` | None | Names the grant. |
+
+`renew <id> [--days N]` extends one live grant from the same terminal. It works while the host holds the store. A host with stdin closed keeps serving without host commands.
+
+### 11.7 Manage grants
+
+`baton grant list` shows each grant's scopes, ceiling, expiry, state, and label. It never shows the secret or hash. `--json` includes the stored project roots.
+
+`baton grant renew <id> [--days N]` extends a live grant from now. It keeps the later of the stored and requested instants and leaves the secret file and hash unchanged, so a connected client keeps working. It refuses a revoked grant and writes a `grant.renew` audit row.
+
+`baton grant revoke <id>` deletes the client secret file. Every later request answers `revoked`.
+
+The host accepts only the same uid. Every socket request except `ping` verifies the grant and requires the scope its command needs:
+
+| Scope | Commands |
+| --- | --- |
+| `read` | `claim-info`, `status`, `messages`, `approvals`, `questions` |
+| `operate` | `submit` |
+| `approve` | `respond`, `answer` |
+
+A missing grant answers `unauthenticated`. A refused grant answers `not_found`, `bad_secret`, `revoked`, or `expired`. A granted command without the scope answers `not_permitted`. The host closes a different uid with `peer_uid`. The host deletes the socket on shutdown.
+
+### 11.8 Audit log
+
+`baton audit list [--limit N] [--json]` shows the append-only audit log. Each event records the actor, environment, target, action, scope, confirmation, payload digest, result, timestamp, and retention.
+
+The target names what changed. A grant uses the grant id. A turn or MCP mutation uses the thread id. An approval or question uses the provider request id. A git action uses the commit sha or pull request number. Orchestration uses the run id. A memory uses the memory id or scope. A setting uses its key.
+
+The table rejects updates and deletes. A grant mint or revoke commits with its audit row in one transaction.
+
+| Event | What it records |
+| --- | --- |
+| `turn.submit` | Host engine. Scope `operate`. Thread id. Same transaction as the message and turn rows. The digest covers the thread, provider, model, and queue-drain flag, never the prompt. |
+| `turn.submit_request` | Grant id. Scope `operate`. Thread id. Written before the engine starts for a socket submit. |
+| `approval.decide` | `tui` or the grant id. Scope `approve`. Request id, kind, decision, and chosen label. Written before the provider receives the answer. If the row fails, the provider receives a denial. |
+| `question.answer` | `tui` or the grant id. Scope `approve`. Request id, prompt count, and chosen option labels. Baton counts free text but never commits it. If the row fails, the provider receives empty answers. |
+| `git.commit`, `git.push`, `git.pr`, `git.review`, `git.merge` | `tui`. Scope `git`. Thread id and the commit sha, branch, pull request number, or merge method. A failed git command writes no row. If the row fails after the action, the notice says so. |
+| `settings.write` | `tui`. Scope `settings`. Setting key. The digest covers the key and value. The notice reports a failed write after the setting saves. |
+| `orchestration.start`, `orchestration.settle` | `local_cli`. Scopes `orchestrate` and `admin`. Run id. Same transaction as the run change. A refused change writes no row. |
+| `memory.add`, `memory.remove`, `memory.clear` | `local_cli`. Scope `settings`. Memory id or scope. Same transaction as the memory change. |
+| `grant.renew` | `local_cli`. Scope `admin`. Grant id. A refused renewal writes no row. |
+| `thread.fork`, `queue.clear` | `mcp_stdio`. Scope `admin`. Thread id. The stdio spawner is the confirming authority. |
+
+Automatic run completion and abandonment, `baton default` and `baton auth` config writes, and hand-edited config files remain unaudited.
+
+### 11.9 Attach from another terminal
+
+`baton attach --url <url> [--json]` sends one read-only `status` request over the socket. It prints the host scope, thread count, and running turn count.
+
+`--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. The cursor is the last message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle, so a client can watch a turn without the TUI.
+
+`--submit <text>` starts a turn on that thread through the host engine. The host starts or reuses one engine for the thread's project directory and keeps it until shutdown. Attach never starts an engine in the client process.
+
+A directory that is missing or not a directory answers `wrong_project`. A thread in bypass mode or above the grant ceiling answers `ceiling`.
+
+`--idempotency-key <key>` reuses a retry key. Attach makes a fresh key when the flag is absent. The first accepted request stores its result in the `idempotent_requests` table. A repeat with the same key returns the stored body with `replayed` set and starts no second turn. Baton replays a stored result for seven days. After that, a retry starts a new turn. A raw socket `submit` must send `args.idempotency_key` as a non-empty string of at most 128 characters.
+
+The socket request writes a `turn.submit_request` audit row named by the grant before the engine starts. The engine's own `turn.submit` row records the execution.
+
+`--approvals` lists pending approval requests. Add `--thread <id>` to filter the list. `--respond <request> --choice <choice>` answers one with the `approve` scope and writes an `approval.decide` row named by the grant. A wrong or already answered request answers `not_found`. A repeated key returns the stored answer with `replayed` set.
+
+`--questions` lists pending question requests. `--answer <request> --answers '<json>'` answers one with the `approve` scope. Prefix a value with `@` to read a file. The JSON object maps each prompt id to a string or an array of strings. A question answer writes a `question.answer` row named by the grant and records option labels and counts only, never custom text.
+
+The local socket and attach are available on macOS and Linux. Windows uses `baton serve --stdio`.
+
+### 11.10 Take over a host
+
+`baton host takeover --pid <pid>` reads the live claim, prints its pid and process start, and asks for `y` or `yes`. Confirmation replaces the claim and fences the old host out. It stops provider children recorded under the old host generation. It settles every open turn and running orchestration, releases the takeover claim, and leaves the store ready for a new `baton serve`.
+
+A wrong pid, a changed claim, a dead owner, a held write lock, or a declined prompt leaves the claim in place. The command does not signal the old host process.
 
 ## 12. Command-line reference
 

@@ -283,6 +283,11 @@ pub enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Manage registered projects
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// List threads that need attention across all projects
     Inbox {
         /// Emit a JSON array
@@ -629,6 +634,18 @@ pub fn login_command(provider: ProviderId) -> Option<Vec<&'static str>> {
         ProviderId::OpenCode => Some(vec!["opencode", "auth", "login"]),
         ProviderId::Antigravity => None,
     }
+}
+
+#[derive(Subcommand, Clone)]
+pub enum ProjectCommand {
+    /// Register a directory as a project
+    Add {
+        /// Directory to register
+        path: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]

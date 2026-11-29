@@ -54,6 +54,7 @@ COMMANDS = [
     ("/skills", ["skills (2)", "claude-demo", "codex-demo"]),
     ("/memory", ["Memory |", "Auto-memory"]),
     ("/threads", ["threads |", "New thread"]),
+    ("/projects", ["projects |", "enter opens:"]),
     ("/pane", ["pane | enter show", "New thread"]),
     ("/pin", ["pin |", "New thread"]),
     ("/inbox", ["inbox empty"]),

@@ -710,7 +710,22 @@ struct TranscriptViewport {
     content_start: usize,
     content_rows: usize,
     total: usize,
-    plain: Vec<String>,
+    /// The cached banner and history text, followed by the live suffix.
+    static_plain: std::rc::Rc<Vec<String>>,
+    static_len: usize,
+    live_plain: Vec<String>,
+}
+
+impl TranscriptViewport {
+    fn plain_line(&self, index: usize) -> Option<&str> {
+        if index < self.static_len {
+            self.static_plain.get(index).map(String::as_str)
+        } else {
+            self.live_plain
+                .get(index - self.static_len)
+                .map(String::as_str)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1093,6 +1108,29 @@ struct CustomCommand {
     label: Option<String>,
 }
 
+/// The banner plus the stored history, rebuilt only when an input changes.
+/// History is append-only in the product, so its length and last id identify
+/// the content without scanning every message each frame.
+#[derive(Default)]
+struct TranscriptCache {
+    key: Option<TranscriptCacheKey>,
+    static_len: usize,
+    lines: Vec<Line<'static>>,
+    plain: std::rc::Rc<Vec<String>>,
+    #[cfg(test)]
+    rebuilds: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct TranscriptCacheKey {
+    width: usize,
+    thread_id: String,
+    history_len: usize,
+    last_id: i64,
+    expand_diffs: bool,
+    banner: String,
+}
+
 struct HandoffPrompt {
     prompt: String,
     payload: String,
@@ -1251,6 +1289,7 @@ pub struct TuiState {
     diff_output: Option<String>,
     diff_cache: std::cell::RefCell<diff_render::DiffCache>,
     markdown_cache: std::cell::RefCell<markdown::MarkdownCache>,
+    transcript_cache: std::cell::RefCell<TranscriptCache>,
     permission_mode: PermissionMode,
     scroll_offset: usize,
     esc_primed: bool,
@@ -1435,6 +1474,7 @@ pub fn run_tui(
         diff_output: None,
         diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
         markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
+        transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
         permission_mode,
         scroll_offset: 0,
         esc_primed: false,
@@ -1944,7 +1984,7 @@ fn transcript_point_at(state: &TuiState, column: u16, row: u16) -> Option<Transc
     let line = transcript_line_at(state, column, row)?;
     let view = state.transcript_view.borrow();
     let view = view.as_ref()?;
-    let text = view.plain.get(line)?;
+    let text = view.plain_line(line)?;
     let max = text.chars().count();
     let column = column.saturating_sub(view.area.x) as usize;
     Some(TranscriptPoint {
@@ -1957,7 +1997,7 @@ fn transcript_point_for_drag(state: &TuiState, column: u16, row: u16) -> Option<
     let line = transcript_line_for_drag(state, row)?;
     let view = state.transcript_view.borrow();
     let view = view.as_ref()?;
-    let text = view.plain.get(line)?;
+    let text = view.plain_line(line)?;
     let max = text.chars().count();
     let column = column
         .saturating_sub(view.area.x)
@@ -1975,15 +2015,15 @@ fn transcript_selection_text(state: &TuiState) -> Option<(String, usize, usize)>
     }
     let view = state.transcript_view.borrow();
     let view = view.as_ref()?;
-    if view.plain.is_empty() || view.total == 0 {
+    if view.total == 0 {
         return None;
     }
-    let last_line = view.plain.len().saturating_sub(1);
+    let last_line = view.total.saturating_sub(1);
     start.line = start.line.min(last_line);
     end.line = end.line.min(last_line);
     let mut parts = Vec::new();
     for line in start.line..=end.line {
-        let chars: Vec<char> = view.plain[line].chars().collect();
+        let chars: Vec<char> = view.plain_line(line)?.chars().collect();
         let from = if line == start.line {
             start.column.min(chars.len())
         } else {
@@ -20351,105 +20391,26 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         return;
     }
 
-    // Pre-wrap all text at the actual terminal width so line counts are exact
+    // Pre-wrap all text at the actual terminal width so line counts are exact.
+    // The banner and stored history live in one cache, so a streaming frame
+    // renders only the live suffix and clones only the visible rows.
     let width = area.width as usize;
-    let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
-
-    // Build all terminal lines (each element = exactly 1 rendered row).
-    // The banner scrolls with the conversation, like Codex and Claude Code.
-    let mut all_lines: Vec<Line> = banner;
-    for message in &state.history {
-        if message.role == "tool" {
-            let style = if message.text.starts_with("✗") {
-                COLORS.error
-            } else if message.text.starts_with("✓") {
-                COLORS.success
-            } else {
-                COLORS.muted
-            };
-            for line in wrap(&message.text) {
-                all_lines.push(Line::styled(line, Style::default().fg(style)));
-            }
-            continue;
-        }
-        if message.role == "orchestration" {
-            let style = if message.text.starts_with("goal") {
-                Style::default()
-                    .fg(COLORS.secondary)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(COLORS.muted)
-            };
-            for line in wrap(&message.text) {
-                all_lines.push(Line::styled(line, style));
-            }
-            all_lines.push(Line::from(vec![Span::raw(" ")]));
-            continue;
-        }
-        if message.role == "diff" {
-            let rendered = state
-                .diff_cache
-                .borrow_mut()
-                .render(&message.text, width.saturating_sub(2));
-            let clipped = rendered.len() > diff_render::PREVIEW_ROWS;
-            if state.expand_diffs || !clipped {
-                all_lines.extend(rendered.iter().cloned());
-                if state.expand_diffs && clipped {
-                    all_lines.push(Line::styled(
-                        "ctrl+t collapse",
-                        Style::default().fg(COLORS.muted),
-                    ));
-                }
-            } else {
-                let preview = state
-                    .diff_cache
-                    .borrow_mut()
-                    .preview(&message.text, width.saturating_sub(2));
-                all_lines.extend(preview.iter().cloned());
-                all_lines.push(Line::styled(
-                    format!(
-                        "… {} more lines | ctrl+t expand",
-                        rendered.len().saturating_sub(preview.len())
-                    ),
-                    Style::default().fg(COLORS.muted),
-                ));
-            }
-            all_lines.push(Line::from(vec![Span::raw(" ")]));
-            continue;
-        }
-        if message.role == "user" {
-            for line in wrap(&message.text) {
-                all_lines.push(Line::styled(
-                    line,
-                    Style::default().fg(COLORS.text).bg(COLORS.user_bg),
-                ));
-            }
-        } else {
-            all_lines.push(Line::styled(
-                format!(
-                    "{} | {}",
-                    message.provider.as_deref().unwrap_or("?"),
-                    message.model.as_deref().unwrap_or("?")
-                ),
-                Style::default().fg(COLORS.muted),
-            ));
-            let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
-            let rendered = state
-                .markdown_cache
-                .borrow_mut()
-                .render(&sanitized, width.saturating_sub(2));
-            all_lines.extend(rendered.iter().cloned());
-        }
-        all_lines.push(Line::from(vec![Span::raw(" ")]));
-    }
+    let key = TranscriptCacheKey {
+        width,
+        thread_id: state.thread.id.clone(),
+        history_len: state.history.len(),
+        last_id: state.history.last().map(|message| message.id).unwrap_or(0),
+        expand_diffs: state.expand_diffs,
+        banner: format!("{banner:?}"),
+    };
+    let spinner = SPINNER_FRAMES[spinner_frame];
 
     // Live turn activity flows right after the newest message, in the
     // transcript itself rather than a separate panel above the composer.
-    let mut live_lines = 0usize;
-    let spinner = SPINNER_FRAMES[spinner_frame];
+    let mut live: Vec<Line<'static>> = Vec::new();
     if state.running && state.tool_lines.is_empty() && state.streaming_text.is_empty() {
         if let Some(provider) = state.queued_provider {
-            all_lines.push(Line::from(vec![
+            live.push(Line::from(vec![
                 Span::styled("○", Style::default().fg(COLORS.muted)),
                 Span::raw(" "),
                 Span::styled(
@@ -20458,16 +20419,15 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 ),
             ]));
         } else {
-            all_lines.push(Line::from(vec![
+            live.push(Line::from(vec![
                 Span::styled(spinner, Style::default().fg(COLORS.accent)),
                 Span::raw(" "),
                 Span::styled("Thinking", Style::default().fg(COLORS.accent)),
             ]));
         }
-        live_lines += 1;
     }
     for tool_line in &state.tool_lines {
-        let line = match tool_line.status {
+        live.push(match tool_line.status {
             ToolStatus::Running => Line::from(vec![
                 Span::styled(spinner, Style::default().fg(COLORS.accent)),
                 Span::raw(" "),
@@ -20481,17 +20441,16 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 format!("✗ {}", tool_line.label),
                 Style::default().fg(COLORS.error),
             ),
-        };
-        all_lines.push(line);
-        live_lines += 1;
+        });
     }
     if !state.streaming_text.is_empty() {
-        let markdown_lines = markdown::render(&state.streaming_text, width.saturating_sub(2));
-        live_lines += markdown_lines.len();
-        all_lines.extend(markdown_lines);
+        live.extend(markdown::render(
+            &state.streaming_text,
+            width.saturating_sub(2),
+        ));
     }
     if state.orchestration_pending {
-        all_lines.push(Line::from(vec![
+        live.push(Line::from(vec![
             Span::styled(spinner, Style::default().fg(COLORS.secondary)),
             Span::raw(" "),
             Span::styled(
@@ -20507,7 +20466,6 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 }),
             ),
         ]));
-        live_lines += 1;
         for worker in &state.orchestration_workers {
             let (marker, color) = if worker.status.starts_with("completed") {
                 ("✓", COLORS.success)
@@ -20532,7 +20490,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 .as_deref()
                 .map(|error| format!(" | {error}"))
                 .unwrap_or_default();
-            all_lines.push(Line::from(vec![
+            live.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(marker, Style::default().fg(color)),
                 Span::raw(" "),
@@ -20544,97 +20502,106 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                     Style::default().fg(color),
                 ),
             ]));
-            live_lines += 1;
         }
     }
-    if live_lines > 0 {
-        all_lines.push(Line::from(vec![Span::raw(" ")]));
+    if !live.is_empty() {
+        live.push(Line::from(vec![Span::raw(" ")]));
     }
 
-    let total = all_lines.len();
-    let viewport = area.height as usize;
-    let previous_total = state.transcript_total.replace(total);
-    if previous_total != total {
-        state.transcript_selection.set(None);
-        state.transcript_anchor.set(None);
-    }
-    if let Some((mut selection_start, mut selection_end)) = state.transcript_selection.get() {
-        if selection_start > selection_end {
-            std::mem::swap(&mut selection_start, &mut selection_end);
-        }
-        if total > 0 {
-            let last_line = total - 1;
-            selection_start.line = selection_start.line.min(last_line);
-            selection_end.line = selection_end.line.min(last_line);
-            for (line_index, line) in all_lines
-                .iter_mut()
-                .enumerate()
-                .take(selection_end.line.saturating_add(1))
-                .skip(selection_start.line)
+    let (static_plain, static_len, total, visible, content_start, scroll_offset) = {
+        let mut cache = state.transcript_cache.borrow_mut();
+        if cache.key.as_ref() != Some(&key) {
+            cache.lines = state.transcript_static_lines(&banner, width);
+            cache.static_len = cache.lines.len();
+            cache.plain = std::rc::Rc::new(cache.lines.iter().map(line_plain_text).collect());
+            cache.key = Some(key);
+            #[cfg(test)]
             {
-                let line_length = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.chars().count())
-                    .sum::<usize>();
-                let from = if line_index == selection_start.line {
-                    selection_start.column.min(line_length)
-                } else {
-                    0
-                };
-                let to = if line_index == selection_end.line {
-                    selection_end.column.min(line_length)
-                } else {
-                    line_length
-                };
-                tint_line_range(line, from, to, COLORS.selection_bg, state.monochrome);
+                cache.rebuilds = cache.rebuilds.wrapping_add(1);
             }
         }
-    }
-    let plain: Vec<String> = all_lines.iter().map(line_plain_text).collect();
-
-    if total <= viewport {
-        *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
-            area,
-            content_top: area.y,
-            content_start: 0,
-            content_rows: total,
+        let static_len = cache.static_len;
+        let total = static_len + live.len();
+        let viewport = area.height as usize;
+        let previous_total = state.transcript_total.replace(total);
+        if previous_total != total {
+            state.transcript_selection.set(None);
+            state.transcript_anchor.set(None);
+        }
+        let scroll_offset = if total > viewport {
+            state.scroll_offset.min(total.saturating_sub(1))
+        } else {
+            0
+        };
+        let (start, end) = if total <= viewport {
+            (0, total)
+        } else if scroll_offset == 0 {
+            (total.saturating_sub(viewport), total)
+        } else {
+            let end = total.saturating_sub(scroll_offset);
+            (end.saturating_sub(viewport), end)
+        };
+        // A scrolled view puts the indicator in the first row, so the content
+        // starts one row later and loses that row from the viewport.
+        let content_start = if scroll_offset > 0 {
+            start.saturating_add(1)
+        } else {
+            start
+        };
+        let line_at = |index: usize| -> &Line<'static> {
+            if index < static_len {
+                &cache.lines[index]
+            } else {
+                &live[index - static_len]
+            }
+        };
+        let mut visible: Vec<Line<'static>> = (content_start..end)
+            .map(|index| line_at(index).clone())
+            .collect();
+        if let Some((mut selection_start, mut selection_end)) = state.transcript_selection.get() {
+            if selection_start > selection_end {
+                std::mem::swap(&mut selection_start, &mut selection_end);
+            }
+            if total > 0 {
+                let last_line = total - 1;
+                selection_start.line = selection_start.line.min(last_line);
+                selection_end.line = selection_end.line.min(last_line);
+                for (offset, line) in visible.iter_mut().enumerate() {
+                    let line_index = content_start + offset;
+                    if line_index < selection_start.line || line_index > selection_end.line {
+                        continue;
+                    }
+                    let line_length = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.chars().count())
+                        .sum::<usize>();
+                    let from = if line_index == selection_start.line {
+                        selection_start.column.min(line_length)
+                    } else {
+                        0
+                    };
+                    let to = if line_index == selection_end.line {
+                        selection_end.column.min(line_length)
+                    } else {
+                        line_length
+                    };
+                    tint_line_range(line, from, to, COLORS.selection_bg, state.monochrome);
+                }
+            }
+        }
+        (
+            std::rc::Rc::clone(&cache.plain),
+            static_len,
             total,
-            plain,
-        });
-        frame.render_widget(Paragraph::new(all_lines), area);
-        return;
-    }
-
-    // Content is taller than viewport - compute which lines to show.
-    let scroll_offset = state.scroll_offset.min(total.saturating_sub(1));
-    let (start, visible) = if scroll_offset == 0 {
-        // Bottom-sticky: show the LAST viewport lines.
-        let start = total.saturating_sub(viewport);
-        (start, all_lines[start..].to_vec())
-    } else {
-        // Scrolled up by scroll_offset lines from the bottom.
-        let end = total.saturating_sub(scroll_offset);
-        let start = end.saturating_sub(viewport);
-        (start, all_lines[start..end].to_vec())
+            visible,
+            content_start,
+            scroll_offset,
+        )
     };
 
-    // Add scroll indicator as the first line if scrolled.
-    let mut render_lines = Vec::new();
-    let (content_start, content_rows) = if scroll_offset > 0 {
-        render_lines.push(Line::styled(
-            format!("↑ {scroll_offset} lines above | ↓ or End for bottom"),
-            Style::default().fg(COLORS.muted),
-        ));
-        let content = visible[1.min(visible.len())..].to_vec();
-        let rows = content.len();
-        render_lines.extend(content);
-        (start + 1, rows)
-    } else {
-        let rows = visible.len();
-        render_lines = visible;
-        (start, rows)
-    };
+    let live_plain: Vec<String> = live.iter().map(line_plain_text).collect();
+    let content_rows = visible.len();
     *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
         area,
         content_top: if scroll_offset > 0 {
@@ -20645,8 +20612,22 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         content_start,
         content_rows,
         total,
-        plain,
+        static_plain,
+        static_len,
+        live_plain,
     });
+
+    let render_lines = if scroll_offset > 0 {
+        let mut lines = Vec::with_capacity(visible.len() + 1);
+        lines.push(Line::styled(
+            format!("↑ {scroll_offset} lines above | ↓ or End for bottom"),
+            Style::default().fg(COLORS.muted),
+        ));
+        lines.extend(visible);
+        lines
+    } else {
+        visible
+    };
     frame.render_widget(Paragraph::new(render_lines), area);
 }
 
@@ -22116,6 +22097,102 @@ impl TuiState {
         remember_open_thread(self, &thread);
     }
 
+    /// Builds the banner plus every stored message at one width. The cache in
+    /// `draw_transcript` owns the result between frames.
+    fn transcript_static_lines(
+        &self,
+        banner: &[Line<'static>],
+        width: usize,
+    ) -> Vec<Line<'static>> {
+        let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
+        let mut all_lines: Vec<Line<'static>> = banner.to_vec();
+        for message in &self.history {
+            if message.role == "tool" {
+                let style = if message.text.starts_with("✗") {
+                    COLORS.error
+                } else if message.text.starts_with("✓") {
+                    COLORS.success
+                } else {
+                    COLORS.muted
+                };
+                for line in wrap(&message.text) {
+                    all_lines.push(Line::styled(line, Style::default().fg(style)));
+                }
+                continue;
+            }
+            if message.role == "orchestration" {
+                let style = if message.text.starts_with("goal") {
+                    Style::default()
+                        .fg(COLORS.secondary)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(COLORS.muted)
+                };
+                for line in wrap(&message.text) {
+                    all_lines.push(Line::styled(line, style));
+                }
+                all_lines.push(Line::from(vec![Span::raw(" ")]));
+                continue;
+            }
+            if message.role == "diff" {
+                let rendered = self
+                    .diff_cache
+                    .borrow_mut()
+                    .render(&message.text, width.saturating_sub(2));
+                let clipped = rendered.len() > diff_render::PREVIEW_ROWS;
+                if self.expand_diffs || !clipped {
+                    all_lines.extend(rendered.iter().cloned());
+                    if self.expand_diffs && clipped {
+                        all_lines.push(Line::styled(
+                            "ctrl+t collapse",
+                            Style::default().fg(COLORS.muted),
+                        ));
+                    }
+                } else {
+                    let preview = self
+                        .diff_cache
+                        .borrow_mut()
+                        .preview(&message.text, width.saturating_sub(2));
+                    all_lines.extend(preview.iter().cloned());
+                    all_lines.push(Line::styled(
+                        format!(
+                            "… {} more lines | ctrl+t expand",
+                            rendered.len().saturating_sub(preview.len())
+                        ),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+                all_lines.push(Line::from(vec![Span::raw(" ")]));
+                continue;
+            }
+            if message.role == "user" {
+                for line in wrap(&message.text) {
+                    all_lines.push(Line::styled(
+                        line,
+                        Style::default().fg(COLORS.text).bg(COLORS.user_bg),
+                    ));
+                }
+            } else {
+                all_lines.push(Line::styled(
+                    format!(
+                        "{} | {}",
+                        message.provider.as_deref().unwrap_or("?"),
+                        message.model.as_deref().unwrap_or("?")
+                    ),
+                    Style::default().fg(COLORS.muted),
+                ));
+                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
+                let rendered = self
+                    .markdown_cache
+                    .borrow_mut()
+                    .render(&sanitized, width.saturating_sub(2));
+                all_lines.extend(rendered.iter().cloned());
+            }
+            all_lines.push(Line::from(vec![Span::raw(" ")]));
+        }
+        all_lines
+    }
+
     fn banner_lines(&self) -> Vec<Line<'static>> {
         let provider = self.thread.current_provider;
         let key = format!(
@@ -22755,6 +22832,7 @@ mod tests {
             diff_output: None,
             diff_cache: std::cell::RefCell::new(diff_render::DiffCache::default()),
             markdown_cache: std::cell::RefCell::new(markdown::MarkdownCache::default()),
+            transcript_cache: std::cell::RefCell::new(TranscriptCache::default()),
             permission_mode: PermissionMode::Default,
             scroll_offset: 0,
             esc_primed: false,
@@ -24848,6 +24926,50 @@ mod tests {
     }
 
     #[test]
+    fn transcript_cache_rebuilds_only_when_an_input_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![history_message(&thread_id, 1)];
+
+        let _ = render_state(&state, 100, 30);
+        let builds = state.transcript_cache.borrow().rebuilds;
+        assert_eq!(builds, 1, "the first frame built the cache");
+
+        let _ = render_state(&state, 100, 30);
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds,
+            "an identical frame reused the cache"
+        );
+
+        state.history.push(history_message(&thread_id, 2));
+        let screen = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(screen.contains("message 02"), "{screen}");
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds + 1,
+            "a new message rebuilt the cache"
+        );
+
+        let _ = render_state(&state, 90, 30);
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds + 2,
+            "a width change rebuilt the cache"
+        );
+
+        state.thread.current_model = Some("other-model".into());
+        let _ = render_state(&state, 90, 30);
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds + 3,
+            "a banner change rebuilt the cache"
+        );
+    }
+
+    #[test]
     fn transcript_render_never_emits_child_control_sequences() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -26491,8 +26613,7 @@ mod tests {
             );
             assert!(view.content_rows >= 2);
             let second_len = view
-                .plain
-                .get(view.content_start + 1)
+                .plain_line(view.content_start + 1)
                 .map(|line| line.chars().count())
                 .unwrap_or(0);
             (view.area, view.content_start, view.content_rows, second_len)
@@ -26582,7 +26703,12 @@ mod tests {
             content_start: 0,
             content_rows: 2,
             total: 2,
-            plain: vec!["alpha beta".to_string(), "gamma delta".to_string()],
+            static_plain: std::rc::Rc::new(vec![
+                "alpha beta".to_string(),
+                "gamma delta".to_string(),
+            ]),
+            static_len: 2,
+            live_plain: Vec::new(),
         });
         state.transcript_selection.set(Some((
             TranscriptPoint { line: 0, column: 2 },

@@ -859,6 +859,11 @@ enum Overlay {
         name: String,
         error: Option<String>,
     },
+    ProfileDeleteConfirm {
+        provider: ProviderId,
+        name: String,
+        selected: usize,
+    },
     LoginPicker {
         selected: usize,
     },
@@ -8706,6 +8711,26 @@ fn handle_key(
                         error: None,
                     };
                 }
+                KeyCode::Char('d') | KeyCode::Char('D')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let name = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    if name == "default" {
+                        state.notice = Some(format!(
+                            "{provider} default is the provider entry; it cannot be deleted"
+                        ));
+                        state.overlay = Overlay::ProfilePicker { provider, selected };
+                    } else {
+                        state.overlay = Overlay::ProfileDeleteConfirm {
+                            provider,
+                            name,
+                            selected,
+                        };
+                    }
+                }
                 _ => {
                     state.overlay = Overlay::ProfilePicker { provider, selected };
                 }
@@ -8768,6 +8793,34 @@ fn handle_key(
                     template,
                     name,
                     error,
+                };
+            }
+        },
+        Overlay::ProfileDeleteConfirm {
+            provider,
+            name,
+            selected,
+        } => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                state.overlay = Overlay::ProfilePicker { provider, selected };
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => match delete_profile(state, provider, &name)
+            {
+                Ok(()) => {
+                    let (rows, _) = profile_rows(state, provider);
+                    let selected = selected.min(rows.len().saturating_sub(1));
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+                Err(message) => {
+                    state.notice = Some(message);
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+            },
+            _ => {
+                state.overlay = Overlay::ProfileDeleteConfirm {
+                    provider,
+                    name,
+                    selected,
                 };
             }
         },
@@ -14860,6 +14913,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 crate::config::profile_names(&file, *provider).len() + 5
             }
             Overlay::ProfileName { .. } => 6,
+            Overlay::ProfileDeleteConfirm { .. } => 5,
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -15081,6 +15135,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 name,
                 error.as_deref(),
             ),
+            Overlay::ProfileDeleteConfirm {
+                provider,
+                name,
+                selected: _,
+            } => draw_profile_delete_confirm(frame, chunks[2], *provider, name),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
@@ -17485,6 +17544,45 @@ fn create_profile_from(
     Ok(name.to_string())
 }
 
+fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Result<(), String> {
+    if state.running || state.orchestration_pending {
+        return Err("wait for the current work to finish before deleting a profile".into());
+    }
+    let mut file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    let was_active = crate::config::remove_profile(&mut file, provider, name)
+        .map_err(|error| error.to_string())?;
+    let (pins, sessions) = state
+        .store
+        .lock()
+        .unwrap()
+        .clear_profile_references(provider, name)
+        .map_err(|error| format!("cannot clear threads that used this profile: {error}"))?;
+    save_config_file(&state.home, &file).map_err(|error| {
+        format!("thread references were cleared but the config was not saved: {error}")
+    })?;
+    let cache_error = crate::models::remove_cached_catalog_for(&state.home, provider, name)
+        .err()
+        .map(|error| error.to_string());
+    state.banner_cache.borrow_mut().take();
+    if state.thread.current_provider == provider {
+        state.context_windows.remove(&state.thread.id);
+        state.context_used.remove(&state.thread.id);
+    }
+    let mut notice = format!(
+        "{provider} profile {name} deleted; {pins} thread pin(s) moved to default; {sessions} native session(s) cleared"
+    );
+    if was_active {
+        notice.push_str("; the global choice now uses the provider entry");
+    }
+    if let Some(error) = cache_error {
+        notice.push_str(&format!("; cannot remove the model cache: {error}"));
+    }
+    state.notice = Some(notice);
+    Ok(())
+}
+
 fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     let mode = auth.mode.map(|mode| mode.as_str()).unwrap_or("auto");
     let mut parts = vec![format!("mode {mode}")];
@@ -17985,7 +18083,7 @@ fn draw_profile_picker(
     let position = format!(" · {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{} profile{position} · ↑↓ select · enter apply · n new · esc close",
+            "{} profile{position} · ↑↓ select · enter apply · n new · d delete · esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -18062,6 +18160,35 @@ fn draw_profile_name(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_delete_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    name: &str,
+) {
+    let name = crate::sanitize::sanitize_terminal_text(name);
+    let lines = vec![
+        Line::styled(
+            format!("delete {} profile {name}?", provider_label(provider)),
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "thread pins move to default and native sessions for this profile clear",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "the profile model cache is removed. y deletes, esc cancels.",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.warning));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -34170,6 +34297,197 @@ mod tests {
                 .unwrap(),
             None,
             "creating a profile does not activate or pin it"
+        );
+    }
+
+    #[test]
+    fn profile_picker_can_delete_a_profile_after_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api","apiKeyEnv":"WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session_with_profile(
+                &state.thread.id,
+                ProviderId::Codex,
+                "native-work",
+                None,
+                None,
+                Some("work"),
+            )
+            .unwrap();
+        crate::models::write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["gateway-model".to_string()],
+        )
+        .unwrap();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/profile codex");
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 2
+            }
+        ));
+
+        state.overlay = Overlay::ProfilePicker {
+            provider: ProviderId::Codex,
+            selected: 0,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('d')),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 0
+            }
+        ));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be deleted"),
+            "{:?}",
+            state.notice
+        );
+
+        state.overlay = Overlay::ProfilePicker {
+            provider: ProviderId::Codex,
+            selected: 2,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('d')),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileDeleteConfirm {
+                provider: ProviderId::Codex,
+                name,
+                selected: 2,
+            } if name == "work"
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 2
+            }
+        ));
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('d')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('y')),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("profile work deleted"), "{notice}");
+        assert!(
+            notice.contains("1 thread pin(s) moved to default"),
+            "{notice}"
+        );
+        assert!(notice.contains("1 native session(s) cleared"), "{notice}");
+        assert!(
+            notice.contains("global choice now uses the provider entry"),
+            "{notice}"
+        );
+
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(!file.profiles["codex"].contains_key("work"));
+        assert!(file.profiles["codex"].contains_key("personal"));
+        assert!(!file.active_profiles.contains_key("codex"));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_provider_session(&state.thread.id, ProviderId::Codex)
+            .unwrap()
+            .is_none());
+        assert!(crate::models::read_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work")
+        )
+        .is_empty());
+
+        state.running = true;
+        state.overlay = Overlay::ProfileDeleteConfirm {
+            provider: ProviderId::Codex,
+            name: "personal".into(),
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('y')),
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("wait for the current work"),
+            "{:?}",
+            state.notice
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(
+            file.profiles["codex"].contains_key("personal"),
+            "the guard leaves the profile in place"
         );
     }
 

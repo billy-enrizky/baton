@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs-site/assets/favicon.png" alt="Baton logo" width="96" height="96">
+</p>
+
 # Baton
 
 Baton is a terminal workspace for developers who use command-line coding agents and want one conversation that can switch between them, split work across them, and keep going when one hits a wall.
@@ -5,6 +9,23 @@ Baton is a terminal workspace for developers who use command-line coding agents 
 A harness is the coding agent CLI you already use, such as Codex, Claude Code, Cursor, Grok, OpenCode, or Antigravity. Baton drives the harness and keeps the thread, tools, and git history around it. It does not replace the harness or its subscription.
 
 Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
+
+<p align="center">
+  <img src="site/media/commands.gif" alt="Baton terminal demo: the slash command picker, model picker, and status bar" width="820">
+</p>
+
+<p align="center"><em>Slash commands and pickers in the real terminal.</em></p>
+
+<p align="center">
+  <img src="site/media/review-poster.png" alt="Baton terminal screenshot: reviewing an expanded diff" width="820">
+</p>
+
+<p align="center"><em>Review a diff, expand long output, and send notes without leaving the terminal.</em></p>
+
+<p align="center">
+  <a href="site/media/commands.mp4">Command picker video</a> ·
+  <a href="site/media/review.mp4">Diff review video</a>
+</p>
 
 ## What it can do
 

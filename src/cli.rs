@@ -94,6 +94,9 @@ pub enum Commands {
         /// Do not run the reviewer after a worker follow-up commit
         #[arg(long = "no-review")]
         no_review: bool,
+        /// Do not attach a cross-provider handoff when this turn switches harness
+        #[arg(long = "no-handoff")]
+        no_handoff: bool,
     },
     /// Run one task in an isolated worktree and return the worker thread
     Spawn {
@@ -916,6 +919,20 @@ mod tests {
         let cli = Cli::try_parse_from(["baton", "exec", "--no-review", "hi"]).unwrap();
         match cli.command {
             Some(Commands::Exec { no_review, .. }) => assert!(no_review),
+            _ => panic!("expected the exec command"),
+        }
+    }
+
+    #[test]
+    fn exec_accepts_no_handoff() {
+        let cli = Cli::try_parse_from(["baton", "exec", "--no-handoff", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { no_handoff, .. }) => assert!(no_handoff),
+            _ => panic!("expected the exec command"),
+        }
+        let cli = Cli::try_parse_from(["baton", "exec", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { no_handoff, .. }) => assert!(!no_handoff),
             _ => panic!("expected the exec command"),
         }
     }

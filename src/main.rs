@@ -3784,14 +3784,53 @@ struct TaskSetup {
     failed: bool,
 }
 
+fn skipped_task_setup(reason: &str, message: &str, json: bool) -> TaskSetup {
+    let message = sanitize::sanitize_single_line(message);
+    if !json {
+        eprintln!("setup skipped: {message}");
+    }
+    TaskSetup {
+        json: Some(serde_json::json!({
+            "status": "skipped",
+            "reason": reason,
+            "error": message,
+        })),
+        failed: false,
+    }
+}
+
 fn run_task_setup(
     home: &Path,
     source_root: &Path,
     worktree_path: &Path,
     json: bool,
 ) -> Result<TaskSetup> {
-    let store = open_store(None)?;
-    let decision = project_setup::trusted_setup(&store, source_root)?;
+    if project_config::read(source_root).is_err() {
+        return Ok(TaskSetup {
+            json: None,
+            failed: false,
+        });
+    }
+    let store = match open_store(None) {
+        Ok(store) => store,
+        Err(error) => {
+            return Ok(skipped_task_setup(
+                "store_unavailable",
+                &format!("cannot open the store: {error:#}"),
+                json,
+            ))
+        }
+    };
+    let decision = match project_setup::trusted_setup(&store, source_root) {
+        Ok(decision) => decision,
+        Err(error) => {
+            return Ok(skipped_task_setup(
+                "trust_check_failed",
+                &format!("cannot check setup trust: {error:#}"),
+                json,
+            ))
+        }
+    };
     match decision {
         project_setup::SetupDecision::NoConfig => Ok(TaskSetup {
             json: None,
@@ -3821,7 +3860,7 @@ fn run_task_setup(
                 project_setup::run(&shell_bin, worktree_path, &setup, |event| match event {
                     project_setup::SetupProgress::Started { command, .. } => {
                         if !json {
-                            println!("$ {command}");
+                            println!("$ {}", sanitize::sanitize_single_line(&command));
                         }
                     }
                     project_setup::SetupProgress::Finished { result, .. } => {

@@ -476,21 +476,25 @@ impl CodexAdapter {
             let breakdown = token_usage.get("last").unwrap_or(&token_usage);
             let read = |key: &str| breakdown.get(key).and_then(Value::as_i64).unwrap_or(0);
             if thread_id == active_thread {
+                let cached_input = read("cachedInputTokens");
                 let usage = TurnUsage {
-                    input_tokens: read("inputTokens"),
+                    input_tokens: (read("inputTokens") - cached_input).max(0),
                     output_tokens: read("outputTokens"),
-                    cache_read_tokens: read("cachedInputTokens"),
+                    cache_read_tokens: cached_input,
                     cache_creation_tokens: read("cacheWriteInputTokens"),
                     cost_usd: None,
                 };
                 *turn_usage = Some(usage);
+                let _ = emit.send(TurnEvent::Usage { usage });
                 if let Some(tokens) = token_usage
                     .get("modelContextWindow")
                     .and_then(Value::as_i64)
                 {
                     let _ = emit.send(TurnEvent::ContextWindow { tokens });
                 }
-                let _ = emit.send(TurnEvent::Usage { usage });
+                if let Some(tokens) = breakdown.get("totalTokens").and_then(Value::as_i64) {
+                    let _ = emit.send(TurnEvent::ContextUsed { tokens });
+                }
             }
             return;
         }

@@ -5,6 +5,7 @@
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::project_config::ProjectSetup;
 use crate::shell::{self, ShellResult};
@@ -58,27 +59,47 @@ pub fn trusted_setup(store: &BatonStore, source_root: &Path) -> Result<SetupDeci
 
 /// Runs a trusted setup record. The caller must obtain the record from
 /// `trusted_setup` or from an explicit trust confirmation for the same digest.
-/// The first failure stops the sequence.
-pub fn run<F>(
+/// The first failure or cancellation stops the sequence.
+pub fn run<F>(shell_bin: &Path, run_dir: &Path, setup: &ProjectSetup, progress: F) -> SetupReport
+where
+    F: FnMut(SetupProgress),
+{
+    run_with_cancel(shell_bin, run_dir, setup, None, progress)
+}
+
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+}
+
+/// Like `run`, but polls `cancel` while a command runs and kills the running
+/// command when the flag is set. The report status becomes `cancelled`.
+pub fn run_with_cancel<F>(
     shell_bin: &Path,
     run_dir: &Path,
     setup: &ProjectSetup,
+    cancel: Option<&AtomicBool>,
     mut progress: F,
 ) -> SetupReport
 where
     F: FnMut(SetupProgress),
 {
     let mut commands = Vec::new();
+    let mut was_cancelled = false;
     for (index, command) in setup.commands.iter().enumerate() {
+        if cancelled(cancel) {
+            was_cancelled = true;
+            break;
+        }
         progress(SetupProgress::Started {
             index,
             command: command.clone(),
         });
-        let result = shell::run_with_shell(
+        let result = shell::run_with_shell_cancel(
             shell_bin,
             run_dir,
             command,
             std::time::Duration::from_secs(crate::project_config::SETUP_TIMEOUT_SECS),
+            cancel,
         )
         .unwrap_or_else(|error| ShellResult {
             command: crate::sanitize::sanitize_terminal_text(command).into_owned(),
@@ -87,18 +108,21 @@ where
             truncated: false,
         });
         let failed = result.exit_code != Some(0);
+        was_cancelled = cancelled(cancel);
         commands.push(SetupCommand {
             index,
             exit_code: result.exit_code,
             truncated: result.truncated,
         });
         progress(SetupProgress::Finished { index, result });
-        if failed {
+        if failed || was_cancelled {
             break;
         }
     }
     SetupReport {
-        status: if commands.iter().any(|command| command.exit_code != Some(0)) {
+        status: if was_cancelled {
+            "cancelled"
+        } else if commands.iter().any(|command| command.exit_code != Some(0)) {
             "failed"
         } else {
             "completed"
@@ -241,5 +265,48 @@ mod tests {
                 && event.result == "completed"
                 && event.target.as_deref() == Some(root.as_str())
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_kills_the_running_setup_command_and_reports_cancelled() {
+        let worktree = tempfile::tempdir().unwrap();
+        let marker = worktree.path().join("started.txt");
+        let setup = ProjectSetup {
+            path: worktree.path().join(crate::project_config::CONFIG_FILE),
+            commands: vec![format!("printf started > {}; sleep 5", marker.display())],
+            sha256: "a".repeat(64),
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let watched = marker.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if watched.exists() {
+                    signal.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        });
+        let started = std::time::Instant::now();
+        let report = run_with_cancel(
+            Path::new("/bin/sh"),
+            worktree.path(),
+            &setup,
+            Some(cancel.as_ref()),
+            |_| {},
+        );
+        assert!(watcher.join().unwrap(), "the setup command never started");
+        assert_eq!(report.status, "cancelled");
+        assert_eq!(report.commands.len(), 1);
+        assert_eq!(report.commands[0].exit_code, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "cancellation waited for the command: {:?}",
+            started.elapsed()
+        );
     }
 }

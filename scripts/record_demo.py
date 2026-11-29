@@ -55,6 +55,9 @@ ANSI = {
 }
 
 FAKE_CODEX = Path("scripts/demo_fake_codex.py").read_text()
+FAKE_ACP = Path("scripts/demo_fake_acp.py").read_text()
+FAKE_HARNESS = "#!/bin/sh\nexit 0\n"
+CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5")
 
 
 def color(value: str, default: tuple[int, int, int]) -> tuple[int, int, int]:
@@ -165,6 +168,31 @@ def write_fake_codex(directory: Path) -> None:
     path.chmod(0o755)
 
 
+def write_fake_harnesses(directory: Path) -> None:
+    write_fake_codex(directory)
+    for name in ("claude", "opencode"):
+        path = directory / name
+        path.write_text(FAKE_HARNESS)
+        path.chmod(0o755)
+    for name in ("cursor-agent", "grok", "agy"):
+        path = directory / name
+        path.write_text(FAKE_ACP)
+        path.chmod(0o755)
+
+
+def seed_claude_catalog(directory: Path) -> None:
+    cache = directory / "cache" / "model-catalog"
+    cache.mkdir(parents=True, exist_ok=True)
+    catalog = {
+        "fetchedAt": 1,
+        "catalog": {
+            "surface": "cc",
+            "config": {"models": [{"id": model} for model in CLAUDE_MODELS]},
+        },
+    }
+    (cache / "cc.json").write_text(json.dumps(catalog) + "\n")
+
+
 def seed_repo(workdir: Path) -> Path:
     source = workdir / "app.txt"
     source.write_text("".join(f"alpha line {index:03d}\n" for index in range(1, 61)))
@@ -193,6 +221,31 @@ def demo_review(master: int, recorder: Recorder) -> None:
     send(master, b"\x14")
     wait_for(recorder, "ctrl+t collapse", 15.0)
     time.sleep(2.4)
+
+
+SWITCH_PROVIDERS = ("claude", "codex", "cursor", "grok", "opencode", "antigravity")
+
+
+def demo_switch(master: int, recorder: Recorder) -> None:
+    wait_for(recorder, "Ask anything", 20.0)
+    recorder.repaint(master)
+    recorder.clear()
+    send(master, b"/switch\r")
+    wait_for(recorder, "switch harness", 10.0)
+    time.sleep(1.8)
+    for index, provider in enumerate(SWITCH_PROVIDERS):
+        if index:
+            send(master, b"\x1b[D")
+            time.sleep(0.35)
+            wait_for(recorder, "switch harness", 5.0)
+            for _ in range(index):
+                send(master, b"\x1b[B")
+                time.sleep(0.16)
+        send(master, b"\r")
+        wait_for(recorder, f"{provider} models · ", 10.0)
+        time.sleep(2.2)
+    send(master, b"\x1b")
+    time.sleep(0.4)
 
 
 def demo_commands(master: int, recorder: Recorder) -> None:
@@ -256,7 +309,7 @@ def encode(frames_dir: Path, out_dir: Path, name: str, fps: int, poster: Image.I
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--demo", choices=["review", "commands"], required=True)
+    parser.add_argument("--demo", choices=["review", "commands", "switch"], required=True)
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--out", default="site/media")
     parser.add_argument("--width", type=int, default=100)
@@ -278,7 +331,7 @@ def main() -> int:
     frames_dir = root / "frames"
     for path in (home, workdir, fake_bin, frames_dir):
         path.mkdir(parents=True, exist_ok=True)
-    write_fake_codex(fake_bin)
+    write_fake_harnesses(fake_bin)
 
     demo_file = workdir / "app.txt"
     if args.demo == "review":
@@ -303,6 +356,7 @@ def main() -> int:
     env["COLORTERM"] = "truecolor"
     env["CODEX_HOME"] = str(root / "codex-home")
     env["CLAUDE_CONFIG_DIR"] = str(root / "claude-home")
+    seed_claude_catalog(root / "claude-home")
     env.pop("NO_COLOR", None)
     env.pop("CODEX_ICA_API_KEY", None)
 
@@ -320,6 +374,8 @@ def main() -> int:
     try:
         if args.demo == "review":
             demo_review(master, recorder)
+        elif args.demo == "switch":
+            demo_switch(master, recorder)
         else:
             demo_commands(master, recorder)
         send(master, b"\x03\x03")

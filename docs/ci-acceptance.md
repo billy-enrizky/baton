@@ -421,6 +421,14 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.4 curl install | Local `install.sh` into a clean `bin`, `baton 0.4.4`, no source fallback | Passed 2026-11-29 |
 | v0.4.4 installed feature smoke | Homebrew 0.4.4 passed the PTY slash probe, the 64-command sweep, the Codex question probe, and the Antigravity approval plus question probe; the curl 0.4.4 binary passed the PTY slash probe | Passed 2026-11-29 |
 | v0.4.4 Antigravity live turn | The ACP runtime reached the provider and the provider returned HTTP 422 `budget_exceeded` for `gemini-3.7-flash`; no provider process leaked | Blocked on provider credit |
+| v0.4.5 version bump | PR #475, PR run 46257076047: full suite, Test 61 seconds | Passed 2026-11-29 |
+| v0.4.5 formal gates | All 57 suites at `78cda8a`; log `local_docs/verification/evidence/formal-78cda8a-1795951760.log` | Passed 2026-11-29 |
+| v0.4.5 release assets and checksums | Release run [46258492592](https://github.com/billy-enrizky/baton/actions/runs/46258492592), tag `v0.4.5`, five archives plus `SHA256SUMS`; all five sums verified; the run took 6 minutes 38 seconds | Passed 2026-11-29 |
+| v0.4.5 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.5` | Passed 2026-11-29 |
+| v0.4.5 Homebrew formula | Tap commit `2668e41`, `brew audit --strict --online`, upgrade, `brew test`, version 0.4.5 | Passed 2026-11-29 |
+| v0.4.5 curl install | Local `install.sh` with `BATON_VERSION=0.4.5` into a clean `bin`, `baton 0.4.5`, `doctor --json` with schema 1 and six providers, no source fallback | Passed 2026-11-29 |
+| v0.4.5 installed feature smoke | The release binary passed the PTY slash probe, the 64-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the approval plus question probe | Passed 2026-11-29 |
+| v0.4.5 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets
 
@@ -491,6 +499,20 @@ Published 2026-11-29 from tag `v0.4.4` at `a09ad92f754b2a725baf217e63ecd8b39f2d7
 | `baton-x86_64-unknown-linux-gnu.tar.gz` | `b1f98d6508a4419dba8d88658ac19a0825e3c1bc5b1b19ef0a6b246698e8f084` |
 
 The tap formula pins the four Unix archives to these values. The Homebrew 0.4.4 binary passed the PTY slash probe, the 64-command sweep, the Codex question probe, and the Antigravity approval plus question probe. The curl 0.4.4 binary passed the PTY slash probe. A live Antigravity turn reached the provider and returned HTTP 422 `budget_exceeded`, so the provider credit gate remains open.
+
+## v0.4.5 release assets
+
+Published 2026-11-29 from tag `v0.4.5` at `78cda8a7b44571f2929f5d0a19be1ef2ae8e88ab`.
+
+| Asset | SHA-256 |
+|---|---|
+| `baton-aarch64-apple-darwin.tar.gz` | `1e75225914f1d0e0a6d471b5ff0e33a2dd34319223d36d55672d60c2b356d280` |
+| `baton-aarch64-unknown-linux-gnu.tar.gz` | `8e51b60a821c5a145ee8b75f6af4c47dcb9f249bc7d77fa000901e5fd0edd468` |
+| `baton-x86_64-apple-darwin.tar.gz` | `43f57e9fb4eb1df50cb92044e8080221a38a3758f95af45e0c7c20876cd3cd72` |
+| `baton-x86_64-pc-windows-msvc.zip` | `8456448005615c283bbf751623465877360db36ae62591d72fb2bf20ef1cb666` |
+| `baton-x86_64-unknown-linux-gnu.tar.gz` | `942cf74c690ec60c1399d39648b0829d3d0eaf92a291187bab662fc40fa1e1bd` |
+
+The tap formula pins the four Unix archives to these values. The release binary passed the PTY slash probe, the 64-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe. The curl and Homebrew binaries both passed the PTY slash probe, and the Homebrew binary also passed the approval plus question probe. The live Antigravity turn remains blocked on provider credit.
 
 Installed performance on the 0.4.1 Homebrew binary: typing p50 7.9 ms and p95 8.0 ms, `/` suggestion p50 0.7 ms and p95 0.9 ms, and process start p50 20.5 ms on a 13.9 ms control spawn (ratio 1.34 against the 1.36 baseline).
 

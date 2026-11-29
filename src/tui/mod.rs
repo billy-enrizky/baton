@@ -1010,6 +1010,16 @@ enum Overlay {
         sha256: String,
         error: Option<String>,
     },
+    ProjectSetupConfirm {
+        root: String,
+        name: String,
+        commands: Vec<String>,
+        sha256: String,
+        error: Option<String>,
+    },
+    ProjectSetup {
+        scroll: usize,
+    },
     CommandPalette {
         selected: usize,
         query: String,
@@ -1175,6 +1185,33 @@ struct PendingLogin {
 struct ShellEvent {
     request: u64,
     result: Result<crate::shell::ShellResult, String>,
+}
+
+#[derive(Debug)]
+struct SetupRun {
+    request: u64,
+    name: String,
+    total: usize,
+    completed: usize,
+    running: bool,
+    status: Option<String>,
+    lines: Vec<String>,
+}
+
+enum SetupEvent {
+    Started {
+        request: u64,
+        command: String,
+    },
+    Finished {
+        request: u64,
+        result: crate::shell::ShellResult,
+    },
+    Done {
+        request: u64,
+        status: String,
+        audit_warning: Option<String>,
+    },
 }
 
 const FILES_PICKER_LIMIT: usize = crate::files::MAX_FILES;
@@ -1359,6 +1396,10 @@ pub struct TuiState {
     shell_request: u64,
     shell_running: bool,
     shell_output: Option<crate::shell::ShellResult>,
+    setup_sender: std::sync::mpsc::Sender<SetupEvent>,
+    setup_receiver: std::sync::mpsc::Receiver<SetupEvent>,
+    setup_request: u64,
+    setup_run: Option<SetupRun>,
 }
 
 pub fn run_tui(
@@ -1412,6 +1453,7 @@ pub fn run_tui(
     let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
     let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
+    let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::notifications(&home).bell;
     let side_chat_of = store
         .lock()
@@ -1544,6 +1586,10 @@ pub fn run_tui(
         shell_request: 0,
         shell_running: false,
         shell_output: None,
+        setup_sender,
+        setup_receiver,
+        setup_request: 0,
+        setup_run: None,
     };
     let visible_thread = state.thread.id.clone();
     let initial_thread = state.thread.clone();
@@ -1671,6 +1717,9 @@ pub fn run_tui(
         }
         while let Ok(event) = state.shell_receiver.try_recv() {
             apply_shell_event(&mut state, event);
+        }
+        while let Ok(event) = state.setup_receiver.try_recv() {
+            apply_setup_event(&mut state, event);
         }
         if let Some(open) = state.pending_editor_open.take() {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
@@ -9835,6 +9884,23 @@ fn handle_key(
                     refresh_projects_overlay(state, store, &root);
                 }
             }
+            KeyCode::Char('s') => {
+                if let Some(project) = projects.get(selected) {
+                    let root = project.root.clone();
+                    if state.setup_run.as_ref().is_some_and(|run| run.running) {
+                        state.notice = Some("project setup is already running".into());
+                        state.overlay = Overlay::ProjectsPicker { selected, projects };
+                    } else {
+                        match open_project_setup_confirm(state, store, project) {
+                            Ok(()) => {}
+                            Err(message) => {
+                                state.notice = Some(message);
+                                refresh_projects_overlay(state, store, &root);
+                            }
+                        }
+                    }
+                }
+            }
             KeyCode::Enter => {
                 if let Some(project) = projects.get(selected) {
                     match &project.latest_thread {
@@ -9901,6 +9967,72 @@ fn handle_key(
                     error,
                 };
             }
+        },
+        Overlay::ProjectSetupConfirm {
+            root,
+            name,
+            commands,
+            sha256,
+            error,
+        } => match key.code {
+            KeyCode::Esc => refresh_projects_overlay(state, store, &root),
+            KeyCode::Enter | KeyCode::Char('s') => {
+                match crate::project_config::read(std::path::Path::new(&root)) {
+                    Ok(fresh) if fresh.sha256 == sha256 => {
+                        let trusted = store
+                            .lock()
+                            .unwrap()
+                            .project_trust_digest(&root)
+                            .ok()
+                            .flatten();
+                        if trusted.as_deref() != Some(sha256.as_str()) {
+                            state.notice =
+                                Some("trust changed; trust the config and run setup again".into());
+                            refresh_projects_overlay(state, store, &root);
+                        } else {
+                            spawn_project_setup(state, store.clone(), root, name, sha256, commands);
+                        }
+                    }
+                    Ok(_) => {
+                        state.notice =
+                            Some("setup config changed; trust it again before running it".into());
+                        refresh_projects_overlay(state, store, &root);
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot read setup config: {error}"));
+                        refresh_projects_overlay(state, store, &root);
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProjectSetupConfirm {
+                    root,
+                    name,
+                    commands,
+                    sha256,
+                    error,
+                };
+            }
+        },
+        Overlay::ProjectSetup { mut scroll } => match key.code {
+            KeyCode::Esc => {
+                if state.setup_run.as_ref().is_some_and(|run| run.running) {
+                    state.notice = Some("project setup is still running".into());
+                    state.overlay = Overlay::ProjectSetup { scroll };
+                } else {
+                    state.setup_run = None;
+                    state.overlay = Overlay::None;
+                }
+            }
+            KeyCode::Up => {
+                scroll = scroll.saturating_add(5);
+                state.overlay = Overlay::ProjectSetup { scroll };
+            }
+            KeyCode::Down => {
+                scroll = scroll.saturating_sub(5);
+                state.overlay = Overlay::ProjectSetup { scroll };
+            }
+            _ => state.overlay = Overlay::ProjectSetup { scroll },
         },
         Overlay::QuestionInboxPicker { selected, items } => match key.code {
             KeyCode::Esc => {}
@@ -15535,6 +15667,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
             Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
+            Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
+            Overlay::ProjectSetup { .. } => 10,
             Overlay::QuestionInboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::GrepPicker {
                 filtered, loading, ..
@@ -15829,6 +15963,23 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 sha256,
                 error.as_deref(),
             ),
+            Overlay::ProjectSetupConfirm {
+                name,
+                commands,
+                sha256,
+                error,
+                ..
+            } => draw_project_setup_confirm(
+                frame,
+                chunks[2],
+                name,
+                commands,
+                sha256,
+                error.as_deref(),
+            ),
+            Overlay::ProjectSetup { scroll } => {
+                draw_project_setup(frame, chunks[2], state, *scroll)
+            }
             Overlay::CommandPalette {
                 selected,
                 query,
@@ -20389,6 +20540,182 @@ fn untrust_project(
     }
 }
 
+fn open_project_setup_confirm(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    project: &crate::projects::ProjectRow,
+) -> Result<(), String> {
+    let setup = crate::project_config::read(std::path::Path::new(&project.root))
+        .map_err(|error| format!("{error:#}"))?;
+    let trusted = store
+        .lock()
+        .unwrap()
+        .project_trust_digest(&project.root)
+        .map_err(|error| format!("{error}"))?;
+    if trusted.as_deref() != Some(setup.sha256.as_str()) {
+        return Err("setup config changed; trust it again before running it".into());
+    }
+    state.overlay = Overlay::ProjectSetupConfirm {
+        root: project.root.clone(),
+        name: project.name.clone(),
+        commands: setup.commands,
+        sha256: setup.sha256,
+        error: None,
+    };
+    Ok(())
+}
+
+fn spawn_project_setup(
+    state: &mut TuiState,
+    store: Arc<Mutex<BatonStore>>,
+    root: String,
+    name: String,
+    sha256: String,
+    commands: Vec<String>,
+) {
+    let request = state.setup_request.wrapping_add(1);
+    state.setup_request = request;
+    state.setup_run = Some(SetupRun {
+        request,
+        name: name.clone(),
+        total: commands.len(),
+        completed: 0,
+        running: true,
+        status: None,
+        lines: vec![format!(
+            "setup | {} | config {}",
+            crate::sanitize::sanitize_single_line(&name),
+            &sha256[..12]
+        )],
+    });
+    state.overlay = Overlay::ProjectSetup { scroll: 0 };
+    let sender = state.setup_sender.clone();
+    let home = state.home.clone();
+    let shell = state.shell_bin.clone();
+    std::thread::spawn(move || {
+        let mut audit_commands = Vec::new();
+        let mut failed = false;
+        for (index, command) in commands.iter().enumerate() {
+            let _ = sender.send(SetupEvent::Started {
+                request,
+                command: command.clone(),
+            });
+            let outcome = crate::shell::run_with_shell(
+                &shell,
+                std::path::Path::new(&root),
+                command,
+                std::time::Duration::from_secs(crate::project_config::SETUP_TIMEOUT_SECS),
+            );
+            let (result, exit_code, truncated) = match outcome {
+                Ok(result) => {
+                    let exit_code = result.exit_code;
+                    let truncated = result.truncated;
+                    (result, exit_code, truncated)
+                }
+                Err(error) => (
+                    crate::shell::ShellResult {
+                        command: command.clone(),
+                        output: format!("{error:#}"),
+                        exit_code: None,
+                        truncated: false,
+                    },
+                    None,
+                    false,
+                ),
+            };
+            let _ = sender.send(SetupEvent::Finished { request, result });
+            audit_commands.push(serde_json::json!({
+                "index": index,
+                "exit_code": exit_code,
+                "truncated": truncated,
+            }));
+            if exit_code != Some(0) {
+                failed = true;
+                break;
+            }
+        }
+        let status = if failed { "failed" } else { "completed" };
+        let payload = serde_json::json!({
+            "config_sha256": sha256,
+            "status": status,
+            "commands": audit_commands,
+        });
+        let warning = match crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            &crate::claim::installation_id(&home).unwrap_or_else(|| "unclaimed".into()),
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectSetup,
+            &payload,
+        ) {
+            Ok(mut event) => {
+                event.result = status.to_string();
+                store
+                    .lock()
+                    .unwrap()
+                    .append_audit_event(&event)
+                    .err()
+                    .map(|error| format!("{error}"))
+            }
+            Err(error) => Some(format!("{error}")),
+        };
+        let _ = sender.send(SetupEvent::Done {
+            request,
+            status: status.to_string(),
+            audit_warning: warning,
+        });
+    });
+}
+
+fn apply_setup_event(state: &mut TuiState, event: SetupEvent) {
+    let Some(run) = state.setup_run.as_mut() else {
+        return;
+    };
+    match event {
+        SetupEvent::Started { request, command } if request == run.request => {
+            run.lines.push(format!(
+                "$ {}",
+                crate::sanitize::sanitize_single_line(&command)
+            ));
+        }
+        SetupEvent::Finished { request, result } if request == run.request => {
+            let total = result.output.lines().count();
+            for line in result.output.lines().take(40) {
+                run.lines.push(line.to_string());
+            }
+            if total > 40 {
+                run.lines
+                    .push(format!("… {} more lines", total.saturating_sub(40)));
+            }
+            run.lines.push(format!(
+                "exit {}",
+                result
+                    .exit_code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "signal".to_string())
+            ));
+            run.completed += 1;
+        }
+        SetupEvent::Done {
+            request,
+            status,
+            audit_warning,
+        } if request == run.request => {
+            run.running = false;
+            run.status = Some(status.clone());
+            if let Some(warning) = audit_warning {
+                run.lines.push(format!("audit warning: {warning}"));
+            }
+            state.notice = Some(format!(
+                "setup {status} | {} command{}",
+                run.total,
+                if run.total == 1 { "" } else { "s" }
+            ));
+        }
+        _ => {}
+    }
+}
+
 fn refresh_projects_overlay(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, root: &str) {
     let refreshed = {
         let guard = store.lock().unwrap();
@@ -20452,6 +20779,75 @@ fn draw_project_trust_confirm(
             crate::sanitize::sanitize_single_line(error),
             Style::default().fg(COLORS.warning),
         ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_project_setup_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    name: &str,
+    commands: &[String],
+    sha256: &str,
+    error: Option<&str>,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "run setup | {} | config {}",
+            crate::sanitize::sanitize_single_line(name),
+            &sha256[..12]
+        ),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    for command in commands.iter().take(12) {
+        lines.push(Line::styled(
+            format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+            Style::default().fg(COLORS.text),
+        ));
+    }
+    lines.push(Line::styled(
+        "enter run setup | esc cancel",
+        Style::default().fg(COLORS.muted),
+    ));
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_single_line(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_project_setup(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scroll: usize) {
+    let Some(run) = state.setup_run.as_ref() else {
+        return;
+    };
+    let status = run
+        .status
+        .as_deref()
+        .unwrap_or(if run.running { "running" } else { "finished" });
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "setup | {} | {}/{} | {status} | ↑↓ scroll | esc close",
+            crate::sanitize::sanitize_single_line(&run.name),
+            run.completed,
+            run.total
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let visible = area.height.saturating_sub(2) as usize;
+    let max = run.lines.len().saturating_sub(visible);
+    let start = max.saturating_sub(scroll.min(max));
+    for line in run.lines.iter().skip(start).take(visible) {
+        lines.push(Line::styled(line.clone(), Style::default().fg(COLORS.text)));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -23135,6 +23531,7 @@ mod tests {
         let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
+        let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
         let open_tabs = vec![OpenThreadTab {
             thread: thread.clone(),
         }];
@@ -23263,6 +23660,10 @@ mod tests {
             shell_request: 0,
             shell_running: false,
             shell_output: None,
+            setup_sender,
+            setup_receiver,
+            setup_request: 0,
+            setup_run: None,
         }
     }
 
@@ -40466,6 +40867,13 @@ exit 1
             screen.contains("trust: untrusted | 1 setup command"),
             "{screen}"
         );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('s')));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("trust it again"));
+        assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('t')));
         assert!(matches!(state.overlay, Overlay::ProjectTrustConfirm { .. }));
@@ -40483,6 +40891,39 @@ exit 1
         let digest = store.lock().unwrap().project_trust_digest(&root).unwrap();
         assert!(digest.is_some());
 
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('s')));
+        assert!(matches!(state.overlay, Overlay::ProjectSetupConfirm { .. }));
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("$ echo setup"), "{screen}");
+        assert!(screen.contains("enter run setup"), "{screen}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "setup never finished");
+            let event = state
+                .setup_receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .expect("setup event");
+            let done = matches!(event, SetupEvent::Done { .. });
+            apply_setup_event(&mut state, event);
+            if done {
+                break;
+            }
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup completed"));
+        assert!(state
+            .setup_run
+            .as_ref()
+            .is_some_and(|run| run.lines.iter().any(|line| line == "setup")));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        handle_command(&mut state, &store, &sender, "/projects");
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('u')));
         assert!(state.notice.as_deref().unwrap_or("").contains("untrusted"));
         assert_eq!(
@@ -40512,6 +40953,15 @@ exit 1
             }),
             "{audit:?}"
         );
+        assert!(
+            audit.iter().any(|event| {
+                event.action == "project.setup"
+                    && event.actor == "tui"
+                    && event.result == "completed"
+                    && event.target.as_deref() == Some(root.as_str())
+            }),
+            "{audit:?}"
+        );
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Down));
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
@@ -40522,6 +40972,75 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("no setup config"));
+    }
+
+    #[test]
+    fn project_setup_from_picker_reports_a_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"worktree":{"setup":["exit 7"]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let root = project.path().to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "project thread".to_string(),
+                cwd: root.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let setup = crate::project_config::read(project.path()).unwrap();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('s')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            assert!(std::time::Instant::now() < deadline, "setup never finished");
+            let event = state
+                .setup_receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .expect("setup event");
+            let done = matches!(event, SetupEvent::Done { .. });
+            apply_setup_event(&mut state, event);
+            if done {
+                break;
+            }
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup failed"));
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(
+            audit.iter().any(|event| {
+                event.action == "project.setup" && event.actor == "tui" && event.result == "failed"
+            }),
+            "{audit:?}"
+        );
     }
 
     #[test]

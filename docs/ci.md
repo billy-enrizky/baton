@@ -128,7 +128,7 @@ Every check below is a real command in `ci/`. `ci/selftest.sh` proves the workfl
 | Debt self-test | `ci/debt-selftest.sh` | Runs in the check job and proves a format diff and a Clippy lint over a zero baseline both fail |
 | Windows compile check | `.github/workflows/ci.yml` (check job) | On `main`, `merge_group`, and `workflow_dispatch`, installs `gcc-mingw-w64-x86-64` and runs `cargo check --locked --target x86_64-pc-windows-gnu` under a 300-second budget. Pull requests skip it so the one-minute feedback target is not spent on a second toolchain. |
 
-The Windows compile check was added after release run 46239255673 failed the Windows archive on an unconditional tokio Unix import. A local run in `rust:1.100.0-bookworm` with `gcc-mingw-w64-x86-64` passed on the fixed tree in 19.97 seconds and failed with E0432 on the pre-fix commit `606a445`. It runs on non-PR events because the merge queue and the main push are the release path; PR feedback stays on the Linux check.
+The Windows compile check was added after release run 46239255673 failed the Windows archive on an unconditional tokio Unix import. A local run in `rust:1.100.0-bookworm` with `gcc-mingw-w64-x86-64` passed on the fixed tree in 19.97 seconds and failed with E0432 on the pre-fix commit `606a445`. It runs on non-PR events because the merge queue and the main push are the release path. Main push 46244265450 passed in 117 seconds with Check at 101 seconds; PR feedback stays on the Linux check.
 
 Workflow invariants:
 
@@ -339,6 +339,7 @@ What it does not prove: test inventory completeness, shard union coverage, or th
 | Format ratchet | 60 seconds | 30 seconds |
 | Clippy ratchet | 300 seconds | 300 seconds |
 | Debt self-test | 60 seconds | 60 seconds |
+| Windows cross-check | 300 seconds | 300 seconds |
 
 Phase 1 values are three times a conservative local cold estimate. They are caps, not targets: a command that exceeds one fails the job. Phase 2 replaces each value with the measured Linux p95 plus 20 percent. That replacement is the only allowed increase; after it, no value may increase. Clippy is a separate debt ratchet, not a build or test command; its 300-second ceiling is recorded here so the 90-second warm build/test goal is not misread as a Clippy ceiling.
 

@@ -1494,20 +1494,22 @@ fn run_worker_inner(
         _ => None,
     };
     if let (Some(worktree), Some(setup)) = (worktree.as_ref(), worker_setup) {
-        let report = crate::project_setup::run(
+        let report = crate::project_setup::run_with_cancel(
             &crate::shell::default_shell(),
             &worktree.path,
             &setup.project,
+            cancel,
             |_| {},
         );
         let failed = report.status == "failed";
+        let was_cancelled = report.status == "cancelled" || is_cancelled(cancel);
         setup_audits.lock().unwrap().push(SetupAuditRecord {
             index,
             source_root: setup.source_root.clone(),
             worktree: worktree.path.clone(),
             report: report.clone(),
         });
-        if failed {
+        if was_cancelled || failed {
             let failure = report
                 .commands
                 .last()
@@ -1531,9 +1533,13 @@ fn run_worker_inner(
                     worktree: Some(worktree.clone()),
                     commit: None,
                     thread_id: None,
-                    status: "failed".to_string(),
+                    status: if was_cancelled { "cancelled" } else { "failed" }.to_string(),
                     text: None,
-                    error: Some(format!("worktree setup failed: {failure}")),
+                    error: Some(if was_cancelled {
+                        "orchestration cancelled during worktree setup".to_string()
+                    } else {
+                        format!("worktree setup failed: {failure}")
+                    }),
                     pr_url: None,
                     merged_at: None,
                     created_at,
@@ -4087,6 +4093,94 @@ printf worker > worker.txt"#,
             .collect::<Vec<_>>();
         results.sort();
         assert_eq!(results, vec!["completed", "failed"], "{audit:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_during_worker_setup_marks_the_worker_cancelled() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        no_review(home.path());
+        let worker = worker_script(home.path(), "cancel-worker", "printf ran > worker-ran.txt");
+        let marker = home.path().join("setup-started.txt");
+        let setup = WorkerSetup {
+            source_root: repo.path().to_path_buf(),
+            project: crate::project_config::ProjectSetup {
+                path: repo.path().join(crate::project_config::CONFIG_FILE),
+                commands: vec![format!("printf started > {}; sleep 5", marker.display())],
+                sha256: "a".repeat(64),
+            },
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let watched = marker.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if watched.exists() {
+                    signal.store(true, Ordering::Relaxed);
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        });
+        let audits = Mutex::new(Vec::new());
+        let started = std::time::Instant::now();
+        let (_, result) = run_worker_inner(
+            &hooked_task(),
+            0,
+            "cancel-setup-run",
+            home.path(),
+            repo.path(),
+            Some(repo.path()),
+            None,
+            Some(&worker),
+            None,
+            "implementor",
+            None,
+            Some(cancel.as_ref()),
+            PermissionMode::Default,
+            Some(&setup),
+            &audits,
+        );
+        assert!(watcher.join().unwrap(), "the setup command never started");
+        assert_eq!(result.status, "cancelled");
+        assert_eq!(
+            result.error.as_deref(),
+            Some("orchestration cancelled during worktree setup")
+        );
+        let worktree = result.worktree.as_ref().expect("worker worktree");
+        assert!(worktree.path.is_dir());
+        assert!(!worktree.path.join("worker-ran.txt").exists());
+        let audits = audits.into_inner().unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].report.status, "cancelled");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "cancellation waited for the setup command: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(unix)]

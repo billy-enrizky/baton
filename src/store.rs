@@ -575,7 +575,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -732,6 +732,11 @@ CREATE TABLE IF NOT EXISTS projects (
   name TEXT NOT NULL,
   added_at TEXT NOT NULL,
   last_opened_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_trust (
+  root TEXT PRIMARY KEY,
+  config_sha256 TEXT NOT NULL,
+  trusted_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS side_chats (
   thread_id TEXT PRIMARY KEY,
@@ -928,6 +933,7 @@ SELECT
     turns.owner_grant_id,
     recent_files.seq,
     projects.root,
+    project_trust.root,
     orchestration_tasks.commit_sha,
     orchestration_tasks.merged_at,
     orchestration_tasks.position,
@@ -945,7 +951,7 @@ SELECT
     provider_processes.owner_start,
     provider_processes.host_id,
     audit_events.target
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1927,6 +1933,44 @@ impl BatonStore {
     pub fn remove_project(&self, root: &str) -> Result<bool> {
         self.write_execute("DELETE FROM projects WHERE root = ?", params![root])
             .map(|changed| changed == 1)
+    }
+
+    /// Writes a trust decision and its audit row in one transaction.
+    /// `digest` None removes trust.
+    pub fn set_project_trust(
+        &self,
+        root: &str,
+        digest: Option<&str>,
+        now: &str,
+        event: &NewAuditEvent,
+    ) -> Result<(bool, AuditEventRow)> {
+        let tx = self.write()?;
+        let changed = match digest {
+            Some(digest) => {
+                tx.execute(
+                    "INSERT INTO project_trust (root, config_sha256, trusted_at) VALUES (?, ?, ?)
+                     ON CONFLICT(root) DO UPDATE SET config_sha256 = excluded.config_sha256, trusted_at = excluded.trusted_at",
+                    params![root, digest, now],
+                )?;
+                true
+            }
+            None => tx.execute("DELETE FROM project_trust WHERE root = ?", params![root])? == 1,
+        };
+        let created_at = now_iso();
+        let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok((changed, Self::audit_event_row(event_id, created_at, event)))
+    }
+
+    pub fn project_trust_digest(&self, root: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT config_sha256 FROM project_trust WHERE root = ?",
+                params![root],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_projects(&self) -> Result<Vec<StoredProjectRow>> {
@@ -5766,7 +5810,7 @@ mod tests {
                updated_at TEXT,
                covered_turn INTEGER NOT NULL DEFAULT 0
              );
-             PRAGMA user_version = 13;",
+             PRAGMA user_version = 14;",
         )
         .unwrap();
         drop(db);
@@ -5780,6 +5824,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn project_trust_upserts_clears_and_writes_one_audit_row() {
+        let store = BatonStore::memory().unwrap();
+        let event = |action| {
+            crate::audit::event(
+                crate::audit::LOCAL_CLI_ACTOR,
+                "test",
+                Some("/repo"),
+                None,
+                action,
+                &serde_json::json!({"config_sha256": "abc"}),
+            )
+            .unwrap()
+        };
+
+        let (changed, row) = store
+            .set_project_trust(
+                "/repo",
+                Some("abc"),
+                "2026-01-01T00:00:00.000Z",
+                &event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(row.action, "project.trust");
+        assert_eq!(
+            store.project_trust_digest("/repo").unwrap().as_deref(),
+            Some("abc")
+        );
+
+        let (changed, _) = store
+            .set_project_trust(
+                "/repo",
+                Some("def"),
+                "2026-01-02T00:00:00.000Z",
+                &event(crate::audit::AuditAction::ProjectTrust),
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(
+            store.project_trust_digest("/repo").unwrap().as_deref(),
+            Some("def")
+        );
+
+        let (changed, row) = store
+            .set_project_trust(
+                "/repo",
+                None,
+                "2026-01-03T00:00:00.000Z",
+                &event(crate::audit::AuditAction::ProjectUntrust),
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(row.action, "project.untrust");
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
+        assert_eq!(
+            store
+                .list_audit_events(10)
+                .unwrap()
+                .iter()
+                .filter(|event| event.action.starts_with("project."))
+                .count(),
+            3
+        );
     }
 
     #[test]

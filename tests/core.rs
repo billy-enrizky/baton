@@ -841,6 +841,176 @@ fn project_remove_unregisters_a_project_and_keeps_threads() {
 }
 
 #[test]
+fn project_setup_runs_only_after_trust_and_records_an_audit_row() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let canonical = project.path().canonicalize().unwrap();
+    let config = project.path().join("baton.json");
+    std::fs::write(&config, r#"{"worktree":{"setup":["printf setup-ok"]}}"#).unwrap();
+
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "trust",
+            project.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&trust.stdout).unwrap();
+    assert_eq!(value["trusted"], true);
+    assert_eq!(value["path"], canonical.to_string_lossy().to_string());
+    assert_eq!(value["setup"][0], "printf setup-ok");
+    let digest = value["config_sha256"].as_str().unwrap().to_string();
+    assert_eq!(digest.len(), 64);
+
+    let no_yes = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "setup",
+            project.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!no_yes.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_yes.stderr).contains("--json requires --yes"),
+        "{}",
+        String::from_utf8_lossy(&no_yes.stderr)
+    );
+
+    let setup = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "setup",
+            project.path().to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["commands"][0]["output"], "setup-ok");
+    assert_eq!(value["commands"][0]["exit_code"], 0);
+
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert!(
+        audit.iter().any(|event| {
+            event.action == "project.setup"
+                && event.target.as_deref() == Some(canonical.to_string_lossy().as_ref())
+                && event.result == "completed"
+        }),
+        "{audit:?}"
+    );
+    drop(store);
+
+    std::fs::write(
+        &config,
+        r#"{"worktree":{"setup":["printf setup-ok","printf second"]}}"#,
+    )
+    .unwrap();
+    let stale = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "setup",
+            project.path().to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!stale.status.success(), "an edited config is untrusted");
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("not trusted"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+
+    let untrust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "untrust",
+            project.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(untrust.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&untrust.stdout).unwrap();
+    assert_eq!(value["removed"], true);
+}
+
+#[test]
+fn project_setup_reports_a_failed_command_and_audits_it() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let canonical = project.path().canonicalize().unwrap();
+    std::fs::write(
+        project.path().join("baton.json"),
+        r#"{"worktree":{"setup":["exit 7"]}}"#,
+    )
+    .unwrap();
+
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", project.path().to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(trust.status.success());
+
+    let setup = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "setup",
+            project.path().to_str().unwrap(),
+            "--yes",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!setup.status.success(), "a failed command fails setup");
+    let value: serde_json::Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["commands"][0]["exit_code"], 7);
+    assert_eq!(value["commands"][0]["exit"], "7");
+    assert!(
+        String::from_utf8_lossy(&setup.stderr).contains("project setup failed"),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert!(
+        audit.iter().any(|event| {
+            event.action == "project.setup"
+                && event.target.as_deref() == Some(canonical.to_string_lossy().as_ref())
+                && event.result == "failed"
+        }),
+        "{audit:?}"
+    );
+}
+
+#[test]
 fn projects_json_lists_recent_projects_and_limit() {
     let home = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();

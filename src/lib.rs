@@ -25,6 +25,7 @@ pub mod notify;
 pub mod orchestrate;
 pub mod paths;
 pub mod process;
+pub mod project_config;
 pub mod projects;
 pub mod provider_runtime;
 pub mod pty;

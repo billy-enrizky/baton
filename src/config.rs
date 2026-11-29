@@ -134,6 +134,40 @@ pub fn profile_entry<'a>(
     Some((stored_name.as_str(), auth))
 }
 
+/// The entry the scoped profile picker edits. `default` names the provider
+/// entry; any other name must be a safe named profile.
+pub fn scoped_auth_entry<'a>(
+    file: &'a BatonConfigFile,
+    provider: ProviderId,
+    name: &str,
+) -> Option<&'a ProviderAuthFile> {
+    if name == "default" {
+        file.providers.get(provider.as_str())
+    } else {
+        profile_entry(file, provider, name).map(|(_, auth)| auth)
+    }
+}
+
+/// The writable form of `scoped_auth_entry`. A missing provider entry is
+/// created for `default`; a missing named profile returns `None`.
+pub fn scoped_auth_entry_mut<'a>(
+    file: &'a mut BatonConfigFile,
+    provider: ProviderId,
+    name: &str,
+) -> Option<&'a mut ProviderAuthFile> {
+    if name == "default" {
+        Some(
+            file.providers
+                .entry(provider.as_str().to_string())
+                .or_default(),
+        )
+    } else {
+        file.profiles
+            .get_mut(provider.as_str())
+            .and_then(|profiles| profiles.get_mut(name))
+    }
+}
+
 /// Every selectable profile for a provider, in stable order. Unsafe names are
 /// omitted because the picker renders them.
 pub fn profile_names(file: &BatonConfigFile, provider: ProviderId) -> Vec<String> {
@@ -371,6 +405,53 @@ pub fn is_safe_environment_name(name: &str) -> bool {
 
 pub fn is_safe_environment_value(value: &str) -> bool {
     !value.contains('\0')
+}
+
+/// Trims a key variable override. An empty value clears it and falls back to
+/// the harness-native variable.
+pub fn normalize_key_variable(value: &str) -> Result<Option<String>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !is_safe_environment_name(value) {
+        anyhow::bail!(
+            "key variables use ASCII letters, digits, and `_`, and start with a letter or `_`"
+        );
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// Trims an inline key. Callers mask it and never print it.
+pub fn normalize_inline_api_key(value: &str) -> Result<Option<String>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        anyhow::bail!("the key must not contain spaces or control characters");
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// Accepts an absolute HTTP or HTTPS base URL. An empty value clears it.
+pub fn normalize_custom_endpoint(value: &str) -> Result<Option<String>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    let parsed = reqwest::Url::parse(value)
+        .map_err(|_| anyhow::anyhow!("enter an absolute http or https URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        anyhow::bail!("the endpoint must start with http:// or https://");
+    }
+    if parsed.host_str().is_none() {
+        anyhow::bail!("the endpoint must name a host");
+    }
+    Ok(Some(value.to_string()))
 }
 
 pub fn is_safe_terminal_cwd(cwd: &str) -> bool {
@@ -1376,6 +1457,94 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(missing.contains("has no profile missing"), "{missing}");
+    }
+
+    #[test]
+    fn scoped_auth_entry_targets_the_provider_entry_and_named_profiles() {
+        let mut file: BatonConfigFile = serde_json::from_str(
+            r#"{"codex":{"mode":"api","apiKeyEnv":"BASE_KEY"},"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            scoped_auth_entry(&file, ProviderId::Codex, "default")
+                .and_then(|auth| auth.api_key_env.as_deref()),
+            Some("BASE_KEY")
+        );
+        assert_eq!(
+            scoped_auth_entry(&file, ProviderId::Codex, "work")
+                .and_then(|auth| auth.api_key_env.as_deref()),
+            Some("WORK_KEY")
+        );
+        assert!(scoped_auth_entry(&file, ProviderId::Codex, "ghost").is_none());
+        assert!(scoped_auth_entry(&file, ProviderId::Codex, "../work").is_none());
+
+        scoped_auth_entry_mut(&mut file, ProviderId::Codex, "work")
+            .unwrap()
+            .api_key_env = Some("NEXT_KEY".into());
+        assert_eq!(
+            file.profiles["codex"]["work"].api_key_env.as_deref(),
+            Some("NEXT_KEY")
+        );
+        scoped_auth_entry_mut(&mut file, ProviderId::Codex, "default")
+            .unwrap()
+            .api_key_env = Some("NEXT_BASE".into());
+        assert_eq!(
+            file.providers["codex"].api_key_env.as_deref(),
+            Some("NEXT_BASE")
+        );
+        assert!(scoped_auth_entry_mut(&mut file, ProviderId::Codex, "ghost").is_none());
+
+        let mut empty = BatonConfigFile::default();
+        scoped_auth_entry_mut(&mut empty, ProviderId::Grok, "default")
+            .unwrap()
+            .api_base_url = Some("https://gateway.test".into());
+        assert_eq!(
+            empty.providers["grok"].api_base_url.as_deref(),
+            Some("https://gateway.test")
+        );
+    }
+
+    #[test]
+    fn key_variable_inline_key_and_endpoint_normalizers_reject_bad_values() {
+        assert_eq!(
+            normalize_key_variable("  WORK_KEY  ").unwrap().as_deref(),
+            Some("WORK_KEY")
+        );
+        assert_eq!(normalize_key_variable("   ").unwrap(), None);
+        let error = normalize_key_variable("9BAD").unwrap_err().to_string();
+        assert!(error.contains("key variables use"), "{error}");
+
+        assert_eq!(
+            normalize_inline_api_key(" sk-test_123\n ")
+                .unwrap()
+                .as_deref(),
+            Some("sk-test_123")
+        );
+        assert_eq!(normalize_inline_api_key(" ").unwrap(), None);
+        let error = normalize_inline_api_key("two words")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("spaces or control"), "{error}");
+        let error = normalize_inline_api_key("line\nbreak")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("spaces or control"), "{error}");
+
+        assert_eq!(
+            normalize_custom_endpoint(" https://gateway.test/v1 ")
+                .unwrap()
+                .as_deref(),
+            Some("https://gateway.test/v1")
+        );
+        assert_eq!(normalize_custom_endpoint("").unwrap(), None);
+        let error = normalize_custom_endpoint("gateway.test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("absolute http or https URL"), "{error}");
+        let error = normalize_custom_endpoint("ftp://gateway.test")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("start with http"), "{error}");
     }
 
     #[test]

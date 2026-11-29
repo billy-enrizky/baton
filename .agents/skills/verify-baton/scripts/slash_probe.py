@@ -217,7 +217,13 @@ def main() -> int:
                             "api_key": "probe-profile-key",
                             "apiKeyEnv": "PROBE_PROFILE_KEY",
                         }
-                    }
+                    },
+                    "grok": {
+                        "work": {
+                            "mode": "api",
+                            "apiKeyEnv": "PROBE_GROK_KEY",
+                        }
+                    },
                 },
             }
         )
@@ -580,7 +586,57 @@ def main() -> int:
             if value not in profile_picker:
                 missing.append(f"profile picker: {value}")
         (evidence / "profile-picker-screen.txt").write_text(profile_picker + "\n")
+        os.write(master, b"\x1b[Be")
+        pump(master, 0.8, transcript)
+        profile_edit = screen_text(transcript, args.width, args.height)
+        for value in [
+            "codex profile work |",
+            "key variable | PROBE_PROFILE_KEY",
+            "api key | set (inline",
+            "endpoint | not supported by codex",
+            "enter edit",
+        ]:
+            if value not in profile_edit:
+                missing.append(f"profile editor: {value}")
+        if "probe-profile-key" in profile_edit:
+            missing.append("profile editor printed the inline key")
+        (evidence / "profile-edit-screen.txt").write_text(profile_edit + "\n")
+
         os.write(master, b"\x1b[B\r")
+        pump(master, 0.8, transcript)
+        profile_key_prompt = screen_text(transcript, args.width, args.height)
+        if "api key" not in profile_key_prompt or "value: " not in profile_key_prompt:
+            missing.append("profile key prompt")
+        if "*" not in profile_key_prompt:
+            missing.append("profile key prompt does not mask the key")
+        if "probe-profile-key" in profile_key_prompt:
+            missing.append("profile key prompt printed the inline key")
+        (evidence / "profile-key-prompt-screen.txt").write_text(
+            profile_key_prompt + "\n"
+        )
+
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\x1b[A\r")
+        pump(master, 0.6, transcript)
+        os.write(master, b"\x15PROBE_PROFILE_KEY_NEXT\r")
+        pump(master, 0.8, transcript)
+        profile_key_edited = screen_text(transcript, args.width, args.height)
+        if "key variable set to PROBE_PROFILE_KEY_NEXT" not in profile_key_edited:
+            missing.append("profile key variable notice")
+        config = json.loads(config_path.read_text())
+        edited_profile = config.get("profiles", {}).get("codex", {}).get("work", {})
+        if edited_profile.get("apiKeyEnv", edited_profile.get("api_key_env")) != "PROBE_PROFILE_KEY_NEXT":
+            missing.append("profile key variable edit did not persist")
+        if edited_profile.get("api_key") != "probe-profile-key":
+            missing.append("profile key variable edit lost the inline key")
+        (evidence / "profile-key-edited-screen.txt").write_text(
+            profile_key_edited + "\n"
+        )
+
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\r")
         pump(master, 0.8, transcript)
         profile_set = screen_text(transcript, args.width, args.height)
         if "codex profile set to work" not in profile_set:
@@ -643,7 +699,7 @@ def main() -> int:
         if "work" in profiles or "office" not in profiles:
             missing.append("profile rename did not move the codex entry")
         office = profiles.get("office", {})
-        if office.get("apiKeyEnv", office.get("api_key_env")) != "PROBE_PROFILE_KEY":
+        if office.get("apiKeyEnv", office.get("api_key_env")) != "PROBE_PROFILE_KEY_NEXT":
             missing.append("profile rename lost the profile key variable")
         (evidence / "profile-renamed-screen.txt").write_text(profile_renamed + "\n")
 
@@ -668,6 +724,38 @@ def main() -> int:
         if config.get("profiles", {}).get("codex"):
             missing.append("profile delete kept the codex profile map")
         (evidence / "profile-deleted-screen.txt").write_text(profile_deleted + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+
+        os.write(master, b"/profile grok\r")
+        pump(master, 0.8, transcript)
+        grok_picker = screen_text(transcript, args.width, args.height)
+        if "work | mode api | key PROBE_GROK_KEY" not in grok_picker:
+            missing.append("grok profile picker row")
+        os.write(master, b"\x1b[Be")
+        pump(master, 0.8, transcript)
+        grok_edit = screen_text(transcript, args.width, args.height)
+        if "endpoint | none" not in grok_edit:
+            missing.append("grok profile editor endpoint row")
+        os.write(master, b"\x1b[B\x1b[B\r")
+        pump(master, 0.6, transcript)
+        os.write(master, b"https://gateway.probe.test/v1\r")
+        pump(master, 0.8, transcript)
+        grok_edited = screen_text(transcript, args.width, args.height)
+        if "endpoint set to https://gateway.probe.test/v1" not in grok_edited:
+            missing.append("grok profile endpoint notice")
+        config = json.loads(config_path.read_text())
+        grok_profile = config.get("profiles", {}).get("grok", {}).get("work", {})
+        base_url = grok_profile.get("apiBaseUrl", grok_profile.get("api_base_url"))
+        if base_url != "https://gateway.probe.test/v1":
+            missing.append("grok profile endpoint edit did not persist")
+        if grok_profile.get("apiKeyEnv", grok_profile.get("api_key_env")) != "PROBE_GROK_KEY":
+            missing.append("grok profile endpoint edit lost the key variable")
+        (evidence / "profile-endpoint-edited-screen.txt").write_text(
+            grok_edited + "\n"
+        )
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
 

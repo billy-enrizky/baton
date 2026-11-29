@@ -67,7 +67,8 @@ async fn fake_server_full_turn(
                             "turnId": "turn-1",
                             "tokenUsage": {
                                 "last": { "inputTokens": 50, "cachedInputTokens": 500, "cacheWriteInputTokens": 100, "outputTokens": 20 },
-                                "total": { "inputTokens": 999, "cachedInputTokens": 999, "cacheWriteInputTokens": 999, "outputTokens": 999 }
+                                "total": { "inputTokens": 999, "cachedInputTokens": 999, "cacheWriteInputTokens": 999, "outputTokens": 999 },
+                                "modelContextWindow": 128000
                             }
                         }
                     }),
@@ -676,6 +677,11 @@ async fn codex_adapter_runs_a_full_turn() {
     assert_eq!(completed.2.as_deref(), Some("native-t1"));
     assert_eq!(completed.3.as_deref(), Some("/rollout.jsonl"));
     assert_eq!(completed.1.unwrap().cache_read_tokens, 500);
+    let context_window = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ContextWindow { tokens } => Some(*tokens),
+        _ => None,
+    });
+    assert_eq!(context_window, Some(128_000));
     let deltas: String = events
         .iter()
         .filter_map(|event| match event {

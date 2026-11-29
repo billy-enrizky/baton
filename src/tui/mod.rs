@@ -20242,7 +20242,13 @@ fn draw_projects_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
-    let (start, visible) = picker_window(projects.len(), selected, 8);
+    // Two border rows, one heading, and one preview line; keep at least one
+    // row visible on a very short terminal.
+    let preview_rows = usize::from(!projects.is_empty());
+    let rows = (area.height as usize)
+        .saturating_sub(2 + 1 + preview_rows)
+        .clamp(1, 8);
+    let (start, visible) = picker_window(projects.len(), selected, rows);
     for (index, project) in projects.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()

@@ -549,6 +549,34 @@ pub struct BatonConfigFile {
     pub default_provider: Option<String>,
     #[serde(default, rename = "defaultMode")]
     pub default_mode: Option<String>,
+    /// Exact context windows for harnesses that do not report one. The outer
+    /// key is the provider and the inner key is the model id.
+    #[serde(
+        default,
+        rename = "contextWindows",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub context_windows: BTreeMap<String, BTreeMap<String, i64>>,
+}
+
+pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
+
+/// Reads a configured context window. A non-positive or oversized value is
+/// ignored instead of being trusted as a percentage denominator.
+pub fn context_window_override(
+    file: &BatonConfigFile,
+    provider: ProviderId,
+    model: &str,
+) -> Option<i64> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    file.context_windows
+        .get(provider.as_str())
+        .and_then(|models| models.get(model))
+        .copied()
+        .filter(|value| *value > 0 && *value <= MAX_CONTEXT_WINDOW)
 }
 
 #[derive(Clone)]
@@ -1067,7 +1095,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             config_path(home.path()),
-            r#"{"notifications":{"bell":false,"desktop":true},"defaultModels":{"claude":"custom"},"claude":{"apiKeyEnv":"KEY_A","api_key":"secret","future":7}}"#,
+            r#"{"notifications":{"bell":false,"desktop":true},"defaultModels":{"claude":"custom"},"claude":{"apiKeyEnv":"KEY_A","api_key":"secret","future":7},"contextWindows":{"opencode":{"qwen":131072}}}"#,
         )
         .unwrap();
 
@@ -1083,6 +1111,7 @@ mod tests {
         assert_eq!(value["claude"]["future"], 7);
         assert_eq!(value["claude"]["api_key"], "secret");
         assert_eq!(value["defaultModels"]["claude"], "custom");
+        assert_eq!(value["contextWindows"]["opencode"]["qwen"], 131072);
 
         #[cfg(unix)]
         {
@@ -1096,6 +1125,41 @@ mod tests {
             assert_eq!(file_mode, 0o600);
             assert_eq!(home_mode, 0o700);
         }
+    }
+
+    #[test]
+    fn context_window_overrides_require_a_positive_bounded_value() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"contextWindows":{"opencode":{"qwen":131072,"zero":0,"huge":100000001},"grok":{"grok-4":256000}}}"#,
+        )
+        .unwrap();
+        let file = load_config_file(home.path()).unwrap();
+        assert_eq!(
+            context_window_override(&file, ProviderId::OpenCode, "qwen"),
+            Some(131072)
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::Grok, "grok-4"),
+            Some(256000)
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::OpenCode, "zero"),
+            None
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::OpenCode, "huge"),
+            None
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::Cursor, "qwen"),
+            None
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::OpenCode, "  qwen  "),
+            Some(131072)
+        );
     }
 
     #[test]

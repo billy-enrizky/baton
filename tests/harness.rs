@@ -275,6 +275,7 @@ fn resolve_config_precedence() {
             default_models: None,
             default_provider: None,
             default_mode: None,
+            context_windows: Default::default(),
         },
     )
     .unwrap();

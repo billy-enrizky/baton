@@ -9990,7 +9990,7 @@ fn handle_key(
                                 Some("trust changed; trust the config and run setup again".into());
                             refresh_projects_overlay(state, store, &root);
                         } else {
-                            spawn_project_setup(state, store.clone(), root, name, sha256, commands);
+                            spawn_project_setup(state, store.clone(), root, name, fresh);
                         }
                     }
                     Ok(_) => {
@@ -10785,6 +10785,8 @@ fn begin_issue_task(
             return;
         }
     };
+    let setup_root =
+        crate::worktree::project_identity_root(&plan.root).unwrap_or_else(|| plan.root.clone());
     let title = format!("#{} {}", plan.issue.number, plan.issue.title);
     state.stash_composer();
     state.save_run_state();
@@ -10824,6 +10826,13 @@ fn begin_issue_task(
         plan.issue.number,
         worktree.path.display()
     ));
+    spawn_worktree_setup(
+        state,
+        store,
+        &setup_root,
+        std::path::Path::new(&cwd),
+        &format!("task #{}", plan.issue.number),
+    );
 }
 
 fn apply_native_rewind_event(
@@ -14096,6 +14105,15 @@ fn handle_command(
             state.notice = Some(format!(
                 "worktree fork {short_fork} | run {short_run} | next turn commits here"
             ));
+            let setup_root =
+                crate::worktree::project_identity_root(&repo_root).unwrap_or(repo_root);
+            spawn_worktree_setup(
+                state,
+                store,
+                &setup_root,
+                std::path::Path::new(&cwd),
+                &format!("worktree {short_run}"),
+            );
         }
         "/pane" => match (args.first().map(String::as_str), args.len()) {
             (None, _) => open_pane_picker(state),
@@ -20591,22 +20609,94 @@ fn spawn_project_setup(
     store: Arc<Mutex<BatonStore>>,
     root: String,
     name: String,
-    sha256: String,
-    commands: Vec<String>,
+    setup: crate::project_config::ProjectSetup,
+) {
+    let root = std::path::PathBuf::from(root);
+    spawn_setup_run(state, store, root.clone(), root, name, setup, None);
+}
+
+/// Starts a trusted setup run after an explicit `/worktree` or `/task` created
+/// the target checkout. The config and trust digest come from the source
+/// repository root, while commands run in the new worktree.
+fn spawn_worktree_setup(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    source_root: &std::path::Path,
+    worktree_path: &std::path::Path,
+    label: &str,
+) {
+    if state.setup_run.as_ref().is_some_and(|run| run.running) {
+        state.notice = Some("another setup is still running".into());
+        return;
+    }
+    let decision = {
+        let guard = store.lock().unwrap();
+        crate::project_setup::trusted_setup(&guard, source_root)
+    };
+    match decision {
+        Ok(crate::project_setup::SetupDecision::Trusted(setup)) => {
+            let prior = state
+                .notice
+                .clone()
+                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+            state.notice = Some(format!("{prior} | running trusted setup"));
+            spawn_setup_run(
+                state,
+                store.clone(),
+                source_root.to_path_buf(),
+                worktree_path.to_path_buf(),
+                label.to_string(),
+                setup,
+                Some(worktree_path.to_path_buf()),
+            );
+            {}
+        }
+        Ok(crate::project_setup::SetupDecision::Untrusted { .. }) => {
+            let prior = state
+                .notice
+                .clone()
+                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+            state.notice = Some(format!("{prior} | setup skipped: config is not trusted"));
+            {}
+        }
+        Ok(crate::project_setup::SetupDecision::NoConfig) => {}
+        Err(error) => {
+            let prior = state
+                .notice
+                .clone()
+                .unwrap_or_else(|| crate::sanitize::sanitize_single_line(label));
+            state.notice = Some(format!(
+                "{prior} | cannot check setup trust: {}",
+                crate::sanitize::sanitize_single_line(&error.to_string())
+            ));
+            {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_setup_run(
+    state: &mut TuiState,
+    store: Arc<Mutex<BatonStore>>,
+    project_root: std::path::PathBuf,
+    run_dir: std::path::PathBuf,
+    name: String,
+    setup: crate::project_config::ProjectSetup,
+    worktree: Option<std::path::PathBuf>,
 ) {
     let request = state.setup_request.wrapping_add(1);
     state.setup_request = request;
     state.setup_run = Some(SetupRun {
         request,
         name: name.clone(),
-        total: commands.len(),
+        total: setup.commands.len(),
         completed: 0,
         running: true,
         status: None,
         lines: vec![format!(
             "setup | {} | config {}",
             crate::sanitize::sanitize_single_line(&name),
-            &sha256[..12]
+            &setup.sha256[..12]
         )],
     });
     state.overlay = Overlay::ProjectSetup { scroll: 0 };
@@ -20614,75 +20704,28 @@ fn spawn_project_setup(
     let home = state.home.clone();
     let shell = state.shell_bin.clone();
     std::thread::spawn(move || {
-        let mut audit_commands = Vec::new();
-        let mut failed = false;
-        for (index, command) in commands.iter().enumerate() {
-            let _ = sender.send(SetupEvent::Started {
-                request,
-                command: command.clone(),
-            });
-            let outcome = crate::shell::run_with_shell(
-                &shell,
-                std::path::Path::new(&root),
-                command,
-                std::time::Duration::from_secs(crate::project_config::SETUP_TIMEOUT_SECS),
-            );
-            let (result, exit_code, truncated) = match outcome {
-                Ok(result) => {
-                    let exit_code = result.exit_code;
-                    let truncated = result.truncated;
-                    (result, exit_code, truncated)
-                }
-                Err(error) => (
-                    crate::shell::ShellResult {
-                        command: command.clone(),
-                        output: format!("{error:#}"),
-                        exit_code: None,
-                        truncated: false,
-                    },
-                    None,
-                    false,
-                ),
-            };
-            let _ = sender.send(SetupEvent::Finished { request, result });
-            audit_commands.push(serde_json::json!({
-                "index": index,
-                "exit_code": exit_code,
-                "truncated": truncated,
-            }));
-            if exit_code != Some(0) {
-                failed = true;
-                break;
+        let report = crate::project_setup::run(&shell, &run_dir, &setup, |event| match event {
+            crate::project_setup::SetupProgress::Started { command, .. } => {
+                let _ = sender.send(SetupEvent::Started { request, command });
             }
-        }
-        let status = if failed { "failed" } else { "completed" };
-        let payload = serde_json::json!({
-            "config_sha256": sha256,
-            "status": status,
-            "commands": audit_commands,
+            crate::project_setup::SetupProgress::Finished { result, .. } => {
+                let _ = sender.send(SetupEvent::Finished { request, result });
+            }
         });
-        let warning = match crate::audit::event(
-            crate::audit::TUI_ACTOR,
-            &crate::claim::installation_id(&home).unwrap_or_else(|| "unclaimed".into()),
-            Some(&root),
-            None,
-            crate::audit::AuditAction::ProjectSetup,
-            &payload,
-        ) {
-            Ok(mut event) => {
-                event.result = status.to_string();
-                store
-                    .lock()
-                    .unwrap()
-                    .append_audit_event(&event)
-                    .err()
-                    .map(|error| format!("{error}"))
-            }
-            Err(error) => Some(format!("{error}")),
+        let warning = {
+            let guard = store.lock().unwrap();
+            crate::project_setup::write_audit(
+                &guard,
+                &home,
+                crate::audit::TUI_ACTOR,
+                &project_root,
+                &report,
+                worktree.as_deref(),
+            )
         };
         let _ = sender.send(SetupEvent::Done {
             request,
-            status: status.to_string(),
+            status: report.status.to_string(),
             audit_warning: warning,
         });
     });
@@ -30896,6 +30939,144 @@ mod tests {
     }
 
     #[test]
+    fn worktree_command_runs_a_trusted_source_setup_in_the_new_worktree() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(
+            repo.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf worktree > from-worktree-setup.txt"]}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        state.thread.cwd = repo.path().to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_cwd(&source_id, &state.thread.cwd)
+            .unwrap();
+        let root = crate::worktree::project_identity_root(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let setup = crate::project_config::read(repo.path()).unwrap();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktree");
+        assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        assert!(state.setup_run.as_ref().is_some_and(|run| run.running));
+        drain_setup_events(&mut state);
+
+        let worktree = std::path::Path::new(&state.thread.cwd);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("from-worktree-setup.txt")).unwrap(),
+            "worktree"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup completed"));
+        let audit = store.lock().unwrap().list_audit_events(20).unwrap();
+        assert!(
+            audit.iter().any(|event| {
+                event.action == "project.setup"
+                    && event.actor == crate::audit::TUI_ACTOR
+                    && event.result == "completed"
+                    && event.target.as_deref() == Some(root.as_str())
+            }),
+            "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn worktree_command_skips_an_untrusted_setup_config() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(
+            repo.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf untrusted > should-not-run.txt"]}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        state.thread.cwd = repo.path().to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_cwd(&source_id, &state.thread.cwd)
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktree");
+        assert!(!matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup skipped: config is not trusted"));
+        assert!(!std::path::Path::new(&state.thread.cwd)
+            .join("should-not-run.txt")
+            .exists());
+        assert!(!store
+            .lock()
+            .unwrap()
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "project.setup"));
+    }
+
+    #[test]
     fn worktree_command_refuses_dirty_and_non_git_sources() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -39698,6 +39879,73 @@ exit 1
         assert!(state.input.contains("The parser drops tokens."));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("task #12 ready"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_command_runs_a_trusted_source_setup_in_the_new_worktree() {
+        let (repo, gh) = task_repo();
+        std::fs::write(
+            repo.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf task > from-task-setup.txt"]}}"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "setup config"]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(repo.path(), &store, Vec::new());
+        let root = crate::worktree::project_identity_root(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let setup = crate::project_config::read(repo.path()).unwrap();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+
+        start_issue_task_with(&mut state, &store, 12, &gh);
+        assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        drain_setup_events(&mut state);
+
+        let worktree = std::path::Path::new(&state.thread.cwd);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("from-task-setup.txt")).unwrap(),
+            "task"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup completed"));
+        let audit = store.lock().unwrap().list_audit_events(20).unwrap();
+        assert!(
+            audit.iter().any(|event| {
+                event.action == "project.setup"
+                    && event.actor == crate::audit::TUI_ACTOR
+                    && event.result == "completed"
+                    && event.target.as_deref() == Some(root.as_str())
+            }),
+            "{audit:?}"
+        );
     }
 
     #[cfg(unix)]

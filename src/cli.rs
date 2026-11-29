@@ -97,6 +97,12 @@ pub enum Commands {
         /// Do not attach a cross-provider handoff when this turn switches harness
         #[arg(long = "no-handoff")]
         no_handoff: bool,
+        /// Print the redacted handoff payload and exit without sending a turn
+        #[arg(
+            long = "preview-handoff",
+            conflicts_with_all = ["json", "stream_json", "no_handoff"]
+        )]
+        preview_handoff: bool,
     },
     /// Run one task in an isolated worktree and return the worker thread
     Spawn {
@@ -921,6 +927,21 @@ mod tests {
             Some(Commands::Exec { no_review, .. }) => assert!(no_review),
             _ => panic!("expected the exec command"),
         }
+    }
+
+    #[test]
+    fn exec_accepts_preview_handoff() {
+        let cli = Cli::try_parse_from(["baton", "exec", "--preview-handoff", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec {
+                preview_handoff, ..
+            }) => assert!(preview_handoff),
+            _ => panic!("expected the exec command"),
+        }
+        assert!(
+            Cli::try_parse_from(["baton", "exec", "--preview-handoff", "--no-handoff", "hi",])
+                .is_err()
+        );
     }
 
     #[test]

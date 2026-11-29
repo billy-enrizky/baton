@@ -869,6 +869,17 @@ fn main_result(started: Instant) -> Result<()> {
                 let values = projects
                     .iter()
                     .map(|project| {
+                        let (config, setup_commands, config_sha256) = match &project.config {
+                            baton::projects::ProjectConfigSummary::Ready { commands, sha256 } => {
+                                ("ready", Some(*commands), Some(sha256.clone()))
+                            }
+                            baton::projects::ProjectConfigSummary::Missing => {
+                                ("missing", None, None)
+                            }
+                            baton::projects::ProjectConfigSummary::Invalid => {
+                                ("invalid", None, None)
+                            }
+                        };
                         serde_json::json!({
                             "path": project.root,
                             "name": project.name,
@@ -876,6 +887,10 @@ fn main_result(started: Instant) -> Result<()> {
                             "last_active": project.last_active,
                             "latest_thread": project.latest_thread,
                             "latest_title": project.latest_title,
+                            "config": config,
+                            "trusted": project.trusted,
+                            "setup_commands": setup_commands,
+                            "config_sha256": config_sha256,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -902,8 +917,19 @@ fn main_result(started: Instant) -> Result<()> {
                     .chars()
                     .take(40)
                     .collect();
+                let trust = match &project.config {
+                    baton::projects::ProjectConfigSummary::Ready { .. } => {
+                        if project.trusted {
+                            "trusted"
+                        } else {
+                            "untrusted"
+                        }
+                    }
+                    baton::projects::ProjectConfigSummary::Missing => "no setup config",
+                    baton::projects::ProjectConfigSummary::Invalid => "invalid setup config",
+                };
                 println!(
-                    "{name:<24} {:>3} threads  {}  {title}  {root}",
+                    "{name:<24} {:>3} threads  {}  {title}  {trust}  {root}",
                     project.threads,
                     baton::schedule::local_stamp(&project.last_active)
                 );

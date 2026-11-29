@@ -4,7 +4,7 @@ use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
     TransactionBehavior,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -885,45 +885,57 @@ CREATE TABLE IF NOT EXISTS host_claim (
 /// One schema path for on-disk and in-memory stores. A test store that skips a
 /// migration drifts from production, which hides exactly the bugs these tests
 /// are meant to catch.
-const EXPECTED_TABLES: &[&str] = &[
-    "threads",
-    "turns",
-    "provider_sessions",
-    "thread_profiles",
-    "messages",
-    "review_notes",
-    "queued_messages",
-    "subagents",
-    "prompt_history",
-    "memories",
-    "recent_files",
-    "side_chats",
-    "checkpoints",
-    "native_rewinds",
-    "usage",
-    "provider_processes",
-    "orchestration_runs",
-    "orchestration_tasks",
-    "plans",
-    "provider_rate_limits",
-    "idempotent_requests",
-    "grants",
-    "audit_events",
-    "schedules",
-    "host_claim",
-];
+/// A current-version store must have every table and every column the
+/// migration path can add. Preparing this no-row query resolves all names, so
+/// a missing table or a repair interrupted between `CREATE TABLE` and
+/// `ensure_column` fails the check and falls back to the full migration.
+const SCHEMA_COMPLETENESS_SQL: &str = "\
+SELECT
+    threads.permission_mode,
+    threads.reasoning_effort,
+    threads.goal,
+    threads.goal_paused,
+    threads.session_mode,
+    threads.pinned,
+    threads.pin_order_key,
+    threads.snoozed_at,
+    threads.snoozed_until,
+    threads.archived_at,
+    threads.context_window,
+    threads.context_used,
+    threads.context_model,
+    provider_sessions.covered_turn,
+    provider_sessions.profile,
+    provider_processes.process_start,
+    turns.owner_grant_id,
+    recent_files.seq,
+    orchestration_tasks.commit_sha,
+    orchestration_tasks.merged_at,
+    orchestration_tasks.position,
+    orchestration_tasks.pr_url,
+    orchestration_tasks.review_status,
+    orchestration_tasks.review_text,
+    orchestration_tasks.reviewed_at,
+    orchestration_tasks.snapshot_base,
+    orchestration_tasks.snapshot_tree,
+    orchestration_tasks.reasoning_effort,
+    orchestration_runs.dirty_source,
+    orchestration_runs.archived_at,
+    orchestration_runs.owner_pid,
+    orchestration_runs.owner_start,
+    provider_processes.owner_start,
+    provider_processes.host_id,
+    audit_events.target
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
+WHERE 0";
 
-fn schema_is_complete(db: &Connection) -> Result<bool> {
-    let mut statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
-    let tables: HashSet<String> = statement
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    Ok(EXPECTED_TABLES.iter().all(|table| tables.contains(*table)))
+fn schema_is_complete(db: &Connection) -> bool {
+    db.prepare(SCHEMA_COMPLETENESS_SQL).is_ok()
 }
 
 fn apply_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if version == SCHEMA_VERSION && schema_is_complete(db)? {
+    if version == SCHEMA_VERSION && schema_is_complete(db) {
         backfill_pin_order_keys(db)?;
         return Ok(());
     }
@@ -5626,6 +5638,40 @@ mod tests {
         let error = local.release_host_claim(&host_id).unwrap_err();
         assert!(error.downcast_ref::<NotTheHost>().is_some(), "{error}");
         assert!(host.get_host_claim().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_current_version_store_repairs_a_missing_added_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE provider_sessions;
+             CREATE TABLE provider_sessions (
+               thread_id TEXT,
+               provider TEXT,
+               native_session_id TEXT,
+               model TEXT,
+               rollout_path TEXT,
+               updated_at TEXT,
+               covered_turn INTEGER NOT NULL DEFAULT 0
+             );
+             PRAGMA user_version = 11;",
+        )
+        .unwrap();
+        drop(db);
+        let store = BatonStore::open(&path).unwrap();
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('provider_sessions') WHERE name = 'profile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1, "the full path adds the missing column");
     }
 
     #[cfg(unix)]

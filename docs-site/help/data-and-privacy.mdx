@@ -45,3 +45,7 @@ Baton does not write keys into the transcript. A harness message or a command ou
 ## Output sanitization
 
 Baton replaces terminal control characters, bidi controls, and invisible formatting characters in harness and command output before it draws them. Diff paths, line text, and every cell of an interactive terminal pane get the same treatment. Machine JSON is left exactly as the provider sent it.
+
+## Repository setup commands
+
+Baton never runs a repository setup command automatically. A project can list commands at `worktree.setup` in `baton.json`; `baton project trust <path>` records the SHA-256 of the exact config bytes, and `baton project setup <path>` refuses a missing or stale digest. Setup runs sequentially from the project root, stops at the first failure, and writes a `project.setup` audit row with the config digest and each exit code, not the command text or output. The commands run with your user environment and are not sandboxed, so trust a config only when you have read every command.

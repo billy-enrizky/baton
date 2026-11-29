@@ -3,6 +3,9 @@
 ## Sub-features
 - `baton projects [--json] [--limit N]` lists distinct projects across the local store.
 - `baton project add <path>` canonicalizes a directory and registers its repository identity root. Re-adding a project keeps its `added_at` and moves `last_opened_at`. A missing path, a file, or an unresolvable path fails.
+- `baton.json` at the project root can carry `worktree.setup`, an ordered array of at most 20 commands, each at most 4096 characters. Unknown top-level sections are ignored so `sharedDirectories` and future sections share the file. The file and the `worktree` section must be regular JSON; a symlinked file, a file over 64 KiB, an empty list, or a blank command is refused.
+- `baton project trust <path>` reads the config from the identity root, records the SHA-256 of the exact bytes, prints the commands, and writes a `project.trust` audit row in the same transaction. Editing the config makes the old digest stale.
+- `baton project setup <path> [--yes] [--json]` requires the stored digest to match the current file, prints the commands, and asks for `y` on an interactive terminal. A non-terminal run, and `--json`, require `--yes`. Commands run sequentially from the project root with the user's shell and environment, a 300-second limit per command, and the normal 64 KiB output cap. The first nonzero exit stops the run. A `project.setup` audit row records the config digest, status, and each exit code, never the command text or output. Setup is not sandboxed.
 - `baton project remove <path>` removes a registration by its canonical root. It accepts a path that no longer exists as an exact absolute root and reports `removed: false` when nothing matched. Threads keep their stored project root, so a project with threads remains listed after its registration is removed.
 - Registered projects appear in the list with zero threads and no latest thread. The picker reports that the project has no thread yet and how to start one, and Enter does not switch the current thread.
 - Projects are grouped by `worktree::project_identity_root`, so every worktree of one repository shares one row and the main checkout's root is the path shown.
@@ -33,11 +36,15 @@ cargo test --locked --lib projects_lists_recent_projects_and_opens_the_latest_th
 cargo test --locked --test core projects_json_lists_recent_projects_and_limit
 cargo test --locked --test core project_add_registers_a_directory_and_projects_json_lists_it
 cargo test --locked --test core project_remove_unregisters_a_project_and_keeps_threads
+cargo test --locked --lib project_config::tests
+cargo test --locked --test core project_setup_runs_only_after_trust_and_records_an_audit_row
+cargo test --locked --test core project_setup_reports_a_failed_command_and_audits_it
+bash local_docs/verification/project-setup-state-machine/run.sh
 cargo test --locked --lib registered_projects_upsert_and_list_by_recent_open
 cargo test --locked --lib remove_project_is_idempotent_and_leaves_threads_alone
 ```
 
-The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The removal tests prove idempotence and that threads survive. The empty-store test proves no invented project. The TUI test seeds three projects, checks the picker order and the `enter opens:` line, then selects the second project and requires its latest thread to open. The CLI test checks schema version 1, order, the limit, and plain output.
+The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The removal tests prove idempotence and that threads survive. The config tests cover the shared `baton.json` shape, limits, and symlink refusal. The setup tests cover the trust requirement, refusal of a stale digest, a successful command, a failed command, and both audit results. The TLA+ gate proves a run needs an explicit trust for the same digest and that editing a config cannot grant trust implicitly. The empty-store test proves no invented project. The TUI test seeds three projects, checks the picker order and the `enter opens:` line, then selects the second project and requires its latest thread to open. The CLI test checks schema version 1, order, the limit, and plain output.
 
 ## PTY
 ```sh
@@ -50,7 +57,8 @@ The sweep includes `/projects` and requires the picker header and the `enter ope
 
 ## Gotchas
 - Registering a project does not create a thread. Enter on a zero-thread project reports the `baton -C <path>` command instead of switching.
-- Project setup scripts and trusted project actions are not implemented. Registration removal never deletes threads.
+- Setup is explicit and never runs on worktree creation or project open. Other repo hooks and actions are not implemented. Registration removal never deletes threads and does not clear trust.
+- Trust covers the `baton.json` bytes, not scripts that a command invokes. Review the commands and the scripts they call before trusting a project.
 - Archived threads still count as project activity, so a project with only archived threads remains listed.
 - A thread whose working directory is not a git repository is its own project and uses the stored path unchanged.
 - Project names can collide. The path disambiguates them.

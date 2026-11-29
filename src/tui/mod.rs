@@ -23316,6 +23316,32 @@ mod tests {
         terminal.backend().buffer().clone()
     }
 
+    /// Applies setup events until Done. A poll timeout is not fatal: a loaded
+    /// test runner can schedule the setup thread late.
+    fn drain_setup_events(state: &mut TuiState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match state
+                .setup_receiver
+                .recv_timeout(std::time::Duration::from_millis(250))
+            {
+                Ok(event) => {
+                    let done = matches!(event, SetupEvent::Done { .. });
+                    apply_setup_event(state, event);
+                    if done {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(std::time::Instant::now() < deadline, "setup never finished");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("setup event channel closed")
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_wide_diff_view_uses_the_secondary_pane_and_page_keys_scroll_it() {
         let home = tempfile::tempdir().unwrap();
@@ -40898,19 +40924,7 @@ exit 1
         assert!(screen.contains("enter run setup"), "{screen}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            assert!(std::time::Instant::now() < deadline, "setup never finished");
-            let event = state
-                .setup_receiver
-                .recv_timeout(std::time::Duration::from_millis(200))
-                .expect("setup event");
-            let done = matches!(event, SetupEvent::Done { .. });
-            apply_setup_event(&mut state, event);
-            if done {
-                break;
-            }
-        }
+        drain_setup_events(&mut state);
         assert!(state
             .notice
             .as_deref()
@@ -41016,19 +41030,7 @@ exit 1
         handle_command(&mut state, &store, &sender, "/projects");
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('s')));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            assert!(std::time::Instant::now() < deadline, "setup never finished");
-            let event = state
-                .setup_receiver
-                .recv_timeout(std::time::Duration::from_millis(200))
-                .expect("setup event");
-            let done = matches!(event, SetupEvent::Done { .. });
-            apply_setup_event(&mut state, event);
-            if done {
-                break;
-            }
-        }
+        drain_setup_events(&mut state);
         assert!(state
             .notice
             .as_deref()

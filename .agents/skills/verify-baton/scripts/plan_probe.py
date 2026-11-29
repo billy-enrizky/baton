@@ -178,7 +178,7 @@ def main() -> int:
             raise RuntimeError("the fake Codex turn did not complete")
         os.write(master, b"/plan\r")
         if not wait_for_screen(
-            master, "plan · 1/2 done", args.timeout, args.width, args.height, transcript
+            master, "plan | 1/2 done", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("/plan did not open the overlay")
         for value in [
@@ -215,7 +215,7 @@ def main() -> int:
         pump(master, 0.3, transcript)
         os.write(master, b"/plan\r")
         if not wait_for_screen(
-            master, "plan · 1/2 done", args.timeout, args.width, args.height, transcript
+            master, "plan | 1/2 done", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("/plan did not reopen before reject")
         os.write(master, b"r")
@@ -240,7 +240,7 @@ def main() -> int:
         pump(master, 0.3, transcript)
         os.write(master, b"/plan\r")
         if not wait_for_screen(
-            master, "plan · 1/2 done", args.timeout, args.width, args.height, transcript
+            master, "plan | 1/2 done", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("/plan did not reopen before accept")
         os.write(master, b"\r")

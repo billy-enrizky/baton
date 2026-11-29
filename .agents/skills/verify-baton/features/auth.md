@@ -56,7 +56,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/slash_probe.py \
   --evidence-dir local_docs/verification/evidence/auth-probe
 ```
 
-The probe filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode · 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, applies `codex api`, checks the persisted mode, runs `/auth codex` and requires the scoped `codex billing` picker with the api row marked and an unchanged config, selects `grok api` without a key, and requires the picker to stay open with `no API key for grok` and the missing XAI key row.
+The probe filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode | 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, applies `codex api`, checks the persisted mode, runs `/auth codex` and requires the scoped `codex billing` picker with the api row marked and an unchanged config, selects `grok api` without a key, and requires the picker to stay open with `no API key for grok` and the missing XAI key row.
 
 ## Risks and mitigations
 

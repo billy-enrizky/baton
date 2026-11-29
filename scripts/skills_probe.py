@@ -108,7 +108,7 @@ def main() -> int:
         os.write(master, b"/skills\r")
         picker = wait_for_screen(
             master,
-            "demo (claude · global)",
+            "demo (claude | global)",
             args.timeout,
             args.width,
             args.height,
@@ -143,7 +143,7 @@ def main() -> int:
         os.write(master, b"/skills\r")
         project_picker = wait_for_screen(
             master,
-            "demo (claude · project)",
+            "demo (claude | project)",
             args.timeout,
             args.width,
             args.height,
@@ -169,7 +169,7 @@ def main() -> int:
         os.write(master, b"/skills\r")
         project_picker = wait_for_screen(
             master,
-            "demo (claude · project)",
+            "demo (claude | project)",
             args.timeout,
             args.width,
             args.height,

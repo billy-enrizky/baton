@@ -1,4 +1,4 @@
-use baton::{activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files, grants, grep, inbox, mcp, orchestrate, paths, process, provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, status, store, tasks, tui, types, usage, worktree};
+use baton::{activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files, grants, grep, inbox, mcp, orchestrate, paths, process, project_config, provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -861,7 +861,7 @@ fn main_result(started: Instant) -> Result<()> {
                 None => mcp::run_stdio(server),
             }
         }
-        cli::Commands::Project { command } => run_project(command, &cwd),
+        cli::Commands::Project { command } => run_project(command, &cwd, &home),
         cli::Commands::Projects { json, limit } => {
             let store = open_store(None)?;
             let projects = baton::projects::list(&store, limit)?;
@@ -3729,7 +3729,23 @@ fn project_root_for_remove(path: PathBuf, cwd: &Path) -> PathBuf {
     worktree::project_identity_root(&resolved).unwrap_or(resolved)
 }
 
-fn run_project(command: cli::ProjectCommand, cwd: &Path) -> Result<()> {
+fn project_audit(
+    home: &Path,
+    root: &str,
+    action: audit::AuditAction,
+    payload: serde_json::Value,
+) -> Result<store::NewAuditEvent> {
+    audit::event(
+        audit::LOCAL_CLI_ACTOR,
+        &claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+        Some(root),
+        None,
+        action,
+        &payload,
+    )
+}
+
+fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<()> {
     match command {
         cli::ProjectCommand::Add { path, json } => {
             let root = project_root_for_add(path, cwd)?;
@@ -3780,6 +3796,212 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path) -> Result<()> {
                     sanitize::sanitize_single_line(&name),
                     sanitize::sanitize_single_line(&root_text)
                 );
+            }
+        }
+        cli::ProjectCommand::Trust { path, json } => {
+            let root = project_root_for_add(path, cwd)?;
+            let root_text = root.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
+            let setup = project_config::read(&root)?;
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let store = open_store(None)?;
+            let event = project_audit(
+                home,
+                &root_text,
+                audit::AuditAction::ProjectTrust,
+                serde_json::json!({ "config_sha256": setup.sha256 }),
+            )?;
+            store.set_project_trust(&root_text, Some(&setup.sha256), &now, &event)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "trusted": true,
+                        "path": root_text,
+                        "name": name,
+                        "config_sha256": setup.sha256,
+                        "setup": setup.commands,
+                    }))?
+                );
+            } else {
+                println!(
+                    "trusted {} | {} | config {}",
+                    sanitize::sanitize_single_line(&name),
+                    sanitize::sanitize_single_line(&root_text),
+                    &setup.sha256[..12]
+                );
+                for command in &setup.commands {
+                    println!("  $ {}", sanitize::sanitize_single_line(command));
+                }
+            }
+        }
+        cli::ProjectCommand::Untrust { path, json } => {
+            let root = project_root_for_remove(path, cwd);
+            let root_text = root.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let store = open_store(None)?;
+            let event = project_audit(
+                home,
+                &root_text,
+                audit::AuditAction::ProjectUntrust,
+                serde_json::json!({}),
+            )?;
+            let (removed, _) = store.set_project_trust(&root_text, None, &now, &event)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "removed": removed,
+                        "path": root_text,
+                        "name": name,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{} {} | {}",
+                    if removed { "untrusted" } else { "not trusted" },
+                    sanitize::sanitize_single_line(&name),
+                    sanitize::sanitize_single_line(&root_text)
+                );
+            }
+        }
+        cli::ProjectCommand::Setup { path, yes, json } => {
+            let root = project_root_for_add(path, cwd)?;
+            let root_text = root.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
+            let setup = project_config::read(&root)?;
+            let store = open_store(None)?;
+            if store.project_trust_digest(&root_text)?.as_deref() != Some(setup.sha256.as_str()) {
+                anyhow::bail!(
+                    "project setup is not trusted for this config; run: baton project trust {}",
+                    root.display()
+                );
+            }
+            if json && !yes {
+                anyhow::bail!("--json requires --yes for project setup");
+            }
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    anyhow::bail!("project setup requires --yes when stdin is not a terminal");
+                }
+                println!(
+                    "setup {} | {} commands | config {}",
+                    sanitize::sanitize_single_line(&name),
+                    setup.commands.len(),
+                    &setup.sha256[..12]
+                );
+                for command in &setup.commands {
+                    println!("  $ {}", sanitize::sanitize_single_line(command));
+                }
+                print!("[y]es to run, [c]ancel: ");
+                std::io::stdout().flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    println!("cancelled");
+                    return Ok(());
+                }
+            }
+
+            let shell = shell::default_shell();
+            let mut results = Vec::new();
+            let mut audit_commands = Vec::new();
+            let mut failed = false;
+            for (index, command) in setup.commands.iter().enumerate() {
+                if !json {
+                    println!("$ {}", sanitize::sanitize_single_line(command));
+                }
+                let outcome = shell::run_with_shell(
+                    &shell,
+                    &root,
+                    command,
+                    std::time::Duration::from_secs(project_config::SETUP_TIMEOUT_SECS),
+                );
+                let (shown, exit_code, truncated, exit_label) = match outcome {
+                    Ok(result) => {
+                        if !json {
+                            print!("{}", result.output);
+                            if !result.output.is_empty() && !result.output.ends_with('\n') {
+                                println!();
+                            }
+                            println!(
+                                "exit {}",
+                                result
+                                    .exit_code
+                                    .map(|code| code.to_string())
+                                    .unwrap_or_else(|| "signal".to_string())
+                            );
+                        }
+                        failed = result.exit_code != Some(0);
+                        (
+                            result.output,
+                            result.exit_code,
+                            result.truncated,
+                            result
+                                .exit_code
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "signal".to_string()),
+                        )
+                    }
+                    Err(error) => {
+                        let message = sanitize::sanitize_single_line(&format!("{error}"));
+                        if !json {
+                            println!("{message}");
+                        }
+                        failed = true;
+                        (message, None, false, "error".to_string())
+                    }
+                };
+                results.push(serde_json::json!({
+                    "index": index,
+                    "command": sanitize::sanitize_single_line(command),
+                    "output": shown,
+                    "exit_code": exit_code,
+                    "exit": exit_label,
+                    "truncated": truncated,
+                }));
+                audit_commands.push(serde_json::json!({
+                    "index": index,
+                    "exit_code": exit_code,
+                    "truncated": truncated,
+                }));
+                if failed {
+                    break;
+                }
+            }
+            let status = if failed { "failed" } else { "completed" };
+            let mut event = project_audit(
+                home,
+                &root_text,
+                audit::AuditAction::ProjectSetup,
+                serde_json::json!({
+                    "config_sha256": setup.sha256,
+                    "status": status,
+                    "commands": audit_commands,
+                }),
+            )?;
+            event.result = status.to_string();
+            if let Err(error) = store.append_audit_event(&event) {
+                eprintln!("warning: cannot write the setup audit row: {error}");
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "status": status,
+                        "path": root_text,
+                        "name": name,
+                        "config_sha256": setup.sha256,
+                        "commands": results,
+                    }))?
+                );
+            }
+            if failed {
+                anyhow::bail!("project setup failed");
             }
         }
     }

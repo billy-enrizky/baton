@@ -56,6 +56,9 @@ pub enum AuditAction {
     SchedulePause,
     ScheduleResume,
     ScheduleTrigger,
+    ProjectTrust,
+    ProjectUntrust,
+    ProjectSetup,
 }
 
 impl AuditAction {
@@ -88,6 +91,9 @@ impl AuditAction {
             AuditAction::SchedulePause => "schedule.pause",
             AuditAction::ScheduleResume => "schedule.resume",
             AuditAction::ScheduleTrigger => "schedule.trigger",
+            AuditAction::ProjectTrust => "project.trust",
+            AuditAction::ProjectUntrust => "project.untrust",
+            AuditAction::ProjectSetup => "project.setup",
         }
     }
 
@@ -105,7 +111,10 @@ impl AuditAction {
             | AuditAction::SchedulePause
             | AuditAction::ScheduleResume
             | AuditAction::SnippetAdd
-            | AuditAction::SnippetRemove => ADMIN_SCOPE,
+            | AuditAction::SnippetRemove
+            | AuditAction::ProjectTrust
+            | AuditAction::ProjectUntrust
+            | AuditAction::ProjectSetup => ADMIN_SCOPE,
             AuditAction::TurnSubmit | AuditAction::ScheduleTrigger => OPERATE_SCOPE,
             AuditAction::ApprovalDecide | AuditAction::QuestionAnswer => APPROVE_SCOPE,
             AuditAction::GitCommit
@@ -317,6 +326,9 @@ mod tests {
         assert_eq!(AuditAction::ScheduleTrigger.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ScheduleRemove.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::ProjectTrust.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::ProjectUntrust.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::ProjectSetup.scope(), ADMIN_SCOPE);
     }
 
     #[test]

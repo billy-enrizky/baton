@@ -22,11 +22,6 @@ Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
 
 <p align="center"><em>Review a diff, expand long output, and send notes without leaving the terminal.</em></p>
 
-<p align="center">
-  <a href="site/media/commands.mp4">Command picker video</a> ·
-  <a href="site/media/review.mp4">Diff review video</a>
-</p>
-
 ## What it can do
 
 - Keep one conversation while switching harness or model.

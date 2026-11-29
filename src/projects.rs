@@ -125,10 +125,12 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
                 };
             }
             Err(_) => {
-                row.config = if path.exists() {
-                    ProjectConfigSummary::Invalid
-                } else {
-                    ProjectConfigSummary::Missing
+                row.config = match std::fs::symlink_metadata(&path) {
+                    Ok(_) => ProjectConfigSummary::Invalid,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        ProjectConfigSummary::Missing
+                    }
+                    Err(_) => ProjectConfigSummary::Invalid,
                 };
             }
         }
@@ -281,6 +283,25 @@ mod tests {
             rows[0].last_active.as_str() > "2026-01-01T00:00:00.000Z",
             "the newer thread activity wins"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_config_symlink_is_invalid_not_missing() {
+        use std::os::unix::fs::symlink;
+        let project = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        symlink(
+            project.path().join("missing-target.json"),
+            project.path().join(crate::project_config::CONFIG_FILE),
+        )
+        .unwrap();
+        thread(&store, "symlink project", project.path());
+
+        let rows = list(&store, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config, ProjectConfigSummary::Invalid);
+        assert!(!rows[0].trusted);
     }
 
     #[test]

@@ -1070,6 +1070,13 @@ struct SettingsCategory {
     action: SettingsAction,
 }
 
+#[derive(Debug, Clone)]
+struct CustomCommand {
+    name: String,
+    template: String,
+    label: Option<String>,
+}
+
 struct HandoffPrompt {
     prompt: String,
     payload: String,
@@ -1161,7 +1168,7 @@ pub struct TuiState {
     queued_messages: Vec<String>,
     goal: Option<String>,
     goal_paused: bool,
-    custom_commands: Vec<(String, String)>,
+    custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
     memory_environment: crate::memory_files::MemoryEnvironment,
     thread: ThreadRow,
@@ -4632,7 +4639,8 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 .join(".baton")
                 .join("commands");
             let global = state.home.join(".baton").join("commands");
-            for (name, _) in &state.custom_commands {
+            for custom in &state.custom_commands {
+                let name = &custom.name;
                 let short = name.trim_start_matches('/');
                 let file = format!("{short}.md");
                 if project.join(&file).exists() {
@@ -5679,13 +5687,15 @@ fn snippets_notice(state: &TuiState) -> String {
         return "no snippets | add one with /snippets add [--global] <name> <template>".into();
     }
     let mut lines = vec![format!("snippets | {}", state.custom_commands.len())];
-    for (name, template) in &state.custom_commands {
+    for command in &state.custom_commands {
+        let name = &command.name;
         let short = name.trim_start_matches('/');
         let scope = snippet_source(state, short).unwrap_or("unknown");
-        let first: String = template
-            .lines()
-            .next()
-            .unwrap_or_default()
+        let text = command
+            .label
+            .as_deref()
+            .unwrap_or_else(|| command.template.lines().next().unwrap_or_default());
+        let first: String = crate::sanitize::sanitize_single_line(text)
             .chars()
             .take(60)
             .collect();
@@ -14234,10 +14244,13 @@ fn handle_command(
             }
         }
         other => {
-            if let Some((_, template)) =
-                state.custom_commands.iter().find(|(name, _)| name == other)
+            if let Some(command) = state
+                .custom_commands
+                .iter()
+                .find(|command| command.name == other)
             {
-                let expanded = template
+                let expanded = command
+                    .template
                     .replace("{{args}}", &args.join(" "))
                     .replace("{{cwd}}", &state.thread.cwd);
                 if let Some(command) = expanded.strip_prefix('!') {
@@ -15663,7 +15676,7 @@ fn refresh_cwd_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, cwd: 
 /// Loads user and project commands into one sorted list. Later directories win
 /// a name collision, so project files shadow user files and a `.baton` file
 /// shadows a `.claude` file in the same scope.
-fn discover_custom_commands(home: &std::path::Path, cwd: &str) -> Vec<(String, String)> {
+fn discover_custom_commands(home: &std::path::Path, cwd: &str) -> Vec<CustomCommand> {
     let mut commands = std::collections::BTreeMap::new();
     let dirs = [
         home.join(".claude").join("commands"),
@@ -15684,13 +15697,68 @@ fn discover_custom_commands(home: &std::path::Path, cwd: &str) -> Vec<(String, S
                         path.file_stem().and_then(|name| name.to_str()),
                         std::fs::read_to_string(&path),
                     ) {
-                        commands.insert(format!("/{name}"), contents.trim().to_string());
+                        let (label, template) = command_frontmatter(&contents);
+                        commands.insert(
+                            format!("/{name}"),
+                            CustomCommand {
+                                name: format!("/{name}"),
+                                template,
+                                label,
+                            },
+                        );
                     }
                 }
             }
         }
     }
-    commands.into_iter().collect()
+    commands.into_values().collect()
+}
+
+/// Claude command files may open with a frontmatter block. The description or
+/// label is shown in `/snippets`; the block is never sent as part of the
+/// command. A file without a closing fence is left as an ordinary template.
+fn command_frontmatter(contents: &str) -> (Option<String>, String) {
+    let normalized = contents.replace("\r\n", "\n");
+    let Some(rest) = normalized.strip_prefix("---\n") else {
+        return (None, normalized.trim().to_string());
+    };
+    let mut offset = 0;
+    let mut closing = None;
+    for line in rest.split_inclusive('\n') {
+        if line.trim_end() == "---" {
+            closing = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let Some(closing) = closing else {
+        return (None, normalized.trim().to_string());
+    };
+    let front = &rest[..closing];
+    let body = rest[closing..]
+        .split_once('\n')
+        .map(|(_, body)| body)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let label = front.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        if !matches!(key.trim(), "description" | "label") {
+            return None;
+        }
+        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
+        if value.is_empty() || matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            None
+        } else {
+            Some(
+                crate::sanitize::sanitize_single_line(value)
+                    .chars()
+                    .take(120)
+                    .collect(),
+            )
+        }
+    });
+    (label, body)
 }
 
 /// The file a command was loaded from, in the same precedence order as
@@ -30151,7 +30219,7 @@ mod tests {
         assert!(state
             .custom_commands
             .iter()
-            .any(|(name, _)| name == "/deploy"));
+            .any(|command| command.name == "/deploy"));
 
         handle_command(&mut state, &store, &sender, "/snippets list");
         let notice = state.notice.clone().unwrap_or_default();
@@ -30212,7 +30280,7 @@ mod tests {
         assert!(state
             .custom_commands
             .iter()
-            .any(|(name, _)| name == "/deploy"));
+            .any(|command| command.name == "/deploy"));
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/snippets remove deploy");
         let notice = state.notice.clone().unwrap_or_default();
@@ -30268,7 +30336,7 @@ mod tests {
             "{:?}",
             state.custom_commands
         );
-        assert_eq!(state.custom_commands[0].1, "project body");
+        assert_eq!(state.custom_commands[0].template, "project body");
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("project"), "{notice}");
 
@@ -30283,7 +30351,7 @@ mod tests {
             std::fs::read_to_string(&project_path).unwrap(),
             "project body\n"
         );
-        assert_eq!(state.custom_commands[0].1, "project body");
+        assert_eq!(state.custom_commands[0].template, "project body");
         let notice = state.notice.clone().unwrap_or_default();
         assert!(
             notice.contains("global snippet /deploy removed"),
@@ -30310,13 +30378,74 @@ mod tests {
 
         let commands = discover_custom_commands(home.path(), &project.path().to_string_lossy());
         assert_eq!(commands.len(), 2, "{commands:?}");
+        assert_eq!(commands[0].name, "/shared");
+        assert_eq!(commands[0].template, "project baton");
+        assert_eq!(commands[0].label, None);
+        assert_eq!(commands[1].name, "/solo");
+        assert_eq!(commands[1].template, "global claude");
+    }
+
+    #[test]
+    fn snippet_frontmatter_supplies_a_label_without_entering_the_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude/commands");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(
+            claude.join("deploy.md"),
+            "---\ndescription: Run the deploy checks\n---\nship {{args}}\n",
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.custom_commands = discover_custom_commands(&state.home, &state.thread.cwd);
+        assert_eq!(state.custom_commands.len(), 1);
+        assert_eq!(state.custom_commands[0].name, "/deploy");
+        assert_eq!(state.custom_commands[0].template, "ship {{args}}");
         assert_eq!(
-            commands[0],
-            ("/shared".to_string(), "project baton".to_string())
+            state.custom_commands[0].label.as_deref(),
+            Some("Run the deploy checks")
+        );
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/snippets list");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("/deploy"), "{notice}");
+        assert!(notice.contains("Run the deploy checks"), "{notice}");
+        assert!(!notice.contains("ship"), "{notice}");
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/deploy now");
+        match receiver.try_recv().expect("snippet submit") {
+            EngineCommand::Submit { text, .. } => assert_eq!(text, "ship now"),
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn command_frontmatter_handles_labels_and_unclosed_fences() {
+        assert_eq!(
+            command_frontmatter("plain {{args}}"),
+            (None, "plain {{args}}".to_string())
         );
         assert_eq!(
-            commands[1],
-            ("/solo".to_string(), "global claude".to_string())
+            command_frontmatter("---\nlabel: Ship it\n---\nship {{args}}\n"),
+            (Some("Ship it".to_string()), "ship {{args}}".to_string())
+        );
+        assert_eq!(
+            command_frontmatter("---\r\ndescription: \"Deploy\"\r\n---\r\nship\r\n"),
+            (Some("Deploy".to_string()), "ship".to_string())
+        );
+        assert_eq!(
+            command_frontmatter("---\nlabel: Lost\nship {{args}}"),
+            (None, "---\nlabel: Lost\nship {{args}}".to_string())
+        );
+        assert_eq!(
+            command_frontmatter("---\nlabel:   \n---\nbody"),
+            (None, "body".to_string())
+        );
+        assert_eq!(
+            command_frontmatter("---\ndescription: >\n  folded\n---\nbody"),
+            (None, "body".to_string())
         );
     }
 
@@ -40533,10 +40662,9 @@ exit 1
         open_thread_by_id(&mut state, &store, &other.id);
         assert_eq!(state.thread.id, other.id);
         assert_eq!(state.prompt_history, vec!["other prompt".to_string()]);
-        assert_eq!(
-            state.custom_commands,
-            vec![("/deploy".to_string(), "ship it".to_string())]
-        );
+        assert_eq!(state.custom_commands.len(), 1);
+        assert_eq!(state.custom_commands[0].name, "/deploy");
+        assert_eq!(state.custom_commands[0].template, "ship it");
 
         open_thread_by_id(&mut state, &store, &first_id);
         assert_eq!(state.thread.id, first_id);

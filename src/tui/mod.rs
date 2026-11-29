@@ -11730,67 +11730,21 @@ fn handoff_preview(
     store: &Arc<Mutex<BatonStore>>,
     text: &str,
 ) -> Option<HandoffPrompt> {
-    let (prior, session) = {
+    let preview = {
         let guard = store.lock().unwrap();
-        let prior = guard.list_messages(&state.thread.id).ok()?;
-        let session = guard
-            .get_provider_session(&state.thread.id, state.thread.current_provider)
-            .ok()?;
-        (prior, session)
+        crate::handoff::preview_from_store(
+            &guard,
+            &state.thread,
+            state.thread.current_provider,
+            &state.home,
+            text,
+        )
+        .ok()??
     };
-    if prior.is_empty() {
-        return None;
-    }
-    let covered_turn = session.as_ref().map(|row| row.covered_turn).unwrap_or(0);
-    let unseen: Vec<&crate::store::MessageRow> = prior
-        .iter()
-        .filter(|message| message.turn > covered_turn)
-        .collect();
-    if unseen.is_empty() {
-        return None;
-    }
-    let config = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-    let secrets = crate::redact::collect(
-        config
-            .providers
-            .values()
-            .filter_map(|provider| provider.api_key.as_deref()),
-    );
-    let messages: Vec<crate::handoff::HandoffMessage> = unseen
-        .iter()
-        .map(|message| crate::handoff::HandoffMessage {
-            role: message.role.clone(),
-            provider: message.provider.clone(),
-            model: message.model.clone(),
-            text: crate::redact::redact(&message.text, &secrets).into_owned(),
-        })
-        .collect();
-    let git_status =
-        crate::handoff::git_status_summary(std::path::Path::new(&state.thread.cwd), 50);
-    let intro = if session.is_some() {
-        crate::handoff::RESUME_INTRO
-    } else {
-        crate::handoff::NEW_HARNESS_INTRO
-    };
-    let payload = crate::handoff::handoff_prompt_with_intro(
-        &state.thread.cwd,
-        &state.thread.title,
-        &messages,
-        git_status.as_deref(),
-        text,
-        None,
-        intro,
-    );
-    let payload = crate::skill_dispatch::prompt_for_provider_from_in(
-        state.thread.current_provider,
-        &payload,
-        Some(crate::skill_dispatch::current_message(text)),
-        std::path::Path::new(&state.thread.cwd),
-    );
     Some(HandoffPrompt {
         prompt: text.to_string(),
-        payload,
-        unseen: unseen.len(),
+        payload: preview.payload,
+        unseen: preview.unseen,
         provider: state.thread.current_provider,
         retry: false,
         drain_queued: false,

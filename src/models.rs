@@ -192,6 +192,27 @@ pub fn write_cached_catalog_for(
     result
 }
 
+/// Deletes a named profile's cached model list. Unsafe names never resolve to
+/// the provider cache, so they are ignored instead of deleting the wrong file.
+pub fn remove_cached_catalog_for(home: &Path, provider: ProviderId, profile: &str) -> Result<()> {
+    if !crate::config::is_safe_profile_name(profile) {
+        return Ok(());
+    }
+    let path = model_cache_path_for(home, provider, Some(profile));
+    match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            std::fs::remove_file(&path)
+                .with_context(|| format!("cannot remove {}", path.display()))?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// The environment variable the harness itself reads for the API key. A
 /// custom `apiKeyEnv` changes where baton reads the key, not where the child
 /// expects it.
@@ -374,6 +395,48 @@ mod tests {
             model_cache_path(home.path(), ProviderId::Codex),
             "an unsafe profile name cannot escape the cache directory"
         );
+    }
+
+    #[test]
+    fn remove_cached_catalog_for_deletes_only_a_safe_named_profile() {
+        let home = tempfile::tempdir().unwrap();
+        write_cached_catalog(home.path(), ProviderId::Codex, &["base-model".to_string()]).unwrap();
+        write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["gateway-model".to_string()],
+        )
+        .unwrap();
+        write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("personal"),
+            &["personal-model".to_string()],
+        )
+        .unwrap();
+
+        remove_cached_catalog_for(home.path(), ProviderId::Codex, "work").unwrap();
+        assert!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("work")).is_empty(),
+            "the deleted profile cache is gone"
+        );
+        assert_eq!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("personal")),
+            vec!["personal-model".to_string()]
+        );
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["base-model".to_string()]
+        );
+
+        remove_cached_catalog_for(home.path(), ProviderId::Codex, "../escape").unwrap();
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["base-model".to_string()],
+            "an unsafe name never deletes the provider cache"
+        );
+        remove_cached_catalog_for(home.path(), ProviderId::Codex, "missing").unwrap();
     }
 
     #[cfg(unix)]

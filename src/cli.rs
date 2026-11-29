@@ -646,6 +646,14 @@ pub enum ProjectCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Remove a project registration without touching its threads
+    Remove {
+        /// Project directory or its registered root
+        path: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]

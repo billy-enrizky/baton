@@ -4,6 +4,7 @@
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
@@ -44,6 +45,16 @@ pub fn run_with_shell(
     command: &str,
     timeout: Duration,
 ) -> Result<ShellResult> {
+    run_with_shell_cancel(shell, cwd, command, timeout, None)
+}
+
+pub fn run_with_shell_cancel(
+    shell: &Path,
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<ShellResult> {
     let command = command.trim();
     if command.is_empty() {
         bail!("usage: !<shell command>");
@@ -54,7 +65,12 @@ pub fn run_with_shell(
     #[cfg(not(windows))]
     cmd.arg("-lc").arg(command);
     cmd.current_dir(cwd);
-    let output = crate::git_workflow::run_command_with_timeout(cmd, "shell command", timeout)?;
+    let output = crate::git_workflow::run_command_with_timeout_cancel(
+        cmd,
+        "shell command",
+        timeout,
+        cancel,
+    )?;
 
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);

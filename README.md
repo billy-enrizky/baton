@@ -281,7 +281,7 @@ One harness handles every turn. Use `/switch` to change it and `/model` to chang
 
 ### 4.3 Orchestrate mode
 
-Orchestrate is the default. A composer prompt becomes a goal, a planner splits it, and workers run in separate worktrees. Each worker checkout runs a trusted `baton.json` setup before its implementor hook and provider turn, so dependencies are ready even when `/multi --worktrees` fans out across harnesses. Use a bare `/orchestrate` to switch modes or open a plan-only goal.
+Orchestrate is the default. A composer prompt becomes a goal, a planner splits it, and workers run in separate worktrees. Each worker checkout runs a trusted `baton.json` setup before its implementor hook and provider turn, so dependencies are ready even when `/multi --worktrees` fans out across harnesses. Ctrl+C stops a running setup command and marks that worker cancelled. Use a bare `/orchestrate` to switch modes or open a plan-only goal.
 
 ### 4.4 Open an existing thread
 
@@ -389,7 +389,7 @@ Enter sends. Shift+Enter or Alt+Enter adds a newline. Pasting a multi-line promp
 
 #### 6.5.2 Interrupt and exit
 
-Ctrl+C interrupts a running turn or cancels an orchestration, including its worker process groups. Press it twice when idle to exit. Esc closes a picker or preview.
+Ctrl+C interrupts a running turn or cancels an orchestration, including its worker process groups and any running repository setup command. Press it twice when idle to exit. Esc closes a picker or preview.
 
 #### 6.5.3 Select and copy
 

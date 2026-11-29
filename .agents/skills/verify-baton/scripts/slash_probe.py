@@ -634,6 +634,40 @@ def main() -> int:
             profile_key_edited + "\n"
         )
 
+        os.write(master, b"\x1b[A")
+        pump(master, 0.4, transcript)
+        os.write(master, b"\r")
+        pump(master, 0.6, transcript)
+        profile_mode_picker = screen_text(transcript, args.width, args.height)
+        for value in [
+            "auth mode |",
+            "subscription | harness login",
+            "api | key required (current)",
+        ]:
+            if value not in profile_mode_picker:
+                missing.append(f"profile mode picker: {value}")
+        (evidence / "profile-mode-picker-screen.txt").write_text(
+            profile_mode_picker + "\n"
+        )
+        os.write(master, b"\x1b[A")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\r")
+        pump(master, 0.7, transcript)
+        profile_mode_edited = screen_text(transcript, args.width, args.height)
+        if "codex profile work mode set to subscription" not in profile_mode_edited:
+            missing.append("profile mode notice")
+        config = json.loads(config_path.read_text())
+        mode_profile = config.get("profiles", {}).get("codex", {}).get("work", {})
+        if mode_profile.get("mode") != "subscription":
+            missing.append("profile mode edit did not persist")
+        if mode_profile.get("apiKeyEnv", mode_profile.get("api_key_env")) != "PROBE_PROFILE_KEY_NEXT":
+            missing.append("profile mode edit lost the key variable")
+        if mode_profile.get("api_key") != "probe-profile-key":
+            missing.append("profile mode edit lost the inline key")
+        (evidence / "profile-mode-edited-screen.txt").write_text(
+            profile_mode_edited + "\n"
+        )
+
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
         os.write(master, b"\r")

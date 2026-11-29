@@ -719,6 +719,11 @@ struct TranscriptPoint {
     column: usize,
 }
 
+const PROFILE_MODES: [crate::config::AuthMode; 2] = [
+    crate::config::AuthMode::Subscription,
+    crate::config::AuthMode::Api,
+];
+
 /// Fields the scoped profile editor changes. The provider entry and a named
 /// profile share the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -726,16 +731,18 @@ enum ProfileField {
     KeyVariable,
     ApiKey,
     Endpoint,
+    Mode,
 }
 
 impl ProfileField {
-    const ALL: [Self; 3] = [Self::KeyVariable, Self::ApiKey, Self::Endpoint];
+    const ALL: [Self; 4] = [Self::KeyVariable, Self::ApiKey, Self::Endpoint, Self::Mode];
 
     fn index(self) -> usize {
         match self {
             Self::KeyVariable => 0,
             Self::ApiKey => 1,
             Self::Endpoint => 2,
+            Self::Mode => 3,
         }
     }
 
@@ -748,6 +755,7 @@ impl ProfileField {
             Self::KeyVariable => "key variable",
             Self::ApiKey => "api key",
             Self::Endpoint => "endpoint",
+            Self::Mode => "mode",
         }
     }
 
@@ -756,6 +764,7 @@ impl ProfileField {
             Self::KeyVariable => 128,
             Self::ApiKey => 4096,
             Self::Endpoint => 2048,
+            Self::Mode => 16,
         }
     }
 }
@@ -925,6 +934,13 @@ enum Overlay {
         value: String,
         error: Option<String>,
         selected: usize,
+    },
+    ProfileModePicker {
+        provider: ProviderId,
+        name: String,
+        choice: usize,
+        selected: usize,
+        error: Option<String>,
     },
     LoginPicker {
         selected: usize,
@@ -1864,6 +1880,9 @@ fn handle_paste(state: &mut TuiState, text: &str) {
             value.extend(pasted.chars().take(remaining));
         }
         *error = None;
+        return;
+    }
+    if matches!(state.overlay, Overlay::ProfileModePicker { .. }) {
         return;
     }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -9069,6 +9088,16 @@ fn handle_key(
                     selected,
                 };
             }
+            KeyCode::Enter if field == ProfileField::Mode => {
+                let choice = profile_mode_choice(&state.home, provider, &name);
+                state.overlay = Overlay::ProfileModePicker {
+                    provider,
+                    name,
+                    choice,
+                    selected,
+                    error: None,
+                };
+            }
             KeyCode::Enter => {
                 if field == ProfileField::Endpoint
                     && !crate::models::capabilities(provider).custom_base_url
@@ -9101,6 +9130,73 @@ fn handle_key(
                     name,
                     field,
                     selected,
+                };
+            }
+        },
+        Overlay::ProfileModePicker {
+            provider,
+            name,
+            mut choice,
+            selected,
+            error,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::ProfileEdit {
+                    provider,
+                    name,
+                    field: ProfileField::Mode,
+                    selected,
+                };
+            }
+            KeyCode::Up => {
+                choice = (choice + PROFILE_MODES.len() - 1) % PROFILE_MODES.len();
+                state.overlay = Overlay::ProfileModePicker {
+                    provider,
+                    name,
+                    choice,
+                    selected,
+                    error,
+                };
+            }
+            KeyCode::Down => {
+                choice = (choice + 1) % PROFILE_MODES.len();
+                state.overlay = Overlay::ProfileModePicker {
+                    provider,
+                    name,
+                    choice,
+                    selected,
+                    error,
+                };
+            }
+            KeyCode::Enter => {
+                let mode = PROFILE_MODES[choice % PROFILE_MODES.len()];
+                match set_profile_mode(state, provider, &name, mode) {
+                    Ok(()) => {
+                        state.overlay = Overlay::ProfileEdit {
+                            provider,
+                            name,
+                            field: ProfileField::Mode,
+                            selected,
+                        };
+                    }
+                    Err(message) => {
+                        state.overlay = Overlay::ProfileModePicker {
+                            provider,
+                            name,
+                            choice,
+                            selected,
+                            error: Some(message),
+                        };
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProfileModePicker {
+                    provider,
+                    name,
+                    choice,
+                    selected,
+                    error,
                 };
             }
         },
@@ -15236,6 +15332,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProfileRename { .. } => 6,
             Overlay::ProfileEdit { .. } => ProfileField::ALL.len() + 3,
             Overlay::ProfileEditValue { .. } => 6,
+            Overlay::ProfileModePicker { .. } => 7,
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -15475,6 +15572,21 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 field,
                 selected: _,
             } => draw_profile_edit(frame, chunks[2], state, *provider, name, *field),
+            Overlay::ProfileModePicker {
+                provider,
+                name,
+                choice,
+                selected: _,
+                error,
+            } => draw_profile_mode_picker(
+                frame,
+                chunks[2],
+                state,
+                *provider,
+                name,
+                *choice,
+                error.as_deref(),
+            ),
             Overlay::ProfileEditValue {
                 provider,
                 name,
@@ -17977,6 +18089,9 @@ fn profile_field_value(
         ProfileField::KeyVariable => entry.and_then(|auth| auth.api_key_env.clone()),
         ProfileField::ApiKey => entry.and_then(|auth| auth.api_key.clone()),
         ProfileField::Endpoint => entry.and_then(|auth| auth.api_base_url.clone()),
+        ProfileField::Mode => entry
+            .and_then(|auth| auth.mode)
+            .map(|mode| mode.as_str().to_string()),
     }
     .unwrap_or_default()
 }
@@ -18015,6 +18130,10 @@ fn profile_field_detail(
                     .unwrap_or_else(|| "none".to_string())
             }
         }
+        ProfileField::Mode => entry
+            .and_then(|auth| auth.mode)
+            .map(|mode| mode.as_str().to_string())
+            .unwrap_or_else(|| "default (subscription)".to_string()),
     }
 }
 
@@ -18032,6 +18151,9 @@ fn edit_profile_field(
         .map_err(|error| format!("cannot read config: {error}"))?
         .unwrap_or_default();
     let (stored, notice) = match field {
+        ProfileField::Mode => {
+            return Err("edit the mode with the auth mode picker".into());
+        }
         ProfileField::KeyVariable => {
             let stored =
                 crate::config::normalize_key_variable(raw).map_err(|error| error.to_string())?;
@@ -18075,10 +18197,69 @@ fn edit_profile_field(
         ProfileField::KeyVariable => entry.api_key_env = stored,
         ProfileField::ApiKey => entry.api_key = stored,
         ProfileField::Endpoint => entry.api_base_url = stored,
+        ProfileField::Mode => {}
     }
     save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{} {notice}", profile_target_label(provider, name)));
+    Ok(())
+}
+
+fn profile_mode_choice(home: &std::path::Path, provider: ProviderId, name: &str) -> usize {
+    let file = crate::config::load_config_file(home).unwrap_or_default();
+    match crate::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode) {
+        Some(crate::config::AuthMode::Api) => 1,
+        _ => 0,
+    }
+}
+
+fn set_profile_mode(
+    state: &mut TuiState,
+    provider: ProviderId,
+    name: &str,
+    mode: crate::config::AuthMode,
+) -> Result<(), String> {
+    if profile_change_blocked(state) {
+        return Err("wait for the current work to finish before editing a profile".into());
+    }
+    let mut file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    if name != "default" && crate::config::scoped_auth_entry(&file, provider, name).is_none() {
+        return Err(format!(
+            "{} has no profile {name}",
+            provider_label(provider)
+        ));
+    }
+    if mode == crate::config::AuthMode::Api {
+        let profile = if name == "default" { None } else { Some(name) };
+        let config = crate::config::resolve_provider_config_pinned(
+            provider,
+            &state.home,
+            std::path::Path::new(&state.thread.cwd),
+            None,
+            None,
+            None,
+            profile,
+        );
+        if config.api_key.is_none() {
+            return Err(format!(
+                "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
+                provider_label(provider),
+                config.api_key_env_name
+            ));
+        }
+    }
+    let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, name)
+        .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
+    entry.mode = Some(mode);
+    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    state.banner_cache.borrow_mut().take();
+    state.notice = Some(format!(
+        "{} mode set to {}",
+        profile_target_label(provider, name),
+        mode.as_str()
+    ));
     Ok(())
 }
 
@@ -18846,6 +19027,68 @@ fn draw_profile_edit(
         lines.push(Line::styled(
             format!("{cursor} {} | {detail}", candidate.label()),
             style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_mode_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    provider: ProviderId,
+    name: &str,
+    choice: usize,
+    error: Option<&str>,
+) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let current =
+        crate::config::scoped_auth_entry(&file, provider, name).and_then(|auth| auth.mode);
+    let target =
+        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("{target} | auth mode | ↑↓ select | enter save | esc cancel"),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, mode) in PROFILE_MODES.iter().enumerate() {
+        let cursor = if index == choice { "❯" } else { " " };
+        let detail = match mode {
+            crate::config::AuthMode::Subscription => {
+                if current == Some(crate::config::AuthMode::Api) {
+                    "harness login"
+                } else if current.is_none() {
+                    "harness login (default)"
+                } else {
+                    "harness login (current)"
+                }
+            }
+            crate::config::AuthMode::Api => {
+                if current == Some(crate::config::AuthMode::Api) {
+                    "key required (current)"
+                } else {
+                    "key required"
+                }
+            }
+        };
+        let style = if index == choice {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {} | {detail}", mode.as_str()),
+            style,
+        ));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
         ));
     }
     let block = Block::default()
@@ -35950,6 +36193,123 @@ mod tests {
             &state.overlay,
             Overlay::ProfileEditValue { value, .. } if value.chars().count() == 128
         ));
+    }
+
+    #[test]
+    fn profile_picker_can_edit_a_profile_mode() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"grok":{"work":{"mode":"subscription","apiKeyEnv":"BATON_TEST_PROFILE_MODE_ABSENT_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Grok;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/profile grok");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('e')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Up));
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::Mode,
+                ..
+            }
+        ));
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("mode | subscription"), "{screen}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileModePicker {
+                choice: 0,
+                selected: 1,
+                ..
+            }
+        ));
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            screen.contains("subscription | harness login (current)"),
+            "{screen}"
+        );
+        assert!(screen.contains("api | key required"), "{screen}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::ProfileModePicker {
+                error: Some(error),
+                choice: 1,
+                ..
+            } => assert!(error.contains("no API key"), "{error}"),
+            _ => panic!("expected the mode picker to stay open"),
+        }
+
+        let mut file = crate::config::load_config_file(home.path()).unwrap();
+        file.profiles
+            .get_mut("grok")
+            .and_then(|profiles| profiles.get_mut("work"))
+            .unwrap()
+            .api_key = Some("mode-test-key".into());
+        save_config_file(home.path(), &file).unwrap();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::Mode,
+                ..
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("grok profile work mode set to api"),
+            "{notice}"
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.profiles["grok"]["work"].mode,
+            Some(crate::config::AuthMode::Api)
+        );
+
+        state.running = true;
+        state.overlay = Overlay::ProfileModePicker {
+            provider: ProviderId::Grok,
+            name: "work".into(),
+            choice: 0,
+            selected: 1,
+            error: None,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::ProfileModePicker {
+                error: Some(error), ..
+            } => assert!(error.contains("wait for the current work"), "{error}"),
+            _ => panic!("expected the mode picker to stay open"),
+        }
+        state.running = false;
+
+        state.overlay = Overlay::ProfileModePicker {
+            provider: ProviderId::Grok,
+            name: "default".into(),
+            choice: 0,
+            selected: 0,
+            error: None,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("grok provider entry mode set to subscription"),
+            "{notice}"
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["grok"].mode,
+            Some(crate::config::AuthMode::Subscription)
+        );
     }
 
     #[test]

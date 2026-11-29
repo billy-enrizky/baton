@@ -75,7 +75,7 @@ The sweep includes `/projects` and requires the picker header and the `enter ope
 
 ## Gotchas
 - Registering a project does not create a thread. Enter on a zero-thread project reports the `baton -C <path>` command instead of switching.
-- `/task`, `/worktree`, `baton task`, `/multi --worktrees`, orchestration workers, and `baton spawn` run only a trusted source config; an untrusted or changed config is skipped. A trusted setup failure stops the affected worker or task, not another worker. The TUI report shows at most 40 output lines per command; the CLI prints the full capped output.
+- `/task`, `/worktree`, `baton task`, `/multi --worktrees`, orchestration workers, and `baton spawn` run only a trusted source config; an untrusted or changed config is skipped. A trusted setup failure stops the affected worker or task, not another worker. The TUI report shows at most 40 output lines per command. `baton project setup` and `baton task` print the full capped output. Orchestration workers discard setup stdout and stderr; the run report names the failing command number and exit code.
 - Setup output can contain secrets. The report is transient and the audit row excludes command text and output. Other repo hooks and actions are not implemented. Registration removal never deletes threads and does not clear trust.
 - Trust covers the `baton.json` bytes, not scripts that a command invokes. Review the commands and the scripts they call before trusting a project.
 - Archived threads still count as project activity, so a project with only archived threads remains listed.

@@ -179,6 +179,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
+    ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
     (
         "/schedule",
@@ -997,6 +998,10 @@ enum Overlay {
     InboxPicker {
         selected: usize,
         items: Vec<InboxItem>,
+    },
+    ProjectsPicker {
+        selected: usize,
+        projects: Vec<crate::projects::ProjectRow>,
     },
     CommandPalette {
         selected: usize,
@@ -4647,6 +4652,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/activity", _) => Some("activity (no arguments)"),
         ("/roles", _) => Some("roles (no arguments)"),
         ("/threads", _) => Some("threads (no arguments)"),
+        ("/projects", _) => Some("projects (no arguments)"),
         ("/inbox", _) => Some("inbox (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
         ("/usage", _) => Some("usage (no arguments)"),
@@ -9778,6 +9784,29 @@ fn handle_key(
                 state.overlay = Overlay::InboxPicker { selected, items };
             }
         },
+        Overlay::ProjectsPicker { selected, projects } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !projects.is_empty() {
+                    let selected = (selected + projects.len() - 1) % projects.len();
+                    state.overlay = Overlay::ProjectsPicker { selected, projects };
+                }
+            }
+            KeyCode::Down => {
+                if !projects.is_empty() {
+                    let selected = (selected + 1) % projects.len();
+                    state.overlay = Overlay::ProjectsPicker { selected, projects };
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(project) = projects.get(selected) {
+                    open_thread_by_id(state, store, &project.latest_thread);
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProjectsPicker { selected, projects };
+            }
+        },
         Overlay::QuestionInboxPicker { selected, items } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -13968,6 +13997,29 @@ fn handle_command(
                     Some("use /schedule [list|pause <id>|resume <id>|remove <id>]".into());
             }
         },
+        "/projects" => {
+            if !args.is_empty() {
+                state.notice = Some("usage: /projects".into());
+            } else {
+                let projects = {
+                    let guard = store.lock().unwrap();
+                    crate::projects::list(&guard, crate::projects::DEFAULT_LIMIT)
+                };
+                match projects {
+                    Ok(projects) if projects.is_empty() => {
+                        state.notice =
+                            Some("no projects yet. Run baton in a project directory.".into());
+                    }
+                    Ok(projects) => {
+                        state.overlay = Overlay::ProjectsPicker {
+                            selected: 0,
+                            projects,
+                        };
+                    }
+                    Err(error) => state.notice = Some(format!("cannot read projects: {error}")),
+                }
+            }
+        }
         "/inbox" => {
             let items = {
                 let guard = store.lock().unwrap();
@@ -15386,6 +15438,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 palette_filter_indices(items, query).len().min(10) + 5
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
+            Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 5,
             Overlay::QuestionInboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::GrepPicker {
                 filtered, loading, ..
@@ -15661,6 +15714,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_thread_picker(frame, chunks[2], threads, *selected, *action),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
+            }
+            Overlay::ProjectsPicker { selected, projects } => {
+                draw_projects_picker(frame, chunks[2], projects, *selected)
             }
             Overlay::CommandPalette {
                 selected,
@@ -20153,6 +20209,56 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
                 item.title,
                 item.status,
                 item.reasons.join(" | ")
+            ),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_projects_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    projects: &[crate::projects::ProjectRow],
+    selected: usize,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "projects | {} | ↑↓ select | enter open latest | esc close",
+            projects.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    if let Some(project) = projects.get(selected) {
+        let title: String = crate::sanitize::sanitize_single_line(&project.latest_title)
+            .chars()
+            .take(60)
+            .collect();
+        lines.push(Line::styled(
+            format!("enter opens: {title}"),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let (start, visible) = picker_window(projects.len(), selected, 8);
+    for (index, project) in projects.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let name = crate::sanitize::sanitize_single_line(&project.name);
+        let root = crate::sanitize::sanitize_single_line(&project.root);
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {name} | {} threads | {} | {root}",
+                project.threads,
+                crate::schedule::local_stamp(&project.last_active)
             ),
             style,
         ));
@@ -40008,6 +40114,56 @@ exit 1
         assert_eq!(state.thread.id, target.id);
         assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(state.notice.as_deref(), Some("opened failed task"));
+    }
+
+    #[test]
+    fn projects_lists_recent_projects_and_opens_the_latest_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (first_thread, second_thread) = {
+            let guard = store.lock().unwrap();
+            let first_thread = guard
+                .create_thread(NewThread {
+                    title: "first project".to_string(),
+                    cwd: first.path().to_string_lossy().to_string(),
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            let second_thread = guard
+                .create_thread(NewThread {
+                    title: "second project".to_string(),
+                    cwd: second.path().to_string_lossy().to_string(),
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            (first_thread, second_thread)
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects");
+        let Overlay::ProjectsPicker { projects, .. } = &state.overlay else {
+            panic!("expected the projects picker");
+        };
+        assert_eq!(projects.len(), 3, "home, first, and second project");
+        assert_eq!(projects[0].latest_thread, second_thread.id);
+        assert_eq!(projects[1].latest_thread, first_thread.id);
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("enter opens: second project"), "{screen}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.id, first_thread.id);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("opened first project"));
     }
 
     #[test]

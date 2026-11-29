@@ -203,7 +203,7 @@ pub fn summary(row: &ActivityRow) -> String {
         None => "usage n/a".to_string(),
     };
     format!(
-        "turn {} · {} · {} · {tool_calls} · {diff} · {usage}",
+        "turn {} | {} | {} | {tool_calls} | {diff} | {usage}",
         row.turn,
         row.provider.as_str(),
         row.phase
@@ -340,7 +340,10 @@ mod tests {
         assert_eq!(rows[0].usage.as_ref().unwrap().input_tokens, 100);
         assert_eq!(rows[0].source, "mixed");
         let summary = summary(&rows[0]);
-        assert!(summary.contains("2 tool calls · 1 diff · 160 in / 20 out"), "{summary}");
+        assert!(
+            summary.contains("2 tool calls | 1 diff | 160 in / 20 out"),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -357,7 +360,7 @@ mod tests {
         assert_eq!(rows[0].model.as_deref(), Some("model"));
         assert!(rows[0].tool_calls.is_empty());
         assert!(!rows[0].has_diff);
-        assert!(summary(&rows[0]).contains("0 tool calls · no diff · usage n/a"));
+        assert!(summary(&rows[0]).contains("0 tool calls | no diff | usage n/a"));
     }
 
     #[test]

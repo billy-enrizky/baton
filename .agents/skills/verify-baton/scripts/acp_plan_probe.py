@@ -190,7 +190,7 @@ def main() -> int:
         pump(master, 0.5, transcript)
         os.write(master, b"/plan\r")
         if not wait_for_screen(
-            master, "plan · markdown", 8.0, args.width, args.height, transcript
+            master, "plan | markdown", 8.0, args.width, args.height, transcript
         ):
             raise RuntimeError("the markdown plan did not open in /plan")
         pump(master, 0.3, transcript)
@@ -198,7 +198,7 @@ def main() -> int:
         markdown_screen.feed(bytes(transcript).decode("utf-8", "replace"))
         markdown_text = "\n".join(markdown_screen.lines())
         (evidence / "screen-markdown.txt").write_text(markdown_text + "\n")
-        for marker in ["plan · markdown", "Ship it", "• run checks"]:
+        for marker in ["plan | markdown", "Ship it", "• run checks"]:
             if marker not in markdown_text:
                 raise RuntimeError(f"markdown screen is missing {marker!r}")
         os.write(master, b"\x1b")
@@ -212,7 +212,7 @@ def main() -> int:
         pump(master, 0.5, transcript)
         os.write(master, b"/plan\r")
         if not wait_for_screen(
-            master, "plan · file", 8.0, args.width, args.height, transcript
+            master, "plan | file", 8.0, args.width, args.height, transcript
         ):
             raise RuntimeError("the file plan did not open in /plan")
         pump(master, 0.3, transcript)
@@ -220,7 +220,7 @@ def main() -> int:
         file_screen.feed(bytes(transcript).decode("utf-8", "replace"))
         file_text = "\n".join(file_screen.lines())
         (evidence / "screen-file.txt").write_text(file_text + "\n")
-        for marker in ["plan · file", "file plan: file:///workspace/PLAN.md"]:
+        for marker in ["plan | file", "file plan: file:///workspace/PLAN.md"]:
             if marker not in file_text:
                 raise RuntimeError(f"file screen is missing {marker!r}")
         passed = True

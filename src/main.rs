@@ -321,8 +321,8 @@ fn main_result(started: Instant) -> Result<()> {
                         }
                         TurnEvent::ToolStarted { tool, detail, .. } if show_progress => {
                             match detail {
-                                Some(detail) => eprintln!("· {tool} {detail}"),
-                                None => eprintln!("· {tool}"),
+                                Some(detail) => eprintln!("- {tool} {detail}"),
+                                None => eprintln!("- {tool}"),
                             }
                         }
                         TurnEvent::ToolCompleted { tool, detail, exit_code, .. } if show_progress => {
@@ -512,7 +512,7 @@ fn main_result(started: Instant) -> Result<()> {
             if !machine {
                 if let Some(review) = &followup_review {
                     eprintln!(
-                        "auto-review: {} · {}",
+                        "auto-review: {} | {}",
                         review.status,
                         review.text.lines().next().unwrap_or("")
                     );
@@ -528,12 +528,14 @@ fn main_result(started: Instant) -> Result<()> {
                         // A follow-up that fails after a committed turn leaves
                         // the task untouched, so there is nothing to report.
                         (Some(_), Some(_)) => {}
-                        (Some(error), None) => eprintln!("worker failure recorded in run {run} · {error}"),
+                        (Some(error), None) => {
+                            eprintln!("worker failure recorded in run {run} | {error}")
+                        }
                         (None, Some(commit)) => eprintln!(
-                            "{label} in run {run} · commit {}",
+                            "{label} in run {run} | commit {}",
                             &commit[..8.min(commit.len())]
                         ),
-                        (None, None) => eprintln!("{label} in run {run} · no file changes"),
+                        (None, None) => eprintln!("{label} in run {run} | no file changes"),
                     }
                 }
             }
@@ -656,7 +658,7 @@ fn main_result(started: Instant) -> Result<()> {
                 );
             } else {
                 println!(
-                    "spawned {}/{} · run {} · {}",
+                    "spawned {}/{} | run {} | {}",
                     task.provider,
                     task.model,
                     &report.run_id[..8.min(report.run_id.len())],
@@ -947,7 +949,7 @@ fn main_result(started: Instant) -> Result<()> {
                     "{id}  {}  [{}]  {}  {}",
                     item.title,
                     item.status,
-                    item.reasons.join(" · "),
+                    item.reasons.join(" | "),
                     item.updated_at
                 );
             }
@@ -1385,7 +1387,7 @@ fn main_result(started: Instant) -> Result<()> {
                         }))?
                     );
                 } else {
-                    println!("plan · {} worker(s)", plan.tasks.len());
+                    println!("plan | {} worker(s)", plan.tasks.len());
                     println!("goal: {goal}");
                     println!("coordinator: {provider}/{model}");
                     println!(
@@ -1407,7 +1409,7 @@ fn main_result(started: Instant) -> Result<()> {
                             resolved.for_provider(task_provider).model.clone()
                         });
                         println!(
-                            "  [{}] {} · {}/{}{}",
+                            "  [{}] {} | {}/{}{}",
                             index + 1,
                             task.title,
                             task_provider,
@@ -1575,7 +1577,7 @@ fn main_result(started: Instant) -> Result<()> {
                         println!("removed {} worktree(s)", cleanup.removed.len());
                         for entry in &cleanup.removed {
                             println!(
-                                "  {} · {}",
+                                "  {} | {}",
                                 entry.branch.as_deref().unwrap_or("-"),
                                 entry.path.display()
                             );
@@ -1583,7 +1585,7 @@ fn main_result(started: Instant) -> Result<()> {
                     }
                     for skip in &cleanup.skipped {
                         println!(
-                            "  skipped {} · {}",
+                            "  skipped {} | {}",
                             skip.branch.as_deref().unwrap_or("-"),
                             skip.reason
                         );
@@ -1622,11 +1624,11 @@ fn main_result(started: Instant) -> Result<()> {
                         let state = match (&entry.error, entry.dirty, entry.merged) {
                             (Some(error), _, _) => format!("invalid: {error}"),
                             (None, true, _) => "dirty".to_string(),
-                            (None, false, true) => "clean · merged".to_string(),
+                            (None, false, true) => "clean | merged".to_string(),
                             (None, false, false) if is_shipped(entry) => {
-                                "clean · shipped".to_string()
+                                "clean | shipped".to_string()
                             }
-                            (None, false, false) => "clean · unmerged".to_string(),
+                            (None, false, false) => "clean | unmerged".to_string(),
                         };
                         println!(
                             "{}  {}/{}  {}  {}",
@@ -1990,7 +1992,7 @@ fn main_result(started: Instant) -> Result<()> {
                     } else {
                         println!("memories: {}", rows.len());
                         for memory in rows {
-                            println!("  {}. {} · {}", memory.id, memory.scope, memory.text);
+                            println!("  {}. {} | {}", memory.id, memory.scope, memory.text);
                         }
                     }
                 }
@@ -2145,7 +2147,7 @@ fn main_result(started: Instant) -> Result<()> {
                         let profile = row
                             .profile
                             .as_deref()
-                            .map(|name| format!(" · profile {name}"))
+                            .map(|name| format!(" | profile {name}"))
                             .unwrap_or_default();
                         if row.mode == config::AuthMode::Subscription {
                             let extra = if row.key_present {
@@ -2154,12 +2156,12 @@ fn main_result(started: Instant) -> Result<()> {
                                 String::new()
                             };
                             println!(
-                                "{:<12} subscription · harness login{extra}{profile}",
+                                "{:<12} subscription | harness login{extra}{profile}",
                                 row.provider.as_str(),
                             );
                         } else {
                             println!(
-                                "{:<12} api · {:<14} · {} · {}{profile}",
+                                "{:<12} api | {:<14} | {} | {}{profile}",
                                 row.provider.as_str(),
                                 row.key_source.as_str(),
                                 row.key_variable,
@@ -2571,7 +2573,7 @@ fn main_result(started: Instant) -> Result<()> {
                 );
                 for row in &rows {
                     println!(
-                        "  turn {:<3} {:<9} {} · {}{}",
+                        "  turn {:<3} {:<9} {} | {}{}",
                         row.turn,
                         row.status,
                         sanitize::sanitize_terminal_text(&row.name),
@@ -2581,7 +2583,7 @@ fn main_result(started: Instant) -> Result<()> {
                             .unwrap_or_default(),
                         row.call_id
                             .as_deref()
-                            .map(|id| format!(" · {id}"))
+                            .map(|id| format!(" | {id}"))
                             .unwrap_or_default()
                     );
                 }
@@ -3002,7 +3004,7 @@ fn run_schedule(home: &Path, cwd: &Path, command: cli::ScheduleCommand) -> Resul
                 );
             } else {
                 println!(
-                    "schedule {} · thread {} · next {} · {}",
+                    "schedule {} | thread {} | next {} | {}",
                     &row.id[..8.min(row.id.len())],
                     &thread.id[..8.min(thread.id.len())],
                     row.next_run_at,
@@ -3333,15 +3335,11 @@ fn run_attach(
             println!("{}", serde_json::to_string_pretty(&answered.json())?);
         } else {
             println!(
-                "answered {} · question {} · {} prompt(s){}",
+                "answered {} | question {} | {} prompt(s){}",
                 sanitize::sanitize_single_line(&answered.thread_id),
                 sanitize::sanitize_single_line(&answered.request_id),
                 answered.prompts,
-                if answered.replayed {
-                    " · replayed"
-                } else {
-                    ""
-                }
+                if answered.replayed { " | replayed" } else { "" }
             );
         }
         return Ok(());
@@ -3376,11 +3374,11 @@ fn run_attach(
             println!("{}", serde_json::to_string_pretty(&answer.json())?);
         } else {
             println!(
-                "answered {} · request {} · {}{}",
+                "answered {} | request {} | {}{}",
                 sanitize::sanitize_single_line(&answer.thread_id),
                 sanitize::sanitize_single_line(&answer.request_id),
                 sanitize::sanitize_single_line(&answer.decision),
-                if answer.replayed { " · replayed" } else { "" }
+                if answer.replayed { " | replayed" } else { "" }
             );
         }
         return Ok(());
@@ -3414,18 +3412,14 @@ fn run_attach(
             println!("{}", serde_json::to_string_pretty(&accepted.json())?);
         } else {
             println!(
-                "submitted to {} · {}{}",
+                "submitted to {} | {}{}",
                 accepted.thread_id,
                 if accepted.accepted {
                     "accepted"
                 } else {
                     "refused"
                 },
-                if accepted.replayed {
-                    " · replayed"
-                } else {
-                    ""
-                }
+                if accepted.replayed { " | replayed" } else { "" }
             );
         }
         return Ok(());
@@ -3483,14 +3477,14 @@ fn run_attach(
         }
         cursor = page.cursor;
         if !follow {
-            println!("cursor {cursor} · running turns {}", page.running_turns);
+            println!("cursor {cursor} | running turns {}", page.running_turns);
             printed_cursor = true;
             break;
         }
         if page.messages.is_empty() && page.running_turns == 0 {
             idle_pages += 1;
             if idle_pages >= 2 {
-                println!("cursor {cursor} · idle");
+                println!("cursor {cursor} | idle");
                 printed_cursor = true;
                 break;
             }

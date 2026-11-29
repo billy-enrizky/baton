@@ -26,7 +26,7 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - The pane draws full screen, so it covers the composer's notice area. The footer carries the latest notice, which is how a copy confirmation is visible at all.
 - Ctrl+Y carries the visible screen into the composer as a fenced block and closes the pane, so a failing command's output becomes the next prompt without copying through the terminal. Trailing blank rows are dropped, and an empty screen keeps the pane open with a notice.
 - Pasted text goes to the child verbatim. Mouse events stay with Baton.
-- The child's exit is reported in the header (`terminal · exited 0`) and the
+- The child's exit is reported in the header (`terminal | exited 0`) and the
   pane stays open so its last output is readable until Ctrl+G.
 - The event loop resizes the pty and the parser from the real terminal size
   every frame, so a resize reaches the child.
@@ -103,7 +103,7 @@ copy mode ends.
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton \
   --command "/term /bin/echo sweep-term" \
-  --expect "terminal · exited 0" --expect "sweep-term"
+  --expect "terminal | exited 0" --expect "sweep-term"
 ```
 
 The probe runs the real binary, requires the header and the child's output, and
@@ -127,7 +127,7 @@ printf '%s' '{"terminal":{"agents":[{"id":"probe","command":"/bin/echo","args":[
   > "$home/config.json"
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" \
-  --command "/term probe" --expect "agent-ran" --expect "terminal · exited 0"
+  --command "/term probe" --expect "agent-ran" --expect "terminal | exited 0"
 ```
 
 The split has its own run: `/term --split /bin/echo split-ran` must show both
@@ -149,7 +149,7 @@ printf '%s' '{"terminal":{"shell":"/bin/sh","args":["-c","printf %s\\ in\\ %s \"
   > "$home/config.json"
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" --cwd "$project" \
-  --command "/term" --expect "shell-env in sub" --expect "terminal · exited 0"
+  --command "/term" --expect "shell-env in sub" --expect "terminal | exited 0"
 ```
 
 The agent variant is the same run with an `agents` entry and `/term probe`:
@@ -160,7 +160,7 @@ printf '%s' '{"terminal":{"agents":[{"id":"probe","command":"/bin/sh","args":["-
   > "$home/config.json"
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton --home "$home" --cwd "$project" \
-  --command "/term probe" --expect "env-ran in sub" --expect "terminal · exited 0"
+  --command "/term probe" --expect "env-ran in sub" --expect "terminal | exited 0"
 ```
 
 Search has its own run as well:
@@ -170,7 +170,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \
   --binary target/debug/baton \
   --command "/term /usr/bin/seq 1 200" \
   --key f6 --key / --key 1 --key 0 --key 0 --key enter \
-  --expect "/100 · n next"
+  --expect "/100 | n next"
 ```
 
 `scripts/slash_sweep.py` carries the same case, and closes `/term` with Ctrl+G

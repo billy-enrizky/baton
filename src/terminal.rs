@@ -191,12 +191,12 @@ impl TerminalPane {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
-                let contents = cell.contents();
+                let contents = crate::sanitize::sanitize_terminal_text(cell.contents());
                 if contents.is_empty() {
                     continue;
                 }
                 starts.push(col);
-                text.push_str(contents);
+                text.push_str(contents.as_ref());
             }
             if let Some(byte) = text.find(needle) {
                 let character = text[..byte].chars().count();
@@ -251,7 +251,9 @@ impl TerminalPane {
             let mut line = String::new();
             for col in first..=last {
                 if let Some(cell) = screen.cell(row, col) {
-                    line.push_str(cell.contents());
+                    line.push_str(
+                        crate::sanitize::sanitize_terminal_text(cell.contents()).as_ref(),
+                    );
                 }
             }
             result.push_str(line.trim_end());
@@ -341,7 +343,7 @@ impl TerminalPane {
                 let Some(cell) = screen.cell(row, col) else {
                     continue;
                 };
-                let contents = cell.contents();
+                let contents = crate::sanitize::sanitize_terminal_text(cell.contents());
                 if contents.is_empty() {
                     continue;
                 }
@@ -362,7 +364,7 @@ impl TerminalPane {
                     spans.push(Span::styled(std::mem::take(&mut text), style));
                 }
                 style = cell_style;
-                text.push_str(contents);
+                text.push_str(contents.as_ref());
             }
             if !text.is_empty() {
                 spans.push(Span::styled(text, style));
@@ -381,7 +383,9 @@ impl TerminalPane {
             let mut text = String::new();
             for col in 0..self.cols {
                 if let Some(cell) = screen.cell(row, col) {
-                    text.push_str(cell.contents());
+                    text.push_str(
+                        crate::sanitize::sanitize_terminal_text(cell.contents()).as_ref(),
+                    );
                 }
             }
             lines.push(text.trim_end().to_string());
@@ -590,6 +594,34 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("hello-pane"), "{text}");
+    }
+
+    #[test]
+    fn a_pane_never_emits_bidi_or_invisible_controls() {
+        let (program, args) = sh("printf 'left\u{202e}right\u{200b}end\n'");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
+        let exit = pump_until_exit(&mut pane);
+        pane.pump().unwrap();
+        assert!(exit.success(), "{exit:?}");
+
+        let rendered = rendered_text(&pane);
+        assert!(
+            !rendered.contains('\u{202e}'),
+            "a bidi override reached the pane"
+        );
+        assert!(
+            !rendered.contains('\u{200b}'),
+            "an invisible space reached the pane"
+        );
+        assert!(rendered.contains('\u{fffd}'), "{rendered}");
+        assert!(
+            rendered.contains("left") && rendered.contains("right"),
+            "{rendered}"
+        );
+
+        let captured = pane.capture_visible();
+        assert!(!captured.contains('\u{202e}'), "{captured:?}");
+        assert!(!captured.contains('\u{200b}'), "{captured:?}");
     }
 
     #[test]

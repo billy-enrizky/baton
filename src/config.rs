@@ -664,11 +664,19 @@ fn resolve_provider_config_with_source_and_profile(
         .filter(|name| !name.trim().is_empty())
         .or_else(|| harness.api_key_env_name.clone())
         .unwrap_or_else(|| crate::models::api_key_env(provider).to_string());
-    let file_model = file
-        .as_ref()
-        .and_then(|file| file.default_models.as_ref())
-        .and_then(|models| models.get(provider.as_str()))
-        .cloned();
+    let file_model = file.as_ref().and_then(|file| {
+        let models = file.default_models.as_ref()?;
+        let profile_key = active.map(|(name, _)| format!("{}/{}", provider.as_str(), name));
+        let profile_model = profile_key
+            .and_then(|key| models.get(&key).cloned())
+            .filter(|model| !model.trim().is_empty());
+        profile_model.or_else(|| {
+            models
+                .get(provider.as_str())
+                .cloned()
+                .filter(|model| !model.trim().is_empty())
+        })
+    });
 
     let ambient_key = std::env::var(&env_key_name)
         .ok()
@@ -1051,6 +1059,51 @@ mod tests {
         let missing = resolve(Some("ghost"));
         assert_eq!(missing.profile, None);
         assert_eq!(missing.mode, AuthMode::Subscription);
+    }
+
+    #[test]
+    fn a_profile_model_overrides_the_provider_default() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{
+                "defaultModels": {
+                    "codex": "provider-model",
+                    "codex/work": "work-model",
+                    "codex/blank": "   "
+                },
+                "activeProfiles": {"codex": "personal"},
+                "profiles": {"codex": {
+                    "work": {"mode": "subscription"},
+                    "personal": {"mode": "subscription"},
+                    "blank": {"mode": "subscription"}
+                }}
+            }"#,
+        )
+        .unwrap();
+        for name in ["claude-empty", "codex-empty", "opencode-empty"] {
+            std::fs::create_dir_all(home.path().join(name)).unwrap();
+        }
+        let resolve = |profile: Option<&str>| {
+            resolve_provider_config_pinned(
+                ProviderId::Codex,
+                home.path(),
+                home.path(),
+                Some(&home.path().join("claude-empty")),
+                Some(&home.path().join("codex-empty")),
+                Some(&home.path().join("opencode-empty")),
+                profile,
+            )
+        };
+
+        assert_eq!(resolve(None).model, "provider-model");
+        assert_eq!(resolve(Some("work")).model, "work-model");
+        assert_eq!(
+            resolve(Some("blank")).model,
+            "provider-model",
+            "a blank profile model falls back to the provider default"
+        );
+        assert_eq!(resolve(Some("")).model, "provider-model");
     }
 
     #[test]

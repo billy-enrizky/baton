@@ -231,6 +231,65 @@ pub fn remove_profile(
     Ok(was_active)
 }
 
+/// Renames one named profile and carries its global choice, profile model,
+/// and active selection to the new name. Both names must be safe, the old
+/// name must exist, and the new name must be unused.
+pub fn rename_profile(
+    file: &mut BatonConfigFile,
+    provider: ProviderId,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    if from == "default" || to == "default" {
+        anyhow::bail!("default names the provider entry; it cannot be renamed");
+    }
+    if !is_safe_profile_name(from) || !is_safe_profile_name(to) {
+        anyhow::bail!(
+            "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit"
+        );
+    }
+    if from == to {
+        anyhow::bail!("the new profile name is the same as the old name");
+    }
+    let profiles = file
+        .profiles
+        .get_mut(provider.as_str())
+        .ok_or_else(|| anyhow::anyhow!("{provider} has no profile {from}"))?;
+    if !profiles.contains_key(from) {
+        anyhow::bail!("{provider} has no profile {from}");
+    }
+    if profiles.contains_key(to) {
+        anyhow::bail!("{provider} already has a profile named {to}");
+    }
+    let from_model_key = format!("{}/{from}", provider.as_str());
+    let to_model_key = format!("{}/{to}", provider.as_str());
+    if file
+        .default_models
+        .as_ref()
+        .is_some_and(|models| models.contains_key(&to_model_key))
+    {
+        anyhow::bail!("{provider} already has a default model for profile {to}");
+    }
+    let entry = profiles
+        .remove(from)
+        .ok_or_else(|| anyhow::anyhow!("{provider} has no profile {from}"))?;
+    profiles.insert(to.to_string(), entry);
+    if file
+        .active_profiles
+        .get(provider.as_str())
+        .is_some_and(|active| active == from)
+    {
+        file.active_profiles
+            .insert(provider.as_str().to_string(), to.to_string());
+    }
+    if let Some(models) = file.default_models.as_mut() {
+        if let Some(model) = models.remove(&from_model_key) {
+            models.insert(to_model_key, model);
+        }
+    }
+    Ok(())
+}
+
 /// The provider entry a writer targets: the active profile when one applies,
 /// otherwise the provider entry. This keeps `/auth` and `baton auth` from
 /// changing a mode the active profile never reads.
@@ -1267,6 +1326,56 @@ mod tests {
             reserved.contains("default names the provider entry"),
             "{reserved}"
         );
+    }
+
+    #[test]
+    fn rename_profile_moves_the_entry_active_choice_and_default_model() {
+        let mut file: BatonConfigFile = serde_json::from_str(
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"WORK_KEY"},"personal":{"mode":"subscription"}}},"defaultModels":{"codex/work":"gateway-model","codex":"base-model"}}"#,
+        )
+        .unwrap();
+        rename_profile(&mut file, ProviderId::Codex, "work", "office").unwrap();
+        assert!(!file.profiles["codex"].contains_key("work"));
+        assert_eq!(
+            file.profiles["codex"]["office"].api_key_env.as_deref(),
+            Some("WORK_KEY")
+        );
+        assert!(file.profiles["codex"].contains_key("personal"));
+        assert_eq!(file.active_profiles["codex"], "office");
+        let models = file.default_models.as_ref().unwrap();
+        assert!(!models.contains_key("codex/work"));
+        assert_eq!(
+            models.get("codex/office").map(String::as_str),
+            Some("gateway-model")
+        );
+        assert_eq!(models.get("codex").map(String::as_str), Some("base-model"));
+
+        let duplicate = rename_profile(&mut file, ProviderId::Codex, "office", "personal")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            duplicate.contains("already has a profile named personal"),
+            "{duplicate}"
+        );
+        let same = rename_profile(&mut file, ProviderId::Codex, "office", "office")
+            .unwrap_err()
+            .to_string();
+        assert!(same.contains("same as the old name"), "{same}");
+        let unsafe_name = rename_profile(&mut file, ProviderId::Codex, "office", "../escape")
+            .unwrap_err()
+            .to_string();
+        assert!(unsafe_name.contains("profile names use"), "{unsafe_name}");
+        let reserved = rename_profile(&mut file, ProviderId::Codex, "office", "default")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reserved.contains("default names the provider entry"),
+            "{reserved}"
+        );
+        let missing = rename_profile(&mut file, ProviderId::Codex, "missing", "other")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("has no profile missing"), "{missing}");
     }
 
     #[test]

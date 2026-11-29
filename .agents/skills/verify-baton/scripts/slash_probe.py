@@ -623,10 +623,34 @@ def main() -> int:
 
         os.write(master, b"/profile codex\r")
         pump(master, 0.8, transcript)
-        os.write(master, b"\x1b[Bd")
+        os.write(master, b"\x1b[Br")
+        pump(master, 0.8, transcript)
+        profile_rename = screen_text(transcript, args.width, args.height)
+        if "rename codex profile work" not in profile_rename:
+            missing.append("profile rename prompt")
+        if "ctrl+u clears" not in profile_rename:
+            missing.append("profile rename prompt does not name ctrl+u")
+        (evidence / "profile-rename-screen.txt").write_text(profile_rename + "\n")
+        os.write(master, b"\x15office\r")
+        pump(master, 0.8, transcript)
+        profile_renamed = screen_text(transcript, args.width, args.height)
+        if "codex profile work renamed to office" not in profile_renamed:
+            missing.append("profile rename notice")
+        if "r rename" not in profile_renamed:
+            missing.append("profile picker footer does not name rename")
+        config = json.loads(config_path.read_text())
+        profiles = config.get("profiles", {}).get("codex", {})
+        if "work" in profiles or "office" not in profiles:
+            missing.append("profile rename did not move the codex entry")
+        office = profiles.get("office", {})
+        if office.get("apiKeyEnv", office.get("api_key_env")) != "PROBE_PROFILE_KEY":
+            missing.append("profile rename lost the profile key variable")
+        (evidence / "profile-renamed-screen.txt").write_text(profile_renamed + "\n")
+
+        os.write(master, b"d")
         pump(master, 0.8, transcript)
         profile_delete = screen_text(transcript, args.width, args.height)
-        if "delete codex profile work?" not in profile_delete:
+        if "delete codex profile office?" not in profile_delete:
             missing.append("profile delete confirmation")
         if "thread pins move to default" not in profile_delete:
             missing.append("profile delete confirmation names the pin effect")
@@ -636,7 +660,7 @@ def main() -> int:
         os.write(master, b"y")
         pump(master, 0.8, transcript)
         profile_deleted = screen_text(transcript, args.width, args.height)
-        if "codex profile work deleted" not in profile_deleted:
+        if "codex profile office deleted" not in profile_deleted:
             missing.append("profile delete notice")
         if "d delete" not in profile_deleted:
             missing.append("profile picker footer does not name delete")

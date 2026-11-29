@@ -2711,6 +2711,45 @@ impl BatonStore {
         Ok((pins, sessions))
     }
 
+    /// Moves every thread pin and native session from one profile name to
+    /// another. The new name must have no references yet, so the update cannot
+    /// collide with an existing row. Returns `(pins_moved, sessions_moved)`.
+    pub fn rename_profile_references(
+        &self,
+        provider: impl Into<crate::types::ProviderKey>,
+        from: &str,
+        to: &str,
+    ) -> Result<(usize, usize)> {
+        if from.is_empty() || to.is_empty() || from == to {
+            anyhow::bail!("profile rename needs two different non-empty names");
+        }
+        let provider = provider.into();
+        let write = self.write()?;
+        let pins_at_new: i64 = write.query_row(
+            "SELECT COUNT(*) FROM thread_profiles WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), to],
+            |row| row.get(0),
+        )?;
+        let sessions_at_new: i64 = write.query_row(
+            "SELECT COUNT(*) FROM provider_sessions WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), to],
+            |row| row.get(0),
+        )?;
+        if pins_at_new > 0 || sessions_at_new > 0 {
+            anyhow::bail!("profile {to} already has thread references");
+        }
+        let pins = write.execute(
+            "UPDATE thread_profiles SET profile = ?, updated_at = ? WHERE provider = ? AND profile = ?",
+            params![to, now_iso(), provider.as_str(), from],
+        )?;
+        let sessions = write.execute(
+            "UPDATE provider_sessions SET profile = ? WHERE provider = ? AND profile = ?",
+            params![to, provider.as_str(), from],
+        )?;
+        write.commit()?;
+        Ok((pins, sessions))
+    }
+
     /// Drops one provider's native session without touching the other
     /// providers or the thread's messages.
     pub fn clear_provider_session(

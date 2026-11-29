@@ -18,7 +18,7 @@ Type `/` to see the commands. Typing a command and a space always answers: it li
 | `/auth` | Pick a billing mode; `/auth codex` scopes it to one harness |
 | `/profile` | Pick a named provider profile; `/profile codex` lists its profiles, `n` clones, `e` edits the key, endpoint, or billing mode, `r` renames, `d` deletes after confirmation, and `/profile codex default` clears the choice |
 | `/login` | Sign in to a harness, or run `/login codex` |
-| `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs |
+| `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the thread goal |
 | `/settings` | Change the default session mode and the terminal bell, and inspect harness settings |
 | `/roles` | Inspect the four roles, models, and prompt sources |
@@ -63,7 +63,7 @@ Type `/` to see the commands. Typing a command and a space always answers: it li
 |---|---|
 | `/orchestrate on`, `/orchestrate off` | Switch between orchestrate and single mode |
 | `/orchestrate --plan-only <goal>` | Preview the plan before workers start |
-| `/multi` | Fan one prompt across harnesses, or use isolated worktrees |
+| `/multi` | Fan one prompt across harnesses, or use isolated worktrees that each run a trusted repository setup |
 | `/questions` | List open worker questions and open the worker thread |
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
 | `/agents` | Inspect subagent calls, live and persisted |

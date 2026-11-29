@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -142,6 +143,24 @@ pub struct Plan {
 pub struct WorkerSnapshot {
     pub base_ref: String,
     pub tree: String,
+}
+
+/// A trusted setup resolved once for the run from the source repository
+/// identity root. Each worker gets the same reviewed bytes and runs them from
+/// its own checkout.
+struct WorkerSetup {
+    source_root: PathBuf,
+    project: crate::project_config::ProjectSetup,
+}
+
+/// Setup reports are collected during worker execution and written to the
+/// store after the worker threads join, so workers never race a shared SQLite
+/// connection.
+struct SetupAuditRecord {
+    index: usize,
+    source_root: PathBuf,
+    worktree: PathBuf,
+    report: crate::project_setup::SetupReport,
 }
 
 #[derive(Debug, Clone)]
@@ -1258,6 +1277,7 @@ fn panicked_worker(fallback: &WorkerFallback) -> (usize, WorkerResult) {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker(
     task: &PlanTask,
     index: usize,
@@ -1272,6 +1292,8 @@ fn run_worker(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
     permission_mode: PermissionMode,
+    worker_setup: Option<&WorkerSetup>,
+    setup_audits: &Mutex<Vec<SetupAuditRecord>>,
 ) -> (usize, WorkerResult) {
     let (index, result) = run_worker_inner(
         task,
@@ -1287,6 +1309,8 @@ fn run_worker(
         progress,
         cancel,
         permission_mode,
+        worker_setup,
+        setup_audits,
     );
     emit(
         progress,
@@ -1308,6 +1332,7 @@ fn worker_model(task: &PlanTask, home: &Path, cwd: &Path, provider: ProviderId) 
         .unwrap_or_else(|| resolve_config(home, cwd).for_provider(provider).model.clone())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_worker_inner(
     task: &PlanTask,
     index: usize,
@@ -1322,6 +1347,8 @@ fn run_worker_inner(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
     permission_mode: PermissionMode,
+    worker_setup: Option<&WorkerSetup>,
+    setup_audits: &Mutex<Vec<SetupAuditRecord>>,
 ) -> (usize, WorkerResult) {
     let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let provider = ProviderId::parse(task.provider.trim()).unwrap_or(ProviderId::Codex);
@@ -1466,6 +1493,57 @@ fn run_worker_inner(
         },
         _ => None,
     };
+    if let (Some(worktree), Some(setup)) = (worktree.as_ref(), worker_setup) {
+        let report = crate::project_setup::run(
+            &crate::shell::default_shell(),
+            &worktree.path,
+            &setup.project,
+            |_| {},
+        );
+        let failed = report.status == "failed";
+        setup_audits.lock().unwrap().push(SetupAuditRecord {
+            index,
+            source_root: setup.source_root.clone(),
+            worktree: worktree.path.clone(),
+            report: report.clone(),
+        });
+        if failed {
+            let failure = report
+                .commands
+                .last()
+                .map(|command| match command.exit_code {
+                    Some(code) => format!("command {} exited {code}", command.index + 1),
+                    None => format!("command {} did not start", command.index + 1),
+                })
+                .unwrap_or_else(|| "no command completed".to_string());
+            return (
+                index,
+                WorkerResult {
+                    review_status: None,
+                    review_text: None,
+                    reviewed_at: None,
+                    id: uuid::Uuid::new_v4().to_string(),
+                    title: task.title.clone(),
+                    provider,
+                    model,
+                    effort: effort.clone(),
+                    prompt: task.prompt.clone(),
+                    worktree: Some(worktree.clone()),
+                    commit: None,
+                    thread_id: None,
+                    status: "failed".to_string(),
+                    text: None,
+                    error: Some(format!("worktree setup failed: {failure}")),
+                    pr_url: None,
+                    merged_at: None,
+                    created_at,
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    snapshot: worker_snapshot,
+                },
+            );
+        }
+    }
     let worker_cwd = worktree
         .as_ref()
         .map(|worktree| worktree.path.clone())
@@ -2986,6 +3064,18 @@ fn run_with_worker_bin_and_progress(
     } else {
         None
     };
+    let setup_root =
+        worktree::project_identity_root(&repo_root).unwrap_or_else(|| repo_root.clone());
+    let worker_setup = match crate::project_setup::trusted_setup(store, &setup_root)
+        .context("cannot check the project setup trust")?
+    {
+        crate::project_setup::SetupDecision::Trusted(project) => Some(WorkerSetup {
+            source_root: setup_root,
+            project,
+        }),
+        _ => None,
+    };
+    let setup_audits = Mutex::new(Vec::new());
     let run_id = uuid::Uuid::new_v4().to_string();
     let summary = plan.summary.clone();
     let owner_pid = std::process::id();
@@ -3048,6 +3138,8 @@ fn run_with_worker_bin_and_progress(
                 let host_id = host_id.clone();
                 let implementor_prompt = implementor_prompt.clone();
                 let worker_snapshot = repo_snapshot.as_ref();
+                let worker_setup = worker_setup.as_ref();
+                let setup_audits = &setup_audits;
                 let gate = &gate;
                 let gate_fallback = WorkerFallback {
                     index: fallback.index,
@@ -3073,6 +3165,8 @@ fn run_with_worker_bin_and_progress(
                             progress,
                             cancel,
                             permission_mode,
+                            worker_setup,
+                            setup_audits,
                         );
                         gate.settle(index, result.1.status == "completed");
                         result
@@ -3141,6 +3235,26 @@ fn run_with_worker_bin_and_progress(
             .collect::<Vec<_>>()
     });
     results.sort_by_key(|(index, _)| *index);
+    let mut setup_warnings: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for record in setup_audits
+        .into_inner()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    {
+        if let Some(warning) = crate::project_setup::write_audit(
+            store,
+            home,
+            crate::audit::LOCAL_CLI_ACTOR,
+            &record.source_root,
+            &record.report,
+            Some(&record.worktree),
+        ) {
+            setup_warnings.entry(record.index).or_default().push(
+                crate::sanitize::sanitize_single_line(&format!(
+                    "cannot write the project setup audit row: {warning}"
+                )),
+            );
+        }
+    }
     let reviewer = registry.get(RoleId::Reviewer);
     let review_enabled = registry.review;
     let reviewer_bin = worker_bin
@@ -3149,6 +3263,13 @@ fn run_with_worker_bin_and_progress(
         .unwrap_or_else(|| PathBuf::from("baton"));
     let mut tasks = Vec::new();
     for (position, (_, mut task)) in results.into_iter().enumerate() {
+        if let Some(warnings) = setup_warnings.remove(&position) {
+            let warning = warnings.join("; ");
+            task.error = Some(match task.error.take() {
+                Some(error) => format!("{error} | {warning}"),
+                None => warning,
+            });
+        }
         store.add_orchestration_task(
             &task.id,
             &run_id,
@@ -3864,6 +3985,112 @@ esac"#;
 
     #[cfg(unix)]
     #[test]
+    fn orchestration_runs_a_trusted_setup_in_every_worker_worktree() {
+        let (repo, _home, store, report) = run_setup_fixture(
+            r#"{"worktree":{"setup":["printf prepared > setup.txt"]}}"#,
+            r#"if [ ! -f setup.txt ] || [ "$(cat setup.txt)" != prepared ]; then exit 9; fi
+printf worker > worker.txt"#,
+            true,
+            2,
+        );
+        assert_eq!(report.status, "completed", "{:?}", report.tasks);
+        assert_eq!(report.tasks.len(), 2);
+        for task in &report.tasks {
+            assert_eq!(task.status, "completed", "{:?}", task.error);
+            let worktree = task.worktree.as_ref().expect("worker worktree");
+            assert_eq!(
+                std::fs::read_to_string(worktree.path.join("setup.txt")).unwrap(),
+                "prepared"
+            );
+            assert_eq!(
+                std::fs::read_to_string(worktree.path.join("worker.txt")).unwrap(),
+                "worker"
+            );
+        }
+        let root = crate::worktree::project_identity_root(repo.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let audit = store.list_audit_events(50).unwrap();
+        let setup_rows = audit
+            .iter()
+            .filter(|event| event.action == "project.setup")
+            .collect::<Vec<_>>();
+        assert_eq!(setup_rows.len(), 2, "{audit:?}");
+        for row in setup_rows {
+            assert_eq!(row.actor, crate::audit::LOCAL_CLI_ACTOR);
+            assert_eq!(row.result, "completed");
+            assert_eq!(row.target.as_deref(), Some(root.as_str()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestration_skips_an_untrusted_setup_config() {
+        let (_repo, _home, store, report) = run_setup_fixture(
+            r#"{"worktree":{"setup":["printf untrusted > setup.txt"]}}"#,
+            r#"if [ -e setup.txt ]; then exit 9; fi
+printf worker > worker.txt"#,
+            false,
+            1,
+        );
+        assert_eq!(report.status, "completed", "{:?}", report.tasks);
+        let worktree = report.tasks[0].worktree.as_ref().expect("worker worktree");
+        assert!(!worktree.path.join("setup.txt").exists());
+        assert!(worktree.path.join("worker.txt").exists());
+        assert!(!store
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "project.setup"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_worker_setup_stops_only_that_worker_and_writes_an_audit_row() {
+        let config = serde_json::json!({
+            "worktree": {
+                "setup": [
+                    "case \"$PWD\" in *task-1*) exit 7;; esac; printf prepared > setup.txt"
+                ]
+            }
+        })
+        .to_string();
+        let (_repo, _home, store, report) =
+            run_setup_fixture(&config, "printf ran > worker-ran.txt", true, 2);
+        assert_eq!(report.status, "partial", "{:?}", report.tasks);
+
+        let completed = &report.tasks[0];
+        assert_eq!(completed.status, "completed", "{:?}", completed.error);
+        let completed_worktree = completed.worktree.as_ref().expect("worker worktree");
+        assert!(completed_worktree.path.join("setup.txt").exists());
+        assert!(completed_worktree.path.join("worker-ran.txt").exists());
+
+        let failed = &report.tasks[1];
+        assert_eq!(failed.status, "failed");
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("worktree setup failed: command 1 exited 7")
+        );
+        let failed_worktree = failed.worktree.as_ref().expect("worker worktree");
+        assert!(
+            failed_worktree.path.is_dir(),
+            "the worktree stays for inspection"
+        );
+        assert!(!failed_worktree.path.join("worker-ran.txt").exists());
+
+        let audit = store.list_audit_events(20).unwrap();
+        let mut results = audit
+            .iter()
+            .filter(|event| event.action == "project.setup")
+            .map(|event| event.result.as_str())
+            .collect::<Vec<_>>();
+        results.sort();
+        assert_eq!(results, vec!["completed", "failed"], "{audit:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_failing_before_plan_hook_aborts_the_plan() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3995,6 +4222,8 @@ esac"#;
             None,
             None,
             PermissionMode::Default,
+            None,
+            &Mutex::new(Vec::new()),
         );
         assert_eq!(result.status, "failed");
         let error = result.error.unwrap_or_default();
@@ -4033,6 +4262,8 @@ esac"#;
             None,
             None,
             PermissionMode::Default,
+            None,
+            &Mutex::new(Vec::new()),
         );
         assert_eq!(result.status, "completed", "{:?}", result.error);
         let commit = result.commit.expect("a commit with the hook output");
@@ -5160,6 +5391,87 @@ exit 1
 
     fn worker_script(dir: &Path, name: &str, body: &str) -> PathBuf {
         worker_script_for_text(dir, name, body, "FAKE_OK")
+    }
+
+    #[cfg(unix)]
+    fn run_setup_fixture(
+        config: &str,
+        worker_body: &str,
+        trusted: bool,
+        tasks: usize,
+    ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        std::fs::write(repo.path().join(crate::project_config::CONFIG_FILE), config).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        no_review(home.path());
+        let worker = worker_script(home.path(), "setup-worker", worker_body);
+        let plan = serde_json::json!({
+            "tasks": (0..tasks)
+                .map(|index| serde_json::json!({
+                    "title": format!("task {index}"),
+                    "provider": "codex",
+                    "prompt": format!("work {index}"),
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let plan_path = home.path().join("plan.json");
+        std::fs::write(&plan_path, serde_json::to_string(&plan).unwrap()).unwrap();
+        let store = BatonStore::memory().unwrap();
+        if trusted {
+            let setup = crate::project_config::read(repo.path()).unwrap();
+            let root = crate::worktree::project_identity_root(repo.path())
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let event = crate::audit::event(
+                crate::audit::LOCAL_CLI_ACTOR,
+                "test",
+                Some(&root),
+                None,
+                crate::audit::AuditAction::ProjectTrust,
+                &serde_json::json!({ "config_sha256": setup.sha256 }),
+            )
+            .unwrap();
+            store
+                .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+                .unwrap();
+        }
+        let report = run_with_worker_bin_and_progress(
+            "test worker setup",
+            repo.path(),
+            home.path(),
+            ProviderId::Codex,
+            "test-model",
+            tasks.max(1),
+            Some(&plan_path),
+            &store,
+            Some(&worker),
+            None,
+            None,
+            PermissionMode::Default,
+        )
+        .unwrap();
+        (repo, home, store, report)
     }
 
     fn run_fixture_with_worker_text(

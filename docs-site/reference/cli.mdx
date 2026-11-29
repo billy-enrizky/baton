@@ -64,7 +64,7 @@ A directory with no threads is not an error. `baton status` exits 0 and reports 
 
 `baton project add <path>` registers a project directory, using the main repository root when the path is a worktree. `baton project remove <path>` removes only that registration; a project with threads remains listed through them. `baton projects` lists registered, trusted, and thread-derived projects newest first, including a project with no thread yet. `--json` also reports `config` (`ready`, `missing`, or `invalid`), `trusted`, `setup_commands`, and `config_sha256`.
 
-A repository can list sequential setup commands at `worktree.setup` in `baton.json`. `baton project trust <path>` records the SHA-256 of those exact config bytes. `baton project setup <path>` refuses a missing or stale trust, runs the commands in order from the project root, stops at the first failure, caps output, and writes a `project.setup` audit row. Without `--yes`, an interactive terminal confirms each run; a non-interactive run requires `--yes`.
+A repository can list sequential setup commands at `worktree.setup` in `baton.json`. `baton project trust <path>` records the SHA-256 of those exact config bytes. A trusted config also runs automatically in a new checkout created by `/task` or `/worktree`; an untrusted or changed config is skipped. `baton project setup <path>` refuses a missing or stale trust, runs the commands in order from the project root, stops at the first failure, caps output, and writes a `project.setup` audit row. Without `--yes`, an interactive terminal confirms each run; a non-interactive run requires `--yes`.
 
 ## Host and remote access
 

@@ -213,6 +213,54 @@ pub fn remove_cached_catalog_for(home: &Path, provider: ProviderId, profile: &st
     Ok(())
 }
 
+/// Moves a named profile's cached model list to a new profile name. Unsafe
+/// names and the same name are ignored so the provider cache is never touched.
+pub fn rename_cached_catalog_for(
+    home: &Path,
+    provider: ProviderId,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    if from == to
+        || !crate::config::is_safe_profile_name(from)
+        || !crate::config::is_safe_profile_name(to)
+    {
+        return Ok(());
+    }
+    let from_path = model_cache_path_for(home, provider, Some(from));
+    let to_path = model_cache_path_for(home, provider, Some(to));
+    let metadata = match std::fs::symlink_metadata(&from_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", from_path.display()));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(&to_path) {
+        Ok(metadata) if metadata.file_type().is_file() || metadata.file_type().is_symlink() => {
+            std::fs::remove_file(&to_path)
+                .with_context(|| format!("cannot replace {}", to_path.display()))?;
+        }
+        Ok(_) => {
+            anyhow::bail!("cannot replace {}: not a file", to_path.display());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", to_path.display()));
+        }
+    }
+    std::fs::rename(&from_path, &to_path).with_context(|| {
+        format!(
+            "cannot rename {} to {}",
+            from_path.display(),
+            to_path.display()
+        )
+    })
+}
+
 /// The environment variable the harness itself reads for the API key. A
 /// custom `apiKeyEnv` changes where baton reads the key, not where the child
 /// expects it.
@@ -437,6 +485,49 @@ mod tests {
             "an unsafe name never deletes the provider cache"
         );
         remove_cached_catalog_for(home.path(), ProviderId::Codex, "missing").unwrap();
+    }
+
+    #[test]
+    fn rename_cached_catalog_for_moves_only_a_safe_named_profile() {
+        let home = tempfile::tempdir().unwrap();
+        write_cached_catalog(home.path(), ProviderId::Codex, &["base-model".to_string()]).unwrap();
+        write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["gateway-model".to_string()],
+        )
+        .unwrap();
+        write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("office"),
+            &["stale-model".to_string()],
+        )
+        .unwrap();
+
+        rename_cached_catalog_for(home.path(), ProviderId::Codex, "work", "office").unwrap();
+        assert!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("work")).is_empty(),
+            "the old cache is gone"
+        );
+        assert_eq!(
+            read_cached_catalog_for(home.path(), ProviderId::Codex, Some("office")),
+            vec!["gateway-model".to_string()],
+            "the stale destination cache is replaced"
+        );
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["base-model".to_string()]
+        );
+
+        rename_cached_catalog_for(home.path(), ProviderId::Codex, "../escape", "other").unwrap();
+        rename_cached_catalog_for(home.path(), ProviderId::Codex, "missing", "other").unwrap();
+        assert_eq!(
+            read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["base-model".to_string()],
+            "unsafe or missing names never touch the provider cache"
+        );
     }
 
     #[cfg(unix)]

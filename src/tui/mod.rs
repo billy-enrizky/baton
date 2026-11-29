@@ -864,6 +864,13 @@ enum Overlay {
         name: String,
         selected: usize,
     },
+    ProfileRename {
+        provider: ProviderId,
+        from: String,
+        name: String,
+        error: Option<String>,
+        selected: usize,
+    },
     LoginPicker {
         selected: usize,
     },
@@ -8711,6 +8718,28 @@ fn handle_key(
                         error: None,
                     };
                 }
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let from = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    if from == "default" {
+                        state.notice = Some(format!(
+                            "{provider} default is the provider entry; it cannot be renamed"
+                        ));
+                        state.overlay = Overlay::ProfilePicker { provider, selected };
+                    } else {
+                        state.overlay = Overlay::ProfileRename {
+                            provider,
+                            name: from.clone(),
+                            from,
+                            error: None,
+                            selected,
+                        };
+                    }
+                }
                 KeyCode::Char('d') | KeyCode::Char('D')
                     if !key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
@@ -8820,6 +8849,74 @@ fn handle_key(
                 state.overlay = Overlay::ProfileDeleteConfirm {
                     provider,
                     name,
+                    selected,
+                };
+            }
+        },
+        Overlay::ProfileRename {
+            provider,
+            from,
+            mut name,
+            error,
+            selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::ProfilePicker { provider, selected };
+            }
+            KeyCode::Enter => match rename_profile_action(state, provider, &from, &name) {
+                Ok(renamed) => {
+                    let (rows, _) = profile_rows(state, provider);
+                    let selected = rows.iter().position(|row| row == &renamed).unwrap_or(0);
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+                Err(message) => {
+                    state.overlay = Overlay::ProfileRename {
+                        provider,
+                        from,
+                        name,
+                        error: Some(message),
+                        selected,
+                    };
+                }
+            },
+            KeyCode::Backspace => {
+                name.pop();
+                state.overlay = Overlay::ProfileRename {
+                    provider,
+                    from,
+                    name,
+                    error: None,
+                    selected,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                name.clear();
+                state.overlay = Overlay::ProfileRename {
+                    provider,
+                    from,
+                    name,
+                    error: None,
+                    selected,
+                };
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && name.chars().count() < 32 =>
+            {
+                name.push(character);
+                state.overlay = Overlay::ProfileRename {
+                    provider,
+                    from,
+                    name,
+                    error: None,
+                    selected,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::ProfileRename {
+                    provider,
+                    from,
+                    name,
+                    error,
                     selected,
                 };
             }
@@ -14910,6 +15007,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::ProfileName { .. } => 6,
             Overlay::ProfileDeleteConfirm { .. } => 5,
+            Overlay::ProfileRename { .. } => 6,
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -15136,6 +15234,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 name,
                 selected: _,
             } => draw_profile_delete_confirm(frame, chunks[2], *provider, name),
+            Overlay::ProfileRename {
+                provider,
+                from,
+                name,
+                error,
+                selected: _,
+            } => draw_profile_rename(frame, chunks[2], *provider, from, name, error.as_deref()),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
@@ -17579,6 +17684,53 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     Ok(())
 }
 
+fn rename_profile_action(
+    state: &mut TuiState,
+    provider: ProviderId,
+    from: &str,
+    to: &str,
+) -> Result<String, String> {
+    if state.running || state.orchestration_pending {
+        return Err("wait for the current work to finish before renaming a profile".into());
+    }
+    let file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    let mut next = file;
+    crate::config::rename_profile(&mut next, provider, from, to)
+        .map_err(|error| error.to_string())?;
+    let (pins, sessions) = state
+        .store
+        .lock()
+        .unwrap()
+        .rename_profile_references(provider, from, to)
+        .map_err(|error| format!("cannot move threads that used this profile: {error}"))?;
+    if let Err(error) = save_config_file(&state.home, &next) {
+        let rollback = state
+            .store
+            .lock()
+            .unwrap()
+            .rename_profile_references(provider, to, from);
+        let rollback_note = match rollback {
+            Ok(_) => "store references rolled back".to_string(),
+            Err(error) => format!("store rollback failed: {error}"),
+        };
+        return Err(format!("cannot save config: {error}; {rollback_note}"));
+    }
+    let cache_error = crate::models::rename_cached_catalog_for(&state.home, provider, from, to)
+        .err()
+        .map(|error| error.to_string());
+    state.banner_cache.borrow_mut().take();
+    let mut notice = format!(
+        "{provider} profile {from} renamed to {to}; {pins} thread pin(s) and {sessions} native session(s) moved"
+    );
+    if let Some(error) = cache_error {
+        notice.push_str(&format!("; cannot move the model cache: {error}"));
+    }
+    state.notice = Some(notice);
+    Ok(to.to_string())
+}
+
 fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     let mode = auth.mode.map(|mode| mode.as_str()).unwrap_or("auto");
     let mut parts = vec![format!("mode {mode}")];
@@ -18079,7 +18231,7 @@ fn draw_profile_picker(
     let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{} profile{position} | ↑↓ select | enter apply | n new | d delete | esc close",
+            "{} profile{position} | ↑↓ select | enter apply | n new | r rename | d delete | esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -18185,6 +18337,46 @@ fn draw_profile_delete_confirm(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.warning));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_rename(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    from: &str,
+    name: &str,
+    error: Option<&str>,
+) {
+    let shown = crate::sanitize::sanitize_terminal_text(name);
+    let mut lines = vec![
+        Line::styled(
+            format!("rename {} profile {from}", provider_label(provider)),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "type a name | ctrl+u clears | enter rename | esc cancel",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::from(vec![
+            Span::raw("name: "),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -34485,6 +34677,237 @@ mod tests {
             file.profiles["codex"].contains_key("personal"),
             "the guard leaves the profile in place"
         );
+    }
+
+    #[test]
+    fn profile_picker_can_rename_a_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api","apiKeyEnv":"WORK_KEY"}}},"defaultModels":{"codex/work":"gateway-model"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session_with_profile(
+                &state.thread.id,
+                ProviderId::Codex,
+                "native-work",
+                None,
+                None,
+                Some("work"),
+            )
+            .unwrap();
+        crate::models::write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["gateway-model".to_string()],
+        )
+        .unwrap();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/profile codex");
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 2
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('r')),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileRename {
+                provider: ProviderId::Codex,
+                from,
+                name,
+                selected: 2,
+                ..
+            } if from == "work" && name == "work"
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for character in "office".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("profile work renamed to office"),
+            "{notice}"
+        );
+        assert!(notice.contains("1 thread pin(s)"), "{notice}");
+        assert!(notice.contains("1 native session(s)"), "{notice}");
+
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(!file.profiles["codex"].contains_key("work"));
+        assert!(file.profiles["codex"].contains_key("office"));
+        assert_eq!(file.active_profiles["codex"], "office");
+        assert_eq!(
+            file.default_models.as_ref().unwrap()["codex/office"],
+            "gateway-model"
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .as_deref(),
+            Some("office")
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_provider_session(&state.thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .profile
+                .as_deref(),
+            Some("office")
+        );
+        assert_eq!(
+            crate::models::read_cached_catalog_for(home.path(), ProviderId::Codex, Some("office")),
+            vec!["gateway-model".to_string()]
+        );
+        assert!(crate::models::read_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work")
+        )
+        .is_empty());
+
+        state.overlay = Overlay::ProfilePicker {
+            provider: ProviderId::Codex,
+            selected: 0,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('r')),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 0
+            }
+        ));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be renamed"),
+            "{:?}",
+            state.notice
+        );
+
+        state.overlay = Overlay::ProfileRename {
+            provider: ProviderId::Codex,
+            from: "office".into(),
+            name: "personal".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileRename {
+                error: Some(error), ..
+            } => assert!(
+                error.contains("already has a profile named personal"),
+                "{error}"
+            ),
+            _ => panic!("expected the rename overlay"),
+        }
+
+        state.overlay = Overlay::ProfileRename {
+            provider: ProviderId::Codex,
+            from: "office".into(),
+            name: "bad/name".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileRename {
+                error: Some(error), ..
+            } => assert!(error.contains("profile names use"), "{error}"),
+            _ => panic!("expected the rename overlay"),
+        }
+
+        state.running = true;
+        state.overlay = Overlay::ProfileRename {
+            provider: ProviderId::Codex,
+            from: "office".into(),
+            name: "next".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileRename {
+                error: Some(error), ..
+            } => assert!(error.contains("wait for the current work"), "{error}"),
+            _ => panic!("expected the rename overlay"),
+        }
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["codex"].contains_key("office"));
+        assert!(!file.profiles["codex"].contains_key("next"));
     }
 
     #[test]

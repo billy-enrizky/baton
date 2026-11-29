@@ -1499,6 +1499,126 @@ fn deleting_a_profile_clears_only_its_pins_and_sessions() {
 }
 
 #[test]
+fn renaming_a_profile_moves_only_its_pins_and_sessions() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "work".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let other = store
+        .create_thread(NewThread {
+            title: "personal".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+        .unwrap();
+    store
+        .set_thread_profile(&other.id, ProviderId::Codex, "personal")
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Codex,
+            "codex-work",
+            None,
+            None,
+            Some("work"),
+        )
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &other.id,
+            ProviderId::Codex,
+            "codex-personal",
+            None,
+            None,
+            Some("personal"),
+        )
+        .unwrap();
+
+    let moved = store
+        .rename_profile_references(ProviderId::Codex, "work", "office")
+        .unwrap();
+    assert_eq!(moved, (1, 1));
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some("office")
+    );
+    assert_eq!(
+        store
+            .get_thread_profile(&other.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some("personal")
+    );
+    assert_eq!(
+        store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("office")
+    );
+    assert_eq!(
+        store
+            .get_provider_session(&other.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("personal")
+    );
+
+    store
+        .set_thread_profile(&thread.id, ProviderId::Codex, "taken")
+        .unwrap();
+    let conflict = store
+        .rename_profile_references(ProviderId::Codex, "office", "taken")
+        .unwrap_err()
+        .to_string();
+    assert!(conflict.contains("already has thread references"), "{conflict}");
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some("taken")
+    );
+    assert_eq!(
+        store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .unwrap()
+            .profile
+            .as_deref(),
+        Some("office"),
+        "a refused rename leaves the session name unchanged"
+    );
+    assert!(
+        store
+            .rename_profile_references(ProviderId::Codex, "office", "office")
+            .is_err()
+    );
+    assert!(
+        store
+            .rename_profile_references(ProviderId::Codex, "", "next")
+            .is_err()
+    );
+}
+
+#[test]
 fn store_rewind_truncates_and_clears_sessions() {
     let store = BatonStore::memory().unwrap();
     let thread = store

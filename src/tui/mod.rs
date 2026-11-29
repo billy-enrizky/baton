@@ -719,6 +719,47 @@ struct TranscriptPoint {
     column: usize,
 }
 
+/// Fields the scoped profile editor changes. The provider entry and a named
+/// profile share the same shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileField {
+    KeyVariable,
+    ApiKey,
+    Endpoint,
+}
+
+impl ProfileField {
+    const ALL: [Self; 3] = [Self::KeyVariable, Self::ApiKey, Self::Endpoint];
+
+    fn index(self) -> usize {
+        match self {
+            Self::KeyVariable => 0,
+            Self::ApiKey => 1,
+            Self::Endpoint => 2,
+        }
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL[index % Self::ALL.len()]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::KeyVariable => "key variable",
+            Self::ApiKey => "api key",
+            Self::Endpoint => "endpoint",
+        }
+    }
+
+    fn input_limit(self) -> usize {
+        match self {
+            Self::KeyVariable => 128,
+            Self::ApiKey => 4096,
+            Self::Endpoint => 2048,
+        }
+    }
+}
+
 enum Overlay {
     None,
     Terminal {
@@ -868,6 +909,20 @@ enum Overlay {
         provider: ProviderId,
         from: String,
         name: String,
+        error: Option<String>,
+        selected: usize,
+    },
+    ProfileEdit {
+        provider: ProviderId,
+        name: String,
+        field: ProfileField,
+        selected: usize,
+    },
+    ProfileEditValue {
+        provider: ProviderId,
+        name: String,
+        field: ProfileField,
+        value: String,
         error: Option<String>,
         selected: usize,
     },
@@ -8718,6 +8773,20 @@ fn handle_key(
                         error: None,
                     };
                 }
+                KeyCode::Char('e') | KeyCode::Char('E')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let name = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    state.overlay = Overlay::ProfileEdit {
+                        provider,
+                        name,
+                        field: ProfileField::KeyVariable,
+                        selected,
+                    };
+                }
                 KeyCode::Char('r') | KeyCode::Char('R')
                     if !key.modifiers.contains(KeyModifiers::CONTROL) =>
                 {
@@ -8916,6 +8985,151 @@ fn handle_key(
                     provider,
                     from,
                     name,
+                    error,
+                    selected,
+                };
+            }
+        },
+        Overlay::ProfileEdit {
+            provider,
+            name,
+            field,
+            selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::ProfilePicker { provider, selected };
+            }
+            KeyCode::Up => {
+                let index = (field.index() + ProfileField::ALL.len() - 1) % ProfileField::ALL.len();
+                state.overlay = Overlay::ProfileEdit {
+                    provider,
+                    name,
+                    field: ProfileField::from_index(index),
+                    selected,
+                };
+            }
+            KeyCode::Down => {
+                let index = (field.index() + 1) % ProfileField::ALL.len();
+                state.overlay = Overlay::ProfileEdit {
+                    provider,
+                    name,
+                    field: ProfileField::from_index(index),
+                    selected,
+                };
+            }
+            KeyCode::Enter => {
+                if field == ProfileField::Endpoint
+                    && !crate::models::capabilities(provider).custom_base_url
+                {
+                    state.notice = Some(format!(
+                        "{} does not support a custom endpoint",
+                        provider_label(provider)
+                    ));
+                    state.overlay = Overlay::ProfileEdit {
+                        provider,
+                        name,
+                        field,
+                        selected,
+                    };
+                } else {
+                    let value = profile_field_value(&state.home, provider, &name, field);
+                    state.overlay = Overlay::ProfileEditValue {
+                        provider,
+                        name,
+                        field,
+                        value,
+                        error: None,
+                        selected,
+                    };
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProfileEdit {
+                    provider,
+                    name,
+                    field,
+                    selected,
+                };
+            }
+        },
+        Overlay::ProfileEditValue {
+            provider,
+            name,
+            field,
+            mut value,
+            error,
+            selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::ProfileEdit {
+                    provider,
+                    name,
+                    field,
+                    selected,
+                };
+            }
+            KeyCode::Enter => match edit_profile_field(state, provider, &name, field, &value) {
+                Ok(()) => {
+                    state.overlay = Overlay::ProfileEdit {
+                        provider,
+                        name,
+                        field,
+                        selected,
+                    };
+                }
+                Err(message) => {
+                    state.overlay = Overlay::ProfileEditValue {
+                        provider,
+                        name,
+                        field,
+                        value,
+                        error: Some(message),
+                        selected,
+                    };
+                }
+            },
+            KeyCode::Backspace => {
+                value.pop();
+                state.overlay = Overlay::ProfileEditValue {
+                    provider,
+                    name,
+                    field,
+                    value,
+                    error: None,
+                    selected,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                value.clear();
+                state.overlay = Overlay::ProfileEditValue {
+                    provider,
+                    name,
+                    field,
+                    value,
+                    error: None,
+                    selected,
+                };
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && value.chars().count() < field.input_limit() =>
+            {
+                value.push(character);
+                state.overlay = Overlay::ProfileEditValue {
+                    provider,
+                    name,
+                    field,
+                    value,
+                    error: None,
+                    selected,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::ProfileEditValue {
+                    provider,
+                    name,
+                    field,
+                    value,
                     error,
                     selected,
                 };
@@ -15008,6 +15222,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProfileName { .. } => 6,
             Overlay::ProfileDeleteConfirm { .. } => 5,
             Overlay::ProfileRename { .. } => 6,
+            Overlay::ProfileEdit { .. } => ProfileField::ALL.len() + 3,
+            Overlay::ProfileEditValue { .. } => 6,
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -15241,6 +15457,28 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error,
                 selected: _,
             } => draw_profile_rename(frame, chunks[2], *provider, from, name, error.as_deref()),
+            Overlay::ProfileEdit {
+                provider,
+                name,
+                field,
+                selected: _,
+            } => draw_profile_edit(frame, chunks[2], state, *provider, name, *field),
+            Overlay::ProfileEditValue {
+                provider,
+                name,
+                field,
+                value,
+                error,
+                selected: _,
+            } => draw_profile_edit_value(
+                frame,
+                chunks[2],
+                *provider,
+                name,
+                *field,
+                value,
+                error.as_deref(),
+            ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
@@ -17651,6 +17889,131 @@ fn profile_change_blocked(state: &TuiState) -> bool {
         || state.background_runs.values().any(|run| run.running)
 }
 
+fn profile_target_label(provider: ProviderId, name: &str) -> String {
+    if name == "default" {
+        format!("{} provider entry", provider_label(provider))
+    } else {
+        format!("{} profile {name}", provider_label(provider))
+    }
+}
+
+fn profile_field_value(
+    home: &std::path::Path,
+    provider: ProviderId,
+    name: &str,
+    field: ProfileField,
+) -> String {
+    let file = crate::config::load_config_file(home).unwrap_or_default();
+    let entry = crate::config::scoped_auth_entry(&file, provider, name);
+    match field {
+        ProfileField::KeyVariable => entry.and_then(|auth| auth.api_key_env.clone()),
+        ProfileField::ApiKey => entry.and_then(|auth| auth.api_key.clone()),
+        ProfileField::Endpoint => entry.and_then(|auth| auth.api_base_url.clone()),
+    }
+    .unwrap_or_default()
+}
+
+fn profile_field_detail(
+    entry: Option<&crate::config::ProviderAuthFile>,
+    provider: ProviderId,
+    field: ProfileField,
+) -> String {
+    match field {
+        ProfileField::KeyVariable => entry
+            .and_then(|auth| auth.api_key_env.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| crate::sanitize::sanitize_terminal_text(value).into_owned())
+            .unwrap_or_else(|| format!("default ({})", crate::models::api_key_env(provider))),
+        ProfileField::ApiKey => {
+            let set = entry
+                .and_then(|auth| auth.api_key.as_deref())
+                .is_some_and(|value| !value.trim().is_empty());
+            if set {
+                "set (inline, wins over the key variable)".to_string()
+            } else {
+                "not set".to_string()
+            }
+        }
+        ProfileField::Endpoint => {
+            if !crate::models::capabilities(provider).custom_base_url {
+                format!("not supported by {}", provider_label(provider))
+            } else {
+                entry
+                    .and_then(|auth| auth.api_base_url.as_deref())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| crate::sanitize::sanitize_terminal_text(value).into_owned())
+                    .unwrap_or_else(|| "none".to_string())
+            }
+        }
+    }
+}
+
+fn edit_profile_field(
+    state: &mut TuiState,
+    provider: ProviderId,
+    name: &str,
+    field: ProfileField,
+    raw: &str,
+) -> Result<(), String> {
+    if profile_change_blocked(state) {
+        return Err("wait for the current work to finish before editing a profile".into());
+    }
+    let mut file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    let (stored, notice) = match field {
+        ProfileField::KeyVariable => {
+            let stored =
+                crate::config::normalize_key_variable(raw).map_err(|error| error.to_string())?;
+            let notice = match &stored {
+                Some(value) => format!("key variable set to {value}"),
+                None => "key variable cleared".to_string(),
+            };
+            (stored, notice)
+        }
+        ProfileField::ApiKey => {
+            let stored =
+                crate::config::normalize_inline_api_key(raw).map_err(|error| error.to_string())?;
+            let notice = match &stored {
+                Some(_) => "api key set (inline)".to_string(),
+                None => "api key cleared".to_string(),
+            };
+            (stored, notice)
+        }
+        ProfileField::Endpoint => {
+            if !raw.trim().is_empty() && !crate::models::capabilities(provider).custom_base_url {
+                return Err(format!(
+                    "{} does not support a custom endpoint",
+                    provider_label(provider)
+                ));
+            }
+            let stored =
+                crate::config::normalize_custom_endpoint(raw).map_err(|error| error.to_string())?;
+            let notice = match &stored {
+                Some(value) => format!(
+                    "endpoint set to {}",
+                    crate::sanitize::sanitize_terminal_text(value)
+                ),
+                None => "endpoint cleared".to_string(),
+            };
+            (stored, notice)
+        }
+    };
+    let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, name)
+        .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
+    match field {
+        ProfileField::KeyVariable => entry.api_key_env = stored,
+        ProfileField::ApiKey => entry.api_key = stored,
+        ProfileField::Endpoint => entry.api_base_url = stored,
+    }
+    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    state.banner_cache.borrow_mut().take();
+    state.notice = Some(format!("{} {notice}", profile_target_label(provider, name)));
+    Ok(())
+}
+
 fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Result<(), String> {
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before deleting a profile".into());
@@ -18237,7 +18600,7 @@ fn draw_profile_picker(
     let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{} profile{position} | ↑↓ select | enter apply | n new | r rename | d delete | esc close",
+            "{} profile{position} | ↑↓ select | enter apply | n new | e edit | r rename | d delete | esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -18366,6 +18729,97 @@ fn draw_profile_rename(
         ),
         Line::from(vec![
             Span::raw("name: "),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_edit(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    provider: ProviderId,
+    name: &str,
+    field: ProfileField,
+) {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let entry = crate::config::scoped_auth_entry(&file, provider, name);
+    let target =
+        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!("{target} | ↑↓ select | enter edit | esc close"),
+        Style::default().fg(COLORS.muted),
+    )];
+    for candidate in ProfileField::ALL {
+        let cursor = if candidate == field { "❯" } else { " " };
+        let detail = profile_field_detail(entry, provider, candidate);
+        let style = if candidate == field {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {} | {detail}", candidate.label()),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_edit_value(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    name: &str,
+    field: ProfileField,
+    value: &str,
+    error: Option<&str>,
+) {
+    let target =
+        crate::sanitize::sanitize_terminal_text(&profile_target_label(provider, name)).into_owned();
+    let shown = match field {
+        ProfileField::ApiKey => {
+            let count = value.chars().count();
+            if count == 0 {
+                String::new()
+            } else {
+                "*".repeat(count.min(64))
+            }
+        }
+        _ => crate::sanitize::sanitize_terminal_text(value).into_owned(),
+    };
+    let hint = match field {
+        ProfileField::ApiKey => "type a key | ctrl+u clears | enter save | esc cancel",
+        _ => "type a value | ctrl+u clears | enter save | esc cancel",
+    };
+    let mut lines = vec![
+        Line::styled(
+            format!("{target} | {}", field.label()),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(hint, Style::default().fg(COLORS.muted)),
+        Line::from(vec![
+            Span::raw("value: "),
             Span::styled(
                 format!("{shown}█"),
                 Style::default()
@@ -34979,6 +35433,528 @@ mod tests {
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["codex"].contains_key("office"));
         assert!(!file.profiles["codex"].contains_key("background"));
+    }
+
+    #[test]
+    fn profile_picker_can_edit_a_key_and_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"grok":{"work":{"mode":"api","apiKeyEnv":"WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Grok;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/profile grok");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('e')),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                provider: ProviderId::Grok,
+                name,
+                field: ProfileField::KeyVariable,
+                selected: 1,
+            } if name == "work"
+        ));
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::ApiKey,
+                ..
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEditValue {
+                field: ProfileField::ApiKey,
+                value,
+                ..
+            } if value.is_empty()
+        ));
+        for character in "sk-live-secret".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::ApiKey,
+                ..
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("profile work api key set (inline)"),
+            "{notice}"
+        );
+        assert!(!notice.contains("sk-live-secret"), "{notice}");
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.profiles["grok"]["work"].api_key.as_deref(),
+            Some("sk-live-secret")
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        for character in "https://gateway.example/v1".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::Endpoint,
+                ..
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("endpoint set to https://gateway.example/v1"),
+            "{notice}"
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.profiles["grok"]["work"].api_base_url.as_deref(),
+            Some("https://gateway.example/v1")
+        );
+
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEditValue {
+                field: ProfileField::KeyVariable,
+                value,
+                ..
+            } if value == "WORK_KEY"
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for character in "OFFICE_KEY".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.profiles["grok"]["work"].api_key_env.as_deref(),
+            Some("OFFICE_KEY")
+        );
+        assert_eq!(
+            file.profiles["grok"]["work"].api_key.as_deref(),
+            Some("sk-live-secret")
+        );
+        assert_eq!(
+            file.profiles["grok"]["work"].api_base_url.as_deref(),
+            Some("https://gateway.example/v1")
+        );
+        assert_eq!(
+            file.profiles["grok"]["work"].mode,
+            Some(crate::config::AuthMode::Api)
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Grok,
+                selected: 1,
+            }
+        ));
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('e')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["grok"]["work"].api_key_env.is_none());
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("key variable cleared"), "{notice}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEditValue {
+                field: ProfileField::ApiKey,
+                value,
+                ..
+            } if value == "sk-live-secret"
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["grok"]["work"].api_key.is_none());
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("api key cleared"), "{notice}");
+        assert!(!notice.contains("sk-live-secret"), "{notice}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["grok"]["work"].api_base_url.is_none());
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("endpoint cleared"), "{notice}");
+    }
+
+    #[test]
+    fn profile_edit_targets_the_provider_entry_and_refuses_bad_values() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"codex":{"mode":"subscription"},"profiles":{"codex":{"work":{"mode":"api"}}},"cursor":{"mode":"api"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/profile codex");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('e')),
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEdit {
+                provider: ProviderId::Codex,
+                name,
+                field: ProfileField::KeyVariable,
+                selected: 0,
+            } if name == "default"
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        for character in "DEFAULT_KEY".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["codex"].api_key_env.as_deref(),
+            Some("DEFAULT_KEY")
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("provider entry key variable set to DEFAULT_KEY"),
+            "{notice}"
+        );
+
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Codex,
+            name: "work".into(),
+            field: ProfileField::KeyVariable,
+            value: "9bad".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileEditValue {
+                error: Some(error), ..
+            } => assert!(error.contains("key variables use"), "{error}"),
+            _ => panic!("expected the edit value overlay"),
+        }
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["codex"]["work"].api_key_env.is_none());
+
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Grok,
+            name: "default".into(),
+            field: ProfileField::Endpoint,
+            value: "gateway.test".into(),
+            error: None,
+            selected: 0,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileEditValue {
+                error: Some(error), ..
+            } => assert!(error.contains("absolute http or https URL"), "{error}"),
+            _ => panic!("expected the edit value overlay"),
+        }
+
+        state.overlay = Overlay::ProfileEdit {
+            provider: ProviderId::Cursor,
+            name: "default".into(),
+            field: ProfileField::Endpoint,
+            selected: 0,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfileEdit {
+                field: ProfileField::Endpoint,
+                ..
+            }
+        ));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not support a custom endpoint"),
+            "{:?}",
+            state.notice
+        );
+
+        state.running = true;
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Codex,
+            name: "work".into(),
+            field: ProfileField::KeyVariable,
+            value: "NEXT_KEY".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileEditValue {
+                error: Some(error), ..
+            } => assert!(error.contains("wait for the current work"), "{error}"),
+            _ => panic!("expected the edit value overlay"),
+        }
+
+        state.running = false;
+        state.background_runs.insert(
+            "other-thread".into(),
+            ThreadRunState {
+                running: true,
+                ..ThreadRunState::default()
+            },
+        );
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Codex,
+            name: "work".into(),
+            field: ProfileField::KeyVariable,
+            value: "NEXT_KEY".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileEditValue {
+                error: Some(error), ..
+            } => assert!(error.contains("wait for the current work"), "{error}"),
+            _ => panic!("expected the edit value overlay"),
+        }
+
+        state.background_runs.clear();
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Codex,
+            name: "ghost".into(),
+            field: ProfileField::KeyVariable,
+            value: "NEXT_KEY".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileEditValue {
+                error: Some(error), ..
+            } => assert!(error.contains("has no profile ghost"), "{error}"),
+            _ => panic!("expected the edit value overlay"),
+        }
+
+        let auth = crate::config::ProviderAuthFile {
+            api_key: Some("sk-hidden".into()),
+            ..Default::default()
+        };
+        let detail = profile_field_detail(Some(&auth), ProviderId::Codex, ProfileField::ApiKey);
+        assert_eq!(detail, "set (inline, wins over the key variable)");
+        assert!(!detail.contains("sk-hidden"));
     }
 
     #[test]

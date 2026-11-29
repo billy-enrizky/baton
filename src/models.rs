@@ -13,6 +13,7 @@ pub struct ModelCatalog {
     pub models: Vec<String>,
     pub live: usize,
     pub cached: usize,
+    pub cached_age: Option<std::time::Duration>,
     pub error: Option<String>,
 }
 
@@ -132,6 +133,31 @@ pub fn read_cached_catalog_for(
     cleaned_models(models)
 }
 
+/// The age of the last written cache, or `None` for a missing, old-format, or
+/// unreadable file. A missing timestamp is not guessed.
+pub fn read_cached_catalog_age_for(
+    home: &Path,
+    provider: ProviderId,
+    profile: Option<&str>,
+) -> Option<std::time::Duration> {
+    let path = model_cache_path_for(home, provider, profile);
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_MODEL_CACHE_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    let updated = value.get("updatedAt")?.as_str()?;
+    let updated = chrono::DateTime::parse_from_rfc3339(updated)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let elapsed = chrono::Utc::now().signed_duration_since(updated);
+    if elapsed.num_seconds() < 0 {
+        return Some(std::time::Duration::ZERO);
+    }
+    Some(std::time::Duration::from_secs(elapsed.num_seconds() as u64))
+}
+
 /// Replace the cache with a live listing. The caller decides when a listing is
 /// full enough to replace the previous one; this function only writes.
 pub fn write_cached_catalog(home: &Path, provider: ProviderId, models: &[String]) -> Result<()> {
@@ -164,9 +190,12 @@ pub fn write_cached_catalog_for(
             .unwrap_or(provider.as_str()),
         std::process::id()
     ));
+    let updated_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let payload = format!(
         "{}\n",
-        serde_json::to_string_pretty(&serde_json::json!({ "models": cleaned }))?
+        serde_json::to_string_pretty(
+            &serde_json::json!({ "models": cleaned, "updatedAt": updated_at })
+        )?
     );
     let result = (|| -> Result<()> {
         let mut options = std::fs::OpenOptions::new();
@@ -531,6 +560,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn cache_age_is_recorded_and_old_files_are_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).is_none());
+        write_cached_catalog(home.path(), ProviderId::Codex, &["gpt-6.1-sol".to_string()]).unwrap();
+        let age = read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).unwrap();
+        assert!(age < std::time::Duration::from_secs(60));
+        let path = model_cache_path(home.path(), ProviderId::Codex);
+        std::fs::write(&path, r#"{"models":["legacy"]}"#).unwrap();
+        assert!(read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).is_none());
+        std::fs::write(&path, r#"{"models":["legacy"],"updatedAt":"not-a-date"}"#).unwrap();
+        assert!(read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).is_none());
+    }
+
     #[test]
     fn model_cache_files_are_private() {
         use std::os::unix::fs::PermissionsExt;

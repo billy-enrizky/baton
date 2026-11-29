@@ -82,7 +82,7 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
     Ok(rows)
 }
 
-fn project_name(root: &str) -> String {
+pub fn project_name(root: &str) -> String {
     std::path::Path::new(root)
         .file_name()
         .map(|name| name.to_string_lossy().to_string())

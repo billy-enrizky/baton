@@ -4,7 +4,7 @@ use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
     TransactionBehavior,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -885,7 +885,51 @@ CREATE TABLE IF NOT EXISTS host_claim (
 /// One schema path for on-disk and in-memory stores. A test store that skips a
 /// migration drifts from production, which hides exactly the bugs these tests
 /// are meant to catch.
+const EXPECTED_TABLES: &[&str] = &[
+    "threads",
+    "turns",
+    "provider_sessions",
+    "thread_profiles",
+    "messages",
+    "review_notes",
+    "queued_messages",
+    "subagents",
+    "prompt_history",
+    "memories",
+    "recent_files",
+    "side_chats",
+    "checkpoints",
+    "native_rewinds",
+    "usage",
+    "provider_processes",
+    "orchestration_runs",
+    "orchestration_tasks",
+    "plans",
+    "provider_rate_limits",
+    "idempotent_requests",
+    "grants",
+    "audit_events",
+    "schedules",
+    "host_claim",
+];
+
+fn schema_is_complete(db: &Connection) -> Result<bool> {
+    let mut statement = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'")?;
+    let tables: HashSet<String> = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(EXPECTED_TABLES.iter().all(|table| tables.contains(*table)))
+}
+
 fn apply_schema(db: &Connection) -> Result<()> {
+    let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version == SCHEMA_VERSION && schema_is_complete(db)? {
+        backfill_pin_order_keys(db)?;
+        return Ok(());
+    }
+    if version > SCHEMA_VERSION {
+        anyhow::bail!("schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}");
+    }
     db.execute_batch(MIGRATIONS)?;
     migrate_thread_model_nullable(db)?;
     ensure_thread_columns(db)?;
@@ -1256,27 +1300,26 @@ impl BatonStore {
         } else {
             None
         };
-        if !path.exists() {
-            return Self::open(path);
-        }
-        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            anyhow::bail!(
-                "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}"
-            );
-        }
-        if version < SCHEMA_VERSION {
-            // A schema that predates host_claim cannot be host-owned. For
-            // later schemas, read the claim before running DDL, so a new
-            // binary never migrates a store an older host still owns.
+        let result = (|| {
+            if !path.exists() {
+                return Self::open(path);
+            }
+            let db = Connection::open(path)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
+            let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version > SCHEMA_VERSION {
+                anyhow::bail!(
+                    "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}"
+                );
+            }
+            // Read the claim before any DDL, so a new binary never migrates a
+            // store an older host still owns. A schema before host_claim cannot
+            // be host-owned.
             let claim = if version >= HOST_CLAIM_SCHEMA_VERSION {
                 Self::get_host_claim_from(&db)?
             } else {
                 None
             };
-            drop(db);
             if let Some(claim) = claim.filter(|claim| {
                 crate::process::process_identity_alive(claim.pid, Some(&claim.process_start))
             }) {
@@ -1286,22 +1329,16 @@ impl BatonStore {
                 }
                 .into());
             }
-            return Self::open(path);
-        }
-        let claim = Self::get_host_claim_from(&db)?;
-        drop(db);
-        if let Some(claim) = claim.filter(|claim| {
-            crate::process::process_identity_alive(claim.pid, Some(&claim.process_start))
-        }) {
-            return Err(ClientRefusal {
-                owner_pid: claim.pid,
-                owner_start: claim.process_start,
-            }
-            .into());
-        }
-        let store = Self::open(path);
+            db.pragma_update(None, "journal_mode", "WAL")?;
+            apply_schema(&db)?;
+            Ok(BatonStore {
+                db,
+                home: store_home(path),
+                host_id: None,
+            })
+        })();
         drop(lock);
-        store
+        result
     }
 
     /// Open an existing store without running schema migration or taking a

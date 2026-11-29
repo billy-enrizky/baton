@@ -9,6 +9,8 @@ use std::os::unix::process::CommandExt;
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::process::Command;
 
 fn message(role: &str, text: &str) -> HandoffMessage {
     HandoffMessage {
@@ -2156,6 +2158,109 @@ fn handoff_prompt_includes_the_user_prompt_once() {
     );
     assert_eq!(prompt.matches("now add a test").count(), 1);
     assert!(prompt.contains("[user]\nfix the login bug"));
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"codex":{"api_key":"sk-live-abcdef123456"}}"#,
+    )
+    .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let fake_codex = bin.path().join("codex");
+    std::fs::write(&fake_codex, "#!/bin/sh\nexit 0\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    store
+        .create_thread_with_id(
+            NewThread {
+                title: "handoff".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            },
+            "handoff-thread".to_string(),
+        )
+        .unwrap();
+    store
+        .add_message(
+            "handoff-thread",
+            1,
+            "user",
+            Some("claude"),
+            None,
+            "older secret sk-live-abcdef123456",
+        )
+        .unwrap();
+    store
+        .add_message(
+            "handoff-thread",
+            2,
+            "assistant",
+            Some("claude"),
+            None,
+            "newer secret sk-live-abcdef123456",
+        )
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            "handoff-thread",
+            ProviderId::Codex,
+            "native",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .mark_provider_session_covered("handoff-thread", ProviderId::Codex, 1)
+        .unwrap();
+    drop(store);
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .env("PATH", path)
+        .env("BATON_CLIPBOARD_COMMAND", "cat")
+        .args([
+            "-C",
+            home.path().to_str().unwrap(),
+            "exec",
+            "-t",
+            "handoff-thread",
+            "-p",
+            "codex",
+            "--preview-handoff",
+            "HANDOFF_PROMPT_TOKEN",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("[baton context handoff]"), "{stdout}");
+    assert!(stdout.contains("newer secret"), "{stdout}");
+    assert!(!stdout.contains("older secret"), "{stdout}");
+    assert!(!stdout.contains("sk-live-abcdef123456"), "{stdout}");
+    assert_eq!(
+        stdout.matches("HANDOFF_PROMPT_TOKEN").count(),
+        1,
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("1 unseen turn(s) for codex"), "{stderr}");
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    assert_eq!(store.list_messages("handoff-thread").unwrap().len(), 2);
 }
 
 #[test]

@@ -216,13 +216,14 @@ The old host process is not signalled.
 ```sh
 baton exec -p <provider> [--effort level] [--no-handoff] [--json | --stream-json] "prompt"
 baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] "answer"
+baton exec -t <thread> --preview-handoff "prompt"
 baton spawn [-p provider] [--json] "task"
 baton resume [-t id] [--fork] [--print] [--force]
 baton fork [-t id] [--turn n] [--native] [--json] [title]
 baton rewind [-t id] --turn N [--native] [--json]
 ```
 
-`baton exec` runs one prompt and prints the result. `--stream-json` emits one JSON object per line, ending with a `type: "result"` row. `--no-handoff` sends the raw prompt when a thread switches harness, without attaching the prior transcript. Without it, exec attaches the same redacted handoff the TUI previews.
+`baton exec` runs one prompt and prints the result. `--stream-json` emits one JSON object per line, ending with a `type: "result"` row. `--no-handoff` sends the raw prompt when a thread switches harness, without attaching the prior transcript. Without it, exec attaches the same redacted handoff the TUI previews. `--preview-handoff` prints that payload and exits without sending a turn; it conflicts with `--json`, `--stream-json`, and `--no-handoff`.
 
 ## Orchestration
 

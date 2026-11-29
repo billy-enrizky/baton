@@ -39950,6 +39950,73 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    fn task_from_a_linked_worktree_uses_the_source_trust_root() {
+        let (repo, gh) = task_repo();
+        std::fs::write(
+            repo.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf linked > from-linked-setup.txt"]}}"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "setup config"]);
+        let linked = repo.path().join("linked");
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked-task",
+            linked.to_str().unwrap(),
+        ]);
+
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(&linked, &store, Vec::new());
+        let root = crate::worktree::project_identity_root(&linked)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            std::fs::canonicalize(&root).unwrap(),
+            std::fs::canonicalize(repo.path()).unwrap()
+        );
+        let setup = crate::project_config::read(&linked).unwrap();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+
+        start_issue_task_with(&mut state, &store, 12, &gh);
+        assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        drain_setup_events(&mut state);
+        assert_eq!(
+            std::fs::read_to_string(
+                std::path::Path::new(&state.thread.cwd).join("from-linked-setup.txt")
+            )
+            .unwrap(),
+            "linked"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn issue_picker_enter_starts_the_selected_task() {
         let (repo, _gh) = task_repo();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

@@ -1922,6 +1922,13 @@ impl BatonStore {
         Ok(inserted)
     }
 
+    /// Removes a registration only. Threads keep their own project root, so a
+    /// project with threads remains visible after its registration is removed.
+    pub fn remove_project(&self, root: &str) -> Result<bool> {
+        self.write_execute("DELETE FROM projects WHERE root = ?", params![root])
+            .map(|changed| changed == 1)
+    }
+
     pub fn list_projects(&self) -> Result<Vec<StoredProjectRow>> {
         let mut statement = self.db.prepare(
             "SELECT root, name, added_at, last_opened_at FROM projects ORDER BY last_opened_at DESC, root ASC",
@@ -5773,6 +5780,29 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn remove_project_is_idempotent_and_leaves_threads_alone() {
+        let store = BatonStore::memory().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_string_lossy().to_string();
+        store
+            .upsert_project(&root, "project", "2026-01-01T00:00:00.000Z")
+            .unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "kept".to_string(),
+                cwd: root.clone(),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+
+        assert!(store.remove_project(&root).unwrap());
+        assert!(!store.remove_project(&root).unwrap());
+        assert!(store.list_projects().unwrap().is_empty());
+        assert!(store.get_thread(&thread.id).unwrap().is_some());
     }
 
     #[test]

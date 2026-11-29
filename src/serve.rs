@@ -11,6 +11,7 @@ use serde_json::{json, Map, Value};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener as StdUnixListener;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener as TokioUnixListener, UnixStream};
 
 use crate::store::{BatonStore, HostClaimRow};

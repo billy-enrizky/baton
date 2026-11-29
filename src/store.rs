@@ -2685,6 +2685,32 @@ impl BatonStore {
             .map_err(Into::into)
     }
 
+    /// Removes every reference to a deleted profile. Thread pins move to the
+    /// provider entry, and native sessions opened under that profile are
+    /// deleted so a later turn cannot adopt the missing account. Returns
+    /// `(pins_cleared, sessions_cleared)`.
+    pub fn clear_profile_references(
+        &self,
+        provider: impl Into<crate::types::ProviderKey>,
+        profile: &str,
+    ) -> Result<(usize, usize)> {
+        if profile.is_empty() {
+            anyhow::bail!("an empty profile names the provider entry");
+        }
+        let provider = provider.into();
+        let write = self.write()?;
+        let pins = write.execute(
+            "UPDATE thread_profiles SET profile = '', updated_at = ? WHERE provider = ? AND profile = ?",
+            params![now_iso(), provider.as_str(), profile],
+        )?;
+        let sessions = write.execute(
+            "DELETE FROM provider_sessions WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
+        write.commit()?;
+        Ok((pins, sessions))
+    }
+
     /// Drops one provider's native session without touching the other
     /// providers or the thread's messages.
     pub fn clear_provider_session(

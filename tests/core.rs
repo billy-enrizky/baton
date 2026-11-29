@@ -1385,6 +1385,120 @@ fn store_pins_a_thread_profile_per_provider() {
 }
 
 #[test]
+fn deleting_a_profile_clears_only_its_pins_and_sessions() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "work".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let other = store
+        .create_thread(NewThread {
+            title: "personal".into(),
+            cwd: "/tmp/x".into(),
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+        .unwrap();
+    store
+        .set_thread_profile(&other.id, ProviderId::Codex, "personal")
+        .unwrap();
+    store
+        .set_thread_profile(&thread.id, ProviderId::Claude, "personal")
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Codex,
+            "codex-work",
+            None,
+            None,
+            Some("work"),
+        )
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &other.id,
+            ProviderId::Codex,
+            "codex-personal",
+            None,
+            None,
+            Some("personal"),
+        )
+        .unwrap();
+    store
+        .upsert_provider_session_with_profile(
+            &thread.id,
+            ProviderId::Claude,
+            "claude-work",
+            None,
+            None,
+            Some("work"),
+        )
+        .unwrap();
+
+    let cleared = store
+        .clear_profile_references(ProviderId::Codex, "work")
+        .unwrap();
+    assert_eq!(cleared, (1, 1));
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some(""),
+        "the deleted profile pin moves to the provider entry"
+    );
+    assert_eq!(
+        store
+            .get_thread_profile(&other.id, ProviderId::Codex)
+            .unwrap()
+            .as_deref(),
+        Some("personal"),
+        "another profile pin is untouched"
+    );
+    assert_eq!(
+        store
+            .get_thread_profile(&thread.id, ProviderId::Claude)
+            .unwrap()
+            .as_deref(),
+        Some("personal"),
+        "another provider is untouched"
+    );
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_provider_session(&other.id, ProviderId::Codex)
+        .unwrap()
+        .is_some());
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Claude)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store
+            .clear_profile_references(ProviderId::Codex, "work")
+            .unwrap(),
+        (0, 0),
+        "clearing an already deleted profile is idempotent"
+    );
+    assert!(
+        store
+            .clear_profile_references(ProviderId::Codex, "")
+            .is_err(),
+        "an empty profile never means every session"
+    );
+}
+
+#[test]
 fn store_rewind_truncates_and_clears_sessions() {
     let store = BatonStore::memory().unwrap();
     let thread = store

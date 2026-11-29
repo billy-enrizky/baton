@@ -280,10 +280,10 @@ fn help_all_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     help.push_str(
-        "\n\nalt+1..alt+9: switch open thread tabs · shift+enter or alt+enter: newline · left/right/home/end: edit · up/down: history or scroll · esc: clear · drag transcript to copy",
+        "\n\nalt+1..alt+9: switch open thread tabs | shift+enter or alt+enter: newline | left/right/home/end: edit | up/down: history or scroll | esc: clear | drag transcript to copy",
     );
     help.push_str(
-        "\npaste a multi-line prompt: it stays in the composer · typing during a turn steers it · enter on an empty composer sends the next queued message",
+        "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
     );
     help
 }
@@ -351,7 +351,7 @@ Common
   /retry                      retry a failed or unverified turn
   /quit                       exit
 
-/help all  every command · shift+enter newline · up/down history · ctrl+t expand/collapse long diffs · alt+d close diff pane";
+/help all  every command | shift+enter newline | up/down history | ctrl+t expand/collapse long diffs | alt+d close diff pane";
 
 #[derive(Debug, Clone)]
 struct RunChoice {
@@ -2193,7 +2193,7 @@ fn apply_engine_event(
                 let waiting = state.queued_messages.len();
                 let prefix = state.notice.take().unwrap_or_default();
                 state.notice = Some(format!(
-                    "{prefix} · {waiting} queued message(s) kept; press enter to send"
+                    "{prefix} | {waiting} queued message(s) kept; press enter to send"
                 ));
             }
             if ok && state.queued_messages.is_empty() {
@@ -2214,7 +2214,7 @@ fn apply_engine_event(
                     .any(|message| message.turn == latest && message.role == "diff");
                 if latest > 0 && (tools > 0 || has_diff) {
                     state.notice = Some(format!(
-                        "turn {latest} done · {tools} tool calls · {} · /activity to inspect",
+                        "turn {latest} done | {tools} tool calls | {} | /activity to inspect",
                         if has_diff { "1 diff" } else { "no diff" }
                     ));
                 }
@@ -2403,7 +2403,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
             state.orchestration_selected = 0;
             state.orchestration_settle = None;
             state.notice = Some(format!(
-                "plan ready · {} worker(s) · enter to run · esc to edit",
+                "plan ready | {} worker(s) | enter to run | esc to edit",
                 preview.plan.tasks.len()
             ));
             state.overlay = Overlay::OrchestrationPreview { preview };
@@ -2426,21 +2426,21 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
             state.orchestration_ship_report = None;
             state.orchestration_settle = None;
             let mut summary = format!(
-                "run {} · {}\n{}",
+                "run {} | {}\n{}",
                 &report.run_id[..8.min(report.run_id.len())],
                 report.status,
                 report.goal
             );
             for (index, task) in report.tasks.iter().enumerate() {
                 summary.push_str(&format!(
-                    "\n  [{}] {} · {} · {}",
+                    "\n  [{}] {} | {} | {}",
                     index + 1,
                     task.title,
                     task.provider,
                     task.status
                 ));
                 if let Some(commit) = &task.commit {
-                    summary.push_str(&format!(" · {}", &commit[..8.min(commit.len())]));
+                    summary.push_str(&format!(" | {}", &commit[..8.min(commit.len())]));
                 }
             }
             record_orchestration_message(state, summary);
@@ -2469,7 +2469,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 record_orchestration_message(state, "run cancelled".to_string());
                 state.notice = Some("orchestration cancelled".into());
             } else {
-                record_orchestration_message(state, format!("run failed · {error}"));
+                record_orchestration_message(state, format!("run failed | {error}"));
                 state.notice = Some(format!("orchestration failed: {error}"));
             }
         }
@@ -2517,7 +2517,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 view.status = if status == "completed" {
                     commit
                         .as_ref()
-                        .map(|commit| format!("completed · {}", &commit[..8.min(commit.len())]))
+                        .map(|commit| format!("completed | {}", &commit[..8.min(commit.len())]))
                         .unwrap_or_else(|| "completed".to_string())
                 } else {
                     status
@@ -2549,7 +2549,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
             state.orchestration_confirm_integrate = false;
             let notice = match &report.conflict {
                 Some(conflict) => format!(
-                    "integration conflict in task {}: {} · {} merged",
+                    "integration conflict in task {}: {} | {} merged",
                     conflict.index,
                     conflict.files.join(", "),
                     report.merged.len()
@@ -2560,13 +2560,13 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                     report.skipped.len()
                 ),
             };
-            record_orchestration_message(state, format!("integration · {notice}"));
+            record_orchestration_message(state, format!("integration | {notice}"));
             state.notice = Some(notice);
             state.orchestration_integrate_report = Some(*report);
         }
         OrchestrationEvent::IntegrateFailed(error) => {
             state.orchestration_integrating = false;
-            record_orchestration_message(state, format!("integration failed · {error}"));
+            record_orchestration_message(state, format!("integration failed | {error}"));
             state.notice = Some(format!("integration failed: {error}"));
         }
         OrchestrationEvent::Shipped(report) => {
@@ -2585,13 +2585,13 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 report.skipped.len(),
                 report.failed.len()
             );
-            let mut message = format!("ship · {notice}");
+            let mut message = format!("ship | {notice}");
             for task in &report.opened {
                 message.push_str(&format!("\n  [{}] {}", task.index, task.pr_url));
             }
             for task in &report.failed {
                 message.push_str(&format!(
-                    "\n  failed [{}] {} · {}",
+                    "\n  failed [{}] {} | {}",
                     task.index, task.title, task.reason
                 ));
             }
@@ -2601,7 +2601,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         }
         OrchestrationEvent::ShipFailed(error) => {
             state.orchestration_shipping = false;
-            record_orchestration_message(state, format!("ship failed · {error}"));
+            record_orchestration_message(state, format!("ship failed | {error}"));
             state.notice = Some(format!("ship failed: {error}"));
         }
         OrchestrationEvent::Reviewed(report) => {
@@ -2625,7 +2625,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 })
                 .count();
             let notice = format!("review done: {approved} approved, {blocked} blocked");
-            record_orchestration_message(state, format!("review · {notice}"));
+            record_orchestration_message(state, format!("review | {notice}"));
             state.notice = Some(notice);
             let same_run = state
                 .orchestration_report
@@ -2638,7 +2638,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         }
         OrchestrationEvent::ReviewFailed(error) => {
             state.orchestration_reviewing = false;
-            record_orchestration_message(state, format!("review failed · {error}"));
+            record_orchestration_message(state, format!("review failed | {error}"));
             state.notice = Some(format!("review failed: {error}"));
         }
     }
@@ -2798,7 +2798,7 @@ fn parse_orchestrate_args(args: &[String]) -> std::result::Result<OrchestrateArg
         match args[index].as_str() {
             "--max-tasks" => {
                 let Some(value) = args.get(index + 1) else {
-                    return Err(format!("--max-tasks needs a number · {ORCHESTRATE_USAGE}"));
+                    return Err(format!("--max-tasks needs a number | {ORCHESTRATE_USAGE}"));
                 };
                 let Ok(value) = value.parse::<usize>() else {
                     return Err(format!("--max-tasks must be a number, got \"{value}\""));
@@ -2808,7 +2808,7 @@ fn parse_orchestrate_args(args: &[String]) -> std::result::Result<OrchestrateArg
             }
             "--plan-file" => {
                 let Some(value) = args.get(index + 1) else {
-                    return Err(format!("--plan-file needs a path · {ORCHESTRATE_USAGE}"));
+                    return Err(format!("--plan-file needs a path | {ORCHESTRATE_USAGE}"));
                 };
                 plan_file = Some(value.clone());
                 index += 2;
@@ -2868,7 +2868,7 @@ fn recent_thread_notice(
         .iter()
         .filter(|thread| thread.id != current_thread_id)
         .count();
-    (count > 0).then(|| format!("{count} recent thread(s) in this folder · /threads to open one"))
+    (count > 0).then(|| format!("{count} recent thread(s) in this folder | /threads to open one"))
 }
 
 fn record_orchestration_message(state: &mut TuiState, text: String) {
@@ -2957,23 +2957,23 @@ fn record_worker_followup(
                     } else {
                         "failure"
                     };
-                    state.notice = Some(format!("worker {label} recorded in run {run} · {error}"));
+                    state.notice = Some(format!("worker {label} recorded in run {run} | {error}"));
                 }
             } else if outcome.question.is_some() {
                 state.notice = Some(match &outcome.commit {
                     Some(commit) => format!(
-                        "worker question recorded in run {run} · commit {}",
+                        "worker question recorded in run {run} | commit {}",
                         &commit[..8.min(commit.len())]
                     ),
-                    None => format!("worker question recorded in run {run} · no file changes"),
+                    None => format!("worker question recorded in run {run} | no file changes"),
                 });
             } else {
                 state.notice = Some(match &outcome.commit {
                     Some(commit) => format!(
-                        "worker follow-up recorded in run {run} · commit {}",
+                        "worker follow-up recorded in run {run} | commit {}",
                         &commit[..8.min(commit.len())]
                     ),
-                    None => format!("worker follow-up recorded in run {run} · no file changes"),
+                    None => format!("worker follow-up recorded in run {run} | no file changes"),
                 });
             }
             maybe_auto_review(state, &outcome);
@@ -3214,7 +3214,7 @@ fn start_orchestration(
         let guard = state.store.lock().unwrap();
         let _ = guard.record_prompt(&state.thread.cwd, &effective_goal);
     }
-    let goal_message = format!("goal · {effective_goal}");
+    let goal_message = format!("goal | {effective_goal}");
     record_orchestration_message(state, goal_message);
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
@@ -3331,7 +3331,7 @@ fn track_subagent_started(
     detail: Option<String>,
 ) {
     let label = match detail {
-        Some(detail) if !detail.is_empty() => format!("{name} · {detail}"),
+        Some(detail) if !detail.is_empty() => format!("{name} | {detail}"),
         _ => name,
     };
     if let Some(id) = id.as_deref() {
@@ -3361,7 +3361,7 @@ fn track_subagent_finished(
     detail: Option<String>,
 ) {
     let label = match detail {
-        Some(detail) if !detail.is_empty() => format!("{name} · {detail}"),
+        Some(detail) if !detail.is_empty() => format!("{name} | {detail}"),
         _ => name.clone(),
     };
     let matched = match id.as_deref() {
@@ -4490,7 +4490,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/export", _) => Some("export (no arguments)"),
         ("/settings", _) => Some("settings (no arguments)"),
         ("/skills", _) => {
-            Some("skills (enter insert · i install · u update · d remove)")
+            Some("skills (enter insert | i install | u update | d remove)")
         }
         ("/snippets", _) => Some(
             "snippets [list|add [--global] <name> <template>|remove [--global] <name>]",
@@ -4569,7 +4569,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &agent.id,
-                    format!("agent · {description}"),
+                    format!("agent | {description}"),
                 );
             }
         }
@@ -4618,7 +4618,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         &mut suggestions,
                         command,
                         &format!("add {}", thread.full_id),
-                        format!("schedule · {}", thread.title),
+                        format!("schedule | {}", thread.title),
                     );
                 }
             }
@@ -4721,7 +4721,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     command,
                     provider.as_str(),
                     format!(
-                        "{} profile · {}",
+                        "{} profile | {}",
                         provider,
                         active.as_deref().unwrap_or("default")
                     ),
@@ -5008,7 +5008,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &mut suggestions,
                     command,
                     &choice.turn.to_string(),
-                    format!("{} · {preview}", choice.phase.as_str()),
+                    format!("{} | {preview}", choice.phase.as_str()),
                 );
             }
         }
@@ -5247,8 +5247,8 @@ fn rate_limit_outline(state: &TuiState) -> String {
         parts.push(format!("credits {balance}"));
     }
     format!(
-        "limits: {provider} · {} · cached; /limits refreshes",
-        parts.join(" · ")
+        "limits: {provider} | {} | cached; /limits refreshes",
+        parts.join(" | ")
     )
 }
 
@@ -5265,14 +5265,14 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     for provider in ordered {
         let Some(info) = state.rate_limits.get(&provider) else {
             lines.push(format!(
-                "{} · no rate-limit data from this harness",
+                "{} | no rate-limit data from this harness",
                 provider.as_str()
             ));
             continue;
         };
         seen = true;
         lines.push(format!(
-            "{} · {} · reported {}",
+            "{} | {} | reported {}",
             provider.as_str(),
             info.plan_type.as_deref().unwrap_or("unknown plan"),
             info.reported_at
@@ -5295,17 +5295,17 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
             let reset = window
                 .resets_at
                 .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
-                .map(|stamp| format!(" · resets {}", crate::snooze::wake_label(stamp, now)))
+                .map(|stamp| format!(" | resets {}", crate::snooze::wake_label(stamp, now)))
                 .unwrap_or_default();
             lines.push(format!(
-                "  {label} · {length} window · {}% used{reset}",
+                "  {label} | {length} window | {}% used{reset}",
                 window.used_percent
             ));
         }
         if info.credits_unlimited {
-            lines.push("  credits · unlimited".into());
+            lines.push("  credits | unlimited".into());
         } else if let Some(balance) = info.credits_balance.as_deref() {
-            lines.push(format!("  credits · {balance}"));
+            lines.push(format!("  credits | {balance}"));
         }
     }
     if !seen {
@@ -5315,7 +5315,7 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
         lines.push(format!("refreshing rate limits from {provider}"));
     }
     if let Some((provider, error)) = state.limits_error.as_ref() {
-        lines.push(format!("{provider} rate-limit refresh failed · {error}"));
+        lines.push(format!("{provider} rate-limit refresh failed | {error}"));
     }
     lines
 }
@@ -5380,7 +5380,7 @@ fn apply_archive_command(
                 handle_command(state, store, engine_command_sender, "/new");
             }
             state.notice = Some(format!(
-                "archived {} · /threads all to find it",
+                "archived {} | /threads all to find it",
                 target.title
             ));
         }
@@ -5464,7 +5464,7 @@ fn apply_snooze_command(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, va
                 "snoozed until woken".to_string()
             } else {
                 format!(
-                    "snoozed {} · until {}",
+                    "snoozed {} | until {}",
                     preset.label(),
                     crate::snooze::wake_label(until, now)
                 )
@@ -5572,9 +5572,9 @@ fn snippet_name_ok(name: &str) -> bool {
 
 fn snippets_notice(state: &TuiState) -> String {
     if state.custom_commands.is_empty() {
-        return "no snippets · add one with /snippets add [--global] <name> <template>".into();
+        return "no snippets | add one with /snippets add [--global] <name> <template>".into();
     }
-    let mut lines = vec![format!("snippets · {}", state.custom_commands.len())];
+    let mut lines = vec![format!("snippets | {}", state.custom_commands.len())];
     for (name, template) in &state.custom_commands {
         let short = name.trim_start_matches('/');
         let scope = snippet_source(state, short).unwrap_or("unknown");
@@ -5708,7 +5708,7 @@ fn open_schedule_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     let rows = store.lock().unwrap().list_schedules().unwrap_or_default();
     if rows.is_empty() {
         state.notice = Some(
-            "no schedules · add one with baton schedule add --thread <id> --cron \"<expr>\" --prompt \"<text>\""
+            "no schedules | add one with baton schedule add --thread <id> --cron \"<expr>\" --prompt \"<text>\""
                 .into(),
         );
         return;
@@ -6056,13 +6056,13 @@ fn apply_memory_action(
                     );
                     let effective = refreshed.auto_memory.enabled;
                     let mut notice = format!(
-                        "auto-memory user setting {} · saved in {}",
+                        "auto-memory user setting {} | saved in {}",
                         if desired { "on" } else { "off" },
                         path.display()
                     );
                     if effective != desired {
                         notice.push_str(&format!(
-                            " · effective {} from {}",
+                            " | effective {} from {}",
                             if effective { "on" } else { "off" },
                             refreshed.auto_memory.enabled_source
                         ));
@@ -6372,7 +6372,7 @@ fn create_git_merge(
                 }),
             ));
             state.notice = Some(git_line(&format!(
-                "merged pull request #{} ({} method) · {}{note}",
+                "merged pull request #{} ({} method) | {}{note}",
                 plan.number,
                 plan.method.as_str(),
                 plan.url
@@ -6436,7 +6436,7 @@ fn create_git_review(
                     format!("commented on pull request #{}", plan.number)
                 }
             };
-            state.notice = Some(git_line(&format!("{notice} · {}{note}", plan.url)));
+            state.notice = Some(git_line(&format!("{notice} | {}{note}", plan.url)));
             state.overlay = Overlay::None;
         }
         Err(error) => {
@@ -6478,7 +6478,7 @@ fn create_git_pr(
                 .map(|number| format!(" #{number}"))
                 .unwrap_or_default();
             state.notice = Some(git_line(&format!(
-                "opened pull request{number} · {}{note}",
+                "opened pull request{number} | {}{note}",
                 outcome.url
             )));
             state.overlay = Overlay::None;
@@ -6516,7 +6516,7 @@ fn commit_git_plan(
                 }),
             ));
             state.notice = Some(git_line(&format!(
-                "committed {} · {} file(s) · {}{note}",
+                "committed {} | {} file(s) | {}{note}",
                 outcome.sha, outcome.files, outcome.message
             )));
             state.overlay = Overlay::None;
@@ -6612,7 +6612,7 @@ fn push_git_plan(
             let upstream = if outcome.upstream {
                 String::new()
             } else {
-                " · upstream unchanged".to_string()
+                " | upstream unchanged".to_string()
             };
             state.notice = Some(git_line(&format!(
                 "pushed {} to {}/{}{upstream}{note}",
@@ -6689,7 +6689,7 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.scroll_offset = 0;
     state.notice = Some(if unarchived {
         state.thread.archived_at = None;
-        format!("opened {} · unarchived", thread.title)
+        format!("opened {} | unarchived", thread.title)
     } else {
         format!("opened {}", thread.title)
     });
@@ -6763,7 +6763,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         items.push(PaletteItem {
             label: thread.title.clone(),
             detail: format!(
-                "thread {} · {}",
+                "thread {} | {}",
                 &thread.id[..8.min(thread.id.len())],
                 thread.current_provider
             ),
@@ -6773,7 +6773,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     for path in recent {
         items.push(PaletteItem {
             label: path.clone(),
-            detail: "recent file · enter inserts path".to_string(),
+            detail: "recent file | enter inserts path".to_string(),
             action: PaletteAction::File(path),
         });
     }
@@ -7107,7 +7107,7 @@ fn handle_key(
                         state.notice = Some(format!("approval {label}"));
                     } else {
                         state.notice = Some(format!(
-                            "approval {label} · {} request(s) still waiting",
+                            "approval {label} | {} request(s) still waiting",
                             state.approvals.len()
                         ));
                     }
@@ -7323,7 +7323,7 @@ fn handle_key(
                     } else if state.permission_mode == PermissionMode::Plan {
                         state.apply_permission_mode(store, PermissionMode::Default);
                         state.notice = Some(
-                            "plan accepted · permission mode: default · send a prompt to start"
+                            "plan accepted | permission mode: default | send a prompt to start"
                                 .into(),
                         );
                     } else {
@@ -7356,7 +7356,7 @@ fn handle_key(
                         }
                         state.overlay = Overlay::None;
                         state.notice = Some(
-                            "plan rejected · permission mode: plan · send a revised prompt".into(),
+                            "plan rejected | permission mode: plan | send a revised prompt".into(),
                         );
                     } else {
                         state.overlay = Overlay::PlanView { scroll };
@@ -7567,7 +7567,7 @@ fn handle_key(
                     {
                         let provider = message.provider.as_deref().unwrap_or("-");
                         match crate::clipboard::copy(&format!(
-                            "turn {} · {} · {}",
+                            "turn {} | {} | {}",
                             message.turn, provider, message.text
                         )) {
                             Ok(()) => state.notice = Some("tool call copied".into()),
@@ -8004,7 +8004,7 @@ fn handle_key(
                         match category.action {
                             SettingsAction::ReadOnly => {
                                 state.notice = Some(format!(
-                                    "{provider} {} option: {value} · read-only; edit the harness settings directly",
+                                    "{provider} {} option: {value} | read-only; edit the harness settings directly",
                                     category.label
                                 ));
                             }
@@ -8592,7 +8592,7 @@ fn handle_key(
                         role.hook_events.join(", ")
                     };
                     state.notice = Some(format!(
-                        "{} · {}/{}{effort}\nhooks: {hooks}\nconfig: {} ({})\nprompt: {} ({})\n{preview}",
+                        "{} | {}/{}{effort}\nhooks: {hooks}\nconfig: {} ({})\nprompt: {} ({})\n{preview}",
                         role.id.as_str(),
                         role.provider,
                         role.model,
@@ -9891,9 +9891,9 @@ fn apply_files_picker_event(state: &mut TuiState, event: FilesPickerEvent) {
             };
             let notice = if base_query.is_empty() {
                 if state.files_picker_include_ignored {
-                    format!("{surface}: no files here · cache directories are still pruned")
+                    format!("{surface}: no files here | cache directories are still pruned")
                 } else {
-                    format!("{surface}: no files here · caches and build output are pruned")
+                    format!("{surface}: no files here | caches and build output are pruned")
                 }
             } else {
                 format!("{surface}: no matches for \"{base_query}\"{line_note}")
@@ -10065,7 +10065,7 @@ fn begin_issue_task(
     let thread = state.thread.clone();
     remember_open_thread(state, &thread);
     state.notice = Some(format!(
-        "task #{} ready in {} · review the prompt, then press enter",
+        "task #{} ready in {} | review the prompt, then press enter",
         plan.issue.number,
         worktree.path.display()
     ));
@@ -10204,7 +10204,7 @@ fn effective_permission_mode(
 
 fn permission_status_summary(selected: PermissionMode, provider_default: PermissionMode) -> String {
     let effective = effective_permission_mode(selected, provider_default);
-    format!("{effective} · selected {selected} · provider default {provider_default}")
+    format!("{effective} | selected {selected} | provider default {provider_default}")
 }
 
 fn send_queued_item(
@@ -10274,14 +10274,10 @@ fn apply_shell_event(state: &mut TuiState, event: ShellEvent) {
                 None => "signal".to_string(),
             };
             state.notice = Some(format!(
-                "!{} · {}{}",
+                "!{} | {}{}",
                 crate::sanitize::sanitize_terminal_text(&result.command),
                 exit,
-                if result.truncated {
-                    " · truncated"
-                } else {
-                    ""
-                }
+                if result.truncated { " | truncated" } else { "" }
             ));
             state.shell_output = Some(result);
         }
@@ -11003,7 +10999,7 @@ fn settle_run_from_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, 
     record_orchestration_message(
         state,
         format!(
-            "run {short} settled as {} · {} task(s), {} turn(s) closed",
+            "run {short} settled as {} | {} task(s), {} turn(s) closed",
             verdict.as_str(),
             settlement.tasks,
             settlement.turns
@@ -11669,7 +11665,7 @@ fn retry_turn(
         None => "no native session; sending the stored prompt only".to_string(),
     };
     state.notice = Some(format!(
-        "retrying turn {} as one turn on {}/{} · {} · mode {}",
+        "retrying turn {} as one turn on {}/{} | {} | mode {}",
         choice.turn,
         choice.current_provider,
         choice.effective_model,
@@ -11753,7 +11749,7 @@ fn write_global_setting(
     }
     let note = match record_settings_write(store, state, action, value) {
         Ok(()) => String::new(),
-        Err(error) => format!(" · not recorded: {error}"),
+        Err(error) => format!(" | not recorded: {error}"),
     };
     Ok(format!("{notice}{note}"))
 }
@@ -12005,7 +12001,7 @@ fn handle_command(
                 children,
             });
             state.notice = Some(format!(
-                "sent to {} providers in parallel: {} · esc closes the merged view",
+                "sent to {} providers in parallel: {} | esc closes the merged view",
                 valid_providers.len(),
                 valid_providers
                     .iter()
@@ -12178,10 +12174,10 @@ fn handle_command(
                     let error = turn
                         .error
                         .as_deref()
-                        .map(|error| format!(" · {error}"))
+                        .map(|error| format!(" | {error}"))
                         .unwrap_or_default();
                     text.push_str(&format!(
-                        "\n  {} {} · ended {}{}",
+                        "\n  {} {} | ended {}{}",
                         turn.turn,
                         turn.phase.as_str(),
                         ended,
@@ -12251,7 +12247,7 @@ fn handle_command(
                     id: row.call_id.clone(),
                     label: match row.detail.as_deref() {
                         Some(detail) if !detail.is_empty() => {
-                            format!("{} · {detail}", row.name)
+                            format!("{} | {detail}", row.name)
                         }
                         _ => row.name.clone(),
                     },
@@ -12355,7 +12351,7 @@ fn handle_command(
                         };
                     }
                 }
-                _ => state.notice = Some("usage: /queue · /queue send <n> · /queue edit <n> <text> · /queue move <from> <to> · /queue clear".into()),
+                _ => state.notice = Some("usage: /queue | /queue send <n> | /queue edit <n> <text> | /queue move <from> <to> | /queue clear".into()),
             }
         }
         "/git" => match args.first().map(String::as_str) {
@@ -12419,7 +12415,7 @@ fn handle_command(
             }
             Some(other) => {
                 state.notice = Some(git_line(&format!(
-                    "unknown /git action: {other} · usage: /git status|commit [--staged] [--] [message]|push|checks|pr [title]"
+                    "unknown /git action: {other} | usage: /git status|commit [--staged] [--] [message]|push|checks|pr [title]"
                 )));
             }
         },
@@ -12695,13 +12691,13 @@ fn handle_command(
                         state.secondary_terminal = Some(Box::new(pane));
                         state.terminal_focus = true;
                         state.notice = Some(format!(
-                            "terminal in the secondary pane · {program} · ctrl+g closes"
+                            "terminal in the secondary pane | {program} | ctrl+g closes"
                         ));
                     } else {
                         state.overlay = Overlay::Terminal {
                             pane: Box::new(pane),
                         };
-                        state.notice = Some(format!("terminal · {program} · ctrl+g close"));
+                        state.notice = Some(format!("terminal | {program} | ctrl+g close"));
                     }
                 }
                 Err(error) => {
@@ -13339,7 +13335,7 @@ fn handle_command(
                     None,
                     None,
                     &format!(
-                        "worktree fork {short_fork} · run {short_run} · branch {}",
+                        "worktree fork {short_fork} | run {short_run} | branch {}",
                         worktree.branch
                     ),
                 );
@@ -13349,7 +13345,7 @@ fn handle_command(
                     "orchestration",
                     None,
                     None,
-                    &format!("worktree · run {short_run} · next successful turn commits here"),
+                    &format!("worktree | run {short_run} | next successful turn commits here"),
                 );
             }
             let mut fork = fork;
@@ -13365,7 +13361,7 @@ fn handle_command(
             state.input.clear();
             state.input_cursor = 0;
             state.notice = Some(format!(
-                "worktree fork {short_fork} · run {short_run} · next turn commits here"
+                "worktree fork {short_fork} | run {short_run} | next turn commits here"
             ));
         }
         "/pane" => match (args.first().map(String::as_str), args.len()) {
@@ -13523,7 +13519,7 @@ fn handle_command(
             };
             if items.is_empty() {
                 state.notice =
-                    Some("inbox empty · no failed, unverified, needs-input, or queued work".into());
+                    Some("inbox empty | no failed, unverified, needs-input, or queued work".into());
             } else {
                 state.overlay = Overlay::InboxPicker { selected: 0, items };
             }
@@ -13563,7 +13559,7 @@ fn handle_command(
                         state.overlay = Overlay::None;
                         let flag = crate::sanitize::sanitize_terminal_text(flag);
                         state.notice = Some(format!(
-                            "files: unknown flag {flag} · /files [--ignored] [query] [:<line>]"
+                            "files: unknown flag {flag} | /files [--ignored] [query] [:<line>]"
                         ));
                         return;
                     }
@@ -13625,7 +13621,7 @@ fn handle_command(
                         state.overlay = Overlay::None;
                         let flag = crate::sanitize::sanitize_terminal_text(flag);
                         state.notice = Some(format!(
-                            "grep: unknown flag {flag} · /grep [--case|--case-sensitive] [--word] [--regex] <query>"
+                            "grep: unknown flag {flag} | /grep [--case|--case-sensitive] [--word] [--regex] <query>"
                         ));
                         return;
                     }
@@ -13954,7 +13950,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
     let width = inner.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "activity · {} · {} turns · ↑↓ select · enter expand · y copy · d review · esc close",
+            "activity | {} | {} turns | ↑↓ select | enter expand | y copy | d review | esc close",
             state.thread.title,
             view.rows.len()
         ),
@@ -13964,7 +13960,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
         if let Some(row) = view.rows.get(view.selected) {
             lines.push(Line::styled(
                 format!(
-                    "turn {} · {} · {} · {}",
+                    "turn {} | {} | {} | {}",
                     row.turn,
                     row.provider.as_str(),
                     row.model.as_deref().unwrap_or("harness default"),
@@ -13976,7 +13972,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
             ));
             lines.push(Line::styled(
                 format!(
-                    "source: {} · started {} · ended {}",
+                    "source: {} | started {} | ended {}",
                     row.source,
                     row.started_at.as_deref().unwrap_or("?"),
                     row.ended_at.as_deref().unwrap_or("open")
@@ -14018,7 +14014,7 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
             }
             lines.push(Line::styled(
                 if row.has_diff {
-                    format!("diff: 1 · /review {} · press d", row.turn)
+                    format!("diff: 1 | /review {} | press d", row.turn)
                 } else {
                     "diff: none".to_string()
                 },
@@ -14073,13 +14069,13 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
                 .position(|index| *index == review.selected)
                 .map(|position| position + 1)
                 .unwrap_or(0);
-            format!(" · /{} {position}/{}", search.query, search.matches.len())
+            format!(" | /{} {position}/{}", search.query, search.matches.len())
         })
         .unwrap_or_default();
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
         format!(
-            "review turn {} · {} changed lines{search} · ↑↓ move · [ ] file · / find · n note · y copy · d delete · s send · esc close",
+            "review turn {} | {} changed lines{search} | ↑↓ move | [ ] file | / find | n note | y copy | d delete | s send | esc close",
             review.turn,
             review.rows.iter().filter(|row| row.added || row.removed).count()
         ),
@@ -14157,7 +14153,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
             Span::styled(input.clone(), Style::default().fg(COLORS.text)),
             Span::styled("█", Style::default().fg(COLORS.accent)),
             Span::styled(
-                " · enter find · esc cancel",
+                " | enter find | esc cancel",
                 Style::default().fg(COLORS.muted),
             ),
         ]));
@@ -14183,7 +14179,7 @@ fn draw_review(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, review:
     } else {
         lines.push(Line::styled(
             format!(
-                "notes: {} · {}",
+                "notes: {} | {}",
                 review.notes.len(),
                 if review.notes.is_empty() {
                     "press n on a changed line to add one"
@@ -14213,20 +14209,20 @@ fn draw_multi(frame: &mut ratatui::Frame, area: Rect, multi: &MultiView) {
         .collect();
     let mut lines: Vec<Line> = vec![
         Line::styled(
-            format!("multi · {} provider(s) · {prompt}", multi.children.len()),
+            format!("multi | {} provider(s) | {prompt}", multi.children.len()),
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD),
         ),
         Line::styled(
-            "↑↓ select · enter opens the thread · esc closes this view",
+            "↑↓ select | enter opens the thread | esc closes this view",
             Style::default().fg(COLORS.muted),
         ),
     ];
     for (index, child) in multi.children.iter().enumerate() {
         let selected = index == multi.selected;
         let (marker, status_style) = match child.status {
-            MultiStatus::Queued => ("·", Style::default().fg(COLORS.muted)),
+            MultiStatus::Queued => ("○", Style::default().fg(COLORS.muted)),
             MultiStatus::Running => ("◐", Style::default().fg(COLORS.accent)),
             MultiStatus::Done => ("✓", Style::default().fg(COLORS.success)),
             MultiStatus::Failed => ("✗", Style::default().fg(COLORS.error)),
@@ -14341,11 +14337,11 @@ fn draw_orchestration_report(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!(" · {} worker(s)", report.tasks.len()),
+            format!(" | {} worker(s)", report.tasks.len()),
             Style::default().fg(COLORS.muted),
         ),
         if report.archived_at.is_some() {
-            Span::styled(" · archived", Style::default().fg(COLORS.warning))
+            Span::styled(" | archived", Style::default().fg(COLORS.warning))
         } else {
             Span::raw("")
         },
@@ -14358,7 +14354,7 @@ fn draw_orchestration_report(
         )];
         for (position, verdict) in RunVerdict::ALL.iter().enumerate() {
             if position > 0 {
-                options.push(Span::styled(" · ", Style::default().fg(COLORS.muted)));
+                options.push(Span::styled(" | ", Style::default().fg(COLORS.muted)));
             }
             let label = if position == index {
                 format!("[{}]", verdict.as_str())
@@ -14378,14 +14374,14 @@ fn draw_orchestration_report(
         }
         header_lines.push(Line::from(options));
         header_lines.push(Line::styled(
-            "←→ or ↑↓ choose · enter settles · esc cancels",
+            "←→ or ↑↓ choose | enter settles | esc cancels",
             Style::default().fg(COLORS.muted),
         ));
     } else {
         header_lines.push(if state.orchestration_confirm_integrate {
             Line::styled(
                 format!(
-                    "merge worker branches into {}? enter confirms · esc cancels",
+                    "merge worker branches into {}? enter confirms | esc cancels",
                     report
                         .repo_root
                         .as_ref()
@@ -14399,7 +14395,7 @@ fn draw_orchestration_report(
         } else if state.orchestration_confirm_ship {
             Line::styled(
                 format!(
-                    "push worker branches and open PRs from {}? enter confirms · esc cancels",
+                    "push worker branches and open PRs from {}? enter confirms | esc cancels",
                     report
                         .repo_root
                         .as_ref()
@@ -14426,13 +14422,13 @@ fn draw_orchestration_report(
             )
         } else {
             let settle = if report.status == "running" {
-                " · x settle"
+                " | x settle"
             } else {
                 ""
             };
             Line::styled(
                 format!(
-                    "↑↓ select · enter open · r review · i merge · p PRs · a archive{settle} · PgUp/PgDn scroll · esc closes"
+                    "↑↓ select | enter open | r review | i merge | p PRs | a archive{settle} | PgUp/PgDn scroll | esc closes"
                 ),
                 Style::default().fg(COLORS.muted),
             )
@@ -14497,7 +14493,7 @@ fn draw_orchestration_report(
             "cancelled" => ("⊘", COLORS.warning),
             "failed" => ("✗", COLORS.error),
             "running" => ("◐", COLORS.accent),
-            _ => ("·", COLORS.muted),
+            _ => ("○", COLORS.muted),
         };
         let selected = index == state.orchestration_selected;
         let row_style = if selected {
@@ -14518,7 +14514,7 @@ fn draw_orchestration_report(
             Span::styled(
                 truncate_chars(
                     &format!(
-                        "[{}] {} · {}/{}{} · {}",
+                        "[{}] {} | {}/{}{} | {}",
                         index + 1,
                         task.title,
                         task.provider,
@@ -14647,7 +14643,7 @@ fn draw_orchestration_report(
             lines.push(Line::styled(
                 truncate_chars(
                     &format!(
-                        "  skipped [{}] {} · {}",
+                        "  skipped [{}] {} | {}",
                         task.index, task.title, task.reason
                     ),
                     width,
@@ -14659,7 +14655,7 @@ fn draw_orchestration_report(
             lines.push(Line::styled(
                 truncate_chars(
                     &format!(
-                        "  conflict [{}] {} · {}",
+                        "  conflict [{}] {} | {}",
                         conflict.index,
                         conflict.title,
                         conflict.files.join(", ")
@@ -14711,7 +14707,7 @@ fn draw_orchestration_report(
             lines.push(Line::styled(
                 truncate_chars(
                     &format!(
-                        "  skipped [{}] {} · {}",
+                        "  skipped [{}] {} | {}",
                         task.index, task.title, task.reason
                     ),
                     width,
@@ -14722,7 +14718,7 @@ fn draw_orchestration_report(
         for task in &ship.failed {
             lines.push(Line::styled(
                 truncate_chars(
-                    &format!("  failed [{}] {} · {}", task.index, task.title, task.reason),
+                    &format!("  failed [{}] {} | {}", task.index, task.title, task.reason),
                     width,
                 ),
                 Style::default().fg(COLORS.error),
@@ -15626,7 +15622,7 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness · enter select · esc cancel",
+        "switch harness | enter select | esc cancel",
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate() {
@@ -15650,7 +15646,7 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
-                "{cursor} {marker} {} · {} · {}",
+                "{cursor} {marker} {} | {} | {}",
                 provider_label(*provider),
                 provider_config.model,
                 describe_auth_with_profile(provider_config)
@@ -15701,7 +15697,7 @@ fn draw_model_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{provider} models · {position}/{} · {filter_label} · enter · esc",
+            "{provider} models | {position}/{} | {filter_label} | enter | esc",
             filtered.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -15735,7 +15731,7 @@ fn draw_settings_picker(
     value_index: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("{provider} + global · ↑↓ categories · ←→ values · enter apply · esc"),
+        format!("{provider} + global | ↑↓ categories | ←→ values | enter apply | esc"),
         Style::default().fg(COLORS.muted),
     )];
     let visible = categories.len().min(5);
@@ -15756,7 +15752,7 @@ fn draw_settings_picker(
         if category.action == SettingsAction::ReadOnly {
             let cursor = if index == category_index { "❯" } else { " " };
             lines.push(Line::styled(
-                format!("{cursor} {} · read-only", category.label),
+                format!("{cursor} {} | read-only", category.label),
                 style,
             ));
         } else {
@@ -15773,7 +15769,7 @@ fn draw_settings_picker(
             let mut suffix = String::new();
             if index == category_index && shown_index != category.current {
                 if let Some(current) = category.values.get(category.current) {
-                    suffix.push_str(&format!(" · current {current}"));
+                    suffix.push_str(&format!(" | current {current}"));
                 }
             }
             let cursor = if index == category_index { "❯" } else { " " };
@@ -15796,7 +15792,7 @@ fn draw_settings_picker(
                 }
             })
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join(" | ");
         lines.push(Line::styled(
             format!("options: {options}"),
             Style::default().fg(COLORS.muted),
@@ -15816,7 +15812,7 @@ fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         "sync to all harnesses",
     ];
     let mut lines: Vec<Line> = vec![Line::styled(
-        "MCP servers · enter select · esc close",
+        "MCP servers | enter select | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, action) in actions.iter().enumerate() {
@@ -15845,7 +15841,7 @@ fn draw_roles_picker(
     let selected_role = roles.get(selected);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "roles ({}) · ↑↓ select · enter details · esc close",
+            "roles ({}) | ↑↓ select | enter details | esc close",
             roles.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -15866,7 +15862,7 @@ fn draw_roles_picker(
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
-                "{cursor} {} · {}/{}{effort} · config {} · prompt {}",
+                "{cursor} {} | {}/{}{effort} | config {} | prompt {}",
                 role.id.as_str(),
                 role.provider,
                 role.model,
@@ -15903,7 +15899,7 @@ fn picker_window(len: usize, selected: usize, max_visible: usize) -> (usize, usi
 fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], selected: usize) {
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "orchestration runs ({}) · enter opens · esc close",
+            "orchestration runs ({}) | enter opens | esc close",
             runs.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -15933,7 +15929,7 @@ fn draw_copy_picker(
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("copy reply ({}) · enter copies · esc close", replies.len()),
+        format!("copy reply ({}) | enter copies | esc close", replies.len()),
         Style::default().fg(COLORS.muted),
     )];
     let (start, visible) = picker_window(replies.len(), selected, 8);
@@ -15955,7 +15951,7 @@ fn draw_copy_picker(
             .collect();
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
-            format!("{cursor} {} · {preview}", reply.position),
+            format!("{cursor} {} | {preview}", reply.position),
             style,
         ));
     }
@@ -16012,10 +16008,10 @@ fn insert_skill(state: &mut TuiState, name: &str, source: &str) -> bool {
     state.overlay = Overlay::None;
     let mut notice = format!("inserted ${name} ({source})");
     if source != state.thread.current_provider.as_str() {
-        notice = format!("{notice} · switch to {source} before sending");
+        notice = format!("{notice} | switch to {source} before sending");
     }
     if state.thread.session_mode == SessionMode::Orchestrate {
-        notice = format!("{notice} · /orchestrate off before sending");
+        notice = format!("{notice} | /orchestrate off before sending");
     }
     state.notice = Some(notice);
     true
@@ -16145,7 +16141,7 @@ fn draw_skill_remove_confirm(frame: &mut ratatui::Frame, area: Rect, skill: Opti
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "the global copy is unchanged · y remove · esc cancel",
+            "the global copy is unchanged | y remove | esc cancel",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -16171,13 +16167,13 @@ fn draw_skills_picker(
             .min(skills.len() - visible)
     };
     let position = if skills.len() > visible {
-        format!(" · {}/{}", selected + 1, skills.len())
+        format!(" | {}/{}", selected + 1, skills.len())
     } else {
         String::new()
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "skills ({}){position} · ↑↓ · enter insert · i install · u update · d remove · esc",
+            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | esc",
             skills.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -16200,10 +16196,10 @@ fn draw_skills_picker(
             .as_deref()
             .map(|description| skill_label(description, description_budget))
             .filter(|description| !description.is_empty())
-            .map(|description| format!(" · {description}"))
+            .map(|description| format!(" | {description}"))
             .unwrap_or_default();
         lines.push(Line::styled(
-            format!("{cursor} {name} ({source} · {location}){description}"),
+            format!("{cursor} {name} ({source} | {location}){description}"),
             style,
         ));
     }
@@ -16224,7 +16220,7 @@ fn draw_memory_picker(
     let selected = selected.min(count.saturating_sub(1));
     let (start, visible) = memory_picker_window(listing, selected, area.height);
     let position = if count > visible {
-        format!(" · {}/{}", selected + 1, count)
+        format!(" | {}/{}", selected + 1, count)
     } else {
         String::new()
     };
@@ -16236,12 +16232,12 @@ fn draw_memory_picker(
         })
         .unwrap_or(false);
     let action_hint = if read_only_toggle {
-        "↑↓ select · auto-memory read-only · enter open · esc close"
+        "↑↓ select | auto-memory read-only | enter open | esc close"
     } else {
-        "↑↓ select · ←→ toggle · enter open/toggle · esc close"
+        "↑↓ select | ←→ toggle | enter open/toggle | esc close"
     };
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("Memory{position} · {action_hint}"),
+        format!("Memory{position} | {action_hint}"),
         Style::default().fg(COLORS.muted),
     )];
     let mut current_section = "";
@@ -16354,7 +16350,7 @@ fn draw_git_merge_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize
         ("Cancel", "esc"),
     ];
     let mut lines = vec![Line::styled(
-        "Merge pull request · ↑↓ select · enter · esc close",
+        "Merge pull request | ↑↓ select | enter | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in rows.iter().enumerate() {
@@ -16383,7 +16379,7 @@ fn draw_git_merge_confirm(
     let lines = vec![
         Line::styled(
             format!(
-                "Merge pull request #{} · {} · enter confirms · esc cancels",
+                "Merge pull request #{} | {} | enter confirms | esc cancels",
                 plan.number,
                 plan.method.label()
             ),
@@ -16398,7 +16394,7 @@ fn draw_git_merge_confirm(
         Line::styled(
             truncate_chars(
                 &format!(
-                    "branch: {} · head: {}",
+                    "branch: {} | head: {}",
                     plan.branch,
                     &plan.head_oid[..8.min(plan.head_oid.len())]
                 ),
@@ -16433,7 +16429,7 @@ fn draw_git_review_picker(frame: &mut ratatui::Frame, area: Rect, selected: usiz
         ("Cancel", "esc"),
     ];
     let mut lines = vec![Line::styled(
-        "Review pull request · ↑↓ select · enter · esc close",
+        "Review pull request | ↑↓ select | enter | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in rows.iter().enumerate() {
@@ -16464,7 +16460,7 @@ fn draw_git_review_confirm(
     let mut lines = vec![
         Line::styled(
             format!(
-                "Review pull request #{} · {} · enter confirms · esc cancels",
+                "Review pull request #{} | {} | enter confirms | esc cancels",
                 plan.number,
                 plan.action.label()
             ),
@@ -16479,7 +16475,7 @@ fn draw_git_review_confirm(
         Line::styled(
             truncate_chars(
                 &format!(
-                    "branch: {} · head: {}",
+                    "branch: {} | head: {}",
                     plan.branch,
                     &plan.head_oid[..8.min(plan.head_oid.len())]
                 ),
@@ -16531,7 +16527,7 @@ fn draw_git_picker(
     let staged = status.staged_files();
     let upstream = match status.upstream.as_deref() {
         Some(upstream) => format!(
-            "{upstream} · ahead {} · behind {}",
+            "{upstream} | ahead {} | behind {}",
             status.ahead, status.behind
         ),
         None => "no upstream".to_string(),
@@ -16540,7 +16536,7 @@ fn draw_git_picker(
         (
             "Status".to_string(),
             format!(
-                "{} · {} changed · {upstream}",
+                "{} | {} changed | {upstream}",
                 git_line(&status.branch),
                 files.len()
             ),
@@ -16551,7 +16547,7 @@ fn draw_git_picker(
                 "nothing to commit".to_string()
             } else {
                 format!(
-                    "whole repo · {} · {} file(s)",
+                    "whole repo | {} | {} file(s)",
                     git_line(&crate::git_workflow::generate_message(&files)),
                     files.len()
                 )
@@ -16562,7 +16558,7 @@ fn draw_git_picker(
             if staged.is_empty() {
                 "nothing staged".to_string()
             } else {
-                format!("staged index only · {} file(s)", staged.len())
+                format!("staged index only | {} file(s)", staged.len())
             },
         ),
         (
@@ -16591,7 +16587,7 @@ fn draw_git_picker(
         ("Cancel".to_string(), "esc".to_string()),
     ];
     let mut lines = vec![Line::styled(
-        "Git · whole repository · ↑↓ select · enter · esc close",
+        "Git | whole repository | ↑↓ select | enter | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in rows.iter().enumerate() {
@@ -16640,7 +16636,7 @@ fn draw_git_status(
     let changes = status.display_changes();
     let upstream = match status.upstream.as_deref() {
         Some(upstream) => format!(
-            "upstream {} · ahead {} · behind {}",
+            "upstream {} | ahead {} | behind {}",
             git_line(upstream),
             status.ahead,
             status.behind
@@ -16650,7 +16646,7 @@ fn draw_git_status(
     let mut lines = vec![
         Line::styled(
             format!(
-                "Git status · {} · {} changed · ↑↓ scroll · esc close",
+                "Git status | {} | {} changed | ↑↓ scroll | esc close",
                 git_line(&status.branch),
                 changes.len()
             ),
@@ -16711,24 +16707,24 @@ fn draw_git_confirm(
     let range = if plan.files.is_empty() {
         String::new()
     } else {
-        format!(" · files {}-{}/{}", start + 1, end, plan.files.len())
+        format!(" | files {}-{}/{}", start + 1, end, plan.files.len())
     };
     let warning = match plan.mode {
         crate::git_workflow::CommitMode::All => {
-            "! stages all changes in this worktree; untracked ignored files stay out; force-added ignored files are included · no push or PR"
+            "! stages all changes in this worktree; untracked ignored files stay out; force-added ignored files are included | no push or PR"
         }
         crate::git_workflow::CommitMode::Staged => {
-            "! commits only the staged index; force-added ignored files are included · no push or PR"
+            "! commits only the staged index; force-added ignored files are included | no push or PR"
         }
     };
     let mut lines = vec![
         Line::styled(
-            "Commit · enter confirm · esc cancel",
+            "Commit | enter confirm | esc cancel",
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
             format!(
-                "branch {} · {}{range}",
+                "branch {} | {}{range}",
                 git_line(&plan.branch),
                 plan.mode.label(),
             ),
@@ -16770,7 +16766,7 @@ fn draw_git_push_picker(
         .saturating_sub(visible.saturating_sub(1))
         .min(count.saturating_sub(visible));
     let mut lines = vec![Line::styled(
-        "Git push · ↑↓ select · enter confirm · esc close",
+        "Git push | ↑↓ select | enter confirm | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for index in start..(start + visible).min(count) {
@@ -16785,11 +16781,11 @@ fn draw_git_push_picker(
         if let Some(target) = targets.get(index) {
             let detail = if target.upstream {
                 format!(
-                    "upstream · ahead {} · behind {}",
+                    "upstream | ahead {} | behind {}",
                     target.ahead, target.behind
                 )
             } else {
-                "same-name branch · not tracked".to_string()
+                "same-name branch | not tracked".to_string()
             };
             lines.push(Line::styled(
                 format!(
@@ -16816,13 +16812,13 @@ fn draw_git_push_confirm(
     plan: &crate::git_workflow::PushPlan,
 ) {
     let tracking = if plan.upstream {
-        format!("ahead {} · behind {}", plan.ahead, plan.behind)
+        format!("ahead {} | behind {}", plan.ahead, plan.behind)
     } else {
-        "not tracked · same-name branch · upstream unchanged".to_string()
+        "not tracked | same-name branch | upstream unchanged".to_string()
     };
     let lines = vec![
         Line::styled(
-            "Push · enter confirm · esc cancel",
+            "Push | enter confirm | esc cancel",
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
@@ -16836,7 +16832,7 @@ fn draw_git_push_confirm(
         ),
         Line::styled(git_line(&tracking), Style::default().fg(COLORS.muted)),
         Line::styled(
-            "! never force · no pull or merge · terminal prompt disabled; helper or SSH may prompt",
+            "! never force | no pull or merge | terminal prompt disabled; helper or SSH may prompt",
             Style::default().fg(COLORS.warning),
         ),
     ];
@@ -16849,7 +16845,7 @@ fn draw_git_push_confirm(
 fn draw_mode_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let modes = ["default", "acceptEdits", "bypassPermissions", "plan"];
     let mut lines: Vec<Line> = vec![Line::styled(
-        "permission mode · enter select · esc close",
+        "permission mode | enter select | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, mode) in modes.iter().enumerate() {
@@ -16879,7 +16875,7 @@ fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         .as_deref()
         .unwrap_or("default");
     let mut lines: Vec<Line> = vec![Line::styled(
-        "reasoning effort · enter select · esc close",
+        "reasoning effort | enter select | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, level) in levels.iter().enumerate() {
@@ -16910,20 +16906,20 @@ fn draw_snooze_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let now = chrono::Utc::now();
     let active = crate::snooze::active_until(state.thread.snoozed_until.as_deref(), now);
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("snooze · {} · enter apply · esc close", state.thread.title),
+        format!("snooze | {} | enter apply | esc close", state.thread.title),
         Style::default().fg(COLORS.muted),
     )];
     let choices: Vec<(&str, String)> = std::iter::once((
         "off",
         match active {
             Some(until) if crate::snooze::is_indefinite_time(until) => {
-                "wake now · currently until woken".to_string()
+                "wake now | currently until woken".to_string()
             }
             Some(until) => format!(
-                "wake now · currently until {}",
+                "wake now | currently until {}",
                 crate::snooze::wake_label(until, now)
             ),
-            None => "wake now · not snoozed".to_string(),
+            None => "wake now | not snoozed".to_string(),
         },
     ))
     .chain(crate::snooze::PRESETS.iter().map(|preset| {
@@ -16933,7 +16929,7 @@ fn draw_snooze_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
                 "until woken".to_string()
             } else {
                 format!(
-                    "{} · until {}",
+                    "{} | until {}",
                     preset.label(),
                     crate::snooze::wake_label(preset.until(now), now)
                 )
@@ -16969,17 +16965,17 @@ fn draw_schedule_picker(
     remove_armed: bool,
 ) {
     let footer = if remove_armed {
-        "press d again to remove · esc cancels"
+        "press d again to remove | esc cancels"
     } else {
-        "enter open thread · p pause/resume · d remove · esc close"
+        "enter open thread | p pause/resume | d remove | esc close"
     };
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("schedules · {} · {footer}", rows.len()),
+        format!("schedules | {} | {footer}", rows.len()),
         Style::default().fg(COLORS.muted),
     )];
     if rows.is_empty() {
         lines.push(Line::styled(
-            "no schedules · add one with baton schedule add --thread <id> --cron \"<expr>\" --prompt \"<text>\"",
+            "no schedules | add one with baton schedule add --thread <id> --cron \"<expr>\" --prompt \"<text>\"",
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -17035,7 +17031,7 @@ fn draw_schedule_add(
     } = view;
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "add schedule · thread {} · tab switch · enter next or add · esc close",
+            "add schedule | thread {} | tab switch | enter next or add | esc close",
             state.thread.title
         ),
         Style::default().fg(COLORS.muted),
@@ -17055,7 +17051,7 @@ fn draw_schedule_add(
         lines.push(Line::styled(format!("{cursor} {label:<6} {value}"), style));
     }
     lines.push(Line::styled(
-        "thread: blank uses this thread, or type an id prefix · cron: minute hour day month weekday in UTC",
+        "thread: blank uses this thread, or type an id prefix | cron: minute hour day month weekday in UTC",
         Style::default().fg(COLORS.muted),
     ));
     if let Some(error) = error {
@@ -17137,7 +17133,7 @@ fn draw_agents_picker(
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "subagents · {} · ↑↓ select · enter copies · esc close",
+            "subagents | {} | ↑↓ select | enter copies | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -17147,10 +17143,10 @@ fn draw_agents_picker(
         let marker = match entry.status.as_str() {
             "done" => "✓",
             "failed" => "✗",
-            _ => "·",
+            _ => "○",
         };
         let scope = if entry.turn > 0 {
-            format!("turn {} · ", entry.turn)
+            format!("turn {} | ", entry.turn)
         } else {
             String::new()
         };
@@ -17162,11 +17158,11 @@ fn draw_agents_picker(
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        let live = if entry.live { " · live" } else { "" };
+        let live = if entry.live { " | live" } else { "" };
         lines.push(Line::styled(
             truncate_chars(
                 &format!(
-                    "{cursor} {marker} {scope}{} · {}{live}",
+                    "{cursor} {marker} {scope}{} | {}{live}",
                     entry.label, entry.status
                 ),
                 width,
@@ -17204,7 +17200,7 @@ fn draw_command_list(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "tool calls · {scope} · {} · ↑↓ select · enter expand · y copy · esc close",
+            "tool calls | {scope} | {} | ↑↓ select | enter expand | y copy | esc close",
             commands.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -17224,7 +17220,7 @@ fn draw_command_list(
         let marker = if index == selected { "›" } else { " " };
         let provider = message.provider.as_deref().unwrap_or("-");
         let text = format!(
-            "{marker} turn {} · {provider} · {}",
+            "{marker} turn {} | {provider} | {}",
             message.turn, message.text
         );
         let style = if index == selected {
@@ -17254,7 +17250,7 @@ fn draw_command_list(
                 .any(|candidate| candidate.role == "diff" && candidate.turn == message.turn)
             {
                 lines.push(Line::styled(
-                    format!("diff available · /review {}", message.turn),
+                    format!("diff available | /review {}", message.turn),
                     Style::default().fg(COLORS.secondary),
                 ));
             }
@@ -17610,7 +17606,7 @@ fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     {
         parts.push("custom endpoint".to_string());
     }
-    parts.join(" · ")
+    parts.join(" | ")
 }
 
 fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -17624,9 +17620,9 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" · {}/{}", selected + 1, count);
+    let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("billing mode{position} · ↑↓ select · enter apply · esc close"),
+        format!("billing mode{position} | ↑↓ select | enter apply | esc close"),
         Style::default().fg(COLORS.muted),
     )];
     for (index, (provider, mode)) in auth_choices().enumerate().skip(start).take(visible) {
@@ -17658,7 +17654,7 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         };
         lines.push(Line::styled(
             format!(
-                "{cursor} {marker} {} {mode_label} · {detail}",
+                "{cursor} {marker} {} {mode_label} | {detail}",
                 provider_label(provider)
             ),
             style,
@@ -17680,7 +17676,7 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
     let mut lines: Vec<Line> = vec![Line::styled(
-        "sign in · ↑↓ select · enter run · esc close",
+        "sign in | ↑↓ select | enter run | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
@@ -17697,7 +17693,7 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {} · {detail}", provider_label(*provider)),
+            format!("{cursor} {} | {detail}", provider_label(*provider)),
             style,
         ));
     }
@@ -17711,19 +17707,19 @@ fn open_usage_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, choic
     let (all, group, title) = match choice {
         0 => (false, None, "this thread"),
         1 => (true, None, "all threads"),
-        2 => (false, Some(UsageGroup::Day), "this thread · by day"),
-        3 => (false, Some(UsageGroup::Model), "this thread · by model"),
+        2 => (false, Some(UsageGroup::Day), "this thread | by day"),
+        3 => (false, Some(UsageGroup::Model), "this thread | by model"),
         4 => (
             false,
             Some(UsageGroup::Provider),
-            "this thread · by provider",
+            "this thread | by provider",
         ),
-        5 => (true, Some(UsageGroup::Day), "all threads · by day"),
-        6 => (true, Some(UsageGroup::Model), "all threads · by model"),
+        5 => (true, Some(UsageGroup::Day), "all threads | by day"),
+        6 => (true, Some(UsageGroup::Model), "all threads | by model"),
         _ => (
             true,
             Some(UsageGroup::Provider),
-            "all threads · by provider",
+            "all threads | by provider",
         ),
     };
     let rows = {
@@ -17829,7 +17825,7 @@ fn draw_orchestrate_picker(
     ];
     let mut lines = vec![Line::styled(
         format!(
-            "orchestrate · current: {} · ↑↓ select · enter · esc close",
+            "orchestrate | current: {} | ↑↓ select | enter | esc close",
             state.thread.session_mode.as_str()
         ),
         Style::default().fg(COLORS.muted),
@@ -17847,7 +17843,7 @@ fn draw_orchestrate_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {label} · {detail}"),
+            format!("{cursor} {marker} {label} | {detail}"),
             style,
         ));
     }
@@ -17874,7 +17870,7 @@ fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
     ];
     let mut lines = vec![Line::styled(
         truncate_chars(
-            &format!("goal · current: {current} · ↑↓ select · enter · esc close"),
+            &format!("goal | current: {current} | ↑↓ select | enter | esc close"),
             area.width.saturating_sub(2) as usize,
         ),
         Style::default().fg(COLORS.muted),
@@ -17888,7 +17884,7 @@ fn draw_goal_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         } else {
             Style::default().fg(COLORS.muted)
         };
-        lines.push(Line::styled(format!("{cursor} {label} · {detail}"), style));
+        lines.push(Line::styled(format!("{cursor} {label} | {detail}"), style));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -17906,10 +17902,10 @@ fn draw_queue_picker(
     let count = state.queued_messages.len();
     let width = area.width.saturating_sub(2) as usize;
     let hint = if clear_armed {
-        format!("queue · {count} waiting · press c again to clear · esc cancels")
+        format!("queue | {count} waiting | press c again to clear | esc cancels")
     } else {
         format!(
-            "queue · {count} waiting · enter send · e edit · d delete · c clear · ctrl+↑/↓ move · esc close"
+            "queue | {count} waiting | enter send | e edit | d delete | c clear | ctrl+↑/↓ move | esc close"
         )
     };
     let mut lines = vec![Line::styled(
@@ -17971,11 +17967,11 @@ fn draw_auth_provider_picker(
     let profile = config
         .profile
         .as_deref()
-        .map(|name| format!(" · profile {name}"))
+        .map(|name| format!(" | profile {name}"))
         .unwrap_or_default();
     let mut lines = vec![Line::styled(
         format!(
-            "{} billing{profile} · ↑↓ select · enter apply · esc close",
+            "{} billing{profile} | ↑↓ select | enter apply | esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -18007,7 +18003,7 @@ fn draw_auth_provider_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {label} · {detail}"),
+            format!("{cursor} {marker} {label} | {detail}"),
             style,
         ));
     }
@@ -18032,9 +18028,9 @@ fn draw_profile_provider_picker(
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" · {}/{}", selected + 1, count);
+    let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("profiles{position} · ↑↓ select · enter choose · esc close"),
+        format!("profiles{position} | ↑↓ select | enter choose | esc close"),
         Style::default().fg(COLORS.muted),
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
@@ -18053,7 +18049,7 @@ fn draw_profile_provider_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {} · {detail}", provider_label(*provider)),
+            format!("{cursor} {marker} {} | {detail}", provider_label(*provider)),
             style,
         ));
     }
@@ -18080,10 +18076,10 @@ fn draw_profile_picker(
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let position = format!(" · {}/{}", selected + 1, count);
+    let position = format!(" | {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{} profile{position} · ↑↓ select · enter apply · n new · d delete · esc close",
+            "{} profile{position} | ↑↓ select | enter apply | n new | d delete | esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -18113,7 +18109,7 @@ fn draw_profile_picker(
             Style::default().fg(COLORS.muted)
         };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {row} · {detail}"),
+            format!("{cursor} {marker} {row} | {detail}"),
             style,
         ));
     }
@@ -18138,7 +18134,7 @@ fn draw_profile_name(
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "type a name · enter create · esc cancel",
+            "type a name | enter create | esc cancel",
             Style::default().fg(COLORS.muted),
         ),
         Line::from(vec![
@@ -18206,14 +18202,14 @@ fn draw_git_checks(
         scroll.min(report.checks.len() - visible)
     };
     let position = if report.checks.len() > visible {
-        format!(" · {}/{}", start + 1, report.checks.len())
+        format!(" | {}/{}", start + 1, report.checks.len())
     } else {
         String::new()
     };
     let mut lines = vec![
         Line::styled(
             format!(
-                "Git checks · #{} {} · {}{position} · ↑↓ scroll · esc close",
+                "Git checks | #{} {} | {}{position} | ↑↓ scroll | esc close",
                 pr.number,
                 git_line(&pr.title),
                 git_line(&pr.state)
@@ -18222,7 +18218,7 @@ fn draw_git_checks(
         ),
         Line::styled(
             format!(
-                "{} · mergeable {} · {}",
+                "{} | mergeable {} | {}",
                 git_line(&pr.head_ref),
                 git_line(&pr.mergeable),
                 git_line(&pr.url)
@@ -18240,10 +18236,10 @@ fn draw_git_checks(
         let (marker, style) = match check.bucket.as_str() {
             "pass" => ("✓", Style::default().fg(COLORS.success)),
             "fail" => ("✗", Style::default().fg(COLORS.error)),
-            "pending" => ("·", Style::default().fg(COLORS.warning)),
+            "pending" => ("○", Style::default().fg(COLORS.warning)),
             "skipping" => ("↷", Style::default().fg(COLORS.muted)),
             "cancel" => ("✕", Style::default().fg(COLORS.warning)),
-            _ => ("·", Style::default().fg(COLORS.text)),
+            _ => ("○", Style::default().fg(COLORS.text)),
         };
         let state = if check.state.is_empty() {
             check.bucket.as_str()
@@ -18253,11 +18249,11 @@ fn draw_git_checks(
         let detail = if check.description.is_empty() {
             String::new()
         } else {
-            format!(" · {}", git_line(&check.description))
+            format!(" | {}", git_line(&check.description))
         };
         lines.push(Line::styled(
             format!(
-                "{marker} {} · {}{detail}",
+                "{marker} {} | {}{detail}",
                 git_line(&check.name),
                 git_line(state)
             ),
@@ -18283,7 +18279,7 @@ fn draw_git_pr_confirm(
     for (text, style) in [
         (
             format!(
-                "Pull request · {} · {} → {}/{} · {} commit(s) · enter create · esc back",
+                "Pull request | {} | {} → {}/{} | {} commit(s) | enter create | esc back",
                 git_line(&plan.repo),
                 git_line(&plan.branch),
                 git_line(&plan.remote),
@@ -18369,9 +18365,9 @@ fn draw_thread_picker(
     action: ThreadPickerAction,
 ) {
     let heading = match action {
-        ThreadPickerAction::Open => "threads · enter open · esc close",
-        ThreadPickerAction::Pin => "pin · ctrl+↑/↓ move · enter toggle · esc close",
-        ThreadPickerAction::Pane => "pane · enter show · esc close",
+        ThreadPickerAction::Open => "threads | enter open | esc close",
+        ThreadPickerAction::Pin => "pin | ctrl+↑/↓ move | enter toggle | esc close",
+        ThreadPickerAction::Pane => "pane | enter show | esc close",
     };
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
     let visible = 8;
@@ -18441,7 +18437,7 @@ fn grep_options_label(case_sensitive: bool, word: bool, regex: bool) -> String {
     if parts.is_empty() {
         String::new()
     } else {
-        format!(" · {}", parts.join(" · "))
+        format!(" | {}", parts.join(" | "))
     }
 }
 
@@ -18467,17 +18463,17 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
     let filter_label = if filter.is_empty() {
         String::new()
     } else {
-        format!(" · filter \"{filter}\"")
+        format!(" | filter \"{filter}\"")
     };
     if loading {
         let spinner = SPINNER_FRAMES[spinner % SPINNER_FRAMES.len()];
         let lines = vec![
             Line::styled(
-                format!("grep \"{base_query}\"{options}{filter_label} · searching {spinner}"),
+                format!("grep \"{base_query}\"{options}{filter_label} | searching {spinner}"),
                 Style::default().fg(COLORS.muted),
             ),
             Line::styled(
-                "searching project files · esc closes",
+                "searching project files | esc closes",
                 Style::default().fg(COLORS.muted),
             ),
         ];
@@ -18497,11 +18493,11 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
         filtered.len().to_string()
     };
     let action = if filter.is_empty() {
-        "ctrl+o open · enter insert · esc close"
+        "ctrl+o open | enter insert | esc close"
     } else {
-        "ctrl+o open · enter insert · esc clears"
+        "ctrl+o open | enter insert | esc clears"
     };
-    let heading = format!("grep \"{base_query}\"{options}{filter_label} · {count} · {action}");
+    let heading = format!("grep \"{base_query}\"{options}{filter_label} | {count} | {action}");
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
     let highlight = if filter.is_empty() {
         base_query
@@ -18541,11 +18537,11 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
         }
     }
     let hint = if truncated {
-        format!("first {GREP_PICKER_LIMIT} matches · close the picker to rerun /grep <query>")
+        format!("first {GREP_PICKER_LIMIT} matches | close the picker to rerun /grep <query>")
     } else if filter.is_empty() {
-        "type to narrow · esc close".to_string()
+        "type to narrow | esc close".to_string()
     } else {
-        "type to narrow · backspace edits · esc clears".to_string()
+        "type to narrow | backspace edits | esc clears".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
     let block = Block::default()
@@ -18569,7 +18565,7 @@ struct FilesPickerView<'a> {
 
 fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        "usage · enter view · esc close",
+        "usage | enter view | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in USAGE_CHOICES.iter().enumerate() {
@@ -18697,11 +18693,11 @@ fn draw_changes_view(
     let start = scroll.min(max);
     let hint = match turn {
         Some(turn) => format!(
-            "changes · turn {turn} · {} diff block(s) · [ ] jump · esc close",
+            "changes | turn {turn} | {} diff block(s) | [ ] jump | esc close",
             offsets.len()
         ),
         None => format!(
-            "changes · {} diff block(s) · [ ] jump · esc close",
+            "changes | {} diff block(s) | [ ] jump | esc close",
             offsets.len()
         ),
     };
@@ -18782,7 +18778,7 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
                 let (marker, color) = match entry.status.as_str() {
                     "completed" => ("✓", COLORS.success),
                     "in_progress" => ("▸", COLORS.accent),
-                    _ => ("·", COLORS.muted),
+                    _ => ("○", COLORS.muted),
                 };
                 let mut safe = crate::sanitize::sanitize_terminal_text(&entry.content).into_owned();
                 if let Some(priority) = entry.priority.as_deref() {
@@ -18825,20 +18821,20 @@ fn draw_plan_view(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scro
     });
     let mut header = if only_document {
         match plan.entries.first().map(|entry| entry.kind) {
-            Some(PlanKind::Markdown) => "plan · markdown".to_string(),
-            Some(PlanKind::File) => "plan · file".to_string(),
-            _ => format!("plan · {done}/{total} done"),
+            Some(PlanKind::Markdown) => "plan | markdown".to_string(),
+            Some(PlanKind::File) => "plan | file".to_string(),
+            _ => format!("plan | {done}/{total} done"),
         }
     } else {
-        format!("plan · {done}/{total} done")
+        format!("plan | {done}/{total} done")
     };
     if let Some(turn_id) = plan.turn_id.as_deref() {
-        header.push_str(&format!(" · turn {}", truncate_chars(turn_id, 12)));
+        header.push_str(&format!(" | turn {}", truncate_chars(turn_id, 12)));
     }
     if state.permission_mode == PermissionMode::Plan {
-        header.push_str(" · ↑↓ scroll · enter accept · r reject · esc revise");
+        header.push_str(" | ↑↓ scroll | enter accept | r reject | esc revise");
     } else {
-        header.push_str(" · ↑↓ scroll · esc close");
+        header.push_str(" | ↑↓ scroll | esc close");
     }
     let mut lines = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for line in content.iter().skip(start).take(visible) {
@@ -18866,7 +18862,7 @@ fn draw_usage_report(
         scroll.min(lines.len() - visible)
     };
     let mut rendered = vec![Line::styled(
-        format!("usage · {title} · ↑↓ scroll · esc close"),
+        format!("usage | {title} | ↑↓ scroll | esc close"),
         Style::default().fg(COLORS.muted),
     )];
     for line in lines.iter().skip(start).take(visible) {
@@ -18888,7 +18884,7 @@ fn draw_help(frame: &mut ratatui::Frame, area: Rect, scroll: usize) {
     let scroll = scroll.min(max);
     let mut rendered: Vec<Line> = vec![Line::styled(
         format!(
-            "help · {} commands · {} lines · ↑↓ scroll · esc close",
+            "help | {} commands | {} lines | ↑↓ scroll | esc close",
             SLASH_COMMANDS.len(),
             lines.len()
         ),
@@ -18924,7 +18920,7 @@ fn draw_issue_picker(
     let repo = crate::sanitize::sanitize_terminal_text(repo);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "issues · {} · {} open · ↑↓ select · enter start · esc close",
+            "issues | {} | {} open | ↑↓ select | enter start | esc close",
             if repo.is_empty() {
                 "origin"
             } else {
@@ -19004,24 +19000,24 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     let filter_label = if filter.is_empty() {
         String::new()
     } else {
-        format!(" · filter \"{filter}\"")
+        format!(" | filter \"{filter}\"")
     };
     let mode = if include_ignored { " --ignored" } else { "" };
-    let warning = "ignored files included · build output and secrets such as .env can appear";
+    let warning = "ignored files included | build output and secrets such as .env can appear";
     if loading {
         let spinner = SPINNER_FRAMES[spinner % SPINNER_FRAMES.len()];
         let line_label = line
-            .map(|line| format!(" · line {line}"))
+            .map(|line| format!(" | line {line}"))
             .unwrap_or_default();
         let heading = if base_query.is_empty() {
-            format!("files{mode}{filter_label}{line_label} · loading {spinner}")
+            format!("files{mode}{filter_label}{line_label} | loading {spinner}")
         } else {
-            format!("files{mode} matching \"{base_query}\"{filter_label}{line_label} · loading {spinner}")
+            format!("files{mode} matching \"{base_query}\"{filter_label}{line_label} | loading {spinner}")
         };
         let mut lines = vec![
             Line::styled(heading, Style::default().fg(COLORS.muted)),
             Line::styled(
-                "scanning the project directory · esc closes",
+                "scanning the project directory | esc closes",
                 Style::default().fg(COLORS.muted),
             ),
         ];
@@ -19045,14 +19041,14 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         filtered.len().to_string()
     };
     let action = if filter.is_empty() {
-        "enter insert · ctrl+o open · esc close"
+        "enter insert | ctrl+o open | esc close"
     } else {
-        "enter insert · ctrl+o open · esc clears"
+        "enter insert | ctrl+o open | esc clears"
     };
     let line_label = line
-        .map(|line| format!(" · line {line}"))
+        .map(|line| format!(" | line {line}"))
         .unwrap_or_default();
-    let heading = format!("{scope}{filter_label}{line_label} · {count} · {action}");
+    let heading = format!("{scope}{filter_label}{line_label} | {count} | {action}");
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
     if include_ignored {
         lines.push(Line::styled(warning, Style::default().fg(COLORS.warning)));
@@ -19093,11 +19089,11 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         } else {
             "/files <query>"
         };
-        format!("inventory capped at 20,001 · rerun {rerun} to search the full tree")
+        format!("inventory capped at 20,001 | rerun {rerun} to search the full tree")
     } else if filter.is_empty() {
-        "type to filter · esc close".to_string()
+        "type to filter | esc close".to_string()
     } else {
-        "type to narrow · backspace edits · esc clears".to_string()
+        "type to narrow | backspace edits | esc clears".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
     let block = Block::default()
@@ -19134,7 +19130,7 @@ fn file_row(cursor: &str, path: &str, filter: &str, style: Style) -> Line<'stati
 
 fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem], selected: usize) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        "inbox · enter open · esc close",
+        "inbox | enter open | esc close",
         Style::default().fg(COLORS.muted),
     )];
     let (start, visible) = picker_window(items.len(), selected, 8);
@@ -19153,7 +19149,7 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
                 "{cursor} {id}  {}  [{}]  {}",
                 item.title,
                 item.status,
-                item.reasons.join(" · ")
+                item.reasons.join(" | ")
             ),
             style,
         ));
@@ -19174,7 +19170,7 @@ fn draw_command_palette(
     let filtered = palette_filter_indices(items, query);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "palette · {} matches · type to filter · ↑↓ select · enter run · esc close",
+            "palette | {} matches | type to filter | ↑↓ select | enter run | esc close",
             filtered.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -19223,7 +19219,7 @@ fn draw_question_inbox(
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        "worker questions · enter open · esc close",
+        "worker questions | enter open | esc close",
         Style::default().fg(COLORS.muted),
     )];
     let (start, visible) = picker_window(items.len(), selected, 8);
@@ -19242,7 +19238,7 @@ fn draw_question_inbox(
         );
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
-            format!("{cursor} {title} · run {run} · {question}"),
+            format!("{cursor} {title} | run {run} | {question}"),
             style,
         ));
     }
@@ -19259,7 +19255,7 @@ fn draw_checkpoint_picker(
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        "checkpoints · enter diff · esc close",
+        "checkpoints | enter diff | esc close",
         Style::default().fg(COLORS.muted),
     )];
     let (start, visible) = picker_window(checkpoints.len(), selected, 8);
@@ -19315,8 +19311,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         };
         let mut lines = vec![Line::styled(
             format!(
-                "shell · !{command} · {exit}{} · /clear to close",
-                if shell.truncated { " · truncated" } else { "" }
+                "shell | !{command} | {exit}{} | /clear to close",
+                if shell.truncated { " | truncated" } else { "" }
             ),
             Style::default().fg(COLORS.muted),
         )];
@@ -19340,7 +19336,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             .borrow_mut()
             .render(diff, area.width.saturating_sub(2) as usize);
         let lines: Vec<Line> = std::iter::once(Line::styled(
-            "diff · /clear to close",
+            "diff | /clear to close",
             Style::default().fg(COLORS.muted),
         ))
         .chain(rendered.iter().cloned())
@@ -19380,7 +19376,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 .iter()
                 .map(|row| Line::styled(*row, Style::default().fg(COLORS.accent)))
                 .chain([Line::styled(
-                    "one thread · every harness · pass the baton",
+                    "one thread | every harness | pass the baton",
                     Style::default().fg(COLORS.muted),
                 )])
                 .collect();
@@ -19449,7 +19445,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 all_lines.extend(preview.iter().cloned());
                 all_lines.push(Line::styled(
                     format!(
-                        "… {} more lines · ctrl+t expand",
+                        "… {} more lines | ctrl+t expand",
                         rendered.len().saturating_sub(preview.len())
                     ),
                     Style::default().fg(COLORS.muted),
@@ -19468,7 +19464,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         } else {
             all_lines.push(Line::styled(
                 format!(
-                    "{} · {}",
+                    "{} | {}",
                     message.provider.as_deref().unwrap_or("?"),
                     message.model.as_deref().unwrap_or("?")
                 ),
@@ -19491,7 +19487,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     if state.running && state.tool_lines.is_empty() && state.streaming_text.is_empty() {
         if let Some(provider) = state.queued_provider {
             all_lines.push(Line::from(vec![
-                Span::styled("·", Style::default().fg(COLORS.muted)),
+                Span::styled("○", Style::default().fg(COLORS.muted)),
                 Span::raw(" "),
                 Span::styled(
                     format!("Queued for {provider}"),
@@ -19561,7 +19557,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             } else if worker.status == "running" {
                 (spinner, COLORS.accent)
             } else {
-                ("·", COLORS.muted)
+                ("○", COLORS.muted)
             };
             let model = if worker.model.is_empty() {
                 worker.provider.to_string()
@@ -19571,7 +19567,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             let error = worker
                 .error
                 .as_deref()
-                .map(|error| format!(" · {error}"))
+                .map(|error| format!(" | {error}"))
                 .unwrap_or_default();
             all_lines.push(Line::from(vec![
                 Span::raw("  "),
@@ -19579,7 +19575,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 Span::raw(" "),
                 Span::styled(
                     format!(
-                        "[{}] {} · {} · {}{}",
+                        "[{}] {} | {} | {}{}",
                         worker.index, worker.title, model, worker.status, error
                     ),
                     Style::default().fg(color),
@@ -19664,7 +19660,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     let mut render_lines = Vec::new();
     let (content_start, content_rows) = if scroll_offset > 0 {
         render_lines.push(Line::styled(
-            format!("↑ {scroll_offset} lines above · ↓ or End for bottom"),
+            format!("↑ {scroll_offset} lines above | ↓ or End for bottom"),
             Style::default().fg(COLORS.muted),
         ));
         let content = visible[1.min(visible.len())..].to_vec();
@@ -19762,7 +19758,7 @@ fn record_git_action(
 fn git_audit_note(result: anyhow::Result<()>) -> String {
     match result {
         Ok(()) => String::new(),
-        Err(error) => format!(" · not recorded: {error}"),
+        Err(error) => format!(" | not recorded: {error}"),
     }
 }
 
@@ -19947,7 +19943,7 @@ fn finish_question_answers(
                 state.notice = Some(format!("answered {count} question(s)"));
             } else {
                 state.notice = Some(format!(
-                    "answered {count} question(s) · {} request(s) still waiting",
+                    "answered {count} question(s) | {} request(s) still waiting",
                     state.questions.len()
                 ));
             }
@@ -20017,7 +20013,7 @@ fn draw_question(
         )
     };
     let header = format!(
-        "question {}/{} · {}{}",
+        "question {}/{} | {}{}",
         question.index + 1,
         question.questions.len(),
         prompt.header,
@@ -20103,15 +20099,15 @@ fn draw_question(
         }
     }
     let footer = if question.custom.is_some() {
-        "type an answer · enter submit · esc back"
+        "type an answer | enter submit | esc back"
     } else if prompt.multi_select && prompt.allow_custom {
-        "space toggle · enter submit · esc type an answer"
+        "space toggle | enter submit | esc type an answer"
     } else if prompt.multi_select {
-        "space toggle · enter submit"
+        "space toggle | enter submit"
     } else if prompt.allow_custom {
-        "up/down select · enter answer · esc type an answer"
+        "up/down select | enter answer | esc type an answer"
     } else {
-        "up/down select · enter answer"
+        "up/down select | enter answer"
     };
     lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -20162,7 +20158,7 @@ fn draw_approval(
         };
         let mut text = format!("{marker} {}", choice.label);
         if !choice.kind.is_empty() {
-            text.push_str(&format!(" · {}", choice.kind));
+            text.push_str(&format!(" | {}", choice.kind));
         }
         let style = if index == approval.selected {
             Style::default()
@@ -20174,7 +20170,7 @@ fn draw_approval(
         lines.push(Line::styled(text, style));
     }
     lines.push(Line::styled(
-        "[y] once · [a] session · [n] deny · up/down select · enter choose",
+        "[y] once | [a] session | [n] deny | up/down select | enter choose",
         Style::default().fg(COLORS.muted),
     ));
     frame.render_widget(Paragraph::new(lines).block(block), area);
@@ -20198,9 +20194,9 @@ fn draw_rewind_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         if native {
-            "rewind to message · native history · enter select · esc cancel"
+            "rewind to message | native history | enter select | esc cancel"
         } else {
-            "rewind to message · enter select · esc cancel"
+            "rewind to message | enter select | esc cancel"
         },
         Style::default().fg(COLORS.muted),
     )];
@@ -20234,20 +20230,20 @@ fn draw_terminal(
     let (cols, rows) = pane.size();
     let mut header = match pane.exit() {
         Some(exit) if exit.success() => {
-            format!("terminal · exited 0 · {cols}x{rows} · ctrl+g close")
+            format!("terminal | exited 0 | {cols}x{rows} | ctrl+g close")
         }
         Some(exit) => format!(
-            "terminal · exited {} · {cols}x{rows} · ctrl+g close",
+            "terminal | exited {} | {cols}x{rows} | ctrl+g close",
             exit.code
         ),
-        None => format!("terminal · running · {cols}x{rows} · ctrl+g close"),
+        None => format!("terminal | running | {cols}x{rows} | ctrl+g close"),
     };
     if pane.lost_output() {
-        header.push_str(" · output dropped and the screen was reset");
+        header.push_str(" | output dropped and the screen was reset");
     }
     if pane.scroll_offset() > 0 {
         header.push_str(&format!(
-            " · scrollback {} lines · shift+pageup/down · typing returns to live",
+            " | scrollback {} lines | shift+pageup/down | typing returns to live",
             pane.scroll_offset()
         ));
     }
@@ -20277,11 +20273,11 @@ fn draw_terminal(
                 cursor.col.saturating_add(1)
             );
             if let Some(input) = pane.search_input() {
-                format!("search: {input}▏ · enter find older · esc cancel")
+                format!("search: {input}▏ | enter find older | esc cancel")
             } else if let Some(query) = pane.search_query() {
-                format!("copy · {position} · /{query} · n next · v select · y copy · esc exit")
+                format!("copy | {position} | /{query} | n next | v select | y copy | esc exit")
             } else {
-                format!("copy · {position} · / search · v select · y copy · esc exit")
+                format!("copy | {position} | / search | v select | y copy | esc exit")
             }
         }
         None => match notice {
@@ -20292,7 +20288,7 @@ fn draw_terminal(
                     .collect::<String>()
             }
             _ if pane.exit().is_some() => "the child exited; ctrl+g closes this pane".to_string(),
-            _ => "keys go to the child, including ctrl+c · f6 copies".to_string(),
+            _ => "keys go to the child, including ctrl+c | f6 copies".to_string(),
         },
     };
     frame.render_widget(
@@ -20345,14 +20341,14 @@ fn draw_retry_picker(
     let mut lines = vec![
         Line::styled(
             format!(
-                "retry one turn · enter confirms · {}/{} · esc cancel",
+                "retry one turn | enter confirms | {}/{} | esc cancel",
                 selected.saturating_add(1).min(choices.len()),
                 choices.len()
             ),
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            format!("current mode {permission_mode} · {current_provider}/{current_model}"),
+            format!("current mode {permission_mode} | {current_provider}/{current_model}"),
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -20375,7 +20371,7 @@ fn draw_retry_picker(
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(
             format!(
-                "{cursor} turn {} {} · {}/{} · {context} · {preview}",
+                "{cursor} turn {} {} | {}/{} | {context} | {preview}",
                 choice.turn,
                 choice.phase.as_str(),
                 choice.provider,
@@ -20409,7 +20405,7 @@ fn draw_handoff_preview(frame: &mut ratatui::Frame, area: Rect, pending: &Handof
     let mut lines = vec![
         Line::styled(
             format!(
-                "handoff preview · {} unseen turn(s) go to {} · enter send · n no handoff · esc cancel",
+                "handoff preview | {} unseen turn(s) go to {} | enter send | n no handoff | esc cancel",
                 pending.unseen, pending.provider
             ),
             Style::default()
@@ -20447,7 +20443,7 @@ fn draw_orchestration_preview(
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let mut lines = vec![
         Line::styled(
-            "plan preview · enter run · esc edit",
+            "plan preview | enter run | esc edit",
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD),
@@ -20488,7 +20484,7 @@ fn draw_orchestration_preview(
             .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
         lines.push(Line::styled(
             format!(
-                "  [{}] {} · {}/{}{}",
+                "  [{}] {} | {}/{}{}",
                 index + 1,
                 task.title,
                 provider,
@@ -20543,7 +20539,7 @@ fn draw_dirty_confirm(frame: &mut ratatui::Frame, area: Rect) {
             Style::default().fg(COLORS.muted),
         ),
         Line::styled(
-            "enter: orchestrate with snapshot · s: run single harness · esc: cancel and edit",
+            "enter: orchestrate with snapshot | s: run single harness | esc: cancel and edit",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -20557,7 +20553,7 @@ fn draw_code_confirm(frame: &mut ratatui::Frame, area: Rect, turn: i64) {
             Style::default().fg(COLORS.warning),
         ),
         Line::styled(
-            "[y] restore code · [n] conversation only",
+            "[y] restore code | [n] conversation only",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -20582,19 +20578,19 @@ fn context_warning(state: &TuiState) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{percent:.0}% of the context window used · /compact frees context"
+        "{percent:.0}% of the context window used | /compact frees context"
     ))
 }
 
 fn composer_hint(state: &TuiState) -> Option<String> {
     let command = state.input.split_whitespace().next().unwrap_or_default();
     if state.running {
-        Some("enter steers the live turn · esc interrupts · shift+enter adds a newline".to_string())
+        Some("enter steers the live turn | esc interrupts | shift+enter adds a newline".to_string())
     } else if state.orchestration_pending {
-        Some("orchestration running · enter queues your message for after the run".to_string())
+        Some("orchestration running | enter queues your message for after the run".to_string())
     } else if !state.queued_messages.is_empty() {
         Some(format!(
-            "enter sends the next queued message ({} waiting) · shift+enter adds a newline",
+            "enter sends the next queued message ({} waiting) | shift+enter adds a newline",
             state.queued_messages.len()
         ))
     } else if state.shell_running {
@@ -20616,7 +20612,7 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             state.thread.current_provider
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
-        Some("/rewind [turn] · native rewind is Codex/OpenCode only · enter runs it".to_string())
+        Some("/rewind [turn] | native rewind is Codex/OpenCode only | enter runs it".to_string())
     } else if let Some(usage) = command_usage(&state.input) {
         let available = suggestions_for(state);
         let suffix = if available.is_empty() {
@@ -20624,9 +20620,9 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         } else if state.suggestion_index != 0 || !is_complete_command(state.input.trim()) {
             "tab or enter completes the selected choice"
         } else {
-            "tab completes · enter runs it"
+            "tab completes | enter runs it"
         };
-        Some(format!("/{usage} · {suffix}"))
+        Some(format!("/{usage} | {suffix}"))
     } else {
         context_warning(state)
     }
@@ -20673,7 +20669,7 @@ fn draw_composer(
         }
         let position = format!("{}/{}", clamped + 1, suggestions.len());
         rows.push(Line::styled(
-            format!("↑↓ select ({position}) · tab/enter complete · esc dismiss"),
+            format!("↑↓ select ({position}) | tab/enter complete | esc dismiss"),
             Style::default().fg(COLORS.muted),
         ));
         rows.push(Line::from(""));
@@ -20781,14 +20777,14 @@ fn draw_composer(
         ),
         Span::styled(
             format!(
-                " · {effective_model} · {} · mode {}{}",
+                " | {effective_model} | {} | mode {}{}",
                 describe_auth(provider_config),
                 effective_permission_mode(state.permission_mode, provider_config.permission_mode),
                 state
                     .thread
                     .reasoning_effort
                     .as_deref()
-                    .map(|effort| format!(" · effort {effort}"))
+                    .map(|effort| format!(" | effort {effort}"))
                     .unwrap_or_default()
             ),
             Style::default().fg(COLORS.muted),
@@ -20914,7 +20910,7 @@ fn draw_secondary_pane(
     let model = tab.thread.current_model.as_deref().unwrap_or("default");
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::styled(
-        format!("{provider}/{model} · {}", tab.thread.cwd),
+        format!("{provider}/{model} | {}", tab.thread.cwd),
         Style::default().fg(COLORS.muted),
     ));
     let skip = state.secondary_history.len().saturating_sub(50);
@@ -20958,7 +20954,7 @@ fn draw_secondary_pane(
             _ => {
                 lines.push(Line::styled(
                     format!(
-                        "{} · {}",
+                        "{} | {}",
                         message.provider.as_deref().unwrap_or("?"),
                         message.model.as_deref().unwrap_or("?")
                     ),
@@ -20979,7 +20975,7 @@ fn draw_secondary_pane(
         if run.running && run.tool_lines.is_empty() && run.streaming_text.is_empty() {
             if let Some(provider) = run.queued_provider {
                 lines.push(Line::styled(
-                    format!("· Queued for {provider}"),
+                    format!("○ Queued for {provider}"),
                     Style::default().fg(COLORS.muted),
                 ));
             } else {
@@ -21030,7 +21026,7 @@ fn draw_secondary_diff(frame: &mut ratatui::Frame, state: &TuiState, area: Rect,
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border))
         .title(Line::styled(
-            " diff · PgUp/PgDn scroll · alt+d close ",
+            " diff | PgUp/PgDn scroll | alt+d close ",
             Style::default().fg(COLORS.muted),
         ));
     let inner = block.inner(area);
@@ -21076,7 +21072,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
                 Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(" · {location} · {}", state.thread.title),
+                format!(" | {location} | {}", state.thread.title),
                 Style::default().fg(COLORS.muted),
             ),
         ])
@@ -21109,7 +21105,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     let right = Line::from(vec![
         Span::styled(cache_badge, Style::default().fg(cache_color)),
         Span::styled(
-            format!(" · {} in", format_token_count(total_input)),
+            format!(" | {} in", format_token_count(total_input)),
             Style::default().fg(COLORS.muted),
         ),
     ]);
@@ -21206,7 +21202,7 @@ impl TuiState {
         let profile_suffix = provider_config
             .profile
             .as_deref()
-            .map(|name| format!(" · profile: {name}"))
+            .map(|name| format!(" | profile: {name}"))
             .unwrap_or_default();
         let mut lines = vec![
             Line::from(vec![
@@ -21221,7 +21217,7 @@ impl TuiState {
                     Style::default().fg(COLORS.muted),
                 ),
                 Span::styled(
-                    "  one thread · every harness · pass the baton",
+                    "  one thread | every harness | pass the baton",
                     Style::default().fg(COLORS.muted),
                 ),
             ]),
@@ -21236,9 +21232,9 @@ impl TuiState {
                 ),
                 Span::styled(
                     if self.thread.session_mode == SessionMode::Orchestrate {
-                        " · thread "
+                        " | thread "
                     } else {
-                        " · "
+                        " | "
                     },
                     Style::default().fg(COLORS.muted),
                 ),
@@ -21261,14 +21257,14 @@ impl TuiState {
                     Style::default().fg(permission_color),
                 ),
                 Span::styled(
-                    format!(" · billing: {auth}{profile_suffix}"),
+                    format!(" | billing: {auth}{profile_suffix}"),
                     Style::default().fg(auth_color),
                 ),
             ]),
         ];
         if let Some(source) = &self.side_chat_of {
             lines.push(Line::styled(
-                format!("   side chat of {source} · the source thread is unchanged"),
+                format!("   side chat of {source} | the source thread is unchanged"),
                 Style::default().fg(COLORS.secondary),
             ));
         }
@@ -21525,7 +21521,7 @@ mod tests {
         show_diff_view(&mut state, diff);
         let screen = buffer_lines(&render_state(&state, 140, 40)).join("\n");
         assert!(state.diff_pane_visible.get());
-        assert!(screen.contains("diff · PgUp/PgDn scroll · alt+d close"));
+        assert!(screen.contains("diff | PgUp/PgDn scroll | alt+d close"));
         assert!(screen.contains("+line 1"), "{screen}");
         assert!(!screen.contains("+line 70"), "{screen}");
 
@@ -21553,7 +21549,7 @@ mod tests {
         show_diff_view(&mut state, diff);
         let screen = buffer_lines(&render_state(&state, 80, 20)).join("\n");
         assert!(!state.diff_pane_visible.get());
-        assert!(screen.contains("diff · /clear to close"), "{screen}");
+        assert!(screen.contains("diff | /clear to close"), "{screen}");
         assert!(!screen.contains("PgUp/PgDn scroll"), "{screen}");
     }
 
@@ -23638,9 +23634,9 @@ mod tests {
         assert!(text.contains("claude + global"), "{text}");
         assert!(text.contains("default session mode: single"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
-        assert!(text.contains("options: orchestrate · [single]"), "{text}");
-        assert!(text.contains("permission mode · read-only"), "{text}");
-        assert!(text.contains("api key · read-only"), "{text}");
+        assert!(text.contains("options: orchestrate | [single]"), "{text}");
+        assert!(text.contains("permission mode | read-only"), "{text}");
+        assert!(text.contains("api key | read-only"), "{text}");
     }
 
     #[test]
@@ -23793,7 +23789,7 @@ mod tests {
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("claude permission mode option: acceptEdits · read-only"));
+            .contains("claude permission mode option: acceptEdits | read-only"));
         assert!(!crate::config::config_path(home.path()).exists());
     }
 
@@ -23927,13 +23923,13 @@ mod tests {
         state.input = "/find ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
-            Some("/find <text> · enter runs it"),
+            Some("/find <text> | enter runs it"),
             "a free-form command has no choice to complete"
         );
         state.input = "/mcp add ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
-            Some("/mcp add <name> <command> [args...] · enter runs it")
+            Some("/mcp add <name> <command> [args...] | enter runs it")
         );
     }
 
@@ -24835,7 +24831,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("[x] Readme"), "{text}");
         assert!(text.contains("[x] CI"), "{text}");
-        assert!(text.contains("space toggle · enter submit"), "{text}");
+        assert!(text.contains("space toggle | enter submit"), "{text}");
 
         handle_key(
             &mut state,
@@ -27054,14 +27050,14 @@ mod tests {
         };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("review (codex · global) · Review the current diff"),
+            text.contains("review (codex | global) | Review the current diff"),
             "{text}"
         );
         assert!(!text.contains('\u{1b}'), "{text}");
         assert!(text.contains("safe\u{fffd}]0;title"), "{text}");
         assert_eq!(
             text.lines()
-                .filter(|line| line.contains("long (codex · global)"))
+                .filter(|line| line.contains("long (codex | global)"))
                 .count(),
             1
         );
@@ -27302,10 +27298,10 @@ mod tests {
                 .collect(),
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("skills (10) · 10/10"), "{text}");
-        assert!(text.contains("❯ skill-9 (codex · global)"), "{text}");
+        assert!(text.contains("skills (10) | 10/10"), "{text}");
+        assert!(text.contains("❯ skill-9 (codex | global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
-        assert!(!text.contains("skill-0 (codex · global)"), "{text}");
+        assert!(!text.contains("skill-0 (codex | global)"), "{text}");
         assert!(text.contains("enter insert"), "{text}");
         assert!(text.contains("i install"), "{text}");
         assert!(text.contains("u update"), "{text}");
@@ -27342,7 +27338,7 @@ mod tests {
                 .collect(),
         };
         let text = buffer_lines(&render_state(&state, 80, 16)).join("\n");
-        assert!(text.contains("skill-9 (codex · global)"), "{text}");
+        assert!(text.contains("skill-9 (codex | global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
     }
 
@@ -28496,11 +28492,11 @@ mod tests {
     fn permission_status_names_effective_selected_and_provider_default() {
         assert_eq!(
             permission_status_summary(PermissionMode::Default, PermissionMode::AcceptEdits),
-            "acceptEdits · selected default · provider default acceptEdits"
+            "acceptEdits | selected default | provider default acceptEdits"
         );
         assert_eq!(
             permission_status_summary(PermissionMode::Plan, PermissionMode::BypassPermissions),
-            "plan · selected plan · provider default bypassPermissions"
+            "plan | selected plan | provider default bypassPermissions"
         );
     }
 
@@ -28535,7 +28531,7 @@ mod tests {
         );
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("provider: claude"));
-        assert!(notice.contains("permissions: plan · selected plan · provider default default"));
+        assert!(notice.contains("permissions: plan | selected plan | provider default default"));
         assert!(notice.contains("limits: no snapshot for claude; /limits refreshes"));
         assert!(notice.contains("goal: ship (paused)"));
         assert!(notice.contains("turns: 1"));
@@ -28553,7 +28549,7 @@ mod tests {
         handle_command(&mut state, &store, &engine_command_sender, "/status");
         let notice = state.notice.clone().unwrap_or_default();
         assert!(
-            notice.contains("limits: claude · plus · primary 12% used · secondary 48% used · credits 12.50 · cached; /limits refreshes"),
+            notice.contains("limits: claude | plus | primary 12% used | secondary 48% used | credits 12.50 | cached; /limits refreshes"),
             "cached rate-limit plan missing from status: {notice}"
         );
     }
@@ -28619,7 +28615,7 @@ mod tests {
             }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("queue · 2 waiting"), "{text}");
+        assert!(text.contains("queue | 2 waiting"), "{text}");
         assert!(text.contains("1. first"), "{text}");
         assert!(text.contains("2. second line"), "{text}");
         assert!(!text.contains("rest"), "previews stay on one line");
@@ -28990,7 +28986,7 @@ mod tests {
         }
         assert_eq!(
             recent_thread_notice(&store, "/work", "draft", true, false).as_deref(),
-            Some("2 recent thread(s) in this folder · /threads to open one")
+            Some("2 recent thread(s) in this folder | /threads to open one")
         );
         assert!(recent_thread_notice(&store, "/work", "draft", true, true).is_none());
         assert!(recent_thread_notice(&store, "/work", "draft", false, false).is_none());
@@ -29043,9 +29039,9 @@ mod tests {
         for value in ["off", "1h", "4h", "tomorrow", "week", "forever"] {
             assert!(text.contains(value), "the picker omits {value}: {text}");
         }
-        assert!(text.contains("snooze · test"), "{text}");
+        assert!(text.contains("snooze | test"), "{text}");
         assert!(text.contains("enter apply"), "{text}");
-        assert!(text.contains("wake now · currently until woken"), "{text}");
+        assert!(text.contains("wake now | currently until woken"), "{text}");
         assert!(text.contains("until woken"), "{text}");
     }
 
@@ -29437,7 +29433,7 @@ mod tests {
 
         handle_command(&mut state, &store, &sender, "/snippets list");
         let notice = state.notice.clone().unwrap_or_default();
-        assert!(notice.contains("snippets · 1"), "{notice}");
+        assert!(notice.contains("snippets | 1"), "{notice}");
         assert!(notice.contains("/deploy"), "{notice}");
 
         handle_command(&mut state, &store, &sender, "/snippets remove deploy");
@@ -29872,7 +29868,7 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/snooze 1h");
         let notice = state.notice.clone().expect("a notice");
-        assert!(notice.starts_with("snoozed in 1 hour · until "), "{notice}");
+        assert!(notice.starts_with("snoozed in 1 hour | until "), "{notice}");
         let stored = store
             .lock()
             .unwrap()
@@ -30082,15 +30078,15 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(text.contains("limits"), "{text}");
         assert!(
-            text.contains("codex · plus · reported 2026-11-26T03:00:00Z"),
+            text.contains("codex | plus | reported 2026-11-26T03:00:00Z"),
             "{text}"
         );
-        assert!(text.contains("primary · 5h window · 12% used"), "{text}");
+        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
         assert!(
-            text.contains("secondary · 168h window · 48% used"),
+            text.contains("secondary | 168h window | 48% used"),
             "{text}"
         );
-        assert!(text.contains("credits · 12.50"), "{text}");
+        assert!(text.contains("credits | 12.50"), "{text}");
         assert!(
             text.contains("no rate-limit data from this harness"),
             "{text}"
@@ -30153,10 +30149,10 @@ mod tests {
         assert!(state.limits_error.is_none());
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(
-            text.contains("codex · plus · reported 2026-11-26T03:00:00Z"),
+            text.contains("codex | plus | reported 2026-11-26T03:00:00Z"),
             "{text}"
         );
-        assert!(text.contains("primary · 5h window · 12% used"), "{text}");
+        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
         assert!(!text.contains("refreshing rate limits"), "{text}");
         assert!(store
             .lock()
@@ -30300,7 +30296,7 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut reopened, &store, &engine_command_sender, "/limits");
         let text = buffer_lines(&render_state(&reopened, 100, 40)).join("\n");
-        assert!(text.contains("primary · 5h window · 12% used"), "{text}");
+        assert!(text.contains("primary | 5h window | 12% used"), "{text}");
     }
 
     #[test]
@@ -30696,7 +30692,7 @@ mod tests {
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(
-            text.contains("pin · ctrl+↑/↓ move · enter toggle · esc close"),
+            text.contains("pin | ctrl+↑/↓ move | enter toggle | esc close"),
             "{text}"
         );
         assert!(text.contains("thread 9"), "{text}");
@@ -30828,10 +30824,10 @@ mod tests {
         };
 
         state.overlay = Overlay::SwitchPicker { selected: 1 };
-        check(&mut state, "switch", "switch harness · enter select");
+        check(&mut state, "switch", "switch harness | enter select");
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
-        check(&mut state, "profiles", "profiles · 2/6");
+        check(&mut state, "profiles", "profiles | 2/6");
 
         std::fs::write(
             home.path().join("config.json"),
@@ -30842,10 +30838,10 @@ mod tests {
             provider: ProviderId::Codex,
             selected: 1,
         };
-        check(&mut state, "profile", "codex profile · 2/2");
+        check(&mut state, "profile", "codex profile | 2/2");
 
         state.overlay = Overlay::LoginPicker { selected: 1 };
-        check(&mut state, "login", "codex · run codex login");
+        check(&mut state, "login", "codex | run codex login");
 
         state.overlay = Overlay::CommandPalette {
             selected: 1,
@@ -30896,7 +30892,7 @@ mod tests {
             category_index: 1,
             value_index: 0,
         };
-        check(&mut state, "settings", "harness · read-only");
+        check(&mut state, "settings", "harness | read-only");
 
         state.overlay = Overlay::McpPicker { selected: 1 };
         check(&mut state, "mcp", "add server (typed)");
@@ -31211,7 +31207,7 @@ mod tests {
             _ => panic!("expected grep picker"),
         }
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(text.contains("case · word"), "{text}");
+        assert!(text.contains("case | word"), "{text}");
 
         handle_command(
             &mut state,
@@ -31452,7 +31448,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
         assert!(text.contains("0 loaded"), "{text}");
         assert!(text.contains("no matches in the loaded results"), "{text}");
-        assert!(!text.contains("· no matches ·"), "{text}");
+        assert!(!text.contains("| no matches |"), "{text}");
     }
 
     #[test]
@@ -32406,7 +32402,7 @@ mod tests {
         assert_eq!(text.matches('❯').count(), 1, "{text}");
         assert!(text.contains("❯ src/file9.rs"), "{text}");
         assert!(
-            text.contains("files · 10 · enter insert · ctrl+o open · esc close"),
+            text.contains("files | 10 | enter insert | ctrl+o open | esc close"),
             "{text}"
         );
     }
@@ -32422,7 +32418,7 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/files");
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("files · loading"), "{text}");
+        assert!(text.contains("files | loading"), "{text}");
         assert!(text.contains("esc closes"), "{text}");
         handle_key(
             &mut state,
@@ -32431,7 +32427,7 @@ mod tests {
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
         );
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("filter \"p\" · loading"), "{text}");
+        assert!(text.contains("filter \"p\" | loading"), "{text}");
         handle_key(
             &mut state,
             &store,
@@ -32685,7 +32681,7 @@ mod tests {
                 .notice
                 .as_deref()
                 .unwrap_or("")
-                .contains("files --ignored: no files here · cache directories are still pruned"),
+                .contains("files --ignored: no files here | cache directories are still pruned"),
             "{:?}",
             state.notice
         );
@@ -33366,7 +33362,7 @@ mod tests {
             _ => panic!("expected the command list"),
         }
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("tool calls · all turns · 2"), "{text}");
+        assert!(text.contains("tool calls | all turns | 2"), "{text}");
         assert!(text.contains("turn 1"), "{text}");
         assert!(text.contains("cargo test"), "{text}");
     }
@@ -33736,7 +33732,7 @@ mod tests {
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "orchestrate · current:",
+            "orchestrate | current:",
             "Orchestrate mode",
             "Single harness mode",
             "Plan-only goal",
@@ -33789,7 +33785,7 @@ mod tests {
         assert!(matches!(state.overlay, Overlay::GoalPicker { selected: 0 }));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "goal · current: ship the reviewer gate",
+            "goal | current: ship the reviewer gate",
             "Set a new goal",
             "Pause goal",
             "Resume goal",
@@ -33840,7 +33836,7 @@ mod tests {
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthPicker { selected: 0 };
         let first = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(first.contains("billing mode · 1/12"), "{first}");
+        assert!(first.contains("billing mode | 1/12"), "{first}");
         assert!(first.contains("claude subscription"), "{first}");
         assert!(first.contains("cursor api"), "{first}");
         assert!(
@@ -33851,19 +33847,19 @@ mod tests {
         let selected = first
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api ·"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
             })
             .count();
         assert_eq!(selected, 1, "{first}");
 
         state.overlay = Overlay::AuthPicker { selected: 11 };
         let last = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(last.contains("billing mode · 12/12"), "{last}");
+        assert!(last.contains("billing mode | 12/12"), "{last}");
         assert!(last.contains("antigravity api"), "{last}");
         let selected = last
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api ·"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
             })
             .count();
         assert_eq!(selected, 1, "{last}");
@@ -33876,13 +33872,13 @@ mod tests {
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthPicker { selected: 11 };
         let text = buffer_lines(&render_state(&state, 120, 16)).join("\n");
-        assert!(text.contains("billing mode · 12/12"), "{text}");
+        assert!(text.contains("billing mode | 12/12"), "{text}");
         assert!(text.contains("antigravity api"), "{text}");
         assert!(!text.contains("claude subscription"), "{text}");
         let selected = text
             .lines()
             .filter(|line| {
-                line.contains('❯') && (line.contains(" subscription") || line.contains(" api ·"))
+                line.contains('❯') && (line.contains(" subscription") || line.contains(" api |"))
             })
             .count();
         assert_eq!(selected, 1, "{text}");
@@ -33958,10 +33954,10 @@ mod tests {
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "codex profile · 3/3",
-            "default ·",
-            "personal · mode subscription",
-            "work · mode api · key PROFILE_KEY",
+            "codex profile | 3/3",
+            "default |",
+            "personal | mode subscription",
+            "work | mode api | key PROFILE_KEY",
             "● work",
             "enter apply",
         ] {
@@ -34218,7 +34214,7 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("● default"), "{text}");
         assert!(!text.contains("● work"), "{text}");
-        assert!(text.contains("codex profile · 1/2"), "{text}");
+        assert!(text.contains("codex profile | 1/2"), "{text}");
     }
 
     #[test]
@@ -34891,7 +34887,7 @@ mod tests {
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
-        assert!(text.contains("antigravity · no CLI login"), "{text}");
+        assert!(text.contains("antigravity | no CLI login"), "{text}");
         assert!(text.contains("enter run"), "{text}");
     }
 
@@ -35037,11 +35033,11 @@ mod tests {
         assert!(labels.iter().any(|label| label.ends_with("topic.md")));
         assert!(labels.contains(&"Open auto-memory folder"));
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
-        assert!(text.contains("Memory ·"), "{text}");
+        assert!(text.contains("Memory |"), "{text}");
         assert!(text.contains("←→ toggle"), "{text}");
         assert!(text.contains("enter open"), "{text}");
         assert!(
-            text.contains("Auto-memory  user unset · effective on · default"),
+            text.contains("Auto-memory  user unset | effective on | default"),
             "{text}"
         );
         let last = match &state.overlay {
@@ -35294,7 +35290,7 @@ mod tests {
         }
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
         assert!(text.contains("rule-11.md"), "{text}");
-        assert!(text.contains("Memory · 13/"), "{text}");
+        assert!(text.contains("Memory | 13/"), "{text}");
     }
 
     #[test]
@@ -35475,7 +35471,7 @@ mod tests {
         assert_eq!(*selected, 0);
         assert_eq!(status.changed_files(), vec!["dirty.txt".to_string()]);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Git ·"), "{text}");
+        assert!(text.contains("Git |"), "{text}");
         assert!(text.contains("Commit all changes"), "{text}");
         assert!(text.contains("Commit staged changes"), "{text}");
         assert!(text.contains("Push current branch"), "{text}");
@@ -35515,7 +35511,7 @@ mod tests {
         assert_eq!(plan.files, vec!["dirty.txt".to_string()]);
         assert!(plan.message.starts_with("baton: update"));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Commit ·"), "{text}");
+        assert!(text.contains("Commit |"), "{text}");
         assert!(text.contains("message: baton: update"), "{text}");
         handle_key(
             &mut state,
@@ -35828,7 +35824,7 @@ exit 1
         assert_eq!(plan.method, crate::git_workflow::PrMergeMethod::Squash);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("Merge pull request #42 · Squash and merge"),
+            text.contains("Merge pull request #42 | Squash and merge"),
             "{text}"
         );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
@@ -35933,7 +35929,7 @@ exit 1
         assert_eq!(plan.number, 42);
         assert_eq!(plan.action, crate::git_workflow::PrReviewAction::Approve);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Review pull request #42 · Approve"), "{text}");
+        assert!(text.contains("Review pull request #42 | Approve"), "{text}");
         assert!(text.contains("head:"), "{text}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
@@ -36038,9 +36034,9 @@ exit 1
         assert_eq!(report.pr.number, 42);
         assert_eq!(report.checks.len(), 2);
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("Git checks · #42"), "{text}");
-        assert!(text.contains("✓ Test · SUCCESS"), "{text}");
-        assert!(text.contains("· Lint · PENDING · waiting"), "{text}");
+        assert!(text.contains("Git checks | #42"), "{text}");
+        assert!(text.contains("✓ Test | SUCCESS"), "{text}");
+        assert!(text.contains("○ Lint | PENDING | waiting"), "{text}");
 
         handle_key(
             &mut state,
@@ -36148,7 +36144,7 @@ exit 1
         assert!(plan.body.contains("- Add feature"));
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("Pull request · example/repo · feat/pr → origin/main"),
+            text.contains("Pull request | example/repo | feat/pr → origin/main"),
             "{text}"
         );
         assert!(text.contains("title: Add feature"), "{text}");
@@ -36256,7 +36252,7 @@ exit 1
             key(KeyCode::Enter),
         );
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Push ·"), "{text}");
+        assert!(text.contains("Push |"), "{text}");
         assert!(text.contains("branch main -> origin/main"), "{text}");
         assert!(text.contains("never force"), "{text}");
         assert!(text.contains("ahead 1"), "{text}");
@@ -36498,7 +36494,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/help all");
         let first = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(first.contains("help ·"), "{first}");
+        assert!(first.contains("help |"), "{first}");
         assert!(first.contains("/help"), "{first}");
         assert!(
             !first.contains("/exit"),
@@ -36993,7 +36989,7 @@ exit 1
         assert!(shell.output.contains("hello"), "{}", shell.output);
         assert_eq!(shell.exit_code, Some(0));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("shell · !printf hello"), "{text}");
+        assert!(text.contains("shell | !printf hello"), "{text}");
         assert!(text.contains("hello"), "{text}");
         assert!(state.notice.as_deref().unwrap_or("").contains("exit 0"));
     }
@@ -37997,13 +37993,13 @@ exit 1
         let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
             panic!("expected the usage report");
         };
-        assert_eq!(title, "this thread · by model");
+        assert_eq!(title, "this thread | by model");
         let report = lines.join("\n");
         assert!(report.contains("gpt-6.1-sol"), "{report}");
         assert!(report.contains("1 turns"), "{report}");
         assert!(report.contains("total"), "{report}");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("usage · this thread · by model"), "{text}");
+        assert!(text.contains("usage | this thread | by model"), "{text}");
     }
 
     #[test]
@@ -38068,11 +38064,11 @@ exit 1
         assert!(matches!(state.overlay, Overlay::PlanView { scroll: 0 }));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "plan · 1/3 done",
+            "plan | 1/3 done",
             "two steps",
             "✓ first",
             "▸ second",
-            "· third",
+            "○ third",
             "(high\u{fffd})",
         ] {
             assert!(text.contains(value), "{value} missing: {text}");
@@ -38107,7 +38103,7 @@ exit 1
         );
         handle_command(&mut state, &store, &engine_command_sender, "/plan");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("plan · markdown"), "{text}");
+        assert!(text.contains("plan | markdown"), "{text}");
         assert!(text.contains("Ship it"), "{text}");
         assert!(text.contains("• run checks"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
@@ -38123,7 +38119,7 @@ exit 1
             },
         );
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("plan · file"), "{text}");
+        assert!(text.contains("plan | file"), "{text}");
         assert!(
             text.contains("file plan: file:///workspace/PLAN.md"),
             "{text}"
@@ -38439,7 +38435,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/plan");
         let text = buffer_lines(&render_state(&state, 50, 24)).join("\n");
-        for value in ["tail-explanation", "plan · 0/1 done"] {
+        for value in ["tail-explanation", "plan | 0/1 done"] {
             assert!(text.contains(value), "{value} missing: {text}");
         }
         handle_key(
@@ -38477,7 +38473,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/plan");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("plan · 0/1 done · turn turn-plan"), "{text}");
+        assert!(text.contains("plan | 0/1 done | turn turn-plan"), "{text}");
     }
 
     fn sample_plan_event(provider: crate::types::ProviderId) -> TurnEvent {
@@ -40122,7 +40118,7 @@ exit 1
         state.thread.current_model = Some("thread-model".to_string());
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("orchestrate · thread claude/thread-model"),
+            text.contains("orchestrate | thread claude/thread-model"),
             "{text}"
         );
         assert!(!text.contains("coordinator claude/thread-model"), "{text}");
@@ -40782,11 +40778,11 @@ exit 1
         let text = buffer_lines(&buffer).join("\n");
         assert!(text.contains("Orchestrating"), "{text}");
         assert!(
-            text.contains("[1] first task · codex/gpt-test · running"),
+            text.contains("[1] first task | codex/gpt-test | running"),
             "{text}"
         );
         assert!(text.contains("[2] second task"), "{text}");
-        assert!(text.contains("failed · boom"), "{text}");
+        assert!(text.contains("failed | boom"), "{text}");
     }
 
     #[test]
@@ -41439,7 +41435,7 @@ exit 1
         assert_eq!(entries.len(), 3);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "subagents · 3",
+            "subagents | 3",
             "Explore the parser",
             "Review docs",
             "Run tests",
@@ -41488,11 +41484,11 @@ exit 1
             panic!("expected the agents picker");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Explore · Find the parser");
+        assert_eq!(entries[0].label, "Explore | Find the parser");
         assert_eq!(entries[0].status, "done");
         assert_eq!(entries[0].turn, 3);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Explore · Find the parser"), "{text}");
+        assert!(text.contains("Explore | Find the parser"), "{text}");
         assert!(text.contains("turn 3"), "{text}");
     }
 
@@ -41515,11 +41511,11 @@ exit 1
             panic!("expected the agents picker");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Explore · Find the parser");
+        assert_eq!(entries[0].label, "Explore | Find the parser");
         assert_eq!(entries[0].status, "running");
         assert!(entries[0].live);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("running · live"), "{text}");
+        assert!(text.contains("running | live"), "{text}");
 
         apply_turn_event(
             &mut state,
@@ -41532,10 +41528,10 @@ exit 1
         );
         assert_eq!(state.live_subagents.len(), 1);
         assert_eq!(state.live_subagents[0].status, "done");
-        assert_eq!(state.live_subagents[0].label, "Explore · found the parser");
+        assert_eq!(state.live_subagents[0].label, "Explore | found the parser");
         handle_command(&mut state, &store, &sender, "/agents");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("done · live"), "{text}");
+        assert!(text.contains("done | live"), "{text}");
 
         apply_turn_event(
             &mut state,
@@ -41630,7 +41626,7 @@ exit 1
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         for value in [
-            "queue · 2 waiting",
+            "queue | 2 waiting",
             "1. first",
             "enter send",
             "e edit",
@@ -41773,11 +41769,11 @@ exit 1
         let screen = buffer_lines(&render_state(&state, 120, 34)).join("\n");
         assert!(screen.contains("roles (4)"), "{screen}");
         assert!(
-            screen.contains("orchestrator · codex/rits/deepseek-v4.1-flash · config user"),
+            screen.contains("orchestrator | codex/rits/deepseek-v4.1-flash | config user"),
             "{screen}"
         );
         assert!(
-            screen.contains("implementor · codex/rits/deepseek-v4.1-flash"),
+            screen.contains("implementor | codex/rits/deepseek-v4.1-flash"),
             "{screen}"
         );
         assert!(screen.contains("enter details"), "{screen}");
@@ -41804,7 +41800,7 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("implementor · codex/rits/deepseek-v4.1-flash"));
+            .contains("implementor | codex/rits/deepseek-v4.1-flash"));
         assert!(matches!(state.overlay, Overlay::RolesPicker { .. }));
     }
 
@@ -41904,7 +41900,7 @@ exit 1
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(screen.contains("hi"), "{screen}");
-        assert!(screen.contains("terminal · running"), "{screen}");
+        assert!(screen.contains("terminal | running"), "{screen}");
 
         handle_key(
             &mut state,
@@ -42461,7 +42457,7 @@ exit 1
         assert!(
             suggestions
                 .iter()
-                .any(|suggestion| suggestion.description.starts_with("schedule ·")),
+                .any(|suggestion| suggestion.description.starts_with("schedule |")),
             "{suggestions:?}"
         );
     }

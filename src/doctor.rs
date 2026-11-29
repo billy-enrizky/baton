@@ -239,7 +239,7 @@ pub fn render(report: &DoctorReport) -> String {
             .map(|path| format!("ready ({})", path.display()))
             .unwrap_or_else(|| "missing".to_string());
         lines.push(format!(
-            "  {}: {} · model={} · profile={} · auth={} · mode={} · {}",
+            "  {}: {} | model={} | profile={} | auth={} | mode={} | {}",
             provider.provider,
             status,
             provider.model,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live greeting regression: `hi` in default orchestrate mode answers directly.
 
-Guards the reported `goal · hi` / `run failed · planner returned no tasks`
+Guards the reported `goal | hi` / `run failed | planner returned no tasks`
 regression. Uses a throwaway git repo and BATON_HOME; spends one small model
 turn on the configured Codex default.
 """
@@ -83,8 +83,8 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         raw = bytes(transcript).decode("utf-8", "replace")
         result = {
             "no_planner_failure": "planner returned no tasks" not in raw and "run failed" not in raw,
-            "no_orchestration_line": "goal ·" not in final,
-            "reply_present": "codex ·" in final,
+            "no_orchestration_line": "goal |" not in final,
+            "reply_present": "codex |" in final,
         }
         os.write(master, b"/quit\r")
         probe.pump(master, 0.5, transcript)

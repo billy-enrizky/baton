@@ -88,7 +88,7 @@ def main() -> int:
 
         os.write(master, b"\x0b")
         if not wait_for_screen(
-            master, "palette ·", args.timeout, transcript, args.width, args.height
+            master, "palette |", args.timeout, transcript, args.width, args.height
         ):
             missing.append("palette header")
         opened = screen_text(transcript, args.width, args.height)

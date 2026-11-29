@@ -292,7 +292,7 @@ baton threads
 
 `baton threads` lists each thread's short id, title, harness, effective profile, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
 
-`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
+`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton project remove <path>` removes only the registration; threads and their project identity stay. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
 
 ### 4.5 Keep several threads open
 

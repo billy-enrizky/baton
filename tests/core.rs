@@ -758,6 +758,89 @@ fn project_add_registers_a_directory_and_projects_json_lists_it() {
 }
 
 #[test]
+fn project_remove_unregisters_a_project_and_keeps_threads() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let canonical = project.path().canonicalize().unwrap();
+
+    let added = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "add", project.path().to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "kept thread".to_string(),
+            cwd: canonical.to_string_lossy().to_string(),
+            current_provider: ProviderId::Claude,
+            current_model: None,
+        })
+        .unwrap();
+    drop(store);
+
+    let removed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "remove",
+            project.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&removed.stdout).unwrap();
+    assert_eq!(value["removed"], true);
+    assert_eq!(value["path"], canonical.to_string_lossy().to_string());
+
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let projects = value["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "the thread keeps the project visible");
+    assert_eq!(projects[0]["threads"], 1);
+    assert_eq!(projects[0]["latest_thread"], thread.id);
+
+    let again = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "remove",
+            project.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(value["removed"], false);
+
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "remove",
+            home.path().join("missing").to_str().unwrap(),
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        missing.status.success(),
+        "removing a missing path is a no-op"
+    );
+}
+
+#[test]
 fn projects_json_lists_recent_projects_and_limit() {
     let home = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();

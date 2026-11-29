@@ -853,6 +853,12 @@ enum Overlay {
         provider: ProviderId,
         selected: usize,
     },
+    ProfileName {
+        provider: ProviderId,
+        template: String,
+        name: String,
+        error: Option<String>,
+    },
     LoginPicker {
         selected: usize,
     },
@@ -8688,11 +8694,83 @@ fn handle_key(
                         state.overlay = Overlay::ProfilePicker { provider, selected };
                     }
                 }
+                KeyCode::Char('n') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let template = rows
+                        .get(selected)
+                        .cloned()
+                        .unwrap_or_else(|| "default".to_string());
+                    state.overlay = Overlay::ProfileName {
+                        provider,
+                        template,
+                        name: String::new(),
+                        error: None,
+                    };
+                }
                 _ => {
                     state.overlay = Overlay::ProfilePicker { provider, selected };
                 }
             }
         }
+        Overlay::ProfileName {
+            provider,
+            template,
+            mut name,
+            error,
+        } => match key.code {
+            KeyCode::Esc => open_profile_picker(state, provider),
+            KeyCode::Enter => match create_profile_from(state, provider, &template, &name) {
+                Ok(created) => {
+                    let (rows, _) = profile_rows(state, provider);
+                    let selected = rows.iter().position(|row| row == &created).unwrap_or(0);
+                    state.overlay = Overlay::ProfilePicker { provider, selected };
+                }
+                Err(message) => {
+                    state.overlay = Overlay::ProfileName {
+                        provider,
+                        template,
+                        name,
+                        error: Some(message),
+                    };
+                }
+            },
+            KeyCode::Backspace => {
+                name.pop();
+                state.overlay = Overlay::ProfileName {
+                    provider,
+                    template,
+                    name,
+                    error: None,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                name.clear();
+                state.overlay = Overlay::ProfileName {
+                    provider,
+                    template,
+                    name,
+                    error: None,
+                };
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL) && name.chars().count() < 32 =>
+            {
+                name.push(character);
+                state.overlay = Overlay::ProfileName {
+                    provider,
+                    template,
+                    name,
+                    error: None,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::ProfileName {
+                    provider,
+                    template,
+                    name,
+                    error,
+                };
+            }
+        },
         Overlay::LoginPicker { mut selected } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -14781,6 +14859,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 let file = crate::config::load_config_file(&state.home).unwrap_or_default();
                 crate::config::profile_names(&file, *provider).len() + 5
             }
+            Overlay::ProfileName { .. } => 6,
             Overlay::OrchestratePicker { .. } => 7,
             Overlay::GoalPicker { .. } => 7,
             Overlay::QueuePicker { .. } => state.queued_messages.len().min(8) + 5,
@@ -14989,6 +15068,19 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProfilePicker { provider, selected } => {
                 draw_profile_picker(frame, chunks[2], state, *provider, *selected)
             }
+            Overlay::ProfileName {
+                provider,
+                template,
+                name,
+                error,
+            } => draw_profile_name(
+                frame,
+                chunks[2],
+                *provider,
+                template,
+                name,
+                error.as_deref(),
+            ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
@@ -17353,6 +17445,46 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
     true
 }
 
+fn create_profile_from(
+    state: &mut TuiState,
+    provider: ProviderId,
+    template: &str,
+    name: &str,
+) -> Result<String, String> {
+    let name = name.trim();
+    if !crate::config::is_safe_profile_name(name) {
+        return Err(
+            "profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved".into(),
+        );
+    }
+    let mut file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    let entry = if template == "default" {
+        file.providers
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        file.profiles
+            .get(provider.as_str())
+            .and_then(|profiles| profiles.get(template))
+            .cloned()
+            .ok_or_else(|| format!("source profile {template} no longer exists"))?
+    };
+    let profiles = file
+        .profiles
+        .entry(provider.as_str().to_string())
+        .or_default();
+    if profiles.contains_key(name) {
+        return Err(format!("{provider} already has a profile named {name}"));
+    }
+    profiles.insert(name.to_string(), entry);
+    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    state.notice = Some(format!("{provider} profile {name} created from {template}"));
+    Ok(name.to_string())
+}
+
 fn describe_auth_entry(auth: &crate::config::ProviderAuthFile) -> String {
     let mode = auth.mode.map(|mode| mode.as_str()).unwrap_or("auto");
     let mut parts = vec![format!("mode {mode}")];
@@ -17853,7 +17985,7 @@ fn draw_profile_picker(
     let position = format!(" · {}/{}", selected + 1, count);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{} profile{position} · ↑↓ select · enter apply · esc close",
+            "{} profile{position} · ↑↓ select · enter apply · n new · esc close",
             provider_label(provider)
         ),
         Style::default().fg(COLORS.muted),
@@ -17885,6 +18017,46 @@ fn draw_profile_picker(
         lines.push(Line::styled(
             format!("{cursor} {marker} {row} · {detail}"),
             style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_profile_name(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    template: &str,
+    name: &str,
+    error: Option<&str>,
+) {
+    let shown = crate::sanitize::sanitize_terminal_text(name);
+    let mut lines = vec![
+        Line::styled(
+            format!("new {} profile from {template}", provider_label(provider)),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "type a name · enter create · esc cancel",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::from(vec![
+            Span::raw("name: "),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
         ));
     }
     let block = Block::default()
@@ -33920,6 +34092,155 @@ mod tests {
         assert!(text.contains("● default"), "{text}");
         assert!(!text.contains("● work"), "{text}");
         assert!(text.contains("codex profile · 1/2"), "{text}");
+    }
+
+    #[test]
+    fn profile_picker_can_clone_a_profile_by_name() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/profile codex");
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('n')),
+        );
+        match &state.overlay {
+            Overlay::ProfileName {
+                provider,
+                template,
+                name,
+                ..
+            } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(template, "work");
+                assert!(name.is_empty());
+            }
+            _ => panic!("expected the name overlay"),
+        }
+        for character in "personal".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("created from work"), "{notice}");
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let cloned = &file.profiles["codex"]["personal"];
+        assert_eq!(cloned.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(cloned.api_key_env.as_deref(), Some("WORK_KEY"));
+        assert_eq!(file.active_profiles["codex"], "work");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread_profile(&state.thread.id, ProviderId::Codex)
+                .unwrap(),
+            None,
+            "creating a profile does not activate or pin it"
+        );
+    }
+
+    #[test]
+    fn profile_name_refuses_duplicates_and_unsafe_names() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.overlay = Overlay::ProfileName {
+            provider: ProviderId::Codex,
+            template: "work".into(),
+            name: "work".into(),
+            error: None,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileName {
+                error: Some(error), ..
+            } => assert!(
+                error.contains("already has a profile named work"),
+                "{error}"
+            ),
+            _ => panic!("expected the name overlay"),
+        }
+
+        state.overlay = Overlay::ProfileName {
+            provider: ProviderId::Codex,
+            template: "work".into(),
+            name: "bad/name".into(),
+            error: None,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileName {
+                error: Some(error), ..
+            } => assert!(error.contains("profile names use"), "{error}"),
+            _ => panic!("expected the name overlay"),
+        }
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
     }
 
     #[test]

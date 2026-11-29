@@ -136,7 +136,7 @@ fn main_result(started: Instant) -> Result<()> {
             }
             return Ok(());
         }
-        cli::Commands::Exec { prompt, json, stream_json, no_review } => {
+        cli::Commands::Exec { prompt, json, stream_json, no_review, no_handoff } => {
             if cli.mode.is_some() {
                 anyhow::bail!(
                     "--mode applies to the interactive TUI; use `baton orchestrate` for a non-interactive run"
@@ -278,7 +278,7 @@ fn main_result(started: Instant) -> Result<()> {
                 thread_id: thread.id.clone(),
                 text: prompt,
                 permission_mode,
-                skip_handoff: false,
+                skip_handoff: no_handoff,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,

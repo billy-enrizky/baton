@@ -44,4 +44,4 @@ Baton does not write keys into the transcript. A harness message or a command ou
 
 ## Output sanitization
 
-Baton replaces terminal control characters, bidi controls, and invisible formatting characters in harness and command output before it draws them. Diff paths and line text get the same treatment. Machine JSON is left exactly as the provider sent it.
+Baton replaces terminal control characters, bidi controls, and invisible formatting characters in harness and command output before it draws them. Diff paths, line text, and every cell of an interactive terminal pane get the same treatment. Machine JSON is left exactly as the provider sent it.

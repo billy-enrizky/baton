@@ -274,6 +274,15 @@ pub enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// List recent projects across all threads
+    Projects {
+        /// Emit a JSON object
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of projects
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// List threads that need attention across all projects
     Inbox {
         /// Emit a JSON array

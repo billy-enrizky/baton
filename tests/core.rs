@@ -695,6 +695,77 @@ fn pin_order_key_backfills_on_open() {
 }
 
 #[test]
+fn projects_json_lists_recent_projects_and_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    store
+        .create_thread(NewThread {
+            title: "first".to_string(),
+            cwd: first.path().to_string_lossy().to_string(),
+            current_provider: ProviderId::Claude,
+            current_model: None,
+        })
+        .unwrap();
+    let newer = store
+        .create_thread(NewThread {
+            title: "second".to_string(),
+            cwd: second.path().to_string_lossy().to_string(),
+            current_provider: ProviderId::Claude,
+            current_model: None,
+        })
+        .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    let projects = value["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 2, "{projects:?}");
+    assert_eq!(
+        projects[0]["path"],
+        second.path().to_string_lossy().to_string()
+    );
+    assert_eq!(projects[0]["latest_thread"], newer.id);
+    assert_eq!(projects[0]["latest_title"], "second");
+    assert_eq!(projects[0]["threads"], 1);
+    assert_eq!(
+        projects[1]["path"],
+        first.path().to_string_lossy().to_string()
+    );
+
+    let limited = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json", "--limit", "1"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(limited.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&limited.stdout).unwrap();
+    let projects = value["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0]["latest_thread"], newer.id);
+
+    let plain = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("projects")
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let text = String::from_utf8_lossy(&plain.stdout);
+    assert!(text.contains("second"), "{text}");
+    assert!(text.contains("1 threads"), "{text}");
+}
+
+#[test]
 fn threads_json_reports_pinned() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

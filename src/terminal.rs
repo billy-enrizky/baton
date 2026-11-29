@@ -541,6 +541,20 @@ mod tests {
         panic!("the pane never saw an exit");
     }
 
+    /// Keeps reading the pty until the screen satisfies the probe. The child
+    /// can exit before the last read returns, so one pump after an exit is not
+    /// enough on a slow host.
+    fn pump_until(pane: &mut TerminalPane, mut done: impl FnMut(&TerminalPane) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            pane.pump().unwrap();
+            if done(pane) || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn rendered_text(pane: &TerminalPane) -> String {
         pane.render()
             .iter()
@@ -579,20 +593,10 @@ mod tests {
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
 
         let exit = pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("hello-pane"));
 
         assert!(exit.success(), "{exit:?}");
-        let text = pane
-            .render()
-            .iter()
-            .map(|line| {
-                line.spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = rendered_text(&pane);
         assert!(text.contains("hello-pane"), "{text}");
     }
 
@@ -601,7 +605,7 @@ mod tests {
         let (program, args) = sh("printf 'left\u{202e}right\u{200b}end\n'");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
         let exit = pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("left"));
         assert!(exit.success(), "{exit:?}");
 
         let rendered = rendered_text(&pane);
@@ -655,7 +659,7 @@ mod tests {
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
 
         let exit = pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("line-200"));
         assert!(exit.success(), "{exit:?}");
         let live = rendered_text(&pane);
         assert!(live.contains("line-200"), "{live}");
@@ -676,7 +680,7 @@ mod tests {
         let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
         pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("line-200"));
 
         pane.scroll_up(100_000);
         let clamped = pane.scroll_offset();
@@ -720,7 +724,9 @@ mod tests {
         let (program, args) = sh("printf 'first\nsecond\n'");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
         pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| {
+            pane.capture_visible().starts_with("first\nsecond")
+        });
 
         let captured = pane.capture_visible();
         assert!(captured.starts_with("first\nsecond"), "{captured:?}");

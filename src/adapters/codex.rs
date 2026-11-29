@@ -484,6 +484,12 @@ impl CodexAdapter {
                     cost_usd: None,
                 };
                 *turn_usage = Some(usage);
+                if let Some(tokens) = token_usage
+                    .get("modelContextWindow")
+                    .and_then(Value::as_i64)
+                {
+                    let _ = emit.send(TurnEvent::ContextWindow { tokens });
+                }
                 let _ = emit.send(TurnEvent::Usage { usage });
             }
             return;

@@ -45,6 +45,9 @@ pub struct ThreadRow {
     pub archived_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// The repository identity in effect when the thread was created. Worktree
+    /// threads keep it after the worktree directory is removed.
+    pub project_root: Option<String>,
 }
 
 /// Why an archive or unarchive did or did not change a thread. A running turn
@@ -564,7 +567,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -901,6 +904,7 @@ SELECT
     threads.snoozed_at,
     threads.snoozed_until,
     threads.archived_at,
+    threads.project_root,
     threads.context_window,
     threads.context_used,
     threads.context_model,
@@ -1010,6 +1014,7 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
     ensure_column(db, "threads", "snoozed_at", "TEXT")?;
     ensure_column(db, "threads", "snoozed_until", "TEXT")?;
     ensure_column(db, "threads", "archived_at", "TEXT")?;
+    ensure_column(db, "threads", "project_root", "TEXT")?;
     ensure_column(db, "threads", "context_window", "INTEGER")?;
     ensure_column(db, "threads", "context_used", "INTEGER")?;
     ensure_column(db, "threads", "context_model", "TEXT")?;
@@ -1017,7 +1022,46 @@ fn ensure_thread_columns(db: &Connection) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS threads_pin_order_idx ON threads(pin_order_key DESC) WHERE pin_order_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS threads_pin_backfill_idx ON threads(updated_at) WHERE pinned = 1 AND (pin_order_key IS NULL OR pin_order_key = '');",
     )?;
+    backfill_thread_project_roots(db)?;
     backfill_pin_order_keys(db)
+}
+
+/// Fills the project identity for threads written before the column existed.
+/// Distinct working directories are resolved once, and a missing directory is
+/// left NULL because its identity cannot be recovered.
+fn backfill_thread_project_roots(db: &Connection) -> Result<()> {
+    let rows = {
+        let mut statement = db.prepare("SELECT id, cwd FROM threads WHERE project_root IS NULL")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut roots: HashMap<String, Option<String>> = HashMap::new();
+    let tx = db.unchecked_transaction()?;
+    for (id, cwd) in rows {
+        let root = roots
+            .entry(cwd.clone())
+            .or_insert_with(|| {
+                crate::worktree::project_identity_root(Path::new(&cwd))
+                    .map(|path| path.to_string_lossy().to_string())
+                    .or_else(|| Path::new(&cwd).is_dir().then(|| cwd.clone()))
+            })
+            .clone();
+        if let Some(root) = root {
+            tx.execute(
+                "UPDATE threads SET project_root = ? WHERE id = ? AND project_root IS NULL",
+                params![root, id],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn path_candidates(cwd: &Path) -> Vec<std::path::PathBuf> {
@@ -1200,6 +1244,7 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         archived_at: row.get(16)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        project_root: row.get(17)?,
     })
 }
 
@@ -1252,11 +1297,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -1457,9 +1502,12 @@ impl BatonStore {
         session_mode: SessionMode,
     ) -> Result<ThreadRow> {
         let now = now_iso();
+        let project_root = crate::worktree::project_identity_root(Path::new(&input.cwd))
+            .map(|path| path.to_string_lossy().to_string())
+            .or_else(|| Path::new(&input.cwd).is_dir().then(|| input.cwd.clone()));
         self.write_execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, session_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'default', NULL, 0, ?, ?, ?)",
-            params![id, input.title, input.cwd, input.current_provider.as_str(), input.current_model, session_mode.as_str(), now, now],
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, session_mode, created_at, updated_at, project_root) VALUES (?, ?, ?, ?, ?, 'default', NULL, 0, ?, ?, ?, ?)",
+            params![id, input.title, input.cwd, input.current_provider.as_str(), input.current_model, session_mode.as_str(), now, now, project_root],
         )?;
         Ok(ThreadRow {
             id,
@@ -1477,6 +1525,7 @@ impl BatonStore {
             snoozed_at: None,
             snoozed_until: None,
             archived_at: None,
+            project_root,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -1858,6 +1907,7 @@ impl BatonStore {
             snoozed_at: None,
             snoozed_until: None,
             archived_at: None,
+            project_root: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -2977,6 +3027,7 @@ impl BatonStore {
                         archived_at: row.get(16)?,
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
+                        project_root: row.get(17)?,
                     })
                 },
             )
@@ -5658,7 +5709,7 @@ mod tests {
                updated_at TEXT,
                covered_turn INTEGER NOT NULL DEFAULT 0
              );
-             PRAGMA user_version = 11;",
+             PRAGMA user_version = 12;",
         )
         .unwrap();
         drop(db);
@@ -5672,6 +5723,43 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn thread_project_root_is_stored_and_backfilled() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "project root".to_string(),
+                cwd: work.path().to_string_lossy().to_string(),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        assert_eq!(
+            thread.project_root.as_deref(),
+            Some(work.path().to_string_lossy().as_ref())
+        );
+
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE threads SET project_root = NULL WHERE id = ?",
+                params![thread.id],
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", 11).unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let reloaded = store.get_thread(&thread.id).unwrap().unwrap();
+        assert_eq!(
+            reloaded.project_root.as_deref(),
+            Some(work.path().to_string_lossy().as_ref()),
+            "the migration path fills a missing project root"
+        );
     }
 
     #[cfg(unix)]

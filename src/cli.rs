@@ -654,6 +654,33 @@ pub enum ProjectCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Trust the current setup config of a project
+    Trust {
+        /// Project directory
+        path: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove trust from a project
+    Untrust {
+        /// Project directory or its registered root
+        path: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the trusted setup commands of a project
+    Setup {
+        /// Project directory
+        path: PathBuf,
+        /// Skip the run confirmation
+        #[arg(long)]
+        yes: bool,
+        /// Emit one JSON result object instead of progress lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]

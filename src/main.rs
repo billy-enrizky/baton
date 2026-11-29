@@ -143,6 +143,7 @@ fn main_result(started: Instant) -> Result<()> {
             no_review,
             no_handoff,
             preview_handoff,
+            yes,
         } => {
             if cli.mode.is_some() {
                 anyhow::bail!(
@@ -183,11 +184,18 @@ fn main_result(started: Instant) -> Result<()> {
                 thread.reasoning_effort = requested_effort.clone();
                 thread
             };
-            if preview_handoff {
-                if is_new {
-                    eprintln!("no handoff needed for a new thread");
-                    return Ok(());
-                }
+            let mut skip_handoff = no_handoff;
+            if preview_handoff && is_new {
+                eprintln!("no handoff needed for a new thread");
+                return Ok(());
+            }
+            let interactive_handoff = !is_new
+                && !no_handoff
+                && !yes
+                && !preview_handoff
+                && std::io::stdin().is_terminal()
+                && std::io::stderr().is_terminal();
+            if !is_new && (preview_handoff || interactive_handoff) {
                 let target_provider = requested_provider.unwrap_or(thread.current_provider);
                 if let Some(hint) = doctor::missing_provider_hint(target_provider) {
                     anyhow::bail!(hint);
@@ -202,19 +210,39 @@ fn main_result(started: Instant) -> Result<()> {
                         &prompt,
                     )?
                 };
-                match preview {
-                    Some(preview) => {
-                        println!("{}", preview.payload);
-                        eprintln!(
-                            "handoff preview: {} unseen turn(s) for {target_provider}",
-                            preview.unseen
-                        );
+                if preview_handoff {
+                    match preview {
+                        Some(preview) => {
+                            println!("{}", preview.payload);
+                            eprintln!(
+                                "handoff preview: {} unseen turn(s) for {target_provider}",
+                                preview.unseen
+                            );
+                        }
+                        None => eprintln!(
+                            "no handoff needed; {target_provider} has seen every prior turn"
+                        ),
                     }
-                    None => eprintln!(
-                        "no handoff needed; {target_provider} has seen every prior turn"
-                    ),
+                    return Ok(());
                 }
-                return Ok(());
+                if let Some(preview) = preview {
+                    eprintln!("{}", preview.payload);
+                    eprint!("send this handoff? [y]es with handoff, [n]o handoff, [c]ancel: ");
+                    std::io::stderr().flush()?;
+                    let mut answer = String::new();
+                    std::io::stdin().lock().read_line(&mut answer)?;
+                    match baton::handoff::parse_handoff_answer(&answer) {
+                        baton::handoff::HandoffChoice::Send => {}
+                        baton::handoff::HandoffChoice::Skip => {
+                            skip_handoff = true;
+                            eprintln!("sending without a handoff");
+                        }
+                        baton::handoff::HandoffChoice::Cancel => {
+                            eprintln!("handoff cancelled; no turn was sent");
+                            return Ok(());
+                        }
+                    }
+                }
             }
             if !is_new {
                 let guard = store.lock().unwrap();
@@ -318,7 +346,7 @@ fn main_result(started: Instant) -> Result<()> {
                 thread_id: thread.id.clone(),
                 text: prompt,
                 permission_mode,
-                skip_handoff: no_handoff,
+                skip_handoff,
                 expected_provider: None,
                 retry: false,
                 drain_queued: false,

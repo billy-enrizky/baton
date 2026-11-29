@@ -23,6 +23,21 @@ pub struct HandoffPreview {
     pub unseen: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffChoice {
+    Send,
+    Skip,
+    Cancel,
+}
+
+pub fn parse_handoff_answer(answer: &str) -> HandoffChoice {
+    match answer.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" => HandoffChoice::Send,
+        "n" | "no" => HandoffChoice::Skip,
+        _ => HandoffChoice::Cancel,
+    }
+}
+
 /// Builds the exact redacted payload a different harness would receive for
 /// this thread, without starting a turn. Returns `None` when every prior turn
 /// is already covered by that provider's native session.
@@ -355,6 +370,16 @@ mod tests {
             "{}",
             preview.payload
         );
+    }
+
+    #[test]
+    fn handoff_answers_are_explicit_and_empty_cancels() {
+        assert_eq!(parse_handoff_answer(" y "), HandoffChoice::Send);
+        assert_eq!(parse_handoff_answer("YES"), HandoffChoice::Send);
+        assert_eq!(parse_handoff_answer("n"), HandoffChoice::Skip);
+        assert_eq!(parse_handoff_answer("no"), HandoffChoice::Skip);
+        assert_eq!(parse_handoff_answer(""), HandoffChoice::Cancel);
+        assert_eq!(parse_handoff_answer("maybe"), HandoffChoice::Cancel);
     }
 
     #[test]

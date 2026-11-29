@@ -13177,7 +13177,15 @@ fn handle_command(
             } else {
                 format_usage_line(&sum_usage(&usage_rows))
             };
-            let window = state.context_windows.get(&state.thread.id).copied();
+            let reported_window = state.context_windows.get(&state.thread.id).copied();
+            let configured_window = state.thread.current_model.as_deref().and_then(|model| {
+                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+                crate::config::context_window_override(&file, state.thread.current_provider, model)
+            });
+            let (window, configured) = match reported_window {
+                Some(window) => (Some(window), false),
+                None => (configured_window, true),
+            };
             let latest_context = state
                 .context_used
                 .get(&state.thread.id)
@@ -13191,17 +13199,19 @@ fn handle_command(
                 });
             let window_line = match (latest_context, window) {
                 (Some(tokens), Some(window)) if window > 0 => format!(
-                    "context window: {} used of {} ({:.1}%)",
+                    "context window: {} used of {} ({:.1}%{})",
                     crate::usage::format_token_count(tokens),
                     crate::usage::format_token_count(window),
-                    tokens as f64 / window as f64 * 100.0
+                    tokens as f64 / window as f64 * 100.0,
+                    if configured { ", configured" } else { "" }
                 ),
                 (Some(tokens), _) => format!(
                     "context window: {} used, window unknown (this harness has not reported one)",
                     crate::usage::format_token_count(tokens)
                 ),
                 (None, Some(window)) => format!(
-                    "context window: no turn usage yet, window {}",
+                    "context window: no turn usage yet, {}window {}",
+                    if configured { "configured " } else { "" },
                     crate::usage::format_token_count(window)
                 ),
                 (None, None) => "context window: unknown".to_string(),
@@ -31701,6 +31711,55 @@ mod tests {
         handle_command(&mut state, &store, &sender, "/context");
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("1.0k used, window unknown"), "{notice}");
+    }
+
+    #[test]
+    fn context_command_uses_a_configured_window_only_when_none_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"contextWindows":{"opencode":{"qwen":100000}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.current_model = Some("qwen".to_string());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .add_usage(
+                &thread_id,
+                1,
+                ProviderId::OpenCode,
+                Some("qwen"),
+                &crate::types::TurnUsage {
+                    input_tokens: 25_000,
+                    output_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/context");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("25.0k used of 100.0k (25.0%, configured)"),
+            "{notice}"
+        );
+
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::ContextWindow { tokens: 200_000 },
+        );
+        handle_command(&mut state, &store, &sender, "/context");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("25.0k used of 200.0k (12.5%)"), "{notice}");
+        assert!(!notice.contains("configured"), "{notice}");
     }
 
     #[test]

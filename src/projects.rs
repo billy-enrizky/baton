@@ -27,8 +27,13 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
     let mut rows: Vec<ProjectRow> = Vec::new();
     let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for thread in threads {
-        let root = crate::worktree::project_identity_root(std::path::Path::new(&thread.cwd))
-            .map(|path| path.to_string_lossy().to_string())
+        let root = thread
+            .project_root
+            .clone()
+            .or_else(|| {
+                crate::worktree::project_identity_root(std::path::Path::new(&thread.cwd))
+                    .map(|path| path.to_string_lossy().to_string())
+            })
             .unwrap_or_else(|| thread.cwd.clone());
         if let Some(position) = positions.get(&root).copied() {
             rows[position].threads += 1;
@@ -82,7 +87,7 @@ mod tests {
     fn repo() -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         git(root.path(), &["init", "-q"]);
-        let hooks = std::env::temp_dir().join("baton-projects-test-no-hooks");
+        let hooks = root.path().join(".git").join("baton-test-hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         git(
             root.path(),
@@ -150,7 +155,18 @@ mod tests {
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].latest_thread, newer);
 
-        let _ = (older, worktree);
+        // A cleaned linked worktree loses its directory, but its thread keeps
+        // the repository identity stored when the thread was created.
+        git(
+            repo.path(),
+            &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        );
+        assert!(!worktree.exists());
+        let after_cleanup = list(&store, 10).unwrap();
+        assert_eq!(after_cleanup.len(), 2, "{after_cleanup:?}");
+        assert_eq!(after_cleanup[0].latest_thread, newer);
+        assert_eq!(after_cleanup[0].threads, 2);
+        let _ = older;
     }
 
     #[test]

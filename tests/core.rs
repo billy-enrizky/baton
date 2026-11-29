@@ -1205,6 +1205,33 @@ fn task_cli_fails_after_a_trusted_setup_command_fails() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn task_cli_reports_the_worktree_when_the_store_is_owned() {
+    let (repo, gh, _root) = task_cli_fixture("printf owned > should-not-run.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), repo.path());
+    let host_id = "8f735b3f-09f3-4f05-89d2-bc47bb8f8d65";
+    let store = BatonStore::open_hosted(&home.path().join("baton.sqlite"), host_id).unwrap();
+    let outcome =
+        baton::claim::acquire(&store, home.path(), host_id, &baton::claim::SystemProbe).unwrap();
+    assert!(matches!(outcome, baton::claim::ClaimOutcome::Claimed(_)));
+
+    let task = run_task_cli(home.path(), repo.path(), &gh);
+    assert!(
+        task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&task.stdout).unwrap();
+    assert_eq!(value["setup"]["status"], "skipped");
+    assert_eq!(value["setup"]["reason"], "store_unavailable");
+    let worktree = Path::new(value["path"].as_str().unwrap());
+    assert!(worktree.is_dir(), "the created worktree is still reported");
+    assert!(!worktree.join("should-not-run.txt").exists());
+    assert!(store.release_host_claim(host_id).unwrap());
+}
+
 #[test]
 fn projects_json_lists_recent_projects_and_limit() {
     let home = tempfile::tempdir().unwrap();

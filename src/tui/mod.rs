@@ -1217,6 +1217,10 @@ pub struct TuiState {
     changes_offsets: std::cell::RefCell<Vec<usize>>,
     activity: Option<ActivityView>,
     multi: Option<MultiView>,
+    /// Parallel `/multi` child threads that have not finished. The set
+    /// survives closing the merged view, so a profile write cannot race a live
+    /// child.
+    parallel_turns: std::collections::BTreeSet<String>,
     notice: Option<String>,
     /// Set when a live host owns the store. The session stays readable and
     /// every write path returns to this owner notice.
@@ -1402,6 +1406,7 @@ pub fn run_tui(
         changes_offsets: std::cell::RefCell::new(Vec::new()),
         activity: None,
         multi: None,
+        parallel_turns: std::collections::BTreeSet::new(),
         notice: None,
         client_refusal: client_refusal.clone(),
         diff_output: None,
@@ -1838,6 +1843,22 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         }
         return;
     }
+    if let Overlay::ProfileEditValue {
+        field,
+        value,
+        error,
+        ..
+    } = &mut state.overlay
+    {
+        let pasted = text.replace("\r\n", "\n").replace('\r', "\n");
+        let pasted = pasted.trim();
+        if !pasted.is_empty() {
+            let remaining = field.input_limit().saturating_sub(value.chars().count());
+            value.extend(pasted.chars().take(remaining));
+        }
+        *error = None;
+        return;
+    }
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     if let Some(review) = state.review.as_mut() {
         if let Some(input) = review.note_input.as_mut() {
@@ -2135,6 +2156,7 @@ fn apply_engine_event(
             error,
             phase,
         } => {
+            state.parallel_turns.remove(&thread_id);
             record_worker_followup(state, store, &thread_id, ok, error.as_deref(), phase);
             state
                 .approvals
@@ -2385,6 +2407,7 @@ fn apply_engine_event(
             reason,
             retry,
         } => {
+            state.parallel_turns.remove(&thread_id);
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
                 multi
                     .children
@@ -12311,6 +12334,9 @@ fn handle_command(
                 selected: 0,
                 children,
             });
+            state
+                .parallel_turns
+                .extend(threads.iter().map(|thread| thread.id.clone()));
             state.notice = Some(format!(
                 "sent to {} providers in parallel: {} | esc closes the merged view",
                 valid_providers.len(),
@@ -17886,6 +17912,7 @@ fn create_profile_from(
 fn profile_change_blocked(state: &TuiState) -> bool {
     state.running
         || state.orchestration_pending
+        || !state.parallel_turns.is_empty()
         || state.background_runs.values().any(|run| run.running)
 }
 
@@ -22438,6 +22465,7 @@ mod tests {
             changes_offsets: std::cell::RefCell::new(Vec::new()),
             activity: None,
             multi: None,
+            parallel_turns: std::collections::BTreeSet::new(),
             notice: None,
             client_refusal: None,
             diff_output: None,
@@ -27450,6 +27478,38 @@ mod tests {
             .children
             .iter()
             .all(|child| child.status == MultiStatus::Running));
+        assert_eq!(state.parallel_turns.len(), 2);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(state.multi.is_none());
+        assert!(
+            profile_change_blocked(&state),
+            "a detached parallel turn still blocks a profile write"
+        );
+        for (index, (thread_id, _)) in submitted.iter().enumerate() {
+            apply_engine_event(
+                &mut state,
+                &store,
+                EngineEvent::TurnFinished {
+                    thread_id: thread_id.clone(),
+                    ok: true,
+                    error: None,
+                    phase: TurnPhase::Completed,
+                },
+                &engine_command_sender,
+            );
+            if index + 1 < submitted.len() {
+                assert!(
+                    profile_change_blocked(&state),
+                    "one live parallel turn still blocks a profile write"
+                );
+            }
+        }
+        assert!(!profile_change_blocked(&state));
         for (thread_id, _) in &submitted {
             let thread = store.lock().unwrap().get_thread(thread_id).unwrap();
             assert!(
@@ -35499,14 +35559,12 @@ mod tests {
                 ..
             } if value.is_empty()
         ));
-        for character in "sk-live-secret".chars() {
-            handle_key(
-                &mut state,
-                &store,
-                &engine_command_sender,
-                key(KeyCode::Char(character)),
-            );
-        }
+        handle_paste(&mut state, "sk-live-secret\n");
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEditValue { value, .. } if value == "sk-live-secret"
+        ));
+        assert!(state.input.is_empty(), "a paste stays out of the composer");
         handle_key(
             &mut state,
             &store,
@@ -35739,6 +35797,20 @@ mod tests {
         assert!(file.profiles["grok"]["work"].api_base_url.is_none());
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("endpoint cleared"), "{notice}");
+
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        handle_paste(&mut state, &"K".repeat(5000));
+        assert!(matches!(
+            &state.overlay,
+            Overlay::ProfileEditValue { value, .. } if value.chars().count() == 128
+        ));
     }
 
     #[test]

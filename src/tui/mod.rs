@@ -9800,7 +9800,17 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 if let Some(project) = projects.get(selected) {
-                    open_thread_by_id(state, store, &project.latest_thread);
+                    match &project.latest_thread {
+                        Some(thread_id) => open_thread_by_id(state, store, thread_id),
+                        None => {
+                            let name = crate::sanitize::sanitize_single_line(&project.name);
+                            let root = crate::sanitize::sanitize_single_line(&project.root);
+                            state.notice = Some(format!(
+                                "{name} has no thread yet. Run baton -C {root} to start one."
+                            ));
+                            state.overlay = Overlay::ProjectsPicker { selected, projects };
+                        }
+                    }
                 }
             }
             _ => {
@@ -20233,7 +20243,11 @@ fn draw_projects_picker(
         Style::default().fg(COLORS.muted),
     )];
     if let Some(project) = projects.get(selected) {
-        let title: String = crate::sanitize::sanitize_single_line(&project.latest_title)
+        let title: String = project
+            .latest_title
+            .as_deref()
+            .map(crate::sanitize::sanitize_single_line)
+            .unwrap_or_else(|| "no thread yet".to_string())
             .chars()
             .take(60)
             .collect();
@@ -40123,6 +40137,59 @@ exit 1
     }
 
     #[test]
+    fn projects_picker_reports_a_project_without_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let current = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .upsert_project(
+                &empty.path().to_string_lossy(),
+                "empty project",
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects");
+        {
+            let Overlay::ProjectsPicker { projects, .. } = &state.overlay else {
+                panic!("expected the projects picker");
+            };
+            assert_eq!(projects.len(), 2, "{projects:?}");
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        {
+            let Overlay::ProjectsPicker { selected, projects } = &state.overlay else {
+                panic!("expected the projects picker after down");
+            };
+            assert!(
+                projects[*selected].latest_thread.is_none(),
+                "{:?}",
+                projects[*selected]
+            );
+        }
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("enter opens: no thread yet"), "{screen}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.id, current, "Enter must not switch projects");
+        let tag = match &state.overlay {
+            Overlay::None => "none",
+            Overlay::ProjectsPicker { .. } => "projects",
+            _ => "other",
+        };
+        assert_eq!(tag, "projects");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("empty project has no thread yet"));
+    }
+
+    #[test]
     fn projects_lists_recent_projects_and_opens_the_latest_thread() {
         let home = tempfile::tempdir().unwrap();
         let first = tempfile::tempdir().unwrap();
@@ -40156,8 +40223,14 @@ exit 1
             panic!("expected the projects picker");
         };
         assert_eq!(projects.len(), 3, "home, first, and second project");
-        assert_eq!(projects[0].latest_thread, second_thread.id);
-        assert_eq!(projects[1].latest_thread, first_thread.id);
+        assert_eq!(
+            projects[0].latest_thread.as_deref(),
+            Some(second_thread.id.as_str())
+        );
+        assert_eq!(
+            projects[1].latest_thread.as_deref(),
+            Some(first_thread.id.as_str())
+        );
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("enter opens: second project"), "{screen}");
 

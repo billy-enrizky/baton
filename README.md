@@ -272,7 +272,7 @@ baton -t <thread-id>
 baton threads
 ```
 
-`baton threads` lists each thread's short id, title, harness, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
+`baton threads` lists each thread's short id, title, harness, effective profile, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
 
 ### 4.5 Keep several threads open
 

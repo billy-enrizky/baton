@@ -695,6 +695,69 @@ fn pin_order_key_backfills_on_open() {
 }
 
 #[test]
+fn project_add_registers_a_directory_and_projects_json_lists_it() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let canonical = project.path().canonicalize().unwrap();
+    let name = canonical.file_name().unwrap().to_string_lossy().to_string();
+
+    let added = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "add", project.path().to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&added.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["added"], true);
+    assert_eq!(value["path"], canonical.to_string_lossy().to_string());
+    assert_eq!(value["name"], name);
+
+    let again = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "add", project.path().to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(again.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert_eq!(value["added"], false);
+
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let projects = value["projects"].as_array().unwrap();
+    assert_eq!(projects.len(), 1, "{projects:?}");
+    assert_eq!(projects[0]["path"], canonical.to_string_lossy().to_string());
+    assert_eq!(projects[0]["threads"], 0);
+    assert_eq!(projects[0]["latest_thread"], serde_json::Value::Null);
+    assert_eq!(projects[0]["latest_title"], serde_json::Value::Null);
+
+    let missing = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "add",
+            home.path().join("missing").to_str().unwrap(),
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("cannot resolve project path"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
 fn projects_json_lists_recent_projects_and_limit() {
     let home = tempfile::tempdir().unwrap();
     let first = tempfile::tempdir().unwrap();

@@ -2,6 +2,8 @@
 
 ## Sub-features
 - `baton projects [--json] [--limit N]` lists distinct projects across the local store.
+- `baton project add <path>` canonicalizes a directory and registers its repository identity root. Re-adding a project keeps its `added_at` and moves `last_opened_at`. A missing path, a file, or an unresolvable path fails.
+- Registered projects appear in the list with zero threads and no latest thread. The picker reports that the project has no thread yet and how to start one, and Enter does not switch the current thread.
 - Projects are grouped by `worktree::project_identity_root`, so every worktree of one repository shares one row and the main checkout's root is the path shown.
 - Each thread stores its project root at creation in `threads.project_root`. A removed linked worktree keeps its repository project instead of becoming a phantom project at the deleted path. Threads written before schema version 12 backfill once from their working directory; a missing directory stays unknown.
 - The store returns threads newest first, so the first thread of a project supplies its latest activity, its latest thread id, and the thread Enter opens.
@@ -24,12 +26,15 @@ baton projects --limit 5
 ## Driving it with the unit harness
 ```sh
 cargo test --locked --lib projects::tests
+cargo test --locked --lib projects_picker_reports_a_project_without_threads
 cargo test --locked --lib thread_project_root_is_stored_and_backfilled
 cargo test --locked --lib projects_lists_recent_projects_and_opens_the_latest_thread
 cargo test --locked --test core projects_json_lists_recent_projects_and_limit
+cargo test --locked --test core project_add_registers_a_directory_and_projects_json_lists_it
+cargo test --locked --lib registered_projects_upsert_and_list_by_recent_open
 ```
 
-The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The empty-store test proves no invented project. The TUI test seeds three projects, checks the picker order and the `enter opens:` line, then selects the second project and requires its latest thread to open. The CLI test checks schema version 1, order, the limit, and plain output.
+The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The empty-store test proves no invented project. The TUI test seeds three projects, checks the picker order and the `enter opens:` line, then selects the second project and requires its latest thread to open. The CLI test checks schema version 1, order, the limit, and plain output.
 
 ## PTY
 ```sh
@@ -41,7 +46,8 @@ uv run --no-project python .agents/skills/verify-baton/scripts/slash_sweep.py \
 The sweep includes `/projects` and requires the picker header and the `enter opens:` line.
 
 ## Gotchas
-- This is a read-only list. Registering a project that has no thread, setup scripts, and trusted project actions are not implemented.
+- Registering a project does not create a thread. Enter on a zero-thread project reports the `baton -C <path>` command instead of switching.
+- Project setup scripts, trusted project actions, and a project remove command are not implemented.
 - Archived threads still count as project activity, so a project with only archived threads remains listed.
 - A thread whose working directory is not a git repository is its own project and uses the stored path unchanged.
 - Project names can collide. The path disambiguates them.

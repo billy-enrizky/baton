@@ -1,0 +1,29 @@
+# Cross-provider handoff
+
+## Sub-features
+- A turn that switches harness attaches a handoff of the turns the target provider has not covered, capped at 24,000 characters. Configured secrets are redacted before the payload leaves the thread.
+- The TUI previews the payload. Enter sends with it, `n` sends without it, and Esc returns to the composer.
+- On a terminal, `baton exec` prints the payload and asks `[y]es with handoff, [n]o handoff, [c]ancel`. Empty or unknown input cancels, so an accidental Enter never sends a turn.
+- `baton exec --yes` skips the question and sends with the handoff. `--no-handoff` sends the raw prompt. `--preview-handoff` prints the payload and exits without sending.
+- A new thread has no prior turns, so it never shows a handoff. A provider session that covered every prior turn also has nothing to preview.
+- The TUI and CLI use `handoff::preview_from_store`, so the unseen-turn filter, redaction, intro, git status, and skill dispatch cannot drift.
+
+## How to get to it (user POV)
+Switch a thread to a different harness, or run `baton exec -t <thread> -p <other-harness> "prompt"` on a terminal. Inspect the preview and answer `y`, `n`, or `c`. In a script, pass `--yes`, `--no-handoff`, or `--preview-handoff` so the command never waits for input.
+
+## Unit proof
+```sh
+cargo test --locked --lib handoff
+cargo test --locked --test core exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn
+```
+
+- `preview_redacts_unseen_turns_and_uses_the_resume_intro` proves the covered-turn filter, redaction, resume intro, and prompt-once shape.
+- `preview_returns_none_when_every_turn_is_covered` proves a fully covered session has nothing to preview.
+- `handoff_answers_are_explicit_and_empty_cancels` proves `y`/`yes`, `n`/`no`, and the cancel default.
+- `exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn` runs the binary, proves the payload is redacted, and proves the thread still has only its original messages.
+
+## Gotchas
+- `--preview-handoff` conflicts with `--json`, `--stream-json`, and `--no-handoff`. `--yes` conflicts with `--preview-handoff`.
+- The payload goes to stderr on the interactive path and stdout on the preview path. The prompt reads one line from stdin.
+- A non-interactive exec sends with the handoff by default. The flags are the script controls.
+- The rate-limit and model-catalog notices may share the terminal with the prompt; the prompt is the last line and flushes before reading.

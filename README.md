@@ -866,8 +866,8 @@ In a directory with no threads, `baton status` still exits 0. The text form says
 ### 12.2 Turns and execution
 
 ```sh
-baton exec -p <provider> [--effort level] [--no-handoff] [--json | --stream-json] "prompt"
-baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] "answer"
+baton exec -p <provider> [--effort level] [--no-handoff] [--yes] [--json | --stream-json] "prompt"
+baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] [--yes] "answer"
 baton exec -t <thread> --preview-handoff "prompt"
 baton spawn [-p provider] [--json] "task"
 baton resume [-t id] [--fork] [--print] [--force]

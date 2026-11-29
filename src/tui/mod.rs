@@ -1003,6 +1003,13 @@ enum Overlay {
         selected: usize,
         projects: Vec<crate::projects::ProjectRow>,
     },
+    ProjectTrustConfirm {
+        root: String,
+        name: String,
+        commands: Vec<String>,
+        sha256: String,
+        error: Option<String>,
+    },
     CommandPalette {
         selected: usize,
         query: String,
@@ -9801,13 +9808,18 @@ fn handle_key(
             KeyCode::Char('t') => {
                 if let Some(project) = projects.get(selected) {
                     let root = project.root.clone();
-                    match apply_project_trust(state, store, project, true) {
-                        Ok(notice) => {
-                            state.notice = Some(notice);
-                            refresh_projects_overlay(state, store, &root);
+                    match crate::project_config::read(std::path::Path::new(&root)) {
+                        Ok(setup) => {
+                            state.overlay = Overlay::ProjectTrustConfirm {
+                                root,
+                                name: project.name.clone(),
+                                commands: setup.commands,
+                                sha256: setup.sha256,
+                                error: None,
+                            };
                         }
-                        Err(message) => {
-                            state.notice = Some(message);
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read setup config: {error}"));
                             state.overlay = Overlay::ProjectsPicker { selected, projects };
                         }
                     }
@@ -9816,16 +9828,11 @@ fn handle_key(
             KeyCode::Char('u') => {
                 if let Some(project) = projects.get(selected) {
                     let root = project.root.clone();
-                    match apply_project_trust(state, store, project, false) {
-                        Ok(notice) => {
-                            state.notice = Some(notice);
-                            refresh_projects_overlay(state, store, &root);
-                        }
-                        Err(message) => {
-                            state.notice = Some(message);
-                            state.overlay = Overlay::ProjectsPicker { selected, projects };
-                        }
-                    }
+                    let outcome = untrust_project(state, store, &root, &project.name);
+                    state.notice = Some(match outcome {
+                        Ok(notice) | Err(notice) => notice,
+                    });
+                    refresh_projects_overlay(state, store, &root);
                 }
             }
             KeyCode::Enter => {
@@ -9845,6 +9852,54 @@ fn handle_key(
             }
             _ => {
                 state.overlay = Overlay::ProjectsPicker { selected, projects };
+            }
+        },
+        Overlay::ProjectTrustConfirm {
+            root,
+            name,
+            commands,
+            sha256,
+            error,
+        } => match key.code {
+            KeyCode::Esc => refresh_projects_overlay(state, store, &root),
+            KeyCode::Enter | KeyCode::Char('t') => {
+                match crate::project_config::read(std::path::Path::new(&root)) {
+                    Ok(fresh) if fresh.sha256 == sha256 => {
+                        match confirm_project_trust(state, store, &root, &name, &sha256) {
+                            Ok(notice) => {
+                                state.notice = Some(notice);
+                                refresh_projects_overlay(state, store, &root);
+                            }
+                            Err(message) => {
+                                state.overlay = Overlay::ProjectTrustConfirm {
+                                    root,
+                                    name,
+                                    commands,
+                                    sha256,
+                                    error: Some(message),
+                                };
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        state.notice =
+                            Some("setup config changed; press t to review the new commands".into());
+                        refresh_projects_overlay(state, store, &root);
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot read setup config: {error}"));
+                        refresh_projects_overlay(state, store, &root);
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProjectTrustConfirm {
+                    root,
+                    name,
+                    commands,
+                    sha256,
+                    error,
+                };
             }
         },
         Overlay::QuestionInboxPicker { selected, items } => match key.code {
@@ -15479,6 +15534,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
+            Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::QuestionInboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::GrepPicker {
                 filtered, loading, ..
@@ -15758,6 +15814,21 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProjectsPicker { selected, projects } => {
                 draw_projects_picker(frame, chunks[2], projects, *selected)
             }
+            Overlay::ProjectTrustConfirm {
+                root,
+                name,
+                commands,
+                sha256,
+                error,
+            } => draw_project_trust_confirm(
+                frame,
+                chunks[2],
+                root,
+                name,
+                commands,
+                sha256,
+                error.as_deref(),
+            ),
             Overlay::CommandPalette {
                 selected,
                 query,
@@ -20259,68 +20330,59 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn apply_project_trust(
+fn confirm_project_trust(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
-    project: &crate::projects::ProjectRow,
-    trust: bool,
+    root: &str,
+    name: &str,
+    sha256: &str,
 ) -> Result<String, String> {
-    let action = if trust {
-        crate::audit::AuditAction::ProjectTrust
-    } else {
-        crate::audit::AuditAction::ProjectUntrust
-    };
-    let payload = if trust {
-        match &project.config {
-            crate::projects::ProjectConfigSummary::Ready { sha256, .. } => {
-                serde_json::json!({ "config_sha256": sha256 })
-            }
-            crate::projects::ProjectConfigSummary::Missing => {
-                return Err(format!(
-                    "no setup config at {}/baton.json",
-                    crate::sanitize::sanitize_single_line(&project.root)
-                ));
-            }
-            crate::projects::ProjectConfigSummary::Invalid => {
-                return Err(format!(
-                    "setup config is invalid at {}/baton.json",
-                    crate::sanitize::sanitize_single_line(&project.root)
-                ));
-            }
-        }
-    } else {
-        serde_json::json!({})
-    };
     let event = crate::audit::event(
         crate::audit::TUI_ACTOR,
         &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
-        Some(&project.root),
+        Some(root),
         None,
-        action,
-        &payload,
+        crate::audit::AuditAction::ProjectTrust,
+        &serde_json::json!({ "config_sha256": sha256 }),
     )
     .map_err(|error| error.to_string())?;
-    let digest = if trust {
-        match &project.config {
-            crate::projects::ProjectConfigSummary::Ready { sha256, .. } => Some(sha256.as_str()),
-            _ => None,
-        }
-    } else {
-        None
-    };
     let now = crate::store::now_iso();
-    let changed = {
-        let guard = store.lock().unwrap();
-        guard
-            .set_project_trust(&project.root, digest, &now, &event)
-            .map_err(|error| error.to_string())?
-            .0
-    };
-    let name = crate::sanitize::sanitize_single_line(&project.name);
-    if trust {
-        let digest = digest.unwrap_or_default();
-        Ok(format!("trusted {name} | config {}", &digest[..12]))
-    } else if changed {
+    store
+        .lock()
+        .unwrap()
+        .set_project_trust(root, Some(sha256), &now, &event)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "trusted {} | config {}",
+        crate::sanitize::sanitize_single_line(name),
+        &sha256[..12]
+    ))
+}
+
+fn untrust_project(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    root: &str,
+    name: &str,
+) -> Result<String, String> {
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(root),
+        None,
+        crate::audit::AuditAction::ProjectUntrust,
+        &serde_json::json!({}),
+    )
+    .map_err(|error| error.to_string())?;
+    let now = crate::store::now_iso();
+    let changed = store
+        .lock()
+        .unwrap()
+        .set_project_trust(root, None, &now, &event)
+        .map_err(|error| error.to_string())?
+        .0;
+    let name = crate::sanitize::sanitize_single_line(name);
+    if changed {
         Ok(format!("untrusted {name}"))
     } else {
         Ok(format!("{name} was not trusted"))
@@ -20333,19 +20395,68 @@ fn refresh_projects_overlay(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>
         crate::projects::list(&guard, crate::projects::DEFAULT_LIMIT)
     };
     match refreshed {
-        Ok(projects) if !projects.is_empty() => {
-            let selected = projects
-                .iter()
-                .position(|project| project.root == root)
-                .unwrap_or(0);
-            state.overlay = Overlay::ProjectsPicker { selected, projects };
+        Ok(projects) => {
+            if let Some(selected) = projects.iter().position(|project| project.root == root) {
+                state.overlay = Overlay::ProjectsPicker { selected, projects };
+            } else {
+                // The selected project disappeared, for example a trust-only
+                // row after untrust. Close instead of moving the cursor to a
+                // different project.
+                state.overlay = Overlay::None;
+            }
         }
-        Ok(_) => state.overlay = Overlay::None,
         Err(error) => {
             state.notice = Some(format!("cannot read projects: {error}"));
             state.overlay = Overlay::None;
         }
     }
+}
+
+fn draw_project_trust_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    root: &str,
+    name: &str,
+    commands: &[String],
+    sha256: &str,
+    error: Option<&str>,
+) {
+    let mut lines: Vec<Line> = vec![
+        Line::styled(
+            format!(
+                "trust setup | {} | config {}",
+                crate::sanitize::sanitize_single_line(name),
+                &sha256[..12]
+            ),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!("from {}", crate::sanitize::sanitize_single_line(root)),
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    for command in commands.iter().take(12) {
+        lines.push(Line::styled(
+            format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+            Style::default().fg(COLORS.text),
+        ));
+    }
+    lines.push(Line::styled(
+        "enter trust | esc cancel",
+        Style::default().fg(COLORS.muted),
+    ));
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_single_line(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_projects_picker(
@@ -20394,7 +20505,7 @@ fn draw_projects_picker(
     }
     // Two border rows, one heading, and one preview line; keep at least one
     // row visible on a very short terminal.
-    let preview_rows = usize::from(!projects.is_empty());
+    let preview_rows = if projects.is_empty() { 0 } else { 2 };
     let rows = (area.height as usize)
         .saturating_sub(2 + 1 + preview_rows)
         .clamp(1, 8);
@@ -40357,6 +40468,11 @@ exit 1
         );
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('t')));
+        assert!(matches!(state.overlay, Overlay::ProjectTrustConfirm { .. }));
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("$ echo setup"), "{screen}");
+        assert!(screen.contains("enter trust | esc cancel"), "{screen}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(state.notice.as_deref().unwrap_or("").contains("trusted"));
         assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
@@ -40406,6 +40522,117 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("no setup config"));
+    }
+
+    #[test]
+    fn project_trust_confirm_refuses_a_config_that_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join("baton.json");
+        std::fs::write(&config, r#"{"worktree":{"setup":["echo setup"]}}"#).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let root = project.path().to_string_lossy().to_string();
+        store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "project thread".to_string(),
+                cwd: root.clone(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('t')));
+        assert!(matches!(state.overlay, Overlay::ProjectTrustConfirm { .. }));
+        std::fs::write(
+            &config,
+            r#"{"worktree":{"setup":["echo setup","echo second"]}}"#,
+        )
+        .unwrap();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup config changed"));
+        assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
+        assert_eq!(
+            store.lock().unwrap().project_trust_digest(&root).unwrap(),
+            None
+        );
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            screen.contains("trust: untrusted | 2 setup commands"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn untrusting_a_trust_only_project_closes_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"worktree":{"setup":["echo setup"]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let root = project.path().to_string_lossy().to_string();
+        let setup = crate::project_config::read(project.path()).unwrap();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('u')));
+        assert!(state.notice.as_deref().unwrap_or("").contains("untrusted"));
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "the vanished trust-only project must not move the cursor"
+        );
+        assert_eq!(
+            store.lock().unwrap().project_trust_digest(&root).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn projects_picker_keeps_a_late_row_visible_on_a_short_area() {
+        let store = BatonStore::memory().unwrap();
+        for index in 0..6 {
+            store
+                .upsert_project(
+                    &format!("/repo/{index}"),
+                    &format!("project{index}"),
+                    &format!("2026-01-0{}T00:00:00.000Z", index + 1),
+                )
+                .unwrap();
+        }
+        let rows = crate::projects::list(&store, 10).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        terminal
+            .draw(|frame| draw_projects_picker(frame, frame.area(), &rows, 5))
+            .unwrap();
+        let screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(screen.contains("❯ project0"), "{screen}");
     }
 
     #[test]

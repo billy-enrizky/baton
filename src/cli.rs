@@ -103,6 +103,9 @@ pub enum Commands {
             conflicts_with_all = ["json", "stream_json", "no_handoff"]
         )]
         preview_handoff: bool,
+        /// Send with the handoff without asking on a terminal
+        #[arg(long, short = 'y', conflicts_with = "preview_handoff")]
+        yes: bool,
     },
     /// Run one task in an isolated worktree and return the worker thread
     Spawn {
@@ -941,6 +944,18 @@ mod tests {
         assert!(
             Cli::try_parse_from(["baton", "exec", "--preview-handoff", "--no-handoff", "hi",])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn exec_accepts_yes() {
+        let cli = Cli::try_parse_from(["baton", "exec", "--yes", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { yes, .. }) => assert!(yes),
+            _ => panic!("expected the exec command"),
+        }
+        assert!(
+            Cli::try_parse_from(["baton", "exec", "--yes", "--preview-handoff", "hi"]).is_err()
         );
     }
 

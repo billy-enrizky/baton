@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_MESSAGE_CHARS: usize = 200;
@@ -1353,9 +1354,22 @@ fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
 }
 
 pub(crate) fn run_command_with_timeout(
+    command: Command,
+    label: &str,
+    timeout: Duration,
+) -> Result<Output> {
+    run_command_with_timeout_cancel(command, label, timeout, None)
+}
+
+fn cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+}
+
+pub(crate) fn run_command_with_timeout_cancel(
     mut command: Command,
     label: &str,
     timeout: Duration,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -1386,6 +1400,16 @@ pub(crate) fn run_command_with_timeout(
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if cancelled(cancel) => {
+                kill_child_tree(&mut child);
+                let _ = child.wait();
+                wait_for_readers(
+                    &stdout_reader,
+                    &stderr_reader,
+                    Instant::now() + Duration::from_secs(1),
+                );
+                bail!("{label} cancelled");
+            }
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(CHILD_POLL_INTERVAL);
             }

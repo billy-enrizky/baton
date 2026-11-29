@@ -58,6 +58,7 @@ pub enum EngineEvent {
         models: Vec<String>,
         live: usize,
         cached: usize,
+        cached_age: Option<std::time::Duration>,
         error: Option<String>,
     },
     RateLimitsLoaded {
@@ -775,9 +776,15 @@ pub async fn run_engine(
                 let sender = engine_event_sender.clone();
                 tokio::spawn(async move {
                     let result = load_provider_models(&store, &home, &adapters, &thread_id, provider).await;
-                    let (models, live, cached, error) = match result {
-                        Ok(catalog) => (catalog.models, catalog.live, catalog.cached, catalog.error),
-                        Err(error) => (Vec::new(), 0, 0, Some(error.to_string())),
+                    let (models, live, cached, cached_age, error) = match result {
+                        Ok(catalog) => (
+                            catalog.models,
+                            catalog.live,
+                            catalog.cached,
+                            catalog.cached_age,
+                            catalog.error,
+                        ),
+                        Err(error) => (Vec::new(), 0, 0, None, Some(error.to_string())),
                     };
                     let _ = sender.send(EngineEvent::ModelsLoaded {
                         thread_id,
@@ -786,6 +793,7 @@ pub async fn run_engine(
                         models,
                         live,
                         cached,
+                        cached_age,
                         error,
                     });
                 });
@@ -1088,9 +1096,17 @@ async fn load_provider_models(
                 .await;
                 return match models {
                     Ok(Ok(models)) => Ok(finish_catalog(home, provider, profile, models, cached)),
-                    Ok(Err(error)) => Ok(cached_catalog(provider, cached, error.to_string())),
-                    Err(_) => Ok(cached_catalog(
+                    Ok(Err(error)) => Ok(cached_catalog(
+                        home,
                         provider,
+                        profile,
+                        cached,
+                        error.to_string(),
+                    )),
+                    Err(_) => Ok(cached_catalog(
+                        home,
+                        provider,
+                        profile,
                         cached,
                         format!("{provider} model catalog timed out"),
                     )),
@@ -1099,7 +1115,9 @@ async fn load_provider_models(
         }
     }
     Ok(cached_catalog(
+        home,
         provider,
+        profile,
         cached,
         format!("{provider} is busy"),
     ))
@@ -1160,25 +1178,31 @@ fn finish_catalog(
                 .any(|live_model| live_model.trim() == model.trim())
         })
         .count();
+    let cached_age = crate::models::read_cached_catalog_age_for(home, provider, profile);
     let models = crate::models::merge_catalogs(provider, live.clone(), &cached);
     crate::models::ModelCatalog {
         models,
         live: live.len(),
         cached: cached_only,
+        cached_age,
         error: None,
     }
 }
 
 fn cached_catalog(
+    home: &std::path::Path,
     provider: ProviderId,
+    profile: Option<&str>,
     cached: Vec<String>,
     error: String,
 ) -> crate::models::ModelCatalog {
+    let cached_age = crate::models::read_cached_catalog_age_for(home, provider, profile);
     let models = crate::models::merge_catalogs(provider, Vec::new(), &cached);
     crate::models::ModelCatalog {
         models,
         live: 0,
         cached: cached.len(),
+        cached_age,
         error: Some(error),
     }
 }
@@ -1752,7 +1776,13 @@ mod tests {
         crate::models::write_cached_catalog(home.path(), ProviderId::Grok, &["grok-5".to_string()])
             .unwrap();
         let cached = crate::models::read_cached_catalog(home.path(), ProviderId::Grok);
-        let catalog = cached_catalog(ProviderId::Grok, cached, "timed out".to_string());
+        let catalog = cached_catalog(
+            home.path(),
+            ProviderId::Grok,
+            None,
+            cached,
+            "timed out".to_string(),
+        );
         assert_eq!(catalog.error.as_deref(), Some("timed out"));
         assert_eq!(catalog.live, 0);
         assert!(catalog.models.contains(&"grok-5".to_string()));
@@ -3677,6 +3707,7 @@ mod tests {
                 models,
                 live,
                 cached: _,
+                cached_age: _,
                 error,
             } => {
                 assert_eq!(live, 1, "one live model came from the adapter");

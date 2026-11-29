@@ -66,8 +66,8 @@ async fn fake_server_full_turn(
                             "threadId": "native-t1",
                             "turnId": "turn-1",
                             "tokenUsage": {
-                                "last": { "inputTokens": 50, "cachedInputTokens": 500, "cacheWriteInputTokens": 100, "outputTokens": 20 },
-                                "total": { "inputTokens": 999, "cachedInputTokens": 999, "cacheWriteInputTokens": 999, "outputTokens": 999 },
+                                "last": { "inputTokens": 550, "cachedInputTokens": 500, "cacheWriteInputTokens": 0, "outputTokens": 20, "totalTokens": 570 },
+                                "total": { "inputTokens": 999, "cachedInputTokens": 999, "cacheWriteInputTokens": 0, "outputTokens": 999, "totalTokens": 1998 },
                                 "modelContextWindow": 128000
                             }
                         }
@@ -676,12 +676,19 @@ async fn codex_adapter_runs_a_full_turn() {
     assert_eq!(completed.0, "hello there");
     assert_eq!(completed.2.as_deref(), Some("native-t1"));
     assert_eq!(completed.3.as_deref(), Some("/rollout.jsonl"));
-    assert_eq!(completed.1.unwrap().cache_read_tokens, 500);
+    let usage = completed.1.unwrap();
+    assert_eq!(usage.input_tokens, 50);
+    assert_eq!(usage.cache_read_tokens, 500);
     let context_window = events.iter().find_map(|event| match event {
         baton::adapters::TurnEvent::ContextWindow { tokens } => Some(*tokens),
         _ => None,
     });
     assert_eq!(context_window, Some(128_000));
+    let context_used = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ContextUsed { tokens } => Some(*tokens),
+        _ => None,
+    });
+    assert_eq!(context_used, Some(570));
     let deltas: String = events
         .iter()
         .filter_map(|event| match event {

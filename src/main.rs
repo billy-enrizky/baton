@@ -793,12 +793,29 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Threads { json, all } => {
             let store = open_store(None)?;
-            let resolved = resolve_config(&home, &cwd);
             let threads = if all {
                 store.list_threads_for_path_display_all(&cwd)?
             } else {
                 store.list_threads_for_path_display(&cwd)?
             };
+            let provider_config =
+                |thread: &baton::store::ThreadRow| -> Result<config::EffectiveProviderConfig> {
+                    let pin = match store.get_thread_profile(&thread.id, thread.current_provider)? {
+                        Some(profile) => Some(profile),
+                        None => store
+                            .get_provider_session(&thread.id, thread.current_provider)?
+                            .and_then(|session| session.profile),
+                    };
+                    Ok(config::resolve_provider_config_pinned(
+                        thread.current_provider,
+                        &home,
+                        Path::new(&thread.cwd),
+                        None,
+                        None,
+                        None,
+                        pin.as_deref(),
+                    ))
+                };
             if threads.is_empty() {
                 println!("no threads in this directory yet. Run baton to start one.");
                 return Ok(());
@@ -806,10 +823,11 @@ fn main_result(started: Instant) -> Result<()> {
             if json {
                 let mut values = Vec::new();
                 for thread in &threads {
+                    let provider_config = provider_config(thread)?;
                     let model = thread
                         .current_model
                         .clone()
-                        .unwrap_or_else(|| resolved.for_provider(thread.current_provider).model.clone());
+                        .unwrap_or_else(|| provider_config.model.clone());
                     let turn_records = store.list_turn_records(&thread.id)?;
                     let turn_count = turn_records.len();
                     let latest = turn_records.last();
@@ -830,6 +848,7 @@ fn main_result(started: Instant) -> Result<()> {
                         "thread_id": thread.id,
                         "title": thread.title,
                         "provider": thread.current_provider.as_str(),
+                        "profile": provider_config.profile,
                         "model": model,
                         "reasoning_effort": thread.reasoning_effort,
                         "session_mode": thread.session_mode.as_str(),
@@ -857,10 +876,16 @@ fn main_result(started: Instant) -> Result<()> {
             }
             let mut has_open = false;
             for thread in threads {
+                let provider_config = provider_config(&thread)?;
                 let model = thread
                     .current_model
                     .clone()
-                    .unwrap_or_else(|| resolved.for_provider(thread.current_provider).model.clone());
+                    .unwrap_or_else(|| provider_config.model.clone());
+                let profile_label = provider_config
+                    .profile
+                    .as_deref()
+                    .map(|name| format!("  profile:{name}"))
+                    .unwrap_or_default();
                 let turns = store.list_turn_records(&thread.id)?;
                 let turn_count = turns.len();
                 let latest_phase = turns.into_iter().last().map(|turn| turn.phase);
@@ -877,7 +902,7 @@ fn main_result(started: Instant) -> Result<()> {
                     .unwrap_or_else(|| "idle".to_string());
                 let queued = store.list_queued_messages(&thread.id)?.len();
                 println!(
-                    "{}{}  {}/{}{}  session:{}  {}  turns:{}  queue:{}  {}{}",
+                    "{}{}  {}/{}{}{}  session:{}  {}  turns:{}  queue:{}  {}{}",
                     if thread.pinned { "* " } else { "" },
                     &thread.id[..8],
                     thread.current_provider,
@@ -887,6 +912,7 @@ fn main_result(started: Instant) -> Result<()> {
                         .as_deref()
                         .map(|effort| format!("@{effort}"))
                         .unwrap_or_default(),
+                    profile_label,
                     thread.session_mode,
                     phase,
                     turn_count,

@@ -19,7 +19,10 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
 - A keystroke or a paste returns the view to the live screen before writing, so input can never go to a child whose output is off screen. The header names the offset while the view is scrolled.
 - Output is parsed by `vt100`, so colours, bold, underline, inverse, carriage
   returns, and cursor moves render as they would in a terminal. The grid is
-  redrawn from the parser each frame.
+  redrawn from the parser each frame. Every parser cell is sanitized in the
+  render, copy selection, visible capture, and search paths, so a child cannot
+  send a bidi override or invisible formatting character into the host terminal
+  or the composer.
 - F6 starts copy mode at the child's cursor. Arrows or hjkl move, PageUp and PageDown scroll, `v` sets or clears the anchor, `y` copies the selection (or the cursor line when nothing is anchored) through the shared clipboard bridge, and Esc cancels. Highlighting is reverse video over the selection, and the footer shows the row and column.
 - Inside copy mode, `/` starts a case-sensitive search for older output. Typing narrows it, Enter finds the next older match and moves the view and cursor to it, `n` repeats, and Esc cancels. The footer shows the query, and leaving copy mode clears it.
 - The search walks history offsets from the current view toward the oldest row and locates the match by cell, so a wide glyph does not shift the highlight. A miss leaves the view exactly where it was.

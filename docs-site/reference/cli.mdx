@@ -214,8 +214,8 @@ The old host process is not signalled.
 ## Turns and execution
 
 ```sh
-baton exec -p <provider> [--effort level] [--no-handoff] [--json | --stream-json] "prompt"
-baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] "answer"
+baton exec -p <provider> [--effort level] [--no-handoff] [--yes] [--json | --stream-json] "prompt"
+baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] [--yes] "answer"
 baton exec -t <thread> --preview-handoff "prompt"
 baton spawn [-p provider] [--json] "task"
 baton resume [-t id] [--fork] [--print] [--force]
@@ -223,7 +223,7 @@ baton fork [-t id] [--turn n] [--native] [--json] [title]
 baton rewind [-t id] --turn N [--native] [--json]
 ```
 
-`baton exec` runs one prompt and prints the result. `--stream-json` emits one JSON object per line, ending with a `type: "result"` row. `--no-handoff` sends the raw prompt when a thread switches harness, without attaching the prior transcript. Without it, exec attaches the same redacted handoff the TUI previews. `--preview-handoff` prints that payload and exits without sending a turn; it conflicts with `--json`, `--stream-json`, and `--no-handoff`.
+`baton exec` runs one prompt and prints the result. `--stream-json` emits one JSON object per line, ending with a `type: "result"` row. `--no-handoff` sends the raw prompt when a thread switches harness, without attaching the prior transcript. Without it, exec attaches the same redacted handoff the TUI previews. `--preview-handoff` prints that payload and exits without sending a turn; it conflicts with `--json`, `--stream-json`, and `--no-handoff`. On a terminal, an exec that would attach a handoff prints the payload and asks `[y]es with handoff, [n]o handoff, [c]ancel`. `--yes` skips that question.
 
 ## Orchestration
 

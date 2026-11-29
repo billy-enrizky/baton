@@ -2161,8 +2161,7 @@ fn handoff_prompt_includes_the_user_prompt_once() {
 }
 
 #[cfg(unix)]
-#[test]
-fn exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn() {
+fn seed_handoff_thread() -> (tempfile::TempDir, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join("config.json"),
@@ -2220,6 +2219,13 @@ fn exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn() {
         .mark_provider_session_covered("handoff-thread", ProviderId::Codex, 1)
         .unwrap();
     drop(store);
+    (home, bin)
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn() {
+    let (home, bin) = seed_handoff_thread();
     let path = format!(
         "{}:{}",
         bin.path().display(),
@@ -2259,6 +2265,83 @@ fn exec_preview_handoff_prints_the_redacted_payload_without_running_a_turn() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("1 unseen turn(s) for codex"), "{stderr}");
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    assert_eq!(store.list_messages("handoff-thread").unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_handoff_prompt_cancels_without_starting_a_turn() {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let (home, bin) = seed_handoff_thread();
+    let pty = native_pty_system();
+    let pair = pty
+        .openpty(PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_baton"));
+    cmd.cwd(home.path());
+    cmd.env("BATON_HOME", home.path());
+    cmd.env(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+    );
+    cmd.env("BATON_CLIPBOARD_COMMAND", "cat");
+    cmd.args([
+        "-C",
+        home.path().to_str().unwrap(),
+        "exec",
+        "-t",
+        "handoff-thread",
+        "-p",
+        "codex",
+        "HANDOFF_PROMPT_TOKEN",
+    ]);
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let output_clone = output.clone();
+    let reader_thread = std::thread::spawn(move || {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => output_clone
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&buffer[..read]),
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        if String::from_utf8_lossy(&output.lock().unwrap()).contains("send this handoff?") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let prompt = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
+    assert!(prompt.contains("send this handoff?"), "{prompt}");
+    writer.write_all(b"c\n").unwrap();
+    writer.flush().unwrap();
+    let status = child.wait().unwrap();
+    reader_thread.join().unwrap();
+    assert!(status.success());
+    let text = String::from_utf8_lossy(&output.lock().unwrap()).to_string();
+    assert!(text.contains("handoff cancelled; no turn was sent"), "{text}");
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
     assert_eq!(store.list_messages("handoff-thread").unwrap().len(), 2);
 }

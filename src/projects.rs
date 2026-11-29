@@ -9,6 +9,13 @@ pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectConfigSummary {
+    Missing,
+    Invalid,
+    Ready { commands: usize, sha256: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRow {
     pub root: String,
     pub name: String,
@@ -16,6 +23,8 @@ pub struct ProjectRow {
     pub last_active: String,
     pub latest_thread: Option<String>,
     pub latest_title: Option<String>,
+    pub config: ProjectConfigSummary,
+    pub trusted: bool,
 }
 
 /// Groups every stored thread under its repository identity root and merges
@@ -43,6 +52,8 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
             last_active: String::new(),
             latest_thread: None,
             latest_title: None,
+            config: ProjectConfigSummary::Missing,
+            trusted: false,
         });
         entry.threads += 1;
         if entry.latest_thread.is_none() {
@@ -67,6 +78,29 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
                 last_active: project.last_opened_at.clone(),
                 latest_thread: None,
                 latest_title: None,
+                config: ProjectConfigSummary::Missing,
+                trusted: false,
+            },
+        );
+    }
+    for (root, _, trusted_at) in store.list_project_trust()? {
+        if let Some(entry) = groups.get_mut(&root) {
+            if trusted_at > entry.last_active {
+                entry.last_active = trusted_at;
+            }
+            continue;
+        }
+        groups.insert(
+            root.clone(),
+            ProjectRow {
+                name: project_name(&root),
+                root,
+                threads: 0,
+                last_active: trusted_at,
+                latest_thread: None,
+                latest_title: None,
+                config: ProjectConfigSummary::Missing,
+                trusted: false,
             },
         );
     }
@@ -79,6 +113,26 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
             .then_with(|| left.root.cmp(&right.root))
     });
     rows.truncate(limit);
+    for row in &mut rows {
+        let path = crate::project_config::config_path(std::path::Path::new(&row.root));
+        match crate::project_config::read(std::path::Path::new(&row.root)) {
+            Ok(setup) => {
+                row.trusted = store.project_trust_digest(&row.root)?.as_deref()
+                    == Some(setup.sha256.as_str());
+                row.config = ProjectConfigSummary::Ready {
+                    commands: setup.commands.len(),
+                    sha256: setup.sha256,
+                };
+            }
+            Err(_) => {
+                row.config = if path.exists() {
+                    ProjectConfigSummary::Invalid
+                } else {
+                    ProjectConfigSummary::Missing
+                };
+            }
+        }
+    }
     Ok(rows)
 }
 

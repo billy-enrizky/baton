@@ -1962,6 +1962,22 @@ impl BatonStore {
         Ok((changed, Self::audit_event_row(event_id, created_at, event)))
     }
 
+    pub fn list_project_trust(&self) -> Result<Vec<(String, String, String)>> {
+        let mut statement = self.db.prepare(
+            "SELECT root, config_sha256, trusted_at FROM project_trust ORDER BY trusted_at DESC, root ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn project_trust_digest(&self, root: &str) -> Result<Option<String>> {
         self.db
             .query_row(

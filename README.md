@@ -17,10 +17,10 @@ Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
 <p align="center"><em>Slash commands and pickers in the real terminal.</em></p>
 
 <p align="center">
-  <img src="site/media/review-poster.png" alt="Baton terminal screenshot: reviewing an expanded diff" width="820">
+  <img src="site/media/switch.gif" alt="Baton terminal demo: /switch lists every harness, then opens each harness model list" width="820">
 </p>
 
-<p align="center"><em>Review a diff, expand long output, and send notes without leaving the terminal.</em></p>
+<p align="center"><em>Every harness and its models in <code>/switch</code>.</em></p>
 
 ## What it can do
 

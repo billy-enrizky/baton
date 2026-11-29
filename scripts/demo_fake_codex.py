@@ -38,7 +38,15 @@ for line in sys.stdin:
     elif method == "thread/resume":
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "model/list":
-        send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
+        data = [{"model": model} for model in (
+            "gpt-6.1-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-5.6-luna",
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+        )]
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"data": data, "nextCursor": None}})
     elif method == "turn/start":
         send({
             "jsonrpc": "2.0",

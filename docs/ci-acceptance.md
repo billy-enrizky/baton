@@ -437,6 +437,13 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.6 curl install | Published `install.sh` with `BATON_VERSION=0.4.6` into a clean `bin`, `baton 0.4.6`, `doctor --json` with schema 1 and six providers, no source fallback | Passed 2026-11-29 |
 | v0.4.6 installed feature smoke | The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the approval plus question probe | Passed 2026-11-29 |
 | v0.4.6 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
+| v0.4.7 version bump | PR #492, PR run 46309997264: Test 59 seconds, Check 41 seconds, whole run 77 seconds; main push 46310146649 passed in 1 minute 54 seconds | Passed 2026-11-29 |
+| v0.4.7 release assets and checksums | Release run [46310362307](https://github.com/billy-enrizky/baton/actions/runs/46310362307), tag `v0.4.7`, five archives plus `SHA256SUMS`; all five sums verified; the run took 7 minutes 42 seconds | Passed 2026-11-29 |
+| v0.4.7 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.7` | Passed 2026-11-29 |
+| v0.4.7 Homebrew formula | Tap commit `666039b`, `brew audit --strict --online`, reinstall, and `brew test`, version 0.4.7 | Passed 2026-11-29 |
+| v0.4.7 curl install | Published `install.sh` with `BATON_VERSION=v0.4.7` into a clean `bin`, `baton 0.4.7`, `doctor --json` with schema 1 and six ready providers, no source fallback | Passed 2026-11-29 |
+| v0.4.7 installed feature smoke | The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the question and approval plus question probes | Passed 2026-11-29 |
+| v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets
 
@@ -535,6 +542,20 @@ Published 2026-11-29 from tag `v0.4.6` at `2560597b0963c0a75c73dc645a6f96b03e4b2
 | `baton-x86_64-unknown-linux-gnu.tar.gz` | `6df4e87d14e332de7d3232eff0e2f76a13ad10a4bdff4e7149894030f0fedef7` |
 
 The tap formula pins the four Unix archives to these values. The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe. The curl and Homebrew binaries both passed the PTY slash probe, and the Homebrew binary also passed the approval plus question probe. The live Antigravity turn remains blocked on provider credit.
+
+## v0.4.7 release assets
+
+Published 2026-11-29 from tag `v0.4.7` at `3cf23765ae875ea835145e75599497829b2d9301`.
+
+| Asset | SHA-256 |
+|---|---|
+| `baton-aarch64-apple-darwin.tar.gz` | `a7ecc67cfb01e1619f38fba2dcb76dc0f66f961bc5cd03c59d0e9ac778df8530` |
+| `baton-aarch64-unknown-linux-gnu.tar.gz` | `cab46610123d280f25ad676bf709447ea0502d049c999a68154c365f06fec016` |
+| `baton-x86_64-apple-darwin.tar.gz` | `d5a4e68efe6839b0b56ca002b52c1f72b03cfde7503527831277ab0b8f40a017` |
+| `baton-x86_64-pc-windows-msvc.zip` | `2de6155a198b632e7947f7d46183a4ddec66fb002302cb4d771109f6b216f356` |
+| `baton-x86_64-unknown-linux-gnu.tar.gz` | `fe8b326c2848e1895c14bd1d6dedcadb368f2fe132c28018de8a5420fda5b775` |
+
+The tap formula pins the four Unix archives to these values. The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe. The curl and Homebrew binaries both passed the PTY slash probe, and the Homebrew binary also passed the question and approval plus question probes. The release includes `baton task` trusted setup and the setup acceptance from PR #491. The live Antigravity turn remains blocked on provider credit.
 
 Installed performance on the 0.4.1 Homebrew binary: typing p50 7.9 ms and p95 8.0 ms, `/` suggestion p50 0.7 ms and p95 0.9 ms, and process start p50 20.5 ms on a 13.9 ms control spawn (ratio 1.34 against the 1.36 baseline).
 

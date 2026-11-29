@@ -33,6 +33,8 @@ baton -t <id>                      # open a thread
 baton login <provider>             # sign in to a harness
 baton default <provider>           # set the default harness
 baton threads [--json]
+baton project add <path> [--json]
+baton projects [--json] [--limit N]
 baton inbox [--json]
 baton status [-t id] [--json]
 baton activity [-t id] [--json]
@@ -55,6 +57,8 @@ baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
 
 A directory with no threads is not an error. `baton status` exits 0 and reports `thread_id: null` with `next_action: "start a thread with baton"`.
+
+`baton project add <path>` registers a project directory, using the main repository root when the path is a worktree. `baton projects` lists registered and thread-derived projects newest first, including a registered project with no thread yet.
 
 ## Host and remote access
 

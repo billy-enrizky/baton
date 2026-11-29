@@ -24,6 +24,14 @@ pub struct ScheduleRow {
     pub enabled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredProjectRow {
+    pub root: String,
+    pub name: String,
+    pub added_at: String,
+    pub last_opened_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ThreadRow {
     pub id: String,
@@ -567,7 +575,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -719,6 +727,12 @@ CREATE TABLE IF NOT EXISTS recent_files (
   PRIMARY KEY (project_path, path)
 );
 CREATE INDEX IF NOT EXISTS recent_files_project_idx ON recent_files (project_path, seq DESC);
+CREATE TABLE IF NOT EXISTS projects (
+  root TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  added_at TEXT NOT NULL,
+  last_opened_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS side_chats (
   thread_id TEXT PRIMARY KEY,
   source_thread_id TEXT NOT NULL,
@@ -913,6 +927,7 @@ SELECT
     provider_processes.process_start,
     turns.owner_grant_id,
     recent_files.seq,
+    projects.root,
     orchestration_tasks.commit_sha,
     orchestration_tasks.merged_at,
     orchestration_tasks.position,
@@ -930,7 +945,7 @@ SELECT
     provider_processes.owner_start,
     provider_processes.host_id,
     audit_events.target
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1887,6 +1902,41 @@ impl BatonStore {
         let changed = tx.execute("DELETE FROM schedules WHERE id = ?", params![id])?;
         tx.commit()?;
         Ok(changed == 1)
+    }
+
+    /// Registers a project root. Re-adding one keeps its original added time
+    /// and moves only the last-opened time.
+    pub fn upsert_project(&self, root: &str, name: &str, now: &str) -> Result<bool> {
+        let write = self.write()?;
+        let inserted = write.execute(
+            "INSERT OR IGNORE INTO projects (root, name, added_at, last_opened_at) VALUES (?, ?, ?, ?)",
+            params![root, name, now, now],
+        )? == 1;
+        if !inserted {
+            write.execute(
+                "UPDATE projects SET last_opened_at = ? WHERE root = ?",
+                params![now, root],
+            )?;
+        }
+        write.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<StoredProjectRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT root, name, added_at, last_opened_at FROM projects ORDER BY last_opened_at DESC, root ASC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(StoredProjectRow {
+                    root: row.get(0)?,
+                    name: row.get(1)?,
+                    added_at: row.get(2)?,
+                    last_opened_at: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn draft_thread(&self, input: NewThread) -> ThreadRow {
@@ -5709,7 +5759,7 @@ mod tests {
                updated_at TEXT,
                covered_turn INTEGER NOT NULL DEFAULT 0
              );
-             PRAGMA user_version = 12;",
+             PRAGMA user_version = 13;",
         )
         .unwrap();
         drop(db);
@@ -5723,6 +5773,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn registered_projects_upsert_and_list_by_recent_open() {
+        let store = BatonStore::memory().unwrap();
+        assert!(store
+            .upsert_project("/repo/a", "a", "2026-01-01T00:00:00Z")
+            .unwrap());
+        assert!(!store
+            .upsert_project("/repo/a", "a", "2026-01-02T00:00:00Z")
+            .unwrap());
+        assert!(store
+            .upsert_project("/repo/b", "b", "2026-01-03T00:00:00Z")
+            .unwrap());
+
+        let rows = store.list_projects().unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].root, "/repo/b");
+        assert_eq!(rows[1].root, "/repo/a");
+        assert_eq!(rows[1].added_at, "2026-01-01T00:00:00Z");
+        assert_eq!(rows[1].last_opened_at, "2026-01-02T00:00:00Z");
     }
 
     #[test]

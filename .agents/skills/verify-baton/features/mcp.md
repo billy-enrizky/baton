@@ -16,10 +16,44 @@
 - A session expires after 30 minutes without a request; activity refreshes it, and expired sessions no longer block capacity
 - On Unix, SIGHUP reloads the token file; a valid replacement takes effect and an invalid one keeps the current token
 - Unknown tools return a tool result with `isError: true` and `unknown baton tool <name>`
+- `/mcp` reads and writes `~/.baton/mcp.json`; entries carry `command`, `args`, `env`, and `enabled`
+- `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, and env values, skips disabled or incomplete servers, and names them in the notice
+- MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 
 ## How to get to it
 Point an MCP client at `baton mcp`. The server's working directory decides the
 default thread for tools that omit `thread`.
+
+## Registry sync
+
+`/mcp` manages the servers Baton copies into Claude, Codex, and OpenCode configs.
+The registry is `~/.baton/mcp.json`. Each server has `command`, `args`, `env`,
+and `enabled`; omitted `args` and `env` default to empty and omitted `enabled`
+defaults to true. Values expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}`.
+A missing variable, an empty command after expansion, an unsafe name, or a
+disabled server is skipped and named in the `/mcp sync` report. Keys stay in
+the environment, not in the registry. A malformed registry is an error, and
+`/mcp add`, `remove`, `list`, and `sync` refuse to overwrite it. A save is
+atomic and writes the file with mode 0600.
+
+The unit tests are:
+
+```sh
+cargo test --locked --lib sync::tests::mcp_registry_expands_environment_references_in_every_field
+cargo test --locked --lib sync::tests::mcp_registry_skips_disabled_missing_and_unsafe_servers
+cargo test --locked --lib sync::tests::mcp_registry_defaults_omitted_fields_and_round_trips_enabled
+cargo test --locked --lib sync::tests::mcp_sync_json_carries_only_the_harness_fields
+cargo test --locked --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
+cargo test --locked --lib sync::tests::mcp_registry_is_saved_with_private_permissions
+cargo test --locked --lib mcp_list_names_disabled_and_incomplete_servers
+```
+
+The TUI test writes a registry with one disabled server and one missing
+variable, checks both are named by `/mcp list`, and checks an unsafe name is
+refused by `/mcp add`. It then writes malformed JSON and proves `/mcp add`
+refuses to overwrite it. The sync JSON test proves `enabled` never reaches a
+harness config. The store tests prove malformed JSON is an error and a saved
+registry is mode 0600.
 
 ## Driving it with the PTY/CLI harness
 ```sh
@@ -53,3 +87,5 @@ error, stderr is empty, and the server exits 0.
 - `mcp_token_reload_probe.py` proves SIGHUP reload, old-token rejection, new-token
   acceptance, the invalid-file fallback, and a live session on each accepted
   token on a real HTTP process.
+- The `mcp.json` registry is separate from `baton mcp`. Changing it does not change the tools Baton serves or the HTTP auth rules.
+- A missing environment reference skips the whole server. It does not sync a partial command or an empty key.

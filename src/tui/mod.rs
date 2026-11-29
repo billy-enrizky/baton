@@ -5157,14 +5157,15 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             ] {
                 push_suggestion(&mut suggestions, command, action, description);
             }
-            let registry = crate::sync::load_mcp_registry(&state.home);
-            for name in registry.servers.keys().take(10) {
-                push_suggestion(
-                    &mut suggestions,
-                    command,
-                    &format!("remove {name}"),
-                    format!("remove MCP server {name}"),
-                );
+            if let Ok(registry) = crate::sync::load_mcp_registry(&state.home) {
+                for name in registry.servers.keys().take(10) {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("remove {name}"),
+                        format!("remove MCP server {name}"),
+                    );
+                }
             }
         }
         "/fork" => {
@@ -8281,18 +8282,33 @@ fn handle_key(
             }
             KeyCode::Enter => match selected {
                 0 => {
-                    let registry = sync::load_mcp_registry(&state.home);
-                    let lines: Vec<String> = if registry.servers.is_empty() {
+                    let registry = match sync::load_mcp_registry(&state.home) {
+                        Ok(registry) => registry,
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read MCP registry: {error}"));
+                            return;
+                        }
+                    };
+                    let plan = sync::resolve_mcp_registry(&registry);
+                    let mut lines: Vec<String> = if registry.servers.is_empty() {
                         vec!["no MCP servers configured in baton".to_string()]
                     } else {
                         registry
                             .servers
                             .iter()
                             .map(|(name, server)| {
-                                format!("  {name}: {} {}", server.command, server.args.join(" "))
+                                format!(
+                                    "  {name}: {} {}{}",
+                                    server.command,
+                                    server.args.join(" "),
+                                    if server.enabled { "" } else { " | disabled" }
+                                )
                             })
                             .collect()
                     };
+                    if !plan.skipped.is_empty() {
+                        lines.push(format!("  skipped: {}", mcp_skipped_summary(&plan.skipped)));
+                    }
                     state.notice = Some(format!("MCP servers:\n{}", lines.join("\n")));
                 }
                 1 => {
@@ -8303,15 +8319,28 @@ fn handle_key(
                     state.notice = Some("usage: /mcp remove <name> (typed command)".into());
                 }
                 3 => {
-                    let registry = sync::load_mcp_registry(&state.home);
+                    let registry = match sync::load_mcp_registry(&state.home) {
+                        Ok(registry) => registry,
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read MCP registry: {error}"));
+                            return;
+                        }
+                    };
                     match sync::sync_mcp_to_all(&registry) {
-                        Ok(results) => {
-                            let lines: Vec<String> = results
+                        Ok(report) => {
+                            let mut lines: Vec<String> = report
+                                .harnesses
                                 .iter()
                                 .map(|(harness, names)| {
                                     format!("  {harness}: {} synced", names.len())
                                 })
                                 .collect();
+                            if !report.skipped.is_empty() {
+                                lines.push(format!(
+                                    "  skipped: {}",
+                                    mcp_skipped_summary(&report.skipped)
+                                ));
+                            }
                             state.notice = Some(format!("MCP sync complete\n{}", lines.join("\n")));
                         }
                         Err(error) => state.notice = Some(format!("sync failed: {error}")),
@@ -16312,22 +16341,45 @@ fn snippet_source(state: &TuiState, short: &str) -> Option<&'static str> {
         .map(|(_, scope)| scope)
 }
 
+fn mcp_skipped_summary(skipped: &[sync::SkippedMcpServer]) -> String {
+    skipped
+        .iter()
+        .map(|server| format!("{}: {}", server.name, server.reason))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
-    let mut registry = sync::load_mcp_registry(&state.home);
+    let mut registry = match sync::load_mcp_registry(&state.home) {
+        Ok(registry) => registry,
+        Err(error) => {
+            state.notice = Some(format!("cannot read MCP registry: {error}"));
+            return;
+        }
+    };
     match action {
         "list" => {
+            let plan = sync::resolve_mcp_registry(&registry);
             if registry.servers.is_empty() {
                 state.notice = Some(
                     "no MCP servers configured. Use /mcp add <name> <command> [args...]".into(),
                 );
             } else {
-                let lines: Vec<String> = registry
+                let mut lines: Vec<String> = registry
                     .servers
                     .iter()
                     .map(|(name, server)| {
-                        format!("  {name}: {} {}", server.command, server.args.join(" "))
+                        format!(
+                            "  {name}: {} {}{}",
+                            server.command,
+                            server.args.join(" "),
+                            if server.enabled { "" } else { " | disabled" }
+                        )
                     })
                     .collect();
+                if !plan.skipped.is_empty() {
+                    lines.push(format!("  skipped: {}", mcp_skipped_summary(&plan.skipped)));
+                }
                 state.notice = Some(format!("MCP servers:\n{}", lines.join("\n")));
             }
         }
@@ -16337,7 +16389,15 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                 return;
             }
             let name = args[0].clone();
+            if let Err(error) = sync::validate_mcp_server_name(&name) {
+                state.notice = Some(format!("invalid MCP server name: {error}"));
+                return;
+            }
             let command = args[1].clone();
+            if command.trim().is_empty() {
+                state.notice = Some("MCP command cannot be empty".into());
+                return;
+            }
             let server_args: Vec<String> = args[2..].to_vec();
             registry.servers.insert(
                 name.clone(),
@@ -16345,6 +16405,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                     command,
                     args: server_args,
                     env: Default::default(),
+                    enabled: true,
                 },
             );
             match sync::save_mcp_registry(&state.home, &registry) {
@@ -16370,11 +16431,18 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             None => state.notice = Some("usage: /mcp remove <name>".into()),
         },
         "sync" => match sync::sync_mcp_to_all(&registry) {
-            Ok(results) => {
-                let lines: Vec<String> = results
+            Ok(report) => {
+                let mut lines: Vec<String> = report
+                    .harnesses
                     .iter()
                     .map(|(harness, names)| format!("  {harness}: {} servers synced", names.len()))
                     .collect();
+                if !report.skipped.is_empty() {
+                    lines.push(format!(
+                        "  skipped: {}",
+                        mcp_skipped_summary(&report.skipped)
+                    ));
+                }
                 state.notice = Some(format!("MCP sync complete\n{}", lines.join("\n")));
             }
             Err(error) => state.notice = Some(format!("sync failed: {error}")),
@@ -25831,6 +25899,41 @@ mod tests {
             builds + 3,
             "a banner change rebuilt the cache"
         );
+    }
+
+    #[test]
+    fn mcp_list_names_disabled_and_incomplete_servers() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::sync::mcp_registry_path(home.path()),
+            r#"{"alpha":{"command":"npx","args":["demo"],"enabled":false},"beta":{"command":"run","args":["${NOT_SET}"]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+
+        handle_mcp_command(&mut state, "list", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("alpha: npx demo | disabled"), "{notice}");
+        assert!(
+            notice.contains("beta: missing environment variable NOT_SET"),
+            "{notice}"
+        );
+
+        handle_mcp_command(
+            &mut state,
+            "add",
+            &["Bad.Name".to_string(), "npx".to_string()],
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("invalid MCP server name"), "{notice}");
+
+        let path = crate::sync::mcp_registry_path(home.path());
+        std::fs::write(&path, "{not json").unwrap();
+        handle_mcp_command(&mut state, "add", &["good".to_string(), "npx".to_string()]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("cannot read MCP registry"), "{notice}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
     }
 
     #[test]

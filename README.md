@@ -11,16 +11,16 @@ A harness is the coding agent CLI you already use, such as Codex, Claude Code, C
 Site: https://baton.openbrowser.me · Docs: https://baton.openbrowser.me/docs
 
 <p align="center">
-  <img src="site/media/commands.gif" alt="Baton terminal demo: the slash command picker, model picker, and status bar" width="820">
-</p>
-
-<p align="center"><em>Slash commands and pickers in the real terminal.</em></p>
-
-<p align="center">
   <img src="site/media/switch.gif" alt="Baton terminal demo: /switch lists every harness, then opens each harness model list" width="820">
 </p>
 
 <p align="center"><em>Every harness and its models in <code>/switch</code>.</em></p>
+
+<p align="center">
+  <img src="site/media/commands.gif" alt="Baton terminal demo: the slash command picker, model picker, and status bar" width="820">
+</p>
+
+<p align="center"><em>Slash commands and pickers in the real terminal.</em></p>
 
 ## What it can do
 

@@ -13177,21 +13177,32 @@ fn handle_command(
             } else {
                 format_usage_line(&sum_usage(&usage_rows))
             };
-            let reported_window = state.context_windows.get(&state.thread.id).copied();
-            let configured_window = state.thread.current_model.as_deref().and_then(|model| {
-                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-                crate::config::context_window_override(&file, state.thread.current_provider, model)
+            let effective_model = state.thread.current_model.clone().unwrap_or_else(|| {
+                thread_provider_config(state, state.thread.current_provider).model
             });
+            let reported_window = state.context_windows.get(&state.thread.id).copied();
+            let configured_window = {
+                let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+                crate::config::context_window_override(
+                    &file,
+                    state.thread.current_provider,
+                    &effective_model,
+                )
+            };
             let (window, configured) = match reported_window {
                 Some(window) => (Some(window), false),
                 None => (configured_window, true),
             };
+            let matching_usage = usage_rows.iter().rev().find(|row| {
+                row.provider == state.thread.current_provider
+                    && row.model.as_deref() == Some(effective_model.as_str())
+            });
             let latest_context = state
                 .context_used
                 .get(&state.thread.id)
                 .copied()
                 .or_else(|| {
-                    usage_rows.last().map(|row| {
+                    matching_usage.map(|row| {
                         row.usage.input_tokens
                             + row.usage.cache_read_tokens
                             + row.usage.cache_creation_tokens
@@ -31655,6 +31666,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_model = Some("m".to_string());
         let thread_id = state.thread.id.clone();
         store
             .lock()
@@ -31689,6 +31701,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_model = Some("m".to_string());
         let thread_id = state.thread.id.clone();
         store
             .lock()
@@ -31760,6 +31773,67 @@ mod tests {
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("25.0k used of 200.0k (12.5%)"), "{notice}");
         assert!(!notice.contains("configured"), "{notice}");
+    }
+
+    #[test]
+    fn context_command_uses_the_default_model_for_a_configured_window() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"opencode":"qwen"},"contextWindows":{"opencode":{"qwen":100000}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.current_model = None;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/context");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("no turn usage yet, configured window 100.0k"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn context_command_ignores_usage_from_another_model() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"contextWindows":{"opencode":{"qwen":100000}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .add_usage(
+                &thread_id,
+                1,
+                ProviderId::Claude,
+                Some("claude-model"),
+                &crate::types::TurnUsage {
+                    input_tokens: 90_000,
+                    output_tokens: 10,
+                    cache_read_tokens: 0,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.current_model = Some("qwen".to_string());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/context");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("no turn usage yet, configured window 100.0k"),
+            "{notice}"
+        );
+        assert!(!notice.contains("90.0%"), "{notice}");
     }
 
     #[test]

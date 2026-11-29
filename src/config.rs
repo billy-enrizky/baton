@@ -556,7 +556,7 @@ pub struct BatonConfigFile {
         rename = "contextWindows",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub context_windows: BTreeMap<String, BTreeMap<String, i64>>,
+    pub context_windows: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
@@ -575,7 +575,7 @@ pub fn context_window_override(
     file.context_windows
         .get(provider.as_str())
         .and_then(|models| models.get(model))
-        .copied()
+        .and_then(serde_json::Value::as_i64)
         .filter(|value| *value > 0 && *value <= MAX_CONTEXT_WINDOW)
 }
 
@@ -1132,10 +1132,16 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             config_path(home.path()),
-            r#"{"contextWindows":{"opencode":{"qwen":131072,"zero":0,"huge":100000001},"grok":{"grok-4":256000}}}"#,
+            r#"{"codex":{"apiKeyEnv":"K"},"contextWindows":{"opencode":{"qwen":131072,"bad":"131072","zero":0,"huge":100000001},"grok":{"grok-4":256000}}}"#,
         )
         .unwrap();
         let file = load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["codex"].api_key_env.as_deref(),
+            Some("K"),
+            "a malformed window entry does not cost unrelated config"
+        );
+        assert!(load_config_file_strict(home.path()).is_ok());
         assert_eq!(
             context_window_override(&file, ProviderId::OpenCode, "qwen"),
             Some(131072)
@@ -1146,6 +1152,10 @@ mod tests {
         );
         assert_eq!(
             context_window_override(&file, ProviderId::OpenCode, "zero"),
+            None
+        );
+        assert_eq!(
+            context_window_override(&file, ProviderId::OpenCode, "bad"),
             None
         );
         assert_eq!(

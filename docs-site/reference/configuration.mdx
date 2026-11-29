@@ -48,7 +48,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultMode` | `orchestrate` or `single` |
 | `notifications.bell` | Ring on turn end, an approval, and a provider question |
 | `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
-| `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins |
+| `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins. A malformed entry is ignored without rejecting the rest of the file |
 | `<provider>.mode` | `subscription` or `api` |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |

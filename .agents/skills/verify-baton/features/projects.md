@@ -13,7 +13,7 @@
 - The store returns threads newest first, so the first thread of a project supplies its latest activity, its latest thread id, and the thread Enter opens.
 - The default limit is 20 projects and the accepted range is 1 to 200. A project already in the list still counts threads after the cap, while a new project beyond the cap is omitted.
 - `/projects` opens the same list as a picker. Up and Down select, Enter opens the latest thread in the selected project, and Esc closes.
-- The picker names the selected project's setup state: `trust: no setup config`, `trust: invalid setup config`, or `trust: trusted|untrusted | N setup commands`. `t` trusts the current config with a `tui` audit row and refreshes the row; `u` clears trust with its own audit row. Both keep the picker open on the same project. Setup execution stays in the CLI.
+- The picker names the selected project's setup state: `trust: no setup config`, `trust: invalid setup config`, or `trust: trusted|untrusted | N setup commands`. `t` re-reads the config and opens a confirmation that lists the exact commands and the config digest; Enter re-reads again, refuses if the bytes changed, and only then writes trust with a `tui` audit row. `u` clears trust with its own audit row. A vanished trust-only project closes the picker instead of moving the cursor to another project. Setup execution stays in the CLI. A dangling config symlink is reported as invalid, not missing.
 - The picker header names the thread that Enter opens for the selected row.
 - An empty store prints or shows that no project exists yet instead of opening an empty picker.
 - JSON uses schema version 1 and carries `path`, `name`, `threads`, `last_active`, `latest_thread`, and `latest_title` for every project.
@@ -33,6 +33,10 @@ baton projects --limit 5
 cargo test --locked --lib projects::tests
 cargo test --locked --lib projects_picker_reports_a_project_without_threads
 cargo test --locked --lib projects_picker_shows_and_changes_trust
+cargo test --locked --lib project_trust_confirm_refuses_a_config_that_changed
+cargo test --locked --lib untrusting_a_trust_only_project_closes_the_picker
+cargo test --locked --lib projects_picker_keeps_a_late_row_visible_on_a_short_area
+cargo test --locked --lib a_dangling_config_symlink_is_invalid_not_missing
 cargo test --locked --lib thread_project_root_is_stored_and_backfilled
 cargo test --locked --lib projects_lists_recent_projects_and_opens_the_latest_thread
 cargo test --locked --test core projects_json_lists_recent_projects_and_limit
@@ -46,7 +50,7 @@ cargo test --locked --lib registered_projects_upsert_and_list_by_recent_open
 cargo test --locked --lib remove_project_is_idempotent_and_leaves_threads_alone
 ```
 
-The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The removal tests prove idempotence and that threads survive. The config tests cover the shared `baton.json` shape, limits, and symlink refusal. The setup tests cover the trust requirement, refusal of a stale digest, a successful command, a failed command, and both audit results. The TLA+ gate proves a run needs an explicit trust for the same digest and that editing a config cannot grant trust implicitly. The empty-store test proves no invented project. The TUI tests seed three projects, check the picker order and the `enter opens:` line, select another project, and require its latest thread to open. The trust test checks the untrusted and trusted header, the `t` and `u` actions, both audit rows, and the missing-config refusal. The CLI test checks schema version 1, order, the limit, and plain output.
+The module test creates a real repository and worktree, proves both threads land under the repository root, checks ordering, thread counts, the latest thread, and the limit, then removes the worktree and proves its thread keeps the repository project. The store test proves a live directory is stored at creation and a NULL root is backfilled by the version-12 migration. The registered-project tests cover upsert ordering and the merge of a zero-thread registered project with its first thread. The removal tests prove idempotence and that threads survive. The config tests cover the shared `baton.json` shape, limits, and symlink refusal. The setup tests cover the trust requirement, refusal of a stale digest, a successful command, a failed command, and both audit results. The TLA+ gate proves a run needs an explicit trust for the same digest and that editing a config cannot grant trust implicitly. The empty-store test proves no invented project. The TUI tests seed three projects, check the picker order and the `enter opens:` line, select another project, and require its latest thread to open. The trust tests check the untrusted and trusted header, the confirmation command list, a refused changed config, the `t` and `u` audit rows, the missing-config refusal, the trust-only untrust close, the short-area selected row, and dangling-symlink classification. The CLI test checks schema version 1, order, the limit, and plain output.
 
 ## PTY
 ```sh

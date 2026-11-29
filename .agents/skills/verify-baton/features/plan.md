@@ -27,9 +27,9 @@ Non-goals:
 ## Sub-features
 
 - `/plan` opens the last plan reported for the current thread and current harness.
-- The header reads `plan · <done>/<total> done` and names the scroll and close keys. When the harness supplied a turn id for the report, the header also names that turn.
+- The header reads `plan | <done>/<total> done` and names the scroll and close keys. When the harness supplied a turn id for the report, the header also names that turn.
 - The body lists the explanation when one was supplied, then one row per step. A markdown plan renders through the transcript markdown renderer. A file plan shows `file plan: <uri>`. An unknown future kind shows an explicit placeholder.
-- Each step uses a stable marker: `✓` completed, `▸` in progress, and `·` pending, cancelled, or unknown.
+- Each step uses a stable marker: `✓` completed, `▸` in progress, and `○` pending, cancelled, or unknown.
 - Long explanations and steps wrap onto continuation lines that align under the step text. Nothing is clipped with an ellipsis, and the scroll maximum counts the wrapped rows.
 - Step content, the explanation, and priority are sanitized before rendering.
 - Up, Down, PageUp, PageDown, Home, and End scroll; `j`, `k`, `q`, and Esc are also accepted.

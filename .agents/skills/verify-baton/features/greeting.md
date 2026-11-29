@@ -16,10 +16,10 @@ Start `baton` in an empty orchestrate-mode thread and type `hi`.
   --evidence-dir local_docs/verification/evidence
 ```
 
-The probe guards the reported `goal · hi` / `run failed · planner returned no
+The probe guards the reported `goal | hi` / `run failed | planner returned no
 tasks` regression. It types `hi` in the default orchestrate mode, waits for the
 turn to finish, and passes only when the screen has no planner failure, no
-`goal ·` run line, a provider reply, one completed turn, zero orchestration
+`goal |` run line, a provider reply, one completed turn, zero orchestration
 runs, and the TUI exits 0. It spends one small Codex turn.
 
 ## Gotchas

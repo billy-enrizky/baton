@@ -443,7 +443,7 @@ def main() -> int:
         multi_choices = [
             "[x] CI",
             "[x] Installer",
-            "space toggle · enter submit",
+            "space toggle | enter submit",
         ]
         missing.extend(
             choice for choice in multi_choices if choice not in multi_selected_text

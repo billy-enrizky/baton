@@ -215,7 +215,7 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             tasks.len(),
             summary
                 .as_ref()
-                .map(|summary| format!(" · {summary}"))
+                .map(|summary| format!(" | {summary}"))
                 .unwrap_or_default()
         ),
         OrchestrationProgress::WorkerStarted {
@@ -224,7 +224,7 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             provider,
             model,
             ..
-        } => format!("[{index}] running {title} · {provider}/{model}"),
+        } => format!("[{index}] running {title} | {provider}/{model}"),
         OrchestrationProgress::WorkerFinished {
             index,
             title,
@@ -240,17 +240,17 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             },
             commit
                 .as_ref()
-                .map(|commit| format!(" · commit {}", &commit[..8.min(commit.len())]))
+                .map(|commit| format!(" | commit {}", &commit[..8.min(commit.len())]))
                 .unwrap_or_default(),
             error
                 .as_ref()
-                .map(|error| format!(" · {error}"))
+                .map(|error| format!(" | {error}"))
                 .unwrap_or_default()
         ),
         OrchestrationProgress::WorkerPlanReported {
             thread_id, entries, ..
         } => format!(
-            "worker plan: {} step(s) · thread {}",
+            "worker plan: {} step(s) | thread {}",
             entries.len(),
             &thread_id[..8.min(thread_id.len())]
         ),
@@ -2672,19 +2672,19 @@ pub fn render_ship(report: &ShipReport) -> String {
     ];
     for task in &report.opened {
         lines.push(format!(
-            "  opened [{}] {} · {} -> {}",
+            "  opened [{}] {} | {} -> {}",
             task.index, task.title, task.branch, task.pr_url
         ));
     }
     for task in &report.skipped {
         lines.push(format!(
-            "  skipped [{}] {} · {}",
+            "  skipped [{}] {} | {}",
             task.index, task.title, task.reason
         ));
     }
     for task in &report.failed {
         lines.push(format!(
-            "  failed [{}] {} · {}",
+            "  failed [{}] {} | {}",
             task.index, task.title, task.reason
         ));
     }
@@ -2734,7 +2734,7 @@ pub fn render_integrate(report: &IntegrateReport) -> String {
     ];
     for task in &report.merged {
         lines.push(format!(
-            "  merged [{}] {} · {} -> {}",
+            "  merged [{}] {} | {} -> {}",
             task.index,
             task.title,
             task.branch,
@@ -2743,13 +2743,13 @@ pub fn render_integrate(report: &IntegrateReport) -> String {
     }
     for task in &report.skipped {
         lines.push(format!(
-            "  skipped [{}] {} · {}",
+            "  skipped [{}] {} | {}",
             task.index, task.title, task.reason
         ));
     }
     if let Some(conflict) = &report.conflict {
         lines.push(format!(
-            "  conflict [{}] {} · {}",
+            "  conflict [{}] {} | {}",
             conflict.index, conflict.title, conflict.branch
         ));
         if !conflict.files.is_empty() {
@@ -3272,7 +3272,7 @@ pub fn render(report: &RunReport) -> String {
     lines.push(format!("workers: {}", report.tasks.len()));
     for (index, task) in report.tasks.iter().enumerate() {
         lines.push(format!(
-            "  [{}] {} · {}/{}{} · {}{}",
+            "  [{}] {} | {}/{}{} | {}{}",
             index + 1,
             task.title,
             task.provider,
@@ -3284,7 +3284,7 @@ pub fn render(report: &RunReport) -> String {
             task.status,
             task.thread_id
                 .as_ref()
-                .map(|thread| format!(" · thread {}", &thread[..8.min(thread.len())]))
+                .map(|thread| format!(" | thread {}", &thread[..8.min(thread.len())]))
                 .unwrap_or_default()
         ));
         if let Some(worktree) = &task.worktree {
@@ -5630,7 +5630,7 @@ printf 'worker\n' > worker.txt",
                 },
             ],
         });
-        assert_eq!(plan, "plan: 2 worker(s) · two workers");
+        assert_eq!(plan, "plan: 2 worker(s) | two workers");
         let started = render_progress(&OrchestrationProgress::WorkerStarted {
             index: 1,
             title: "first".to_string(),
@@ -5638,7 +5638,7 @@ printf 'worker\n' > worker.txt",
             model: "gpt-test".to_string(),
             worktree: None,
         });
-        assert_eq!(started, "[1] running first · codex/gpt-test");
+        assert_eq!(started, "[1] running first | codex/gpt-test");
         let finished = render_progress(&OrchestrationProgress::WorkerFinished {
             index: 1,
             title: "first".to_string(),
@@ -5646,7 +5646,7 @@ printf 'worker\n' > worker.txt",
             commit: Some("0123456789abcdef".to_string()),
             error: None,
         });
-        assert_eq!(finished, "[1] completed first · commit 01234567");
+        assert_eq!(finished, "[1] completed first | commit 01234567");
     }
 
     #[test]

@@ -458,7 +458,7 @@ fn persist_tool_records(
         let marker = match record.ok {
             Some(true) => "✓",
             Some(false) => "✗",
-            None => "·",
+            None => "○",
         };
         store.add_message(thread_id, turn, "tool", Some(provider.as_str()), None, &format!("{marker} {}", record.label))?;
     }

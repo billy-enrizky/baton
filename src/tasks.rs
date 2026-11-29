@@ -61,7 +61,7 @@ impl Issue {
         if self.labels.is_empty() {
             String::new()
         } else {
-            format!(" · {}", self.labels.join(", "))
+            format!(" | {}", self.labels.join(", "))
         }
     }
 }

@@ -2057,6 +2057,23 @@ fn line_plain_text(line: &Line<'_>) -> String {
         .collect()
 }
 
+fn format_cache_age(age: Option<std::time::Duration>) -> String {
+    let Some(age) = age else {
+        return String::new();
+    };
+    let seconds = age.as_secs();
+    let label = if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3600 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h", seconds / 3600)
+    } else {
+        format!("{}d", seconds / 86_400)
+    };
+    format!(" ({label} old)")
+}
+
 fn apply_engine_event(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -2311,6 +2328,7 @@ fn apply_engine_event(
             models,
             live,
             cached,
+            cached_age,
             error,
         } => {
             if thread_id != state.thread.id || request_id != state.model_request_id {
@@ -2355,13 +2373,14 @@ fn apply_engine_event(
                     .and_then(|model| filtered.iter().position(|index| current[*index] == model))
                     .unwrap_or(0);
             }
+            let age = format_cache_age(cached_age);
             state.notice = Some(match (&error, live, cached) {
                 (Some(error), _, cached) => format!(
-                    "live catalog unavailable for {provider}: {error}; showing {cached} cached and {known} known model(s)"
+                    "live catalog unavailable for {provider}: {error}; showing {cached} cached{age} and {known} known model(s)"
                 ),
                 (None, live, 0) => format!("loaded {live} live model(s) for {provider}"),
                 (None, live, cached) => {
-                    format!("loaded {live} live and {cached} cached model(s) for {provider}")
+                    format!("loaded {live} live and {cached} cached model(s){age} for {provider}")
                 }
             });
         }
@@ -25968,6 +25987,7 @@ mod tests {
                 models: vec!["selected-model".into(), "live-model".into()],
                 live: 2,
                 cached: 0,
+                cached_age: None,
                 error: None,
             },
             &engine_command_sender,
@@ -25989,6 +26009,40 @@ mod tests {
             "notice: {:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn a_cached_catalog_notice_names_its_age() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ModelPicker {
+            provider: ProviderId::Codex,
+            models: vec!["cached-model".into()],
+            selected: 0,
+            filter: String::new(),
+            switch_mode: true,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        let request_id = state.model_request_id;
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::ModelsLoaded {
+                thread_id,
+                provider: ProviderId::Codex,
+                request_id,
+                models: vec!["cached-model".into()],
+                live: 0,
+                cached: 1,
+                cached_age: Some(std::time::Duration::from_secs(7200)),
+                error: Some("timed out".into()),
+            },
+            &engine_command_sender,
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("1 cached (2h old)"), "{notice}");
     }
 
     #[test]
@@ -26016,6 +26070,7 @@ mod tests {
                 models: vec!["stale-model".into()],
                 live: 1,
                 cached: 0,
+                cached_age: None,
                 error: None,
             },
             &engine_command_sender,
@@ -26036,6 +26091,7 @@ mod tests {
                 models: vec!["fresh-model".into()],
                 live: 1,
                 cached: 0,
+                cached_age: None,
                 error: None,
             },
             &engine_command_sender,

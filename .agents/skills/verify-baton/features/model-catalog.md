@@ -3,15 +3,15 @@
 ## Sub-features
 - `/model` merges three sources in order: the adapter's live listing, the last full listing Baton recorded for that harness, and the static known catalog.
 - A live probe that returns fewer models than the recorded list does not replace it, so a degraded probe cannot shrink the picker.
-- A failed, timed-out, or busy probe opens the picker with the recorded and known models and a notice that names the error.
-- The recorded list is a private file under `~/.baton/model-cache/`, written atomically and read only when it is a regular file at or below 64 KiB.
+- A failed, timed-out, or busy probe opens the picker with the recorded and known models and a notice that names the error and, when the file records one, the cache age.
+- The recorded list is a private file under `~/.baton/model-cache/`, written atomically with an `updatedAt` timestamp and read only when it is a regular file at or below 64 KiB. A named profile gets its own file.
 
 ## How to get to it (user POV)
-Open `/model` or start `/switch` and choose a harness. The picker shows the merged list and the notice says whether the listing was live, cached, or both.
+Open `/model` or start `/switch` and choose a harness. The picker shows the merged list and the notice says whether the listing was live, cached, or both. A cached notice adds an age such as `(2h old)` when the cache file has a timestamp.
 
 ## Unit proof
 ```sh
-cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog failed_live_probe
+cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog failed_live_probe cache_age cached_catalog_notice
 ```
 
 - `merge_catalogs_keeps_live_then_cached_then_known` proves the order and dedupe.
@@ -19,9 +19,11 @@ cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog faile
 - `model_cache_files_are_private` proves the directory is 0700 and the file is 0600.
 - `a_short_live_catalog_does_not_shrink_the_cache` proves a one-model probe keeps a newer recorded model that is not in the static catalog.
 - `a_failed_live_probe_still_offers_the_cached_and_known_models` proves the error path still opens a usable picker.
+- `cache_age_is_recorded_and_old_files_are_unknown` proves the timestamp is written and a legacy or malformed timestamp is not guessed.
+- `a_cached_catalog_notice_names_its_age` proves the notice renders `(2h old)` from the event age.
 
 ## Gotchas
-- The cache is keyed only by provider. Named profiles and custom endpoints will need a profile key before their catalogs can differ.
+- The cache is keyed by provider and safe profile name. A custom endpoint shares the provider/profile key until a separate endpoint key exists.
 - The recorded list has no expiry. It is replaced only by a listing at least as long, so a provider that genuinely removes models keeps the removed ones until a full listing replaces the file. This is deliberate: a stale extra row is a smaller failure than a missing model.
 - The file is read on `/model`, not at startup, so it never delays the first screen.
 - Cache write failures are ignored; the picker still works from the live and static lists.

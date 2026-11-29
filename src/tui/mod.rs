@@ -17645,8 +17645,14 @@ fn create_profile_from(
     Ok(name.to_string())
 }
 
+fn profile_change_blocked(state: &TuiState) -> bool {
+    state.running
+        || state.orchestration_pending
+        || state.background_runs.values().any(|run| run.running)
+}
+
 fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Result<(), String> {
-    if state.running || state.orchestration_pending {
+    if profile_change_blocked(state) {
         return Err("wait for the current work to finish before deleting a profile".into());
     }
     let mut file = load_config_file_strict(&state.home)
@@ -17690,7 +17696,7 @@ fn rename_profile_action(
     from: &str,
     to: &str,
 ) -> Result<String, String> {
-    if state.running || state.orchestration_pending {
+    if profile_change_blocked(state) {
         return Err("wait for the current work to finish before renaming a profile".into());
     }
     let file = load_config_file_strict(&state.home)
@@ -34677,6 +34683,40 @@ mod tests {
             file.profiles["codex"].contains_key("personal"),
             "the guard leaves the profile in place"
         );
+
+        state.running = false;
+        state.background_runs.insert(
+            "other-thread".into(),
+            ThreadRunState {
+                running: true,
+                ..ThreadRunState::default()
+            },
+        );
+        state.overlay = Overlay::ProfileDeleteConfirm {
+            provider: ProviderId::Codex,
+            name: "personal".into(),
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('y')),
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("wait for the current work"),
+            "{:?}",
+            state.notice
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(
+            file.profiles["codex"].contains_key("personal"),
+            "a background turn also blocks deletion"
+        );
     }
 
     #[test]
@@ -34908,6 +34948,37 @@ mod tests {
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert!(file.profiles["codex"].contains_key("office"));
         assert!(!file.profiles["codex"].contains_key("next"));
+
+        state.running = false;
+        state.background_runs.insert(
+            "other-thread".into(),
+            ThreadRunState {
+                running: true,
+                ..ThreadRunState::default()
+            },
+        );
+        state.overlay = Overlay::ProfileRename {
+            provider: ProviderId::Codex,
+            from: "office".into(),
+            name: "background".into(),
+            error: None,
+            selected: 1,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ProfileRename {
+                error: Some(error), ..
+            } => assert!(error.contains("wait for the current work"), "{error}"),
+            _ => panic!("expected the rename overlay"),
+        }
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.profiles["codex"].contains_key("office"));
+        assert!(!file.profiles["codex"].contains_key("background"));
     }
 
     #[test]

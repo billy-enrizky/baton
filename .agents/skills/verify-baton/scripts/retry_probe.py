@@ -132,12 +132,12 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
             completion_lines = completion.splitlines()
             has_one = any(
                 "/retry 1 " in line
-                and "failed · retry seed" in line
+                and "failed | retry seed" in line
                 and "retry seed ten" not in line
                 for line in completion_lines
             )
             has_ten = any(
-                "/retry 10 " in line and "failed · retry seed ten" in line
+                "/retry 10 " in line and "failed | retry seed ten" in line
                 for line in completion_lines
             )
             if not (has_one and has_ten):

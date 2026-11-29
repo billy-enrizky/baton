@@ -309,13 +309,13 @@ def main() -> int:
         os.write(master, b"/model\r")
         pump(master, 1.5, transcript)
         model_picker = screen_text(transcript, args.width, args.height)
-        model_required = ["models ·", "type to filter", "enter", "esc"]
+        model_required = ["models |", "type to filter", "enter", "esc"]
         missing.extend(value for value in model_required if value not in model_picker)
         for value in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"]:
             if value not in model_picker:
                 missing.append(f"model picker known catalog: {value}")
         model_header = re.search(
-            r"[a-z-]+ models · (\d+)/(\d+) · type to filter · enter · esc",
+            r"[a-z-]+ models \| (\d+)/(\d+) \| type to filter \| enter \| esc",
             model_picker,
         )
         if model_header is None or int(model_header.group(2)) < 2:
@@ -342,10 +342,10 @@ def main() -> int:
             "i install",
             "u update",
             "d remove",
-            "claude-demo (claude · global)",
+            "claude-demo (claude | global)",
         ]
         missing.extend(value for value in skills_required if value not in skills_picker)
-        if "codex-demo (codex · global) · Run the demo checks" not in skills_picker:
+        if "codex-demo (codex | global) | Run the demo checks" not in skills_picker:
             missing.append("codex skill row")
         (evidence / "skills-picker-screen.txt").write_text(skills_picker + "\n")
         os.write(master, b"\x1b[B")
@@ -373,10 +373,10 @@ def main() -> int:
         roles_picker = screen_text(transcript, args.width, args.height)
         roles_required = [
             "roles (4)",
-            "orchestrator · codex/rits/deepseek-v4.1-flash · config user",
-            "planner · codex/rits/deepseek-v4.1-flash",
-            "implementor · codex/rits/deepseek-v4.1-flash",
-            "reviewer · codex/rits/deepseek-v4.1-flash",
+            "orchestrator | codex/rits/deepseek-v4.1-flash | config user",
+            "planner | codex/rits/deepseek-v4.1-flash",
+            "implementor | codex/rits/deepseek-v4.1-flash",
+            "reviewer | codex/rits/deepseek-v4.1-flash",
             "enter details",
             "esc close",
         ]
@@ -392,7 +392,7 @@ def main() -> int:
         pump(master, 0.5, transcript)
         roles_detail = screen_text(transcript, args.width, args.height)
         for value in [
-            "implementor · codex/rits/deepseek-v4.1-flash",
+            "implementor | codex/rits/deepseek-v4.1-flash",
             "config:",
             "prompt:",
         ]:
@@ -423,7 +423,7 @@ def main() -> int:
             for line in auth_arrow_selected.splitlines()
         ):
             missing.append("arrow-selected auth completion was not inserted into the composer")
-        if "billing mode ·" in auth_arrow_selected:
+        if "billing mode |" in auth_arrow_selected:
             missing.append("arrow-selected auth completion ran the bare picker")
         (evidence / "auth-arrow-selected-screen.txt").write_text(
             auth_arrow_selected + "\n"
@@ -443,9 +443,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         auth_picker = screen_text(transcript, args.width, args.height)
         for value in [
-            "billing mode · 1/12",
+            "billing mode | 1/12",
             "claude subscription",
-            "codex api · key CODEX_ICA_API_KEY",
+            "codex api | key CODEX_ICA_API_KEY",
             "antigravity api",
             "enter apply",
             "esc close",
@@ -456,7 +456,7 @@ def main() -> int:
         os.write(master, b"\x1b[A")
         pump(master, 0.3, transcript)
         auth_last = screen_text(transcript, args.width, args.height)
-        for value in ["billing mode · 12/12", "antigravity api"]:
+        for value in ["billing mode | 12/12", "antigravity api"]:
             if value not in auth_last:
                 missing.append(f"auth picker scroll: {value}")
         (evidence / "auth-last-row-screen.txt").write_text(auth_last + "\n")
@@ -466,7 +466,7 @@ def main() -> int:
         os.write(master, b"/auth \r")
         if not wait_for_screen(
             master,
-            "billing mode · 1/12",
+            "billing mode | 1/12",
             3.0,
             transcript,
             args.width,
@@ -482,7 +482,7 @@ def main() -> int:
         os.write(master, b"/model \r")
         if not wait_for_screen(
             master,
-            "models ·",
+            "models |",
             3.0,
             transcript,
             args.width,
@@ -525,14 +525,14 @@ def main() -> int:
             os.write(master, b"\x1b[B")
             pump(master, 0.1, transcript)
         auth_grok = screen_text(transcript, args.width, args.height)
-        for value in ["billing mode · 8/12", "grok api · missing XAI_API_KEY"]:
+        for value in ["billing mode | 8/12", "grok api | missing XAI_API_KEY"]:
             if value not in auth_grok:
                 missing.append(f"auth missing key row: {value}")
         (evidence / "auth-grok-row-screen.txt").write_text(auth_grok + "\n")
         os.write(master, b"\r")
         pump(master, 0.5, transcript)
         auth_missing = screen_text(transcript, args.width, args.height)
-        for value in ["no API key for grok", "billing mode · 8/12"]:
+        for value in ["no API key for grok", "billing mode | 8/12"]:
             if value not in auth_missing:
                 missing.append(f"auth missing key result: {value}")
         (evidence / "auth-missing-key-screen.txt").write_text(auth_missing + "\n")
@@ -549,7 +549,7 @@ def main() -> int:
         os.write(master, b"/profile ")
         pump(master, 0.8, transcript)
         profile_completion = screen_text(transcript, args.width, args.height)
-        for value in ["/profile codex", "/profile codex work", "codex profile · default"]:
+        for value in ["/profile codex", "/profile codex work", "codex profile | default"]:
             if value not in profile_completion:
                 missing.append(f"profile completion: {value}")
         if profile_completion.count("❯") != 1:
@@ -572,9 +572,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         profile_picker = screen_text(transcript, args.width, args.height)
         for value in [
-            "codex profile · 1/2",
-            "default · mode subscription",
-            "work · mode api · key PROBE_PROFILE_KEY",
+            "codex profile | 1/2",
+            "default | mode subscription",
+            "work | mode api | key PROBE_PROFILE_KEY",
             "enter apply",
         ]:
             if value not in profile_picker:
@@ -658,10 +658,10 @@ def main() -> int:
         pump(master, 0.8, transcript)
         login_picker = screen_text(transcript, args.width, args.height)
         for value in [
-            "sign in ·",
-            "claude · run claude auth login",
-            "codex · run codex login",
-            "antigravity · no CLI login",
+            "sign in |",
+            "claude | run claude auth login",
+            "codex | run codex login",
+            "antigravity | no CLI login",
             "enter run",
         ]:
             if value not in login_picker:
@@ -688,8 +688,8 @@ def main() -> int:
             "claude + global",
             "default session mode: orchestrate",
             "notifications bell: off",
-            "options: [orchestrate] · single",
-            "permission mode · read-only",
+            "options: [orchestrate] | single",
+            "permission mode | read-only",
             "enter apply",
             "esc",
         ]
@@ -709,7 +709,7 @@ def main() -> int:
         os.write(master, b"\x1b[B")
         pump(master, 0.2, transcript)
         settings_bell = screen_text(transcript, args.width, args.height)
-        if "options: [off] · on" not in settings_bell:
+        if "options: [off] | on" not in settings_bell:
             missing.append("settings bell option row")
         os.write(master, b"\x1b[C")
         pump(master, 0.2, transcript)
@@ -723,9 +723,9 @@ def main() -> int:
         os.write(master, b"\x1b[B")
         pump(master, 0.2, transcript)
         settings_harness = screen_text(transcript, args.width, args.height)
-        if "options: [default] · acceptEdits · bypassPermissions · plan" not in settings_harness:
+        if "options: [default] | acceptEdits | bypassPermissions | plan" not in settings_harness:
             missing.append("settings harness option row")
-        if "permission mode · read-only" not in settings_harness:
+        if "permission mode | read-only" not in settings_harness:
             missing.append("settings harness read-only row")
         (evidence / "settings-harness-options-screen.txt").write_text(
             settings_harness + "\n"
@@ -751,7 +751,7 @@ def main() -> int:
         pump(master, 0.8, transcript)
         memory_picker = screen_text(transcript, args.width, args.height)
         memory_required = [
-            "Memory ·",
+            "Memory |",
             "Claude Code",
             "User instructions",
             "one.md",
@@ -812,12 +812,12 @@ def main() -> int:
                 missing.append("memory editor target")
 
         os.write(master, b"/git\r")
-        if not wait_for_screen(master, "Git ·", 10.0, transcript, args.width, args.height):
+        if not wait_for_screen(master, "Git |", 10.0, transcript, args.width, args.height):
             missing.append("git picker")
         pump(master, 0.2, transcript)
         git_picker = screen_text(transcript, args.width, args.height)
         git_required = [
-            "Git ·",
+            "Git |",
             "Status",
             "Commit all changes",
             "Commit staged changes",
@@ -836,7 +836,7 @@ def main() -> int:
         pump(master, 0.2, transcript)
         git_confirm = screen_text(transcript, args.width, args.height)
         git_confirm_required = [
-            "Commit ·",
+            "Commit |",
             "message: baton:",
             "enter confirm",
             "src/parser/mod.rs",
@@ -891,11 +891,11 @@ def main() -> int:
             missing.append("git push target selection")
         (evidence / "git-push-picker-screen.txt").write_text(push_picker + "\n")
         os.write(master, b"\r")
-        if not wait_for_screen(master, "Push ·", 10.0, transcript, args.width, args.height):
+        if not wait_for_screen(master, "Push |", 10.0, transcript, args.width, args.height):
             missing.append("git push confirm")
         pump(master, 0.2, transcript)
         push_confirm = screen_text(transcript, args.width, args.height)
-        push_confirm_required = ["Push ·", "branch main -> origin/main", "never force"]
+        push_confirm_required = ["Push |", "branch main -> origin/main", "never force"]
         missing.extend(
             value for value in push_confirm_required if value not in push_confirm
         )
@@ -923,7 +923,7 @@ def main() -> int:
             missing.append("git push remote head")
 
         os.write(master, b"/git\r")
-        if not wait_for_screen(master, "Git ·", 10.0, transcript, args.width, args.height):
+        if not wait_for_screen(master, "Git |", 10.0, transcript, args.width, args.height):
             missing.append("git checks picker")
         pump(master, 0.2, transcript)
         for _ in range(4):
@@ -932,9 +932,9 @@ def main() -> int:
         os.write(master, b"\r")
         pump(master, 1.0, transcript)
         git_checks = screen_text(transcript, args.width, args.height)
-        if "Git checks · #42" not in git_checks:
+        if "Git checks | #42" not in git_checks:
             missing.append("git checks screen")
-        for value in ["Add checks", "Test · SUCCESS", "Lint · PENDING"]:
+        for value in ["Add checks", "Test | SUCCESS", "Lint | PENDING"]:
             if value not in git_checks:
                 missing.append(f"git checks row: {value}")
         (evidence / "git-checks-screen.txt").write_text(git_checks + "\n")
@@ -944,7 +944,7 @@ def main() -> int:
         os.write(master, b"/git checks\r")
         if not wait_for_screen(
             master,
-            "Git checks · #42",
+            "Git checks | #42",
             10.0,
             transcript,
             args.width,
@@ -952,7 +952,7 @@ def main() -> int:
         ):
             missing.append("direct /git checks command")
         direct_checks = screen_text(transcript, args.width, args.height)
-        for value in ["Add checks", "Test · SUCCESS"]:
+        for value in ["Add checks", "Test | SUCCESS"]:
             if value not in direct_checks:
                 missing.append(f"direct /git checks row: {value}")
         (evidence / "git-checks-direct-screen.txt").write_text(direct_checks + "\n")
@@ -962,7 +962,7 @@ def main() -> int:
         os.write(master, b"/git status\r")
         if not wait_for_screen(
             master,
-            "Git status ·",
+            "Git status |",
             10.0,
             transcript,
             args.width,
@@ -991,12 +991,12 @@ def main() -> int:
             ["git", "-C", workdir, "push", "-q", "origin", "feat/pr"], check=True
         )
         os.write(master, b"/git pr\r")
-        if not wait_for_screen(master, "Pull request ·", 10.0, transcript, args.width, args.height):
+        if not wait_for_screen(master, "Pull request |", 10.0, transcript, args.width, args.height):
             missing.append("git pull request confirmation")
         pump(master, 0.2, transcript)
         git_pr = screen_text(transcript, args.width, args.height)
         for value in [
-            "Pull request · example/repo · feat/pr → origin/main",
+            "Pull request | example/repo | feat/pr → origin/main",
             "title: Add pull request",
             "- Add pull request",
             "enter create",
@@ -1120,7 +1120,7 @@ def main() -> int:
         os.write(master, b"/files \r")
         pump(master, 1.5, transcript)
         recent_picker = screen_text(transcript, args.width, args.height)
-        for value in ["files · 4 · enter insert", "README.md", "❯ src/parser/mod.rs"]:
+        for value in ["files | 4 | enter insert", "README.md", "❯ src/parser/mod.rs"]:
             if value not in recent_picker:
                 missing.append(f"recent file ranking: {value}")
         if 'files matching "pmod rs"' in recent_picker:
@@ -1206,7 +1206,7 @@ def main() -> int:
         os.write(master, b"/pin\r")
         pump(master, 1.5, transcript)
         pin_picker = screen_text(transcript, args.width, args.height)
-        pin_required = ["pin · ctrl+↑/↓ move · enter toggle · esc close", "New thread"]
+        pin_required = ["pin | ctrl+↑/↓ move | enter toggle | esc close", "New thread"]
         missing.extend(value for value in pin_required if value not in pin_picker)
         (evidence / "pin-picker-screen.txt").write_text(pin_picker + "\n")
 
@@ -1243,7 +1243,7 @@ def main() -> int:
             os.write(master, b"\r")
             pump(master, 1.0, transcript)
             second_result = screen_text(transcript, args.width, args.height)
-            if "pin · ctrl+↑/↓ move · enter toggle · esc close" not in second_result:
+            if "pin | ctrl+↑/↓ move | enter toggle | esc close" not in second_result:
                 missing.append("second pin picker")
             if second_result.count("  pinned") < 2:
                 missing.append("second pinned row")
@@ -1262,7 +1262,7 @@ def main() -> int:
                 pin_move = screen_text(transcript, args.width, args.height)
                 if "moved New thread down" not in pin_move:
                     missing.append("pin move notice")
-                if "pin · ctrl+↑/↓ move · enter toggle · esc close" not in pin_move:
+                if "pin | ctrl+↑/↓ move | enter toggle | esc close" not in pin_move:
                     missing.append("refreshed pin picker")
                 order = re.findall(
                     r"(?:❯| )([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})  New thread",
@@ -1290,7 +1290,7 @@ def main() -> int:
                 ctrl_move = screen_text(transcript, args.width, args.height)
                 if "moved New thread down" not in ctrl_move:
                     missing.append("ctrl pin move notice")
-                if "pin · ctrl+↑/↓ move · enter toggle · esc close" not in ctrl_move:
+                if "pin | ctrl+↑/↓ move | enter toggle | esc close" not in ctrl_move:
                     missing.append("ctrl pin refreshed picker")
                 ctrl_order = re.findall(
                     r"(?:❯| )([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})  New thread",
@@ -1327,7 +1327,10 @@ def main() -> int:
     except Exception as error:
         try:
             os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        try:
+            reap(pid, 2)
         except OSError:
             pass
         (evidence / "transcript.raw").write_bytes(bytes(transcript))

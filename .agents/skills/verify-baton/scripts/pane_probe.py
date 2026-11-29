@@ -200,7 +200,7 @@ def main() -> int:
 
         os.write(master, b"/pane\r")
         if not wait_for_screen(
-            master, "pane · enter show", args.timeout, args.width, args.height, transcript
+            master, "pane | enter show", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("/pane did not open the picker")
         os.write(master, b"\r")

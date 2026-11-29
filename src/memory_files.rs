@@ -200,7 +200,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         env.config_dir.join("CLAUDE.md"),
         env,
         "Saved in",
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     for path in collect_markdown_files(&env.config_dir.join("rules"), &mut warnings) {
         claude_rows.push(memory_path_row(
@@ -217,7 +217,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                     path,
                     env,
                     "Claude reads this at",
-                    "Missing · enter creates",
+                    "Missing: enter creates",
                 ));
             }
         }
@@ -227,7 +227,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         root.join("CLAUDE.md"),
         env,
         "Checked in at",
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     let alternate_project = root.join(".claude").join("CLAUDE.md");
     if alternate_project.exists() {
@@ -236,7 +236,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             alternate_project,
             env,
             "Checked in at",
-            "Missing · enter creates",
+            "Missing: enter creates",
         ));
     }
     let claude_agents = root.join(".claude").join("AGENTS.md");
@@ -246,7 +246,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             claude_agents,
             env,
             "Claude reads this only without CLAUDE.md or CLAUDE.local.md at",
-            "Missing · enter creates",
+            "Missing: enter creates",
         ));
     }
     claude_rows.push(memory_file_row(
@@ -254,7 +254,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         root.join("CLAUDE.local.md"),
         env,
         "Saved in",
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     for path in collect_markdown_files(&root.join(".claude").join("rules"), &mut warnings) {
         claude_rows.push(memory_path_row(
@@ -274,7 +274,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             user_override,
             env,
             "Codex override at",
-            "Missing · enter creates",
+            "Missing: enter creates",
         ));
     }
     codex_rows.push(memory_file_row(
@@ -286,7 +286,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         } else {
             "Saved in"
         },
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     for dir in &ancestors {
         let override_path = dir.join("AGENTS.override.md");
@@ -297,7 +297,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                 override_path,
                 env,
                 "Codex override at",
-                "Missing · enter creates",
+                "Missing: enter creates",
             ));
         }
         let agents = dir.join("AGENTS.md");
@@ -312,7 +312,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                 } else {
                     "Codex reads this at"
                 },
-                "Missing · enter creates",
+                "Missing: enter creates",
             ));
         }
         let has_base = has_override || has_agents;
@@ -328,7 +328,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                     } else {
                         "Codex fallback filename at"
                     },
-                    "Missing · enter creates",
+                    "Missing: enter creates",
                 ));
             }
         }
@@ -341,7 +341,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             project_override,
             env,
             "Codex override at",
-            "Missing · enter creates",
+            "Missing: enter creates",
         ));
     }
     codex_rows.push(memory_file_row(
@@ -349,11 +349,11 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         root.join("AGENTS.md"),
         env,
         if has_project_override {
-            "Codex fallback; override wins · Claude reads this only without CLAUDE.md or CLAUDE.local.md at"
+            "Codex fallback; override wins | Claude reads this only without CLAUDE.md or CLAUDE.local.md at"
         } else {
-            "Codex project instructions · Claude reads this only without CLAUDE.md or CLAUDE.local.md at"
+            "Codex project instructions | Claude reads this only without CLAUDE.md or CLAUDE.local.md at"
         },
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     let has_project_base = has_project_override || root.join("AGENTS.md").is_file();
     for name in &fallbacks {
@@ -368,7 +368,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                 } else {
                     "Codex fallback filename at"
                 },
-                "Missing · enter creates",
+                "Missing: enter creates",
             ));
         }
     }
@@ -383,7 +383,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         auto_memory.directory.join("MEMORY.md"),
         env,
         "Index",
-        "Missing · enter creates",
+        "Missing: enter creates",
     ));
     if let Ok(entries) = std::fs::read_dir(&auto_memory.directory) {
         let mut topics = entries
@@ -406,14 +406,14 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
                 .and_then(|name| name.to_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| display_path(&path, &env.home_dir));
-            let detail = format!("Auto-memory topic · {}", display_path(&path, &env.home_dir));
+            let detail = format!("Auto-memory topic: {}", display_path(&path, &env.home_dir));
             auto_rows.push(memory_path_row(&label, path, &detail));
         }
     }
     auto_rows.push(MemoryRow {
         label: "Open auto-memory folder".to_string(),
         detail: format!(
-            "{} · {}",
+            "{} | {}",
             display_path(&auto_memory.directory, &env.home_dir),
             auto_memory.directory_source
         ),
@@ -456,10 +456,10 @@ fn auto_memory_detail(state: &AutoMemoryState) -> String {
         None => "user unset",
     };
     let effective = if state.enabled { "on" } else { "off" };
-    let mut detail = format!("{user} · effective {effective} · {}", state.enabled_source);
+    let mut detail = format!("{user} | effective {effective} | {}", state.enabled_source);
     if !state.can_toggle {
         if let Some(reason) = state.read_only_reason.as_deref() {
-            detail.push_str(&format!(" · read-only: {reason}"));
+            detail.push_str(&format!(" | read-only: {reason}"));
         }
     }
     detail
@@ -476,7 +476,7 @@ fn memory_file_row(
     let detail = if exists {
         format!("{existing_detail} {}", display_path(&path, &env.home_dir))
     } else {
-        format!("{missing_detail} · {}", display_path(&path, &env.home_dir))
+        format!("{missing_detail} | {}", display_path(&path, &env.home_dir))
     };
     MemoryRow {
         label: label.to_string(),

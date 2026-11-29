@@ -17,12 +17,6 @@ Docs: https://baton.openbrowser.me/docs
 
 <p align="center"><em>Every harness and its models in <code>/switch</code>.</em></p>
 
-<p align="center">
-  <img src="site/media/commands.gif" alt="Baton terminal demo: the slash command picker, model picker, and status bar" width="820">
-</p>
-
-<p align="center"><em>Slash commands and pickers in the real terminal.</em></p>
-
 ## What it can do
 
 - Keep one conversation while switching harness or model.
@@ -379,11 +373,11 @@ Some providers also ask a question before continuing. The same overlay lists the
 
 Most commands open a picker instead of requiring memorized syntax. Pickers show their keys, the current selection, and the relevant detail. Remote actions open a preview first and recheck the live state before they run. When the terminal bell is enabled in settings, Baton rings once when a turn finishes, an approval arrives, or a provider asks a question. A two-second limiter mutes repeats.
 
-`/plan` opens a scrollable overlay of the last plan the current harness reported, with `✓`, `▸`, and `·` markers. A markdown plan renders its markdown, and a file plan shows its URI. Long steps, markdown, and explanations wrap instead of being cut off, and the header names the turn that reported the plan when the harness supplies one. The overlay never edits the plan. The last plan for each thread and harness is saved with the thread, so `/plan` still works after a restart; new work, `/multi`, orchestration, and a rewind clear it. An orchestration worker's plan is stored on that worker's thread once the worker settles. In plan mode (`/mode plan`) Enter accepts the plan, switches the thread to the default permission mode, and sends nothing. Esc closes the view and pre-fills an empty composer with `revise the plan: `. `r` rejects the plan and pre-fills `reject this plan and propose a different approach: ` while leaving the thread in plan mode. Outside plan mode Enter and `r` say the view is read-only. Up and Down, PageUp and PageDown, Home, and End scroll; `q` always closes.
+`/plan` opens a scrollable overlay of the last plan the current harness reported, with `✓`, `▸`, and `○` markers. A markdown plan renders its markdown, and a file plan shows its URI. Long steps, markdown, and explanations wrap instead of being cut off, and the header names the turn that reported the plan when the harness supplies one. The overlay never edits the plan. The last plan for each thread and harness is saved with the thread, so `/plan` still works after a restart; new work, `/multi`, orchestration, and a rewind clear it. An orchestration worker's plan is stored on that worker's thread once the worker settles. In plan mode (`/mode plan`) Enter accepts the plan, switches the thread to the default permission mode, and sends nothing. Esc closes the view and pre-fills an empty composer with `revise the plan: `. `r` rejects the plan and pre-fills `reject this plan and propose a different approach: ` while leaving the thread in plan mode. Outside plan mode Enter and `r` say the view is read-only. Up and Down, PageUp and PageDown, Home, and End scroll; `q` always closes.
 
 ### 6.4 Transcript
 
-The transcript streams Markdown with tables, aligned columns, tinted diffs, and one row per tool call. Running tools show a status; completed and failed tools keep their result. A diff longer than twelve rows collapses to a preview with `… N more lines · ctrl+t expand`, and a multi-file change keeps every file's path and counts in that preview; Ctrl+T expands every long diff inline and changes the hint to `ctrl+t collapse`. Long diff rows wrap at the terminal width.
+The transcript streams Markdown with tables, aligned columns, tinted diffs, and one row per tool call. Running tools show a status; completed and failed tools keep their result. A diff longer than twelve rows collapses to a preview with `… N more lines | ctrl+t expand`, and a multi-file change keeps every file's path and counts in that preview; Ctrl+T expands every long diff inline and changes the hint to `ctrl+t collapse`. Long diff rows wrap at the terminal width.
 
 ### 6.5 Keyboard
 

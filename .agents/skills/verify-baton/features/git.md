@@ -166,5 +166,5 @@ The probe creates an isolated repository with a configured identity, disabled ho
 - The plan stores a git tree fingerprint and HEAD. A content change, a new file, or a same-branch commit after confirmation is refused.
 - A root commit has no parent; use `git update-ref -d HEAD`, not `HEAD~1`.
 - Repository membership uses git's exit status, not an English error string, so localized git still reports the outside-repository notice.
-- The push picker marks a target upstream only when its tracking ref resolves and its configured merge branch is known. The target uses the configured remote branch, which may differ from the local branch. A gone tracking ref or a same-name target is shown as `same-name branch · not tracked`, and the push does not set an upstream.
+- The push picker marks a target upstream only when its tracking ref resolves and its configured merge branch is known. The target uses the configured remote branch, which may differ from the local branch. A gone tracking ref or a same-name target is shown as `same-name branch | not tracked`, and the push does not set an upstream.
 - The tests and probe use a local bare remote, so no network or account is required. The real push disables git's terminal credential prompt.

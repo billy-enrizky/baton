@@ -242,7 +242,7 @@ def demo_switch(master: int, recorder: Recorder) -> None:
                 send(master, b"\x1b[B")
                 time.sleep(0.16)
         send(master, b"\r")
-        wait_for(recorder, f"{provider} models · ", 10.0)
+        wait_for(recorder, f"{provider} models | ", 10.0)
         time.sleep(2.2)
     send(master, b"\x1b")
     time.sleep(0.4)

@@ -184,6 +184,53 @@ pub fn set_active_profile(
     }
 }
 
+/// Removes one named profile. When the provider's global choice pointed at
+/// that profile, the choice is cleared so the next turn uses the provider
+/// entry. The provider entry itself cannot be removed.
+pub fn remove_profile(
+    file: &mut BatonConfigFile,
+    provider: ProviderId,
+    name: &str,
+) -> Result<bool> {
+    if name == "default" {
+        anyhow::bail!("default names the provider entry; it cannot be removed");
+    }
+    if !is_safe_profile_name(name) {
+        anyhow::bail!(
+            "profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit"
+        );
+    }
+    let removed = file
+        .profiles
+        .get_mut(provider.as_str())
+        .and_then(|profiles| profiles.remove(name));
+    if removed.is_none() {
+        anyhow::bail!("{provider} has no profile {name}");
+    }
+    if file
+        .profiles
+        .get(provider.as_str())
+        .is_some_and(BTreeMap::is_empty)
+    {
+        file.profiles.remove(provider.as_str());
+    }
+    let was_active = file
+        .active_profiles
+        .get(provider.as_str())
+        .is_some_and(|active| active == name);
+    if was_active {
+        file.active_profiles.remove(provider.as_str());
+    }
+    let profile_model_key = format!("{}/{name}", provider.as_str());
+    if let Some(models) = file.default_models.as_mut() {
+        models.remove(&profile_model_key);
+    }
+    if file.default_models.as_ref().is_some_and(BTreeMap::is_empty) {
+        file.default_models = None;
+    }
+    Ok(was_active)
+}
+
 /// The provider entry a writer targets: the active profile when one applies,
 /// otherwise the provider entry. This keeps `/auth` and `baton auth` from
 /// changing a mode the active profile never reads.
@@ -1177,6 +1224,48 @@ mod tests {
         assert_eq!(
             profile_names(&file, ProviderId::Codex),
             vec!["work".to_string()]
+        );
+    }
+
+    #[test]
+    fn remove_profile_clears_the_active_choice_and_prunes_the_provider() {
+        let mut file: BatonConfigFile = serde_json::from_str(
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"api"},"personal":{"mode":"subscription"}},"claude":{"lab":{"mode":"api"}}},"defaultModels":{"codex/work":"gateway-model","codex":"base-model","claude/lab":"lab-model"}}"#,
+        )
+        .unwrap();
+        assert!(remove_profile(&mut file, ProviderId::Codex, "work").unwrap());
+        assert!(!file.active_profiles.contains_key("codex"));
+        assert_eq!(
+            profile_names(&file, ProviderId::Codex),
+            vec!["personal".to_string()]
+        );
+        let models = file.default_models.as_ref().unwrap();
+        assert!(!models.contains_key("codex/work"));
+        assert_eq!(models.get("codex").map(String::as_str), Some("base-model"));
+        assert_eq!(
+            models.get("claude/lab").map(String::as_str),
+            Some("lab-model")
+        );
+        assert_eq!(
+            profile_names(&file, ProviderId::Claude),
+            vec!["lab".to_string()],
+            "another provider's profiles are untouched"
+        );
+        let missing = remove_profile(&mut file, ProviderId::Codex, "work")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("has no profile work"), "{missing}");
+        assert!(!remove_profile(&mut file, ProviderId::Codex, "personal").unwrap());
+        assert!(
+            !file.profiles.contains_key("codex"),
+            "an empty provider map is pruned"
+        );
+        let reserved = remove_profile(&mut file, ProviderId::Codex, "default")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reserved.contains("default names the provider entry"),
+            "{reserved}"
         );
     }
 

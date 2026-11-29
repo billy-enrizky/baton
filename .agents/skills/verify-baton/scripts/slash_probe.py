@@ -621,6 +621,32 @@ def main() -> int:
         if config.get("activeProfiles", {}).get("codex") is not None:
             missing.append("profile clear removed activeProfiles.codex")
 
+        os.write(master, b"/profile codex\r")
+        pump(master, 0.8, transcript)
+        os.write(master, b"\x1b[Bd")
+        pump(master, 0.8, transcript)
+        profile_delete = screen_text(transcript, args.width, args.height)
+        if "delete codex profile work?" not in profile_delete:
+            missing.append("profile delete confirmation")
+        if "thread pins move to default" not in profile_delete:
+            missing.append("profile delete confirmation names the pin effect")
+        if profile_delete.count("❯") > 1:
+            missing.append("profile delete confirmation painted more than one cursor")
+        (evidence / "profile-delete-screen.txt").write_text(profile_delete + "\n")
+        os.write(master, b"y")
+        pump(master, 0.8, transcript)
+        profile_deleted = screen_text(transcript, args.width, args.height)
+        if "codex profile work deleted" not in profile_deleted:
+            missing.append("profile delete notice")
+        if "d delete" not in profile_deleted:
+            missing.append("profile picker footer does not name delete")
+        config = json.loads(config_path.read_text())
+        if config.get("profiles", {}).get("codex"):
+            missing.append("profile delete kept the codex profile map")
+        (evidence / "profile-deleted-screen.txt").write_text(profile_deleted + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+
         os.write(master, b"/switch claude\r")
         pump(master, 0.8, transcript)
         if "single harness: claude" not in screen_text(

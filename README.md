@@ -292,7 +292,7 @@ baton threads
 
 `baton threads` lists each thread's short id, title, harness, effective profile, model, mode, phase, turn count, and queue count. `--json` also includes the goal. `baton -t` opens one and keeps its saved session mode.
 
-`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton project remove <path>` removes only the registration; threads and their project identity stay. A repository can list setup commands in `baton.json` under `worktree.setup`. `baton project trust <path>` records the exact config bytes. A trusted setup runs automatically after `/task` or `/worktree` creates a new checkout; an untrusted or changed config is skipped with a notice. `baton project setup <path>` remains the explicit path, prints each command, and asks for confirmation unless `--yes` is set. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
+`baton project add <path>` registers a project directory. A path inside a git worktree registers the main repository root, and adding the same project again only moves its last-opened time. `baton project remove <path>` removes only the registration; threads and their project identity stay. A repository can list setup commands in `baton.json` under `worktree.setup`. `baton project trust <path>` records the exact config bytes. A trusted setup runs automatically after `/task`, `/worktree`, or `baton task` creates a new checkout; an untrusted or changed config is skipped with a notice. `baton project setup <path>` remains the explicit path, prints each command, and asks for confirmation unless `--yes` is set. `baton projects [--json] [--limit N]` lists registered projects and projects derived from threads, newest first, including a registered project that has no thread yet. `/projects` opens the same list in the TUI.
 
 ### 4.5 Keep several threads open
 
@@ -861,6 +861,8 @@ baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or
 baton attach --url <url> [--json]  # read a paired host's status over the socket
 baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
+
+`baton task` runs a trusted `baton.json` setup in its new checkout. A failed setup command stops the run, is audited, and makes `baton task` exit nonzero.
 
 In a directory with no threads, `baton status` still exits 0. The text form says `no thread in this directory yet. Run baton to start one.`, and `--json` keeps the usual shape with `thread_id: null`, `turn_count: 0`, and `next_action: "start a thread with baton"`.
 

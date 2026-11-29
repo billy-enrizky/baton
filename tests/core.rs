@@ -1033,6 +1033,178 @@ fn project_setup_reports_a_failed_command_and_audits_it() {
     );
 }
 
+#[cfg(unix)]
+fn task_cli_fixture(command: &str) -> (tempfile::TempDir, std::path::PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "task@example.com"]);
+    git(&["config", "user.name", "task"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("README.md"), "# task\n").unwrap();
+    std::fs::write(
+        repo.path().join("baton.json"),
+        serde_json::json!({ "worktree": { "setup": [command] } }).to_string(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    let origin = repo.path().to_string_lossy().to_string();
+    git(&["remote", "add", "origin", &origin]);
+
+    let gh = repo.path().join("fake-gh-task");
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"nameWithOwner":"example/repo"}'
+  exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"number":12,"title":"Fix the parser","url":"https://github.com/example/repo/issues/12","body":"The parser drops tokens.","state":"OPEN","labels":[]}'
+  exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let root = baton::worktree::project_identity_root(repo.path())
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    (repo, gh, root)
+}
+
+#[cfg(unix)]
+fn trust_task_project(home: &Path, repo: &Path) {
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn run_task_cli(home: &Path, repo: &Path, gh: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["task", "12", "--json"])
+        .current_dir(repo)
+        .env("BATON_HOME", home)
+        .env("BATON_GH_BIN", gh)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn task_cli_runs_a_trusted_setup_in_the_new_worktree() {
+    let (repo, gh, root) = task_cli_fixture("printf cli > from-cli-setup.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), repo.path());
+
+    let task = run_task_cli(home.path(), repo.path(), &gh);
+    assert!(
+        task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&task.stdout).unwrap();
+    assert_eq!(value["setup"]["status"], "completed");
+    assert_eq!(value["setup"]["commands"][0]["exit_code"], 0);
+    let worktree = Path::new(value["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("from-cli-setup.txt")).unwrap(),
+        "cli"
+    );
+
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert!(
+        audit.iter().any(|event| {
+            event.action == "project.setup"
+                && event.actor == "local_cli"
+                && event.result == "completed"
+                && event.target.as_deref() == Some(root.as_str())
+        }),
+        "{audit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn task_cli_skips_an_untrusted_setup_config() {
+    let (repo, gh, _root) = task_cli_fixture("printf cli > should-not-run.txt");
+    let home = tempfile::tempdir().unwrap();
+
+    let task = run_task_cli(home.path(), repo.path(), &gh);
+    assert!(
+        task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&task.stdout).unwrap();
+    assert_eq!(value["setup"]["status"], "skipped");
+    assert_eq!(value["setup"]["reason"], "untrusted");
+    let worktree = Path::new(value["path"].as_str().unwrap());
+    assert!(!worktree.join("should-not-run.txt").exists());
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    assert!(!store
+        .list_audit_events(20)
+        .unwrap()
+        .iter()
+        .any(|event| event.action == "project.setup"));
+}
+
+#[cfg(unix)]
+#[test]
+fn task_cli_fails_after_a_trusted_setup_command_fails() {
+    let (repo, gh, root) = task_cli_fixture("exit 7");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), repo.path());
+
+    let task = run_task_cli(home.path(), repo.path(), &gh);
+    assert!(!task.status.success());
+    assert!(
+        String::from_utf8_lossy(&task.stderr).contains("task setup failed"),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&task.stdout).unwrap();
+    assert_eq!(value["setup"]["status"], "failed");
+    assert_eq!(value["setup"]["commands"][0]["exit_code"], 7);
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert!(
+        audit.iter().any(|event| {
+            event.action == "project.setup"
+                && event.actor == "local_cli"
+                && event.result == "failed"
+                && event.target.as_deref() == Some(root.as_str())
+        }),
+        "{audit:?}"
+    );
+}
+
 #[test]
 fn projects_json_lists_recent_projects_and_limit() {
     let home = tempfile::tempdir().unwrap();

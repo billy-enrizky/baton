@@ -714,6 +714,14 @@ fn threads_json_reports_pinned() {
         })
         .unwrap();
     store.set_thread_pinned(&thread.id, true).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"profiles":{"claude":{"work":{"mode":"subscription"}}},"defaultModels":{"claude":"provider-model","claude/work":"profile-model"}}"#,
+    )
+    .unwrap();
+    store
+        .set_thread_profile(&thread.id, ProviderId::Claude, "work")
+        .unwrap();
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["-C", work.path().to_str().unwrap(), "threads", "--json"])
@@ -728,6 +736,13 @@ fn threads_json_reports_pinned() {
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(rows[0]["thread_id"], thread.id);
     assert_eq!(rows[0]["pinned"], true);
+    assert_eq!(rows[0]["profile"], "work");
+    assert_eq!(
+        rows[0]["model"], "profile-model",
+        "the pinned profile's default model wins"
+    );
+    assert_eq!(rows[1]["profile"], serde_json::Value::Null);
+    assert_eq!(rows[1]["model"], "provider-model");
     assert_eq!(
         rows[0]["pin_order_key"].as_str(),
         store

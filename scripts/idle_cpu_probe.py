@@ -14,6 +14,7 @@ import os
 import platform
 import pty
 import select
+import shutil
 import signal
 import statistics
 import struct
@@ -76,7 +77,18 @@ def reap(pid: int, timeout_s: float) -> int:
         if waited == pid:
             return os.waitstatus_to_exitcode(status)
         time.sleep(0.02)
-    os.kill(pid, signal.SIGKILL)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return 0
+    for _ in range(100):
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 0
+        if waited == pid:
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.02)
     return -9
 
 
@@ -132,6 +144,7 @@ def main() -> int:
 
     set_size(master, args.width, args.height)
     windows: list[float] = []
+    reaped = False
     try:
         deadline = time.time() + args.timeout
         seen = b""
@@ -164,11 +177,20 @@ def main() -> int:
                 break
             pump(master, 0.3)
         exit_code = reap(pid, 10)
+        reaped = True
     finally:
         try:
             os.close(master)
         except OSError:
             pass
+        if not reaped:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            reap(pid, 2)
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(workdir, ignore_errors=True)
 
     if exit_code != 0:
         print(f"TUI exited with {exit_code}", file=sys.stderr)

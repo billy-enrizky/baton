@@ -492,6 +492,14 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.13 sweep deadline hardening | PR #522, PR run 46428150271: Test 65 seconds, Check 40, Build 41, whole run 80 seconds; main push 46428572378 passed in 2 minutes 9 seconds. A diagnostic run measured the `/task` lookup at 117 ms, apply at 3.79 s, and the draw at 4.05 s under four CPU burners; the 5-second case deadline flaked. The 15-second deadline passed the same load at `slash-sweep-1796044613` | Passed 2026-11-30 |
 | v0.4.13 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the fake ACP approval and question probes pass | Blocked on provider credit |
 | Idle CPU redraw acceptance | PR #509, PR run 46371856570: Test 60 seconds, Check 40 seconds, whole run 76 seconds; main push 46372055212 passed in 2 minutes 5 seconds. Idle CPU moved from 12.81 percent p50 and 13.26 percent maximum to 0.00 percent p50 and maximum; the pre-change negative control measured 11.45 percent and failed the 1.0 percent budget. The suite is 1,466 tests and all 60 formal gates pass | Passed 2026-11-30 |
+| v0.4.14 orchestrate transcript fix | PR #533, PR run 46526841380: Test 75 seconds, Check 48, Build 32, Selection guard 10, Changes 3, Verify 3; main push 46527852355 passed with Test 79 seconds, Check 95, Build 32. The goal now records as a turn-zero user message; 1,487 tests pass and all 60 formal gates pass at `tui-show-sent-goal-formal-1796077253` | Passed 2026-11-30 |
+| v0.4.14 CLI cleanup | PR #534, PR run 46530532984: Test 77 seconds, Check 61, Build 34, Selection guard 12, Changes 4, Verify 6. `cargo check --all-targets` drops from four warnings to zero; the removed attach tail was unreachable | Passed 2026-11-30 |
+| v0.4.14 version bump | PR #535, PR run 46534241644: Test 62 seconds, Check 38, Build 36, Selection guard 13, Changes 6, Verify 4. That Test result is the closest PR sample of the slice at 2 seconds over the target | Passed 2026-11-30 |
+| v0.4.14 release assets and checksums | Release run 46534533521, tag `v0.4.14`, five archives plus `SHA256SUMS`; all five sums verified after download. Compressed sizes: 5,350,662 bytes for aarch64-apple-darwin, 5,589,019 for aarch64-linux, 5,691,232 for x86_64-apple, 5,909,360 for x86_64-linux, and 5,976,556 for Windows | Passed 2026-11-30 |
+| v0.4.14 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.14` | Passed 2026-11-30 |
+| v0.4.14 Homebrew formula | Tap commit `de75b7c`, reinstall and `brew test` at 0.4.14 | Passed 2026-11-30 |
+| v0.4.14 curl install | Published `install.sh` installed 0.4.14 at `~/.local/bin/baton`; the binary reports 0.4.14 | Passed 2026-11-30 |
+| v0.4.14 installed smoke | Installed 0.4.14 passed the orchestrate send screen at `verify-baton-1796081388` where the typed goal appears above `Orchestrating` in the first capture, the 66-command sweep at `slash-sweep-1796080998`, and the background turn probe at `background-turn-probe-1796081402` | Passed 2026-11-30 |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets
@@ -661,6 +669,23 @@ The TUI waited 32 ms for terminal output and pumped the pane on every tick. The 
 The release profile strips symbols. The uncompressed release binary fell from 12,742,096 to 10,995,920 bytes. The compressed v0.4.13 assets are 5,327,215 (aarch64-apple-darwin), 5,585,067 (aarch64-linux), 5,681,042 (x86_64-apple), 5,889,340 (x86_64-linux), and 5,968,534 (Windows) bytes. The Windows archive grew slightly; the other four are 4.7 to 6.6 percent smaller than v0.4.12. Release backtraces lose function names; panic messages keep their source locations.
 
 Coverage: 1,472 tests, all 60 formal gates at `pty-event-wake-final-1796041280`, the terminal, typed-input, split, approval, question, slash, and 66-command sweep probes, format 487, Clippy 56, 15 doc links, 325 parity paths, and the CI, debt, and gate-integrity selftests.
+
+## The 1,487-test floor and what the one-minute target still needs
+
+The 0.4.14 slice re-measured where the `Test` job spends its time, because the suite grew from 872 library tests at the `ba82720` window to 1,305 library tests here.
+
+| Segment | 0.4.14 measurement |
+|---|---|
+| Job start to first step | 1 second |
+| Two checkouts and trusted-tool staging | 4 seconds |
+| Rust toolchain cache restore and activation | 5 seconds |
+| Cargo cache restore | 13 seconds |
+| `cargo test --locked` | 51 seconds |
+| Test inventory, timings, and teardown | 2 seconds |
+
+Inside the 51-second test step the recorded artifact shows 16.7 seconds of test execution (12.69 for the library binary and about 4 for every integration binary together) and about 34 seconds of compilation. A local `cargo build --tests --timings` run over all 19 units puts the library test unit alone at 13.71 seconds against a 14.14-second wall, which makes that single unit the critical path: every other unit finishes underneath it. The test profile already sets `debug = 0`, and the unit is compiled once per run because a fresh checkout gives every source file a newer mtime than the restored artifacts, so no cache can reuse the crate's own units.
+
+Two consequences follow. Merging or sharding the integration targets cannot shorten the compile, because they already finish behind the library unit. Test execution, which diff-aware selection could divide, is 16.7 of the 75 seconds. The measured levers that remain are a shared compilation cache, a split crate so the test unit compiles less, or a larger runner. The Windows cross-check now costs 35 seconds of package installation on main pushes, which is why a main push finishes after `Test` even when `Test` is the longer job on a pull request; it is skipped on pull requests.
 
 ## Review record
 

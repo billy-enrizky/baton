@@ -451,6 +451,15 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.8 curl install | Published `install.sh` with `BATON_VERSION=0.4.8` into a clean `bin`, `baton 0.4.8`, `doctor --json` with schema 1 and six providers whose executables are installed, no source fallback | Passed 2026-11-30 |
 | v0.4.8 installed feature smoke | The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the question and approval plus question probes | Passed 2026-11-30 |
 | v0.4.8 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
+| v0.4.9 version bump | PR #506, PR run 46356206974: Test 70 seconds, Check 42 seconds, whole run 89 seconds; main push 46356420765 passed in 2 minutes 1 second | Passed 2026-11-30 |
+| v0.4.9 formal gates | All 60 suites at `dd351df`; log `local_docs/verification/evidence/formal-v0.4.9-dd351df-1796016094.log` | Passed 2026-11-30 |
+| v0.4.9 release assets and checksums | Release run [46356647266](https://github.com/billy-enrizky/baton/actions/runs/46356647266), tag `v0.4.9`, five archives plus `SHA256SUMS`; all five sums verified; the run took 7 minutes 57 seconds | Passed 2026-11-30 |
+| v0.4.9 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.9` | Passed 2026-11-30 |
+| v0.4.9 Homebrew formula | Tap commit `d9c89a8`, `brew audit --strict`, reinstall, and `brew test`, version 0.4.9; the Homebrew binary passed `/keymap` and `/skills` PTY probes with a copy of the real config and store | Passed 2026-11-30 |
+| v0.4.9 curl install | Published `install.sh` with `BATON_VERSION=0.4.9` into a clean `bin`, `baton 0.4.9`, `doctor --json` with schema 1 and six providers whose executables are installed; the same script installed 0.4.9 at `~/.local/bin/baton` | Passed 2026-11-30 |
+| v0.4.9 installed feature smoke | The release binary passed the PTY slash probe, the 66-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe with a live send; the installed and Homebrew binaries passed `/keymap` and `/skills` real-TUI probes | Passed 2026-11-30 |
+| v0.4.9 keymap regression proof | The installed 0.4.8 binary on a schema-14 copy of the real store showed `unknown command /keymap`; the 0.4.9 release and installed binaries show the rebind picker in the same real config and cwd | Passed 2026-11-30 |
+| v0.4.9 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets

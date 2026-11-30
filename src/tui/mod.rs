@@ -16344,7 +16344,13 @@ fn snippet_source(state: &TuiState, short: &str) -> Option<&'static str> {
 fn mcp_skipped_summary(skipped: &[sync::SkippedMcpServer]) -> String {
     skipped
         .iter()
-        .map(|server| format!("{}: {}", server.name, server.reason))
+        .map(|server| {
+            format!(
+                "{}: {}",
+                crate::sanitize::sanitize_single_line(&server.name),
+                crate::sanitize::sanitize_single_line(&server.reason)
+            )
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -25902,11 +25908,23 @@ mod tests {
     }
 
     #[test]
+    fn mcp_skipped_summary_stays_on_one_line() {
+        let skipped = vec![sync::SkippedMcpServer {
+            name: "bad\nname".to_string(),
+            reason: "why\nnot".to_string(),
+            keep_existing: true,
+        }];
+        let summary = mcp_skipped_summary(&skipped);
+        assert!(!summary.contains('\n'), "{summary}");
+        assert!(summary.contains("bad name: why not"), "{summary}");
+    }
+
+    #[test]
     fn mcp_list_names_disabled_and_incomplete_servers() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             crate::sync::mcp_registry_path(home.path()),
-            r#"{"alpha":{"command":"npx","args":["demo"],"enabled":false},"beta":{"command":"run","args":["${NOT_SET}"]}}"#,
+            r#"{"alpha":{"command":"npx","args":["demo"],"enabled":false},"beta":{"command":"run","args":["${BATON_TEST_UNSET_MCP_VARIABLE_9F3C}"]}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -25916,7 +25934,8 @@ mod tests {
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("alpha: npx demo | disabled"), "{notice}");
         assert!(
-            notice.contains("beta: missing environment variable NOT_SET"),
+            notice
+                .contains("beta: missing environment variable BATON_TEST_UNSET_MCP_VARIABLE_9F3C"),
             "{notice}"
         );
 

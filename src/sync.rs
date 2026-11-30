@@ -128,19 +128,19 @@ where
     let mut servers = BTreeMap::new();
     let mut skipped = Vec::new();
     for (name, server) in &registry.servers {
-        if let Err(error) = validate_mcp_server_name(name) {
-            skipped.push(SkippedMcpServer {
-                name: name.clone(),
-                reason: error.to_string(),
-                keep_existing: true,
-            });
-            continue;
-        }
         if !server.enabled {
             skipped.push(SkippedMcpServer {
                 name: name.clone(),
                 reason: "disabled".to_string(),
                 keep_existing: false,
+            });
+            continue;
+        }
+        if let Err(error) = validate_mcp_server_name(name) {
+            skipped.push(SkippedMcpServer {
+                name: name.clone(),
+                reason: error.to_string(),
+                keep_existing: true,
             });
             continue;
         }
@@ -293,6 +293,20 @@ pub fn sync_mcp_to_claude(
     Ok(registry.servers.keys().cloned().collect())
 }
 
+/// `DocumentMut` inherits `Table::remove`, which matches one literal key, while
+/// `entry` resolves a dotted path. Remove a disabled server from the
+/// `mcp_servers` table by its literal name.
+fn remove_codex_server(document: &mut toml_edit::DocumentMut, name: &str) {
+    let Some(servers) = document.get_mut("mcp_servers") else {
+        return;
+    };
+    if let Some(table) = servers.as_table_mut() {
+        table.remove(name);
+    } else if let Some(table) = servers.as_inline_table_mut() {
+        table.remove(name);
+    }
+}
+
 pub fn sync_mcp_to_codex(
     registry: &BatonMcpRegistry,
     disabled: &BTreeSet<String>,
@@ -308,7 +322,7 @@ pub fn sync_mcp_to_codex(
         .unwrap_or_default();
     let server_names: Vec<String> = registry.servers.keys().cloned().collect();
     for name in disabled {
-        document.remove(format!("mcp_servers.{name}").as_str());
+        remove_codex_server(&mut document, name);
     }
     for (name, server) in &registry.servers {
         let section = document
@@ -707,6 +721,27 @@ mod tests {
         let kept = preserved_json_servers(&existing, "mcpServers", &preserve);
         assert_eq!(kept["keep"]["command"], "old-command");
         assert!(!kept.contains_key("disabled"));
+    }
+
+    #[test]
+    fn mcp_sync_removes_a_disabled_codex_server_by_literal_name() {
+        let mut document =
+            "[mcp_servers.keep]\ncommand = \"keep\"\n\n[mcp_servers.demo]\ncommand = \"demo\"\n"
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+        remove_codex_server(&mut document, "demo");
+        let rendered = document.to_string();
+        assert!(rendered.contains("[mcp_servers.keep]"), "{rendered}");
+        assert!(!rendered.contains("[mcp_servers.demo]"), "{rendered}");
+
+        let mut inline =
+            "mcp_servers = { keep = { command = \"keep\" }, demo = { command = \"demo\" } }\n"
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+        remove_codex_server(&mut inline, "demo");
+        let rendered = inline.to_string();
+        assert!(rendered.contains("keep"), "{rendered}");
+        assert!(!rendered.contains("demo"), "{rendered}");
     }
 
     #[test]

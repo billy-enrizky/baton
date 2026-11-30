@@ -55,7 +55,7 @@ uv run --no-project python scripts/rss_probe.py \
 
 ## Proof surface
 
-`src/tui/mod.rs` owns `needs_animation`, `poll_interval`, the event-driven `redraw` loop, and four scheduling tests: idle, a thinking turn versus streaming text, a background thinking turn, and a loading file picker.
+`src/tui/mod.rs` owns `needs_animation`, `poll_interval`, the event-driven `redraw` loop, and five scheduling tests: idle, a thinking turn versus streaming text, a background thinking turn, a background orchestration action, and a loading file picker.
 
 ## Non-goals
 

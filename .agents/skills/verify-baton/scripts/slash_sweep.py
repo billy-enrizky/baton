@@ -193,7 +193,9 @@ def main() -> int:
             os.write(master, command.encode())
             pump(master, 0.6, transcript)
             os.write(master, b"\r")
-            deadline = time.time() + 5.0
+            # Provider, picker, and store work can queue behind a burst on a
+            # loaded host; match the startup timeout instead of a tight 5 s.
+            deadline = time.time() + args.timeout
             while time.time() < deadline:
                 data = read_available(master)
                 if data:

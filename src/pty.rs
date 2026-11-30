@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use tokio::sync::Notify;
 
 /// Newest bytes kept for a session. Older output is dropped and the snapshot
 /// reports that it happened, so a chatty command cannot grow without bound.
@@ -72,6 +73,7 @@ pub struct PtySession {
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
     buffer: Arc<Mutex<Buffer>>,
+    notify: Arc<Notify>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -125,27 +127,39 @@ impl PtySession {
             pending_truncated: false,
             finished: false,
         }));
+        let notify = Arc::new(Notify::new());
+        let signal = Arc::clone(&notify);
         let sink = Arc::clone(&buffer);
         let handle = std::thread::spawn(move || {
             let mut chunk = [0u8; READ_CHUNK];
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(read) => sink.lock().unwrap().push(&chunk[..read]),
+                    Ok(read) => {
+                        sink.lock().unwrap().push(&chunk[..read]);
+                        signal.notify_one();
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     // The slave closed. Unix reports that as EIO, not EOF.
                     Err(_) => break,
                 }
             }
             sink.lock().unwrap().finished = true;
+            signal.notify_one();
         });
         Ok(Self {
             master: pair.master,
             writer,
             child,
             buffer,
+            notify,
             reader: Some(handle),
         })
+    }
+
+    /// Wakes a waiter when the reader buffers output or the child closes.
+    pub fn output_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
     }
 
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
@@ -278,6 +292,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("the child never reported an exit status");
+    }
+
+    #[test]
+    fn a_pty_notifies_when_output_arrives() {
+        let (program, args) = sh("printf notify-pty");
+        let session = open(&program, &args);
+        let notify = session.output_notify();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), notify.notified())
+                .await
+                .expect("no output notification");
+        });
+        assert!(session.snapshot().text().contains("notify-pty"));
     }
 
     #[test]

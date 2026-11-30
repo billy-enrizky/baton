@@ -363,7 +363,7 @@ Each harness keeps its own native session per Baton thread. Later turns send onl
 
 The top of the screen shows the Baton version, working directory, session mode, current harness and model, reasoning effort when set, permission mode, and billing source. A queue, goal, or stale-turn warning appears when relevant.
 
-An idle session does not repaint on a timer. Baton draws on input and background events, keeps 32 ms frames while a spinner or loading picker is active, and checks idle background work four times a second. An open terminal pane is polled at the same fast rate but redraws only when its child writes, so a quiet shell costs no frames. This keeps an empty terminal near zero CPU and avoids unnecessary terminal and GPU work.
+An idle session does not repaint on a timer. Baton draws on input and background events, keeps 32 ms frames while a spinner or loading picker is active, and checks idle background work four times a second. An open terminal pane wakes the loop only when its child writes, so a quiet shell costs no frames and no 32 ms polling. This keeps an empty terminal near zero CPU and avoids unnecessary terminal and GPU work.
 
 ### 6.2 Composer
 

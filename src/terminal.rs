@@ -69,6 +69,11 @@ impl TerminalPane {
         })
     }
 
+    /// Wakes a waiter when the pane's reader buffers output or the child closes.
+    pub fn output_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.session.output_notify()
+    }
+
     /// Feeds new child output to the parser and records the exit status once.
     /// Returns whether output or an exit changed the rendered pane.
     pub fn pump(&mut self) -> Result<bool> {

@@ -358,6 +358,14 @@ pub struct StoredPlan {
     pub explanation: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationRow {
+    pub id: i64,
+    pub kind: String,
+    pub message: String,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderSessionRow {
     pub thread_id: String,
@@ -575,7 +583,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -745,6 +753,16 @@ CREATE TABLE IF NOT EXISTS project_disabled_skills (
   created_at TEXT NOT NULL,
   PRIMARY KEY (project_root, name)
 );
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  thread_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  read_at TEXT
+);
+CREATE INDEX IF NOT EXISTS notifications_thread_idx ON notifications (thread_id, read_at);
 CREATE TABLE IF NOT EXISTS side_chats (
   thread_id TEXT PRIMARY KEY,
   source_thread_id TEXT NOT NULL,
@@ -2012,6 +2030,44 @@ impl BatonStore {
         let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((changed, Self::audit_event_row(event_id, created_at, event)))
+    }
+
+    /// Adds one unread notification for a thread. The caller decides when it
+    /// becomes visible; opening the thread marks it read.
+    pub fn add_notification(&self, thread_id: &str, kind: &str, message: &str) -> Result<i64> {
+        let tx = self.write()?;
+        tx.execute(
+            "INSERT INTO notifications (thread_id, kind, message, created_at) VALUES (?, ?, ?, ?)",
+            params![thread_id, kind, message, now_iso()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn unread_notifications(&self, thread_id: &str) -> Result<Vec<NotificationRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT id, kind, message, created_at FROM notifications WHERE thread_id = ? AND read_at IS NULL ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map(params![thread_id], |row| {
+                Ok(NotificationRow {
+                    id: row.get(0)?,
+                    kind: row.get(1)?,
+                    message: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Marks every unread notification for a thread read. Returns the count.
+    pub fn mark_notifications_read(&self, thread_id: &str) -> Result<usize> {
+        self.write_execute(
+            "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL",
+            params![now_iso(), thread_id],
+        )
     }
 
     /// Skill names hidden in one project. The project root is the repository
@@ -5914,6 +5970,64 @@ mod tests {
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
         );
+    }
+
+    #[test]
+    fn a_version_fifteen_store_gains_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 15).unwrap();
+        drop(db);
+
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.unread_notifications("missing").unwrap().is_empty());
+        let db = Connection::open(&path).unwrap();
+        let table: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'notifications'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1, "the migration creates the notifications table");
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn notifications_start_unread_and_are_marked_read_per_thread() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "notified".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let other = store
+            .create_thread(NewThread {
+                title: "other".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_notification(&thread.id, "schedule", "scheduled run started")
+            .unwrap();
+        store
+            .add_notification(&thread.id, "schedule", "second scheduled run")
+            .unwrap();
+        let unread = store.unread_notifications(&thread.id).unwrap();
+        assert_eq!(unread.len(), 2);
+        assert_eq!(unread[0].message, "scheduled run started");
+        assert_eq!(store.mark_notifications_read(&thread.id).unwrap(), 2);
+        assert!(store.unread_notifications(&thread.id).unwrap().is_empty());
+        assert!(store.unread_notifications(&other.id).unwrap().is_empty());
     }
 
     #[test]

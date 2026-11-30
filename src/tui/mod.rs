@@ -12595,7 +12595,7 @@ fn write_global_setting(
         SettingsAction::ScheduleMissedRun => {
             let policy = crate::config::MissedRunPolicy::parse(value)
                 .ok_or_else(|| "invalid missed-run choice".to_string())?;
-            file.schedule.missed_run = Some(policy.as_str().to_string());
+            file.schedule.missed_run = Some(serde_json::Value::String(policy.as_str().to_string()));
             format!("schedule missed run set to {}", policy.as_str())
         }
         SettingsAction::ReadOnly => return Err("setting is read-only".to_string()),

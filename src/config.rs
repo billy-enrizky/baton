@@ -50,7 +50,7 @@ pub struct NotificationsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ScheduleConfig {
     #[serde(default, rename = "missedRun")]
-    pub missed_run: Option<String>,
+    pub missed_run: Option<serde_json::Value>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -700,7 +700,7 @@ pub fn default_models() -> BTreeMap<String, String> {
 pub fn missed_run_policy(home: &Path) -> MissedRunPolicy {
     load_config_file(home)
         .and_then(|file| file.schedule.missed_run)
-        .and_then(|value| MissedRunPolicy::parse(&value))
+        .and_then(|value| value.as_str().and_then(MissedRunPolicy::parse))
         .unwrap_or_default()
 }
 
@@ -1193,6 +1193,14 @@ mod tests {
         .unwrap();
         assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
         std::fs::write(config_path(home.path()), "{not json").unwrap();
+        assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"codex":{"api_key":"secret"},"schedule":{"missedRun":false}}"#,
+        )
+        .unwrap();
+        assert!(load_config_file(home.path()).is_some());
+        assert!(load_config_file_strict(home.path()).unwrap().is_some());
         assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
         assert_eq!(MissedRunPolicy::parse(" skip ").unwrap().as_str(), "skip");
     }

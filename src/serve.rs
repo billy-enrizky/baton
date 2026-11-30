@@ -2404,7 +2404,10 @@ pub fn due_tick_was_missed(
     let Ok(due_at) = chrono::DateTime::parse_from_rfc3339(fired_for) else {
         return false;
     };
-    match crate::schedule::next_after_in(expression, due_at.with_timezone(&chrono::Utc)) {
+    // The cron is a wall-clock expression, so the due time must be read in the
+    // host's local zone, exactly like the advancement path.
+    let due_local = due_at.with_timezone(&chrono::Local);
+    match crate::schedule::next_after_in(expression, due_local) {
         Ok(next_after_due) => now >= next_after_due,
         Err(_) => false,
     }
@@ -2459,13 +2462,6 @@ fn fire_due_schedules_at(
         };
         let missed = due_tick_was_missed(&expression, &row.next_run_at, now);
         if missed && policy == crate::config::MissedRunPolicy::Skip {
-            if !store
-                .lock()
-                .unwrap()
-                .skip_schedule(&row.id, &row.next_run_at, &next)?
-            {
-                continue;
-            }
             let payload = serde_json::json!({
                 "thread_id": row.thread_id,
                 "expression": row.expression,
@@ -2473,7 +2469,7 @@ fn fire_due_schedules_at(
                 "next_run_at": next,
                 "policy": "skip",
             });
-            match crate::audit::event(
+            let audit = match crate::audit::event(
                 crate::audit::SCHEDULER_ACTOR,
                 &installation,
                 Some(&row.id),
@@ -2481,12 +2477,21 @@ fn fire_due_schedules_at(
                 crate::audit::AuditAction::ScheduleSkip,
                 &payload,
             ) {
-                Ok(audit) => {
-                    if let Err(error) = store.lock().unwrap().append_audit_event(&audit) {
-                        eprintln!("baton: schedule {short} skip audit failed: {error}");
-                    }
+                Ok(audit) => audit,
+                Err(error) => {
+                    eprintln!(
+                        "baton: schedule {short} skip audit failed: {error}; skip not applied"
+                    );
+                    continue;
                 }
-                Err(error) => eprintln!("baton: schedule {short} skip audit failed: {error}"),
+            };
+            if !store.lock().unwrap().skip_schedule_with_audit(
+                &row.id,
+                &row.next_run_at,
+                &next,
+                &audit,
+            )? {
+                continue;
             }
             eprintln!("baton: schedule {short} skipped a missed run");
             continue;
@@ -2701,7 +2706,7 @@ mod tests {
             .add_schedule(
                 &thread.id,
                 "run it",
-                "0 * * * *",
+                "*/15 * * * *",
                 "2026-11-30T09:00:00.000Z",
             )
             .unwrap();
@@ -2716,7 +2721,7 @@ mod tests {
         assert!(receiver.try_recv().is_err(), "a missed run is not replayed");
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].last_run_at, None);
-        assert_eq!(rows[0].next_run_at, "2026-11-30T13:00:00.000Z");
+        assert_eq!(rows[0].next_run_at, "2026-11-30T12:15:00.000Z");
         let audit = store.lock().unwrap().list_audit_events(10).unwrap();
         assert!(audit.iter().any(|event| {
             event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)
@@ -2741,7 +2746,7 @@ mod tests {
             .add_schedule(
                 &thread.id,
                 "run it",
-                "0 * * * *",
+                "*/15 * * * *",
                 "2026-11-30T12:00:00.000Z",
             )
             .unwrap();

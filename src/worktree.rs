@@ -189,6 +189,16 @@ pub fn project_identity_root(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Cheap filesystem proof that `cwd` can be a Git worktree. The explicit
+/// `GIT_DIR` environment keeps unusual layouts on the full Git path.
+pub fn has_git_marker(cwd: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() {
+        return true;
+    }
+    cwd.ancestors()
+        .any(|ancestor| ancestor.join(".git").exists())
+}
+
 /// A stored project root can become stale when a directory that was outside
 /// Git is later placed inside a repository. Only an exact non-Git root needs a
 /// second look; a real repository root or a worktree root already has a `.git`
@@ -1164,6 +1174,19 @@ mod tests {
     fn project_identity_root_is_none_outside_git() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(project_identity_root(dir.path()), None);
+    }
+
+    #[test]
+    fn git_markers_cover_the_root_and_its_ancestors() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert!(!has_git_marker(&cwd));
+        std::fs::create_dir(outer.path().join(".git")).unwrap();
+        assert!(has_git_marker(&cwd));
+        std::fs::remove_dir(outer.path().join(".git")).unwrap();
+        std::fs::create_dir(cwd.join(".git")).unwrap();
+        assert!(has_git_marker(&cwd));
     }
 
     #[test]

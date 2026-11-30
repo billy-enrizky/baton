@@ -9623,11 +9623,11 @@ fn handle_key(
                     if selected > 0 {
                         let mut messages = state.queued_messages.clone();
                         messages.swap(selected, selected - 1);
-                        match store
-                            .lock()
-                            .unwrap()
-                            .replace_queued_messages(&state.thread.id, &messages)
-                        {
+                        match store.lock().unwrap().replace_queued_messages(
+                            &state.thread.id,
+                            &messages,
+                            state.queued_messages.len(),
+                        ) {
                             Ok(()) => {
                                 state.queued_messages = messages;
                                 selected -= 1;
@@ -9648,11 +9648,11 @@ fn handle_key(
                     if selected + 1 < count {
                         let mut messages = state.queued_messages.clone();
                         messages.swap(selected, selected + 1);
-                        match store
-                            .lock()
-                            .unwrap()
-                            .replace_queued_messages(&state.thread.id, &messages)
-                        {
+                        match store.lock().unwrap().replace_queued_messages(
+                            &state.thread.id,
+                            &messages,
+                            state.queued_messages.len(),
+                        ) {
                             Ok(()) => {
                                 state.queued_messages = messages;
                                 selected += 1;
@@ -9700,11 +9700,11 @@ fn handle_key(
                 KeyCode::Char('d') => {
                     let mut messages = state.queued_messages.clone();
                     messages.remove(selected);
-                    match store
-                        .lock()
-                        .unwrap()
-                        .replace_queued_messages(&state.thread.id, &messages)
-                    {
+                    match store.lock().unwrap().replace_queued_messages(
+                        &state.thread.id,
+                        &messages,
+                        state.queued_messages.len(),
+                    ) {
                         Ok(()) => {
                             state.queued_messages = messages;
                             let deleted = selected + 1;
@@ -13184,7 +13184,7 @@ fn handle_command(
                     }
                     let mut messages = state.queued_messages.clone();
                     messages[index] = text;
-                    match store.lock().unwrap().replace_queued_messages(&state.thread.id, &messages) {
+                    match store.lock().unwrap().replace_queued_messages(&state.thread.id, &messages, state.queued_messages.len()) {
                         Ok(()) => {
                             state.queued_messages = messages;
                             state.notice = Some(format!("edited queued item {}", index + 1));
@@ -13202,7 +13202,7 @@ fn handle_command(
                     let mut messages = state.queued_messages.clone();
                     let item = messages.remove(from);
                     messages.insert(to, item);
-                    match store.lock().unwrap().replace_queued_messages(&state.thread.id, &messages) {
+                    match store.lock().unwrap().replace_queued_messages(&state.thread.id, &messages, state.queued_messages.len()) {
                         Ok(()) => {
                             state.queued_messages = messages;
                             state.notice = Some(format!("moved queued item {} to {}", from + 1, to + 1));

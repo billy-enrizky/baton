@@ -8,6 +8,7 @@
 - Turn count and latest phase
 - Queue count
 - Adapter lifecycle states
+- Host memory and disk availability with elevated or severe levels, and the one-minute load per CPU
 - Cached rate-limit plan, primary and secondary window percentages, credits, and a `/limits` refresh hint
 
 ## How to get to it (user POV)
@@ -20,6 +21,7 @@ Start `baton` and type `/status`, or run the PTY helper with `--command /status`
   --command /status \
   --expect "thread:" \
   --expect "permissions:" \
+  --expect "resources:" \
   --expect "adapters:" \
   --expect "codex=" \
   --evidence-dir local_docs/verification/evidence
@@ -30,3 +32,4 @@ Start `baton` and type `/status`, or run the PTY helper with `--command /status`
 - A fresh temporary home has no history and no running turns, so the phase is `none`.
 - Adapter states are live handles. A fresh TUI should show `unloaded` for adapters that have not run.
 - `/status` reads the stored snapshot and never starts a provider read. The line says `cached; /limits refreshes`; run `/limits` for a live refresh and reset times.
+- The resource line samples once when `/status` runs. It reports `unavailable` for a kind the platform cannot read and adds `(elevated)` or `(severe)` only when memory or disk is short.

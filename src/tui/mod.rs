@@ -1270,6 +1270,9 @@ pub struct TuiState {
     monochrome: bool,
     /// Ctrl+T expands long diff cells in the transcript.
     expand_diffs: bool,
+    /// Compact memory and disk pressure for the status bar, sampled on a timer.
+    host_pressure: Option<crate::resources::Badge>,
+    last_pressure_sample: Option<Instant>,
     bell: crate::notify::BellLimiter,
     store: Arc<Mutex<BatonStore>>,
     prompt_history: Vec<String>,
@@ -1475,6 +1478,8 @@ pub fn run_tui(
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
+        host_pressure: None,
+        last_pressure_sample: None,
         bell: crate::notify::BellLimiter::new(),
         store: store.clone(),
         prompt_history,
@@ -1813,6 +1818,9 @@ pub fn run_tui(
         }
         spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
         terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+        // Sample after the first draw so startup is never delayed by a sampler;
+        // the next frame shows the badge.
+        state.refresh_host_pressure();
     }
 
     terminal::disable_raw_mode()?;
@@ -23072,6 +23080,9 @@ fn draw_secondary_diff(frame: &mut ratatui::Frame, state: &TuiState, area: Rect,
     );
 }
 
+/// The status bar costs one small resource read per interval, never per draw.
+const HOST_PRESSURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     let left = if state.esc_primed {
         Line::styled(
@@ -23089,16 +23100,26 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             SessionMode::Orchestrate => ("orchestrate".to_string(), COLORS.secondary),
             SessionMode::Single => (state.thread.current_provider.to_string(), COLORS.muted),
         };
-        Line::from(vec![
-            Span::styled(
-                mode_label,
-                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" | {location} | {}", state.thread.title),
-                Style::default().fg(COLORS.muted),
-            ),
-        ])
+        let mut spans = vec![Span::styled(
+            mode_label,
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        )];
+        if let Some(badge) = &state.host_pressure {
+            let color = match badge.level {
+                crate::resources::Level::Severe => COLORS.error,
+                crate::resources::Level::Elevated => COLORS.warning,
+                crate::resources::Level::None => COLORS.muted,
+            };
+            spans.push(Span::styled(
+                format!(" | {}", badge.text),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans.push(Span::styled(
+            format!(" | {location} | {}", state.thread.title),
+            Style::default().fg(COLORS.muted),
+        ));
+        Line::from(spans)
     };
 
     let usage_rows = state.store_rows();
@@ -23143,6 +23164,22 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
 }
 
 impl TuiState {
+    /// Refreshes the status-bar badge at most once per interval, so a draw
+    /// never spawns a sampler and an idle terminal costs one small read per 30
+    /// seconds.
+    fn refresh_host_pressure(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_pressure_sample
+            .is_some_and(|last| now.duration_since(last) < HOST_PRESSURE_INTERVAL)
+        {
+            return;
+        }
+        self.last_pressure_sample = Some(now);
+        self.host_pressure =
+            crate::resources::badge(&crate::resources::HostResources::sample(&self.home));
+    }
+
     /// Removes the in-memory and persisted plans for one thread.
     fn clear_plans_for(&mut self, thread_id: &str) {
         self.plans.remove(thread_id);
@@ -23875,6 +23912,8 @@ mod tests {
             bell_enabled: crate::config::notifications(home).bell,
             monochrome: false,
             expand_diffs: false,
+            host_pressure: None,
+            last_pressure_sample: None,
             bell: crate::notify::BellLimiter::new(),
             store: store.clone(),
             prompt_history: Vec::new(),
@@ -28396,6 +28435,24 @@ mod tests {
         assert!(
             !lines.iter().any(|line| line.contains("Working [")),
             "the status bar no longer shows a Working spinner"
+        );
+    }
+
+    #[test]
+    fn status_bar_shows_the_host_pressure_badge() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.host_pressure = Some(crate::resources::Badge {
+            text: "! mem 6% | !! disk 4.0G".into(),
+            level: crate::resources::Level::Elevated,
+        });
+        let lines = buffer_lines(&render_state(&state, 120, 34));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("! mem 6% | !! disk 4.0G")),
+            "pressure badge missing from the status bar: {lines:?}"
         );
     }
 

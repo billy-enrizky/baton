@@ -45,6 +45,42 @@ pub struct NotificationsConfig {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Schedules that come due while no host is running. A missing or unknown
+/// value means `coalesce`, the behavior before the policy existed.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScheduleConfig {
+    #[serde(default, rename = "missedRun")]
+    pub missed_run: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MissedRunPolicy {
+    /// Run once when the host returns, then resume the normal cadence.
+    #[default]
+    Coalesce,
+    /// Advance past the missed tick without a run.
+    Skip,
+}
+
+impl MissedRunPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MissedRunPolicy::Coalesce => "coalesce",
+            MissedRunPolicy::Skip => "skip",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<MissedRunPolicy> {
+        match value.trim() {
+            "coalesce" => Some(MissedRunPolicy::Coalesce),
+            "skip" => Some(MissedRunPolicy::Skip),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TerminalAgent {
     pub id: String,
@@ -530,6 +566,8 @@ pub struct BatonConfigFile {
     pub notifications: NotificationsConfig,
     #[serde(default)]
     pub terminal: TerminalConfig,
+    #[serde(default)]
+    pub schedule: ScheduleConfig,
     /// Alternate auth entries addressed by `/profile`. The outer key is the
     /// provider and the inner key is the profile name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -655,6 +693,15 @@ pub fn default_models() -> BTreeMap<String, String> {
         ("claude".to_string(), "claude-sonnet-4-5".to_string()),
         ("codex".to_string(), "gpt-6.1-sol".to_string()),
     ])
+}
+
+/// The schedule section's missed-run policy. An unreadable file or an unknown
+/// value falls back to coalescing instead of rejecting the config.
+pub fn missed_run_policy(home: &Path) -> MissedRunPolicy {
+    load_config_file(home)
+        .and_then(|file| file.schedule.missed_run)
+        .and_then(|value| MissedRunPolicy::parse(&value))
+        .unwrap_or_default()
 }
 
 pub fn notifications(home: &Path) -> NotificationsConfig {
@@ -1095,7 +1142,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             config_path(home.path()),
-            r#"{"notifications":{"bell":false,"desktop":true},"defaultModels":{"claude":"custom"},"claude":{"apiKeyEnv":"KEY_A","api_key":"secret","future":7},"contextWindows":{"opencode":{"qwen":131072}}}"#,
+            r#"{"notifications":{"bell":false,"desktop":true},"defaultModels":{"claude":"custom"},"claude":{"apiKeyEnv":"KEY_A","api_key":"secret","future":7},"contextWindows":{"opencode":{"qwen":131072}},"schedule":{"missedRun":"skip","future":true}}"#,
         )
         .unwrap();
 
@@ -1112,6 +1159,8 @@ mod tests {
         assert_eq!(value["claude"]["api_key"], "secret");
         assert_eq!(value["defaultModels"]["claude"], "custom");
         assert_eq!(value["contextWindows"]["opencode"]["qwen"], 131072);
+        assert_eq!(value["schedule"]["missedRun"], "skip");
+        assert_eq!(value["schedule"]["future"], true);
 
         #[cfg(unix)]
         {
@@ -1125,6 +1174,27 @@ mod tests {
             assert_eq!(file_mode, 0o600);
             assert_eq!(home_mode, 0o700);
         }
+    }
+
+    #[test]
+    fn schedule_missed_run_policy_parses_and_falls_back() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"schedule":{"missedRun":"skip"}}"#,
+        )
+        .unwrap();
+        assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Skip);
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"schedule":{"missedRun":"later"}}"#,
+        )
+        .unwrap();
+        assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
+        std::fs::write(config_path(home.path()), "{not json").unwrap();
+        assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
+        assert_eq!(MissedRunPolicy::parse(" skip ").unwrap().as_str(), "skip");
     }
 
     #[test]

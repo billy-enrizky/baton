@@ -9,9 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use adapters::{AcpAdapter, BatonAdapter, ClaudeAdapter};
 use config::{load_config_file, resolve_config, save_config_file};
-use runtime::{run_engine, EngineCommand, EngineEvent, SharedAdapter, SharedStore};
+use runtime::{run_engine, EngineCommand, EngineEvent};
 use store::{BatonStore, ImportedMessage, NewThread};
 use types::{
     is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, SessionMode,
@@ -3595,7 +3594,6 @@ fn run_attach(
     }
     let mut cursor = after;
     let mut idle_pages = 0;
-    let mut printed_cursor = false;
     loop {
         let page = attach::query_messages(
             home,
@@ -3629,23 +3627,18 @@ fn run_attach(
         cursor = page.cursor;
         if !follow {
             println!("cursor {cursor} | running turns {}", page.running_turns);
-            printed_cursor = true;
             break;
         }
         if page.messages.is_empty() && page.running_turns == 0 {
             idle_pages += 1;
             if idle_pages >= 2 {
                 println!("cursor {cursor} | idle");
-                printed_cursor = true;
                 break;
             }
         } else {
             idle_pages = 0;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
-    }
-    if !printed_cursor {
-        println!("cursor {cursor}");
     }
     Ok(())
 }

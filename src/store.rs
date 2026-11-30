@@ -1859,6 +1859,26 @@ impl BatonStore {
         expected_next_run_at: &str,
         next_run_at: &str,
     ) -> Result<bool> {
+        self.advance_schedule_without_run(id, expected_next_run_at, next_run_at)
+    }
+
+    /// Consumes a missed tick under the skip policy. No turn ran, so
+    /// `last_run_at` stays at the previous real run.
+    pub fn skip_schedule(
+        &self,
+        id: &str,
+        expected_next_run_at: &str,
+        next_run_at: &str,
+    ) -> Result<bool> {
+        self.advance_schedule_without_run(id, expected_next_run_at, next_run_at)
+    }
+
+    fn advance_schedule_without_run(
+        &self,
+        id: &str,
+        expected_next_run_at: &str,
+        next_run_at: &str,
+    ) -> Result<bool> {
         let tx = self.write()?;
         let changed = tx.execute(
             "UPDATE schedules SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
@@ -5398,6 +5418,44 @@ mod tests {
         );
         assert!(store.remove_schedule(&row.id).unwrap());
         assert!(store.list_schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_skipped_schedule_advances_without_recording_a_run() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "scheduled".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let row = store
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-27T10:15:00.000Z",
+            )
+            .unwrap();
+        assert!(store
+            .skip_schedule(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T10:45:00.000Z"
+            )
+            .unwrap());
+        let rows = store.list_schedules().unwrap();
+        assert_eq!(rows[0].next_run_at, "2026-11-27T10:45:00.000Z");
+        assert_eq!(rows[0].last_run_at, None);
+        assert!(!store
+            .skip_schedule(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T11:00:00.000Z"
+            )
+            .unwrap());
     }
 
     #[test]

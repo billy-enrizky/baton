@@ -1,5 +1,6 @@
 use anyhow::Result;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::store::{BatonStore, ProviderProcessRow};
@@ -13,6 +14,12 @@ pub struct ProcessState {
     pub command_matches: bool,
     pub process_start: Option<String>,
     pub start_matches: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub command: Option<String>,
+    pub start: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +57,7 @@ impl ReapReport {
 pub struct ProcessRecorder {
     store: Option<Arc<Mutex<BatonStore>>>,
     cwd: String,
+    owner_start: Arc<OnceLock<Option<String>>>,
 }
 
 impl ProcessRecorder {
@@ -57,6 +65,7 @@ impl ProcessRecorder {
         Self {
             store: Some(store),
             cwd: cwd.into(),
+            owner_start: Arc::new(OnceLock::new()),
         }
     }
 
@@ -64,6 +73,7 @@ impl ProcessRecorder {
         Self {
             store: None,
             cwd: String::new(),
+            owner_start: Arc::new(OnceLock::new()),
         }
     }
 
@@ -72,24 +82,59 @@ impl ProcessRecorder {
         pid: u32,
         provider: ProviderId,
         port: Option<u16>,
-        command: &str,
-        process_start: Option<&str>,
+        fallback_command: &str,
     ) -> Result<()> {
         let Some(store) = &self.store else {
             return Ok(());
         };
+        let owner_pid = std::process::id();
+        let identities = crate::process::identities(&[pid, owner_pid]);
+        #[cfg(unix)]
+        let child = identities
+            .get(&pid)
+            .cloned()
+            .or_else(|| crate::process::identity(pid));
+        #[cfg(unix)]
+        let child = match child {
+            Some(child)
+                if child.command.as_deref().is_some_and(|command| !command.is_empty())
+                    && child.start.is_some() =>
+            {
+                child
+            }
+            _ => {
+                if std::env::var_os("BATON_DEBUG_PROCESS").is_some() {
+                    eprintln!(
+                        "baton: provider process {pid} could not be verified for {fallback_command}; relying on the watchdog"
+                    );
+                }
+                return Ok(());
+            }
+        };
+        #[cfg(not(unix))]
+        let child = ProcessIdentity {
+            command: Some(fallback_command.to_string()),
+            start: None,
+        };
+        let command = child.command.clone().unwrap_or_default();
+        let owner_start = identities
+            .get(&owner_pid)
+            .and_then(|identity| identity.start.clone())
+            .or_else(|| {
+                self.owner_start
+                    .get_or_init(|| crate::process::process_start(owner_pid))
+                    .clone()
+            });
         let store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("baton store lock poisoned"))?;
-        let owner_pid = std::process::id();
-        let owner_start = crate::process::process_start(owner_pid);
         let host_id = store.host_id().map(str::to_string);
         store.record_provider_process(
             pid,
             provider,
             port,
-            command,
-            process_start,
+            &command,
+            child.start.as_deref(),
             &self.cwd,
             owner_pid,
             owner_start.as_deref(),
@@ -231,35 +276,120 @@ pub fn terminate_host_children(_store: &BatonStore, _host_id: &str) -> Result<Re
 }
 
 #[cfg(unix)]
-pub fn command_line(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
+pub fn identities(pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
+    let mut seen = Vec::new();
+    for pid in pids.iter().copied().filter(|pid| *pid != 0) {
+        if !seen.contains(&pid) {
+            seen.push(pid);
+        }
     }
+    if seen.is_empty() {
+        return HashMap::new();
+    }
+    let pid_list = seen
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     let output = std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
-        .output()
-        .ok()?;
+        .args([
+            "-ww",
+            "-p",
+            pid_list.as_str(),
+            "-o",
+            "pid=",
+            "-o",
+            "lstart=",
+            "-o",
+            "command=",
+        ])
+        .output();
+    let Ok(output) = output else {
+        return HashMap::new();
+    };
     if !output.status.success() {
+        return HashMap::new();
+    }
+    parse_identity_lines(&String::from_utf8_lossy(&output.stdout), &seen)
+}
+
+#[cfg(unix)]
+fn parse_identity_lines(output: &str, wanted: &[u32]) -> HashMap<u32, ProcessIdentity> {
+    let mut identities = HashMap::new();
+    for line in output.lines() {
+        let mut fields = line.trim_start().splitn(2, char::is_whitespace);
+        let Some(pid) = fields.next().and_then(|pid| pid.parse::<u32>().ok()) else {
+            continue;
+        };
+        if !wanted.contains(&pid) {
+            continue;
+        }
+        let Some(identity) = fields.next().and_then(parse_identity_line) else {
+            continue;
+        };
+        identities.insert(pid, identity);
+    }
+    identities
+}
+
+#[cfg(unix)]
+pub fn identity(pid: u32) -> Option<ProcessIdentity> {
+    identities(&[pid]).remove(&pid)
+}
+
+#[cfg(unix)]
+fn parse_identity_line(line: &str) -> Option<ProcessIdentity> {
+    let line = line.trim();
+    if line.is_empty() {
         return None;
     }
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!line.is_empty()).then_some(line)
+    let mut fields = 0_u8;
+    let mut in_field = false;
+    let mut command_start = None;
+    for (index, character) in line.char_indices() {
+        if character.is_whitespace() {
+            if in_field {
+                in_field = false;
+                if fields == 5 {
+                    command_start = Some(index);
+                    break;
+                }
+            }
+        } else if !in_field {
+            in_field = true;
+            fields += 1;
+        }
+    }
+    let command_start = command_start?;
+    let start = line[..command_start].trim_end().to_string();
+    if start.is_empty() {
+        return None;
+    }
+    let command = line[command_start..].trim();
+    Some(ProcessIdentity {
+        command: (!command.is_empty()).then(|| command.to_string()),
+        start: Some(start),
+    })
+}
+
+#[cfg(unix)]
+pub fn command_line(pid: u32) -> Option<String> {
+    identity(pid)?.command
 }
 
 #[cfg(unix)]
 pub fn process_start(pid: u32) -> Option<String> {
-    if pid == 0 {
-        return None;
-    }
-    let output = std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "lstart="])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!line.is_empty()).then_some(line)
+    identity(pid)?.start
+}
+
+#[cfg(not(unix))]
+pub fn identities(_pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
+    HashMap::new()
+}
+
+#[cfg(not(unix))]
+pub fn identity(_pid: u32) -> Option<ProcessIdentity> {
+    None
 }
 
 #[cfg(not(unix))]
@@ -535,6 +665,22 @@ mod tests {
         (ChildGuard(child), pid, command, start)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn recorder_skips_a_process_without_a_verified_identity() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let recorder = ProcessRecorder::new(store.clone(), "/tmp/project");
+        recorder
+            .record(0, ProviderId::Codex, None, "fallback-not-from-ps")
+            .unwrap();
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_provider_processes()
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn reaps_a_verified_orphan() {
         let store = BatonStore::memory().unwrap();
@@ -680,6 +826,44 @@ mod tests {
         assert!(report.reaped.is_empty());
         assert!(store.list_provider_processes().unwrap().is_empty());
         assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn combined_ps_line_keeps_a_full_command_and_start() {
+        let identity = parse_identity_line(
+            "Mon Nov  3 09:08:07 2026     /usr/local/bin/codex app-server --flag\n",
+        )
+        .expect("parse an identity line");
+        assert_eq!(identity.start.as_deref(), Some("Mon Nov  3 09:08:07 2026"));
+        assert_eq!(
+            identity.command.as_deref(),
+            Some("/usr/local/bin/codex app-server --flag")
+        );
+    }
+
+    #[test]
+    fn process_identities_read_two_processes_in_one_query() {
+        let (mut child, pid, command, start) = sleeper();
+        let owner_pid = std::process::id();
+        let identities = identities(&[pid, owner_pid]);
+        assert_eq!(
+            identities
+                .get(&pid)
+                .and_then(|identity| identity.command.as_deref()),
+            Some(command.as_str())
+        );
+        assert_eq!(
+            identities
+                .get(&pid)
+                .and_then(|identity| identity.start.as_deref()),
+            Some(start.as_str())
+        );
+        assert!(identities
+            .get(&owner_pid)
+            .and_then(|identity| identity.start.as_deref())
+            .is_some());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
     }
 
     #[test]

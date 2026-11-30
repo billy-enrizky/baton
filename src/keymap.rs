@@ -1,8 +1,8 @@
 //! User-remappable global keys.
 //!
-//! Only two global actions are rebindable in this slice. Bindings are limited
-//! to `ctrl+<letter>` so a rebind cannot steal Enter, Esc, arrows, or the
-//! Alt shortcuts that the TUI already reserves.
+//! Three global actions are rebindable in this slice. Bindings are limited to
+//! `ctrl+<letter>` so a rebind cannot steal Enter, Esc, arrows, or the Alt
+//! shortcuts that the TUI already reserves.
 
 use std::collections::BTreeMap;
 
@@ -68,6 +68,7 @@ impl Binding {
 pub struct Keymap {
     pub expand_diffs: Binding,
     pub command_palette: Binding,
+    pub open_terminal: Binding,
 }
 
 impl Default for Keymap {
@@ -75,6 +76,7 @@ impl Default for Keymap {
         Self {
             expand_diffs: Binding { letter: 't' },
             command_palette: Binding { letter: 'k' },
+            open_terminal: Binding { letter: 'b' },
         }
     }
 }
@@ -85,6 +87,8 @@ impl Keymap {
             Some("expand_diffs")
         } else if self.command_palette.matches(key) {
             Some("command_palette")
+        } else if self.open_terminal.matches(key) {
+            Some("open_terminal")
         } else {
             None
         }
@@ -94,34 +98,39 @@ impl Keymap {
         match action {
             "expand_diffs" => Some(self.expand_diffs),
             "command_palette" => Some(self.command_palette),
+            "open_terminal" => Some(self.open_terminal),
             _ => None,
         }
     }
 
-    /// Applies one change without mutating the keymap on error. The other
-    /// action keeps its binding, so the two defaults may be swapped.
+    /// Applies one change without mutating the keymap on error. Other actions
+    /// keep their binding, so two defaults may be swapped.
     pub fn with_binding(&self, action: &str, binding: Binding) -> Result<Keymap, String> {
         let mut next = *self;
         match action {
             "expand_diffs" => next.expand_diffs = binding,
             "command_palette" => next.command_palette = binding,
+            "open_terminal" => next.open_terminal = binding,
             _ => return Err(format!("unknown keymap action {action}")),
         }
-        if next.expand_diffs == next.command_palette {
+        if let Some(binding) = next.duplicate() {
             return Err(format!(
-                "{} is already bound to {}",
-                binding.label(),
-                other_action(action)
+                "{} is already bound to another action",
+                binding.label()
             ));
         }
         Ok(next)
     }
-}
 
-fn other_action(action: &str) -> &'static str {
-    match action {
-        "expand_diffs" => "the command palette",
-        _ => "expand diffs",
+    fn duplicate(self) -> Option<Binding> {
+        let [first, second, third] = [self.expand_diffs, self.command_palette, self.open_terminal];
+        if first == second || first == third {
+            Some(first)
+        } else if second == third {
+            Some(second)
+        } else {
+            None
+        }
     }
 }
 
@@ -131,8 +140,12 @@ fn other_action(action: &str) -> &'static str {
 pub fn from_config(config: &BTreeMap<String, String>) -> Result<Keymap, String> {
     let mut keymap = Keymap::default();
     let mut known = false;
+    let mut open_terminal_configured = false;
     for (action, spec) in config {
-        if !matches!(action.as_str(), "expand_diffs" | "command_palette") {
+        if !matches!(
+            action.as_str(),
+            "expand_diffs" | "command_palette" | "open_terminal"
+        ) {
             continue;
         }
         known = true;
@@ -144,14 +157,29 @@ pub fn from_config(config: &BTreeMap<String, String>) -> Result<Keymap, String> 
         match action.as_str() {
             "expand_diffs" => keymap.expand_diffs = binding,
             "command_palette" => keymap.command_palette = binding,
+            "open_terminal" => {
+                keymap.open_terminal = binding;
+                open_terminal_configured = true;
+            }
             _ => {}
         }
     }
-    if known && keymap.expand_diffs == keymap.command_palette {
-        return Err(format!(
-            "{} is bound to both expand diffs and the command palette",
-            keymap.expand_diffs.label()
-        ));
+    if !open_terminal_configured
+        && (keymap.open_terminal == keymap.expand_diffs
+            || keymap.open_terminal == keymap.command_palette)
+    {
+        keymap.open_terminal =
+            free_open_terminal_binding(keymap.expand_diffs, keymap.command_palette).ok_or_else(
+                || "no free default key for open_terminal; set keymap.open_terminal".to_string(),
+            )?;
+    }
+    if known {
+        if let Some(binding) = keymap.duplicate() {
+            return Err(format!(
+                "{} is bound to more than one action",
+                binding.label()
+            ));
+        }
     }
     Ok(keymap)
 }
@@ -166,6 +194,15 @@ pub fn load(home: &std::path::Path) -> (Keymap, Option<String>) {
     }
 }
 
+fn free_open_terminal_binding(expand: Binding, palette: Binding) -> Option<Binding> {
+    [
+        'b', 'e', 'f', 'h', 'i', 'l', 'm', 'n', 'p', 'q', 'r', 's', 'v', 'w', 'x', 'z',
+    ]
+    .into_iter()
+    .filter_map(Binding::ctrl)
+    .find(|binding| *binding != expand && *binding != palette)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +212,7 @@ mod tests {
         let keymap = Keymap::default();
         assert_eq!(keymap.expand_diffs.spec(), "ctrl+t");
         assert_eq!(keymap.command_palette.spec(), "ctrl+k");
+        assert_eq!(keymap.open_terminal.spec(), "ctrl+b");
         assert_eq!(
             keymap.action_for(&KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)),
             Some("expand_diffs")
@@ -183,6 +221,34 @@ mod tests {
             keymap.action_for(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL)),
             Some("command_palette")
         );
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            Some("open_terminal")
+        );
+    }
+
+    #[test]
+    fn an_older_config_keeps_ctrl_b_for_its_existing_action() {
+        let config = BTreeMap::from([("expand_diffs".to_string(), "ctrl+b".to_string())]);
+        let keymap = from_config(&config).unwrap();
+        assert_eq!(keymap.expand_diffs.spec(), "ctrl+b");
+        assert_eq!(keymap.open_terminal.spec(), "ctrl+e");
+    }
+
+    #[test]
+    fn open_terminal_binds_to_ctrl_b_and_can_move() {
+        let config = BTreeMap::from([("open_terminal".to_string(), "ctrl+x".to_string())]);
+        let keymap = from_config(&config).unwrap();
+        assert_eq!(keymap.open_terminal.spec(), "ctrl+x");
+        assert_eq!(
+            keymap.action_for(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            Some("open_terminal")
+        );
+        let duplicate = BTreeMap::from([
+            ("expand_diffs".to_string(), "ctrl+x".to_string()),
+            ("open_terminal".to_string(), "ctrl+x".to_string()),
+        ]);
+        assert!(from_config(&duplicate).unwrap_err().contains("bound"));
     }
 
     #[test]

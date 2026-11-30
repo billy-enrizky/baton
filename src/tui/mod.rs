@@ -12860,6 +12860,7 @@ fn handle_command(
                 permission_status_summary(state.permission_mode, provider_default),
                 rate_limit_outline(state)
             );
+            text.push_str(&format!("\n{}", crate::resources::status_line(&state.home)));
             match &state.goal {
                 Some(goal) => {
                     let suffix = if state.goal_paused { " (paused)" } else { "" };
@@ -30686,6 +30687,10 @@ mod tests {
         assert!(
             notice.contains("adapters: codex=turn-running(thread-1)"),
             "adapter lifecycle missing from status: {notice}"
+        );
+        assert!(
+            notice.contains("resources: "),
+            "resources missing from status: {notice}"
         );
 
         state

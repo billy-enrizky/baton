@@ -31,6 +31,7 @@ pub mod projects;
 pub mod provider_runtime;
 pub mod pty;
 pub mod redact;
+pub mod resources;
 pub mod resume;
 pub mod roles;
 pub mod runtime;

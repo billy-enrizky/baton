@@ -1,0 +1,464 @@
+//! One-shot host resource sample for doctor and the status line.
+//!
+//! The upstream surface samples continuously, keeps hysteresis, and ranks the
+//! heaviest agents. A terminal check reads once on demand, so it reports raw
+//! values and levels without holding previous state.
+
+use std::path::Path;
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    None,
+    Elevated,
+    Severe,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::None => "none",
+            Level::Elevated => "elevated",
+            Level::Severe => "severe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostResources {
+    pub cpu_count: Option<usize>,
+    pub load1: Option<f64>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    pub disk_total_bytes: Option<u64>,
+    pub disk_free_bytes: Option<u64>,
+}
+
+impl HostResources {
+    pub fn sample(home: &Path) -> Self {
+        let (memory_total_bytes, memory_available_bytes) = read_memory();
+        let (disk_total_bytes, disk_free_bytes) = read_disk(home);
+        Self {
+            cpu_count: std::thread::available_parallelism()
+                .ok()
+                .map(|count| count.get()),
+            load1: read_load1(),
+            memory_total_bytes,
+            memory_available_bytes,
+            disk_total_bytes,
+            disk_free_bytes,
+        }
+    }
+
+    pub fn memory_share(&self) -> Option<f64> {
+        share(self.memory_available_bytes, self.memory_total_bytes)
+    }
+
+    pub fn load_per_cpu(&self) -> Option<f64> {
+        let load = self.load1?;
+        let count = self.cpu_count?;
+        (count > 0).then(|| load / count as f64)
+    }
+
+    pub fn memory_level(&self) -> Level {
+        grade_memory(self.memory_available_bytes, self.memory_total_bytes)
+    }
+
+    pub fn disk_level(&self) -> Level {
+        grade_disk(self.disk_free_bytes, self.disk_total_bytes)
+    }
+
+    /// The worst of the graded kinds, for a future status badge.
+    pub fn worst_level(&self) -> Level {
+        match (self.memory_level(), self.disk_level()) {
+            (Level::Severe, _) | (_, Level::Severe) => Level::Severe,
+            (Level::Elevated, _) | (_, Level::Elevated) => Level::Elevated,
+            _ => Level::None,
+        }
+    }
+}
+
+fn share(part: Option<u64>, total: Option<u64>) -> Option<f64> {
+    let (part, total) = (part?, total?);
+    (total > 0).then(|| part as f64 / total as f64)
+}
+
+/// A one-shot availability level, not the upstream stall level: severe below
+/// five percent free and elevated below twelve.
+pub fn grade_memory(available: Option<u64>, total: Option<u64>) -> Level {
+    match share(available, total) {
+        Some(share) if share < 0.05 => Level::Severe,
+        Some(share) if share < 0.12 => Level::Elevated,
+        _ => Level::None,
+    }
+}
+
+/// The upstream disk limits: severe below 5 GiB or five percent, whichever is
+/// smaller, and elevated below 20 GiB or fifteen percent.
+pub fn grade_disk(free: Option<u64>, total: Option<u64>) -> Level {
+    let (Some(free), Some(total)) = (free, total) else {
+        return Level::None;
+    };
+    if total == 0 {
+        return Level::None;
+    }
+    let limit = |short: u64, share_percent: u128| {
+        let shared = (total as u128 * share_percent / 100).min(u64::MAX as u128) as u64;
+        short.min(shared)
+    };
+    if free < limit(5 * GIB, 5) {
+        Level::Severe
+    } else if free < limit(20 * GIB, 15) {
+        Level::Elevated
+    } else {
+        Level::None
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0} MiB", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// One line with no leading label, for the shared doctor and status surface.
+pub fn describe(resources: &HostResources) -> String {
+    let mut parts = Vec::new();
+    match (
+        resources.memory_available_bytes,
+        resources.memory_total_bytes,
+    ) {
+        (Some(available), Some(total)) => {
+            let mut part = format!(
+                "memory {} free of {}",
+                format_bytes(available),
+                format_bytes(total)
+            );
+            let level = resources.memory_level();
+            if level != Level::None {
+                part.push_str(&format!(" ({})", level.as_str()));
+            }
+            parts.push(part);
+        }
+        (Some(available), None) => parts.push(format!("memory {} free", format_bytes(available))),
+        _ => parts.push("memory unavailable".to_string()),
+    }
+    match (resources.disk_free_bytes, resources.disk_total_bytes) {
+        (Some(free), Some(total)) => {
+            let mut part = format!(
+                "disk {} free of {}",
+                format_bytes(free),
+                format_bytes(total)
+            );
+            let level = resources.disk_level();
+            if level != Level::None {
+                part.push_str(&format!(" ({})", level.as_str()));
+            }
+            parts.push(part);
+        }
+        (Some(free), None) => parts.push(format!("disk {} free", format_bytes(free))),
+        _ => parts.push("disk unavailable".to_string()),
+    }
+    match (resources.load1, resources.cpu_count) {
+        (Some(load), Some(count)) if count > 0 => {
+            parts.push(format!("load {load:.2} per cpu ({count} cpus)"))
+        }
+        (Some(load), _) => parts.push(format!("load {load:.2}")),
+        _ => parts.push("load unavailable".to_string()),
+    }
+    parts.join(" | ")
+}
+
+pub fn status_line(home: &Path) -> String {
+    format!("resources: {}", describe(&HostResources::sample(home)))
+}
+
+pub fn to_json(resources: &HostResources) -> serde_json::Value {
+    serde_json::json!({
+        "cpu_count": resources.cpu_count,
+        "load1": resources.load1,
+        "load_per_cpu": resources.load_per_cpu(),
+        "memory_total_bytes": resources.memory_total_bytes,
+        "memory_available_bytes": resources.memory_available_bytes,
+        "memory_share": resources.memory_share(),
+        "disk_total_bytes": resources.disk_total_bytes,
+        "disk_free_bytes": resources.disk_free_bytes,
+        "memory_level": resources.memory_level().as_str(),
+        "disk_level": resources.disk_level().as_str(),
+        "worst_level": resources.worst_level().as_str(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_load1() -> Option<f64> {
+    parse_loadavg(&std::fs::read_to_string("/proc/loadavg").ok()?)
+}
+
+#[cfg(target_os = "macos")]
+fn read_load1() -> Option<f64> {
+    let mut loads = [0f64; 1];
+    let count = unsafe { libc::getloadavg(loads.as_mut_ptr(), 1) };
+    (count == 1).then_some(loads[0])
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_load1() -> Option<f64> {
+    None
+}
+
+pub fn parse_loadavg(text: &str) -> Option<f64> {
+    text.split_whitespace().next()?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_memory() -> (Option<u64>, Option<u64>) {
+    match std::fs::read_to_string("/proc/meminfo") {
+        Ok(text) => parse_meminfo(&text),
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_memory() -> (Option<u64>, Option<u64>) {
+    let total = darwin_total_memory();
+    let available = std::process::Command::new("vm_stat")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| parse_vm_stat(&text));
+    (total, available)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_memory() -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+/// Reads `MemTotal` and `MemAvailable` in kilobytes. Kernels without
+/// `MemAvailable` fall back to free, buffers, and cached memory.
+pub fn parse_meminfo(text: &str) -> (Option<u64>, Option<u64>) {
+    let mut total = None;
+    let mut available = None;
+    let mut free = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut saw_fallback = false;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kibibytes) = value
+            .split_whitespace()
+            .next()
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match key {
+            "MemTotal" => total = Some(kibibytes * 1024),
+            "MemAvailable" => available = Some(kibibytes * 1024),
+            "MemFree" => {
+                free = kibibytes * 1024;
+                saw_fallback = true;
+            }
+            "Buffers" => buffers = kibibytes * 1024,
+            "Cached" => cached = kibibytes * 1024,
+            _ => {}
+        }
+    }
+    if available.is_none() && saw_fallback {
+        available = Some(free + buffers + cached);
+    }
+    (total, available)
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_total_memory() -> Option<u64> {
+    use std::ffi::CString;
+    let name = CString::new("hw.memsize").ok()?;
+    let mut value: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut u64 as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (result == 0 && value > 0).then_some(value)
+}
+
+/// `vm_stat` excludes speculative pages from free; add them once, without
+/// overlapping purgeable pages.
+pub fn parse_vm_stat(text: &str) -> Option<u64> {
+    let page_size = text
+        .lines()
+        .next()?
+        .split("page size of ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?;
+    let pages = |name: &str| -> Option<u64> {
+        text.lines()
+            .find(|line| line.starts_with(name))?
+            .split(':')
+            .nth(1)?
+            .trim()
+            .trim_end_matches('.')
+            .parse()
+            .ok()
+    };
+    let total_pages = pages("Pages free")? + pages("Pages inactive")? + pages("Pages speculative")?;
+    (page_size > 0).then(|| total_pages * page_size)
+}
+
+#[cfg(unix)]
+fn read_disk(home: &Path) -> (Option<u64>, Option<u64>) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = CString::new(home.as_os_str().as_bytes()) else {
+        return (None, None);
+    };
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    let result = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return (None, None);
+    }
+    let stats = unsafe { stats.assume_init() };
+    let block = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    (
+        Some(stats.f_blocks as u64 * block),
+        Some(stats.f_bavail as u64 * block),
+    )
+}
+
+#[cfg(not(unix))]
+fn read_disk(_home: &Path) -> (Option<u64>, Option<u64>) {
+    (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resources() -> HostResources {
+        HostResources {
+            cpu_count: Some(8),
+            load1: Some(2.0),
+            memory_total_bytes: Some(32 * GIB),
+            memory_available_bytes: Some(8 * GIB),
+            disk_total_bytes: Some(100 * GIB),
+            disk_free_bytes: Some(40 * GIB),
+        }
+    }
+
+    #[test]
+    fn memory_levels_use_the_available_share() {
+        assert_eq!(grade_memory(Some(50), Some(100)), Level::None);
+        assert_eq!(grade_memory(Some(10), Some(100)), Level::Elevated);
+        assert_eq!(grade_memory(Some(4), Some(100)), Level::Severe);
+        assert_eq!(grade_memory(None, Some(100)), Level::None);
+        assert_eq!(grade_memory(Some(4), Some(0)), Level::None);
+    }
+
+    #[test]
+    fn disk_levels_follow_the_smaller_of_bytes_and_share() {
+        let total = 100 * GIB;
+        assert_eq!(grade_disk(Some(16 * GIB), Some(total)), Level::None);
+        assert_eq!(grade_disk(Some(14 * GIB), Some(total)), Level::Elevated);
+        assert_eq!(grade_disk(Some(4 * GIB), Some(total)), Level::Severe);
+
+        let large = 1024 * GIB;
+        assert_eq!(grade_disk(Some(21 * GIB), Some(large)), Level::None);
+        assert_eq!(grade_disk(Some(19 * GIB), Some(large)), Level::Elevated);
+        assert_eq!(grade_disk(Some(4 * GIB), Some(large)), Level::Severe);
+        assert_eq!(grade_disk(None, Some(large)), Level::None);
+    }
+
+    #[test]
+    fn meminfo_prefers_available_and_falls_back_to_free_pages() {
+        let modern = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nMemAvailable:    8192000 kB\nBuffers:           10000 kB\nCached:          2000000 kB\n";
+        assert_eq!(
+            parse_meminfo(modern),
+            (Some(32768000 * 1024), Some(8192000 * 1024))
+        );
+        let old = "MemTotal:       32768000 kB\nMemFree:         1000000 kB\nBuffers:           10000 kB\nCached:          2000000 kB\n";
+        assert_eq!(
+            parse_meminfo(old),
+            (Some(32768000 * 1024), Some(3010000 * 1024))
+        );
+        assert_eq!(parse_meminfo("not a meminfo file"), (None, None));
+    }
+
+    #[test]
+    fn vm_stat_sums_free_inactive_and_speculative_pages() {
+        let text = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                1234.\nPages active:                              5000.\nPages inactive:                            2000.\nPages speculative:                          10.\n";
+        assert_eq!(parse_vm_stat(text), Some((1234 + 2000 + 10) * 16384));
+        assert_eq!(parse_vm_stat("no page size"), None);
+    }
+
+    #[test]
+    fn load_average_reads_the_first_field() {
+        assert_eq!(parse_loadavg("0.52 0.58 0.59 1/1234 5678"), Some(0.52));
+        assert_eq!(parse_loadavg(""), None);
+    }
+
+    #[test]
+    fn describe_names_each_kind_and_marks_pressure() {
+        let line = describe(&resources());
+        assert!(line.contains("memory 8.0 GiB free of 32.0 GiB"), "{line}");
+        assert!(line.contains("disk 40.0 GiB free of 100.0 GiB"), "{line}");
+        assert!(line.contains("load 2.00 per cpu (8 cpus)"), "{line}");
+        assert!(!line.contains("elevated"), "{line}");
+
+        let pressured = HostResources {
+            memory_available_bytes: Some(2 * GIB),
+            disk_free_bytes: Some(4 * GIB),
+            ..resources()
+        };
+        let line = describe(&pressured);
+        assert!(
+            line.contains("memory 2.0 GiB free of 32.0 GiB (elevated)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("disk 4.0 GiB free of 100.0 GiB (severe)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn describe_still_prints_when_a_kind_is_unreadable() {
+        let line = describe(&HostResources::default());
+        assert_eq!(
+            line,
+            "memory unavailable | disk unavailable | load unavailable"
+        );
+    }
+
+    #[test]
+    fn json_carries_levels_and_shares() {
+        let value = to_json(&resources());
+        assert_eq!(value["cpu_count"], 8);
+        assert_eq!(value["load_per_cpu"], 0.25);
+        assert_eq!(value["memory_share"], 0.25);
+        assert_eq!(value["memory_level"], "none");
+        assert_eq!(value["disk_level"], "none");
+        assert_eq!(value["worst_level"], "none");
+        assert!(value["disk_free_bytes"].as_u64().unwrap() > 0);
+    }
+}

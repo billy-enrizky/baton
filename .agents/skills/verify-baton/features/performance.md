@@ -99,9 +99,10 @@ The probe starts an isolated home and working directory with a fake Codex app se
 
 - First delta p50 at most 1000 ms and p95 at most 1500 ms.
 - Process exit at most 5000 ms.
-- The baseline gate checks the first-delta minimum and p95, the last-delta minimum, and the process minimum at a 50 percent tolerance.
-- The recorded warm baseline is 291 ms first delta p50, 409 ms p95, 1932 ms last delta, and 2032 ms process on Darwin arm64 debug. The breakdown is 266 ms from probe start to fake start, 20 ms handshake, and 9 ms forwarding. Three consecutive checks pass. A baseline with minima scaled to 50 percent and p95 scaled to 25 percent fails all four metrics.
-- Before the optimization, five cold runs measured 451 ms first delta p50, 589 ms p95, 2011 ms last delta, and 2223 ms process. The optimized binary measures 288 ms, 448 ms, 1945 ms, and 2088 ms on five cold runs, so the first-delta improvement is not only the discarded warmup. The code changes use a current-thread runtime for the pre-engine interrupt-handle pass instead of a multi-thread runtime, and skip the pre-turn checkpoint when the working directory is not a git worktree.
+- The baseline gate checks the first-delta minimum and p50, the last-delta minimum, and the process minimum and p50 at a 20 percent tolerance. First-delta p95 is reported and has the absolute 1500 ms budget only, because the maximum of nine runs is too noisy for a relative gate.
+- The recorded warm baseline is 279 ms first delta p50, 295 ms p95, 1834 ms last delta, and 2030 ms process on Darwin arm64 debug. The breakdown is 256 ms from probe start to fake start, 0.3 ms handshake, and 22 ms forwarding. A baseline with minima and p50s scaled to 50 percent fails every relative metric.
+- Before the turn-start optimization, five cold runs measured 451 ms first delta p50, 589 ms p95, 2011 ms last delta, and 2223 ms process. That revision measures 288 ms, 448 ms, 1945 ms, and 2088 ms on five cold runs, so the first-delta improvement is not only the discarded warmup. It uses a current-thread runtime for the pre-engine interrupt-handle pass and skips the pre-turn checkpoint when the working directory is not a git worktree.
+- Provider spawn now reads the child command, child start time, and owner start time in one `ps` query instead of three. A 24-sample interleaved A/B measured first-delta p95 at 467 ms before and 412 ms after, process at 2061 ms before and 2046 ms after, and handshake at 19.6 ms before and 0.3 ms after. The first-delta p50 moved from 293 to 290 ms.
 - The provider's own schedule is 1500 ms, so the last-delta and process metrics include that delay.
 
 ## Proof surface

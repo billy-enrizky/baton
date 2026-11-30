@@ -24,18 +24,10 @@ pub fn spawn_tracked_provider(
     let pid = child
         .id()
         .ok_or_else(|| anyhow::anyhow!("{provider} did not expose a process id"))?;
-    let command_line = process::command_line(pid).unwrap_or_default();
-    let process_start = process::process_start(pid);
     // Start the guard before the durable record, so every recorded child has
     // a watchdog even if this process dies immediately after the write.
     let _ = process::spawn_parent_watchdog(pid);
-    recorder.record(
-        pid,
-        provider,
-        None,
-        &command_line,
-        process_start.as_deref(),
-    )?;
+    recorder.record(pid, provider, None, "")?;
     let recorder = recorder.clone();
     crate::adapters::child_halves_with_cleanup(
         child,
@@ -106,20 +98,13 @@ pub fn build_opencode_adapter_with_recorder(
             let pid = child
                 .id()
                 .ok_or_else(|| anyhow::anyhow!("opencode did not expose a process id"))?;
-            let command_line = process::command_line(pid).unwrap_or_else(|| {
-                format!("opencode serve --hostname=127.0.0.1 --port {port}")
-            });
-            let process_start = process::process_start(pid);
+            let fallback = format!("opencode serve --hostname=127.0.0.1 --port {port}");
             // Start the guard before the durable record, so every recorded
             // child has a watchdog even if this process dies after the write.
             let _ = process::spawn_parent_watchdog(pid);
-            if let Err(error) = recorder_for_spawner.record(
-                pid,
-                ProviderId::OpenCode,
-                Some(port),
-                &command_line,
-                process_start.as_deref(),
-            ) {
+            if let Err(error) =
+                recorder_for_spawner.record(pid, ProviderId::OpenCode, Some(port), &fallback)
+            {
                 let _ = child.start_kill();
                 return Err(error);
             }

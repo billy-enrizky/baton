@@ -69,7 +69,7 @@ COMMANDS = [
     ("/rewind", ["nothing to rewind to yet"]),
     ("/retry", ["retry: no failed or unverified turns"]),
     ("/goal", ["goal | current:", "Pause goal", "Clear goal"]),
-    ("/multi", ["usage: /multi"]),
+    ("/multi", ["multi harness", "space pick", "worktrees off"]),
     ("/orchestrate", ["orchestrate | current:", "Plan-only goal", "Recent runs"]),
     ("/orchestrate off", ["single harness mode"]),
     ("/orchestrate on", ["orchestrate mode"]),

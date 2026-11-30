@@ -1,5 +1,5 @@
 use anyhow::Result;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::store::MemoryRow;
 
@@ -8,10 +8,18 @@ const MEMORY_INJECTION_LIMIT: usize = 4000;
 /// Stable project key for memory storage. A git worktree resolves to its main
 /// checkout, and a symlink resolves to its canonical target.
 pub fn project_key(cwd: &str) -> String {
-    let path = Path::new(cwd);
-    let root = crate::worktree::project_identity_root(path).unwrap_or_else(|| path.to_path_buf());
-    std::fs::canonicalize(&root)
-        .unwrap_or(root)
+    project_key_with_root(cwd, None)
+}
+
+/// Uses an already stored project root instead of asking git again for every
+/// turn. A legacy thread without a root still resolves it from `cwd`.
+pub fn project_key_with_root(cwd: &str, project_root: Option<&str>) -> String {
+    let path = project_root.map(PathBuf::from).unwrap_or_else(|| {
+        let path = Path::new(cwd);
+        crate::worktree::project_identity_root(path).unwrap_or_else(|| path.to_path_buf())
+    });
+    std::fs::canonicalize(&path)
+        .unwrap_or(path)
         .to_string_lossy()
         .to_string()
 }
@@ -171,6 +179,16 @@ mod tests {
             project_key(main.path().to_str().unwrap()),
             project_key(worktree.to_str().unwrap()),
             "a worker worktree shares the main checkout's memory project"
+        );
+    }
+
+    #[test]
+    fn project_key_with_root_uses_the_stored_root() {
+        let root = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root.path()).unwrap();
+        assert_eq!(
+            project_key_with_root("/path/that/does/not/exist", Some(root.to_str().unwrap())),
+            root.to_string_lossy()
         );
     }
 

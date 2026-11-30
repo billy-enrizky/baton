@@ -70,8 +70,10 @@ impl TerminalPane {
     }
 
     /// Feeds new child output to the parser and records the exit status once.
-    pub fn pump(&mut self) -> Result<()> {
+    /// Returns whether output or an exit changed the rendered pane.
+    pub fn pump(&mut self) -> Result<bool> {
         let (bytes, truncated) = self.session.take_output();
+        let mut changed = truncated;
         if truncated {
             // The pane fell behind and lost bytes, so the parsed screen no
             // longer describes the child. Reset rather than show a gap.
@@ -82,14 +84,21 @@ impl TerminalPane {
             );
             self.scroll = 0;
         }
+        if self.lost_output != truncated {
+            changed = true;
+        }
         self.lost_output = truncated;
         if !bytes.is_empty() {
             self.parser.process(&bytes);
+            changed = true;
         }
         if self.exit.is_none() {
-            self.exit = self.session.try_wait()?;
+            if let Some(exit) = self.session.try_wait()? {
+                self.exit = Some(exit);
+                changed = true;
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub fn enter_copy_mode(&mut self) {
@@ -289,15 +298,16 @@ impl TerminalPane {
         self.scroll
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+    /// Returns whether the pane size changed, so the caller can redraw.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<bool> {
         let cols = cols.max(1);
         let rows = rows.max(1);
         if cols == self.cols && rows == self.rows {
-            return Ok(());
+            return Ok(false);
         }
         self.session.resize(cols, rows)?;
         let (Some(rows), Some(cols)) = (NonZeroU16::new(rows), NonZeroU16::new(cols)) else {
-            return Ok(());
+            return Ok(true);
         };
         self.parser.screen_mut().set_size(rows, cols);
         self.rows = rows.get();
@@ -305,7 +315,7 @@ impl TerminalPane {
         let available = self.parser.screen().scrollback_len();
         self.scroll = self.scroll.min(available);
         self.parser.screen_mut().set_scrollback(self.scroll);
-        Ok(())
+        Ok(true)
     }
 
     /// Writes one keystroke. Returns `false` when the key has no terminal
@@ -601,6 +611,29 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_reports_output_then_no_change_after_exit() {
+        let (program, args) = sh("printf output-change");
+        let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
+        let exit = pump_until_exit(&mut pane);
+        assert!(exit.success(), "{exit:?}");
+        pump_until(&mut pane, |pane| {
+            rendered_text(pane).contains("output-change")
+        });
+        assert!(!pane.pump().unwrap(), "a quiet finished pane changed");
+    }
+
+    #[test]
+    fn a_cleared_lost_output_requests_one_redraw() {
+        let mut pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 60, 10).unwrap();
+        pane.lost_output = true;
+
+        assert!(pane.pump().unwrap(), "clearing the warning did not redraw");
+        assert!(!pane.lost_output(), "the warning flag stayed set");
+        assert!(!pane.pump().unwrap(), "a quiet pane changed again");
+        pane.kill();
+    }
+
+    #[test]
     fn a_pane_never_emits_bidi_or_invisible_controls() {
         let (program, args) = sh("printf 'left\u{202e}right\u{200b}end\n'");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 60, 10).unwrap();
@@ -646,7 +679,8 @@ mod tests {
     #[test]
     fn a_pane_resize_updates_both_sides() {
         let mut pane = TerminalPane::open("/bin/cat", &[], Path::new("/tmp"), 60, 10).unwrap();
-        pane.resize(100, 30).unwrap();
+        assert!(pane.resize(100, 30).unwrap());
+        assert!(!pane.resize(100, 30).unwrap());
 
         assert_eq!(pane.size(), (100, 30));
         assert_eq!(pane.render().len(), 30);

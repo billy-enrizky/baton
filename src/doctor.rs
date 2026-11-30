@@ -59,6 +59,7 @@ pub struct DoctorReport {
     pub default_provider: Option<ProviderId>,
     pub providers: Vec<ProviderCheck>,
     pub processes: Vec<ProcessCheck>,
+    pub resources: crate::resources::HostResources,
     pub warnings: Vec<String>,
 }
 
@@ -110,6 +111,7 @@ fn build_with_lookup(
         })
         .collect::<Vec<_>>();
 
+    let resources = crate::resources::HostResources::sample(home);
     let mut warnings = Vec::new();
     if config_exists && load_config_file(home).is_none() {
         warnings.push(format!(
@@ -152,6 +154,7 @@ fn build_with_lookup(
         default_provider,
         providers,
         processes,
+        resources,
         warnings,
     })
 }
@@ -266,6 +269,10 @@ pub fn render(report: &DoctorReport) -> String {
             ));
         }
     }
+    lines.push(format!(
+        "resources: {}",
+        crate::resources::describe(&report.resources)
+    ));
     if report.warnings.is_empty() {
         lines.push("warnings: none".to_string());
     } else {
@@ -325,6 +332,7 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
             "default_provider": report.default_provider.map(|provider| provider.as_str()),
         },
         "providers": providers,
+        "resources": crate::resources::to_json(&report.resources),
         "next_action": next_action(report),
         "ready": report.providers.iter().filter(|provider| provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),
         "missing": report.providers.iter().filter(|provider| !provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),
@@ -466,6 +474,14 @@ mod tests {
                 command_matches: true,
                 start_matches: true,
             }],
+            resources: crate::resources::HostResources {
+                cpu_count: Some(8),
+                load1: Some(0.5),
+                memory_total_bytes: Some(32 * 1024 * 1024 * 1024),
+                memory_available_bytes: Some(16 * 1024 * 1024 * 1024),
+                disk_total_bytes: Some(100 * 1024 * 1024 * 1024),
+                disk_free_bytes: Some(50 * 1024 * 1024 * 1024),
+            },
             warnings: vec!["antigravity is optional".into()],
         }
     }
@@ -483,6 +499,11 @@ mod tests {
         assert!(text.contains("antigravity: missing"));
         assert!(text.contains("profile=default"), "{text}");
         assert!(text.contains("processes: 1 tracked"));
+        assert!(
+            text.contains("resources: memory 16.0 GiB free of 32.0 GiB"),
+            "{text}"
+        );
+        assert!(text.contains("load 0.50 per cpu (8 cpus)"), "{text}");
         assert!(text.contains("warnings:"));
     }
 
@@ -501,6 +522,9 @@ mod tests {
         assert_eq!(value["ready"], serde_json::json!(["codex"]));
         assert_eq!(value["missing"], serde_json::json!(["antigravity"]));
         assert_eq!(value["processes"][0]["pid"], 42);
+        assert_eq!(value["resources"]["cpu_count"], 8);
+        assert_eq!(value["resources"]["memory_level"], "none");
+        assert_eq!(value["resources"]["disk_level"], "none");
         assert_eq!(value["healthy"], false);
         let egress = value["egress"].as_array().expect("egress inventory");
         assert!(egress

@@ -101,7 +101,7 @@ baton doctor
 baton doctor --json
 ```
 
-`baton doctor` lists each harness, its binary, its active profile, and its auth source. It also reports the checks Baton needs for its own features, such as git and `gh`.
+`baton doctor` lists each harness, its binary, its active profile, and its auth source. It also reports the checks Baton needs for its own features, such as git and `gh`, and a one-shot host resource line: memory and disk availability with `elevated` or `severe` when either is short, and the one-minute load per CPU. `/status` shows the same resource line for the current thread.
 
 ## Next
 

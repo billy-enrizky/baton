@@ -317,7 +317,7 @@ In orchestrate mode the planner runs first and the run report shows the task spl
 - `/help` shows the common paths.
 - `/help all` opens a scrollable list of every command and its description; type a command and a space for its syntax.
 - `baton doctor` checks what is installed and what to do next.
-- `/status` shows the current thread, effective permissions with the selected mode and provider default, phase, goal, queue, adapter state, and the cached rate-limit plan with window percentages.
+- `/status` shows the current thread, effective permissions with the selected mode and provider default, host memory, disk, and load, phase, goal, queue, adapter state, and the cached rate-limit plan with window percentages.
 
 ## 5. Core concepts
 
@@ -451,7 +451,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/grep` | Search project contents, insert `path:line`, or open the match |
 | `/find` | Search the conversation |
 | `/activity`, `/commands`, `/agents` | Inspect turns, tool calls, and subagent calls |
-| `/usage`, `/context`, `/status`, `/turns`, `/limits` | Inspect usage with a scope and grouping picker, plus context (including percent of the model-reported window, or an explicit unknown), status with effective and selected permissions, the provider default, and the cached plan and window percentages, turn history, and live or stored rate-limit windows; the composer warns at 80 percent with `/compact`, the window plus the latest usage persist with their model across restarts, with Claude reporting a window from its result frame, Codex reporting `modelContextWindow` in its token-usage event, and ACP harnesses reporting used tokens and size from `usage_update` |
+| `/usage`, `/context`, `/status`, `/turns`, `/limits` | Inspect usage with a scope and grouping picker, plus context (including percent of the model-reported window, or an explicit unknown), status with effective and selected permissions, the provider default, host memory and disk availability, load per CPU, and the cached plan and window percentages, turn history, and live or stored rate-limit windows; the composer warns at 80 percent with `/compact`, the window plus the latest usage persist with their model across restarts, with Claude reporting a window from its result frame, Codex reporting `modelContextWindow` in its token-usage event, and ACP harnesses reporting used tokens and size from `usage_update` |
 | `/memory` | Open Claude and Codex instruction files, project memory, any parent `CLAUDE.md` or `AGENTS.md` between the repository root and the working directory, and Codex fallback filenames from `config.toml` at the working directory and its parents |
 
 `/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`.
@@ -1000,7 +1000,7 @@ Baton sends no telemetry and has no hosted service. Prompts go to the harness yo
 
 ### 15.1 doctor
 
-`baton doctor` is the first stop. It lists each harness binary, its effective model, active profile, and auth, the config files, database size, thread count, tracked processes, and a next action.
+`baton doctor` is the first stop. It lists each harness binary, its effective model, active profile, and auth, the config files, database size, thread count, tracked processes, host memory and disk availability with elevated or severe warnings, the one-minute load per CPU, and a next action.
 
 ### 15.2 Common problems
 

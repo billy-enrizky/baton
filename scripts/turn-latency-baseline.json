@@ -1,0 +1,37 @@
+{
+  "machine": "Darwin-arm64",
+  "binary": "target/debug/baton",
+  "runs": 5,
+  "first_chunk_ms": 451.48479099952965,
+  "first_chunk_p95_ms": 588.9730409999174,
+  "last_chunk_ms": 2010.6692499994097,
+  "process_ms": 2222.896375000346,
+  "samples_ms": [
+    {
+      "first_chunk_ms": 588.9730409999174,
+      "last_chunk_ms": 2146.572957999524,
+      "process_ms": 2313.1209160001163
+    },
+    {
+      "first_chunk_ms": 438.01341600010346,
+      "last_chunk_ms": 1995.924291000847,
+      "process_ms": 2164.6594579997327
+    },
+    {
+      "first_chunk_ms": 451.48479099952965,
+      "last_chunk_ms": 2010.6692499994097,
+      "process_ms": 2222.896375000346
+    },
+    {
+      "first_chunk_ms": 549.4722499988711,
+      "last_chunk_ms": 2092.714791999242,
+      "process_ms": 2277.5707919990964
+    },
+    {
+      "first_chunk_ms": 368.78079200141656,
+      "last_chunk_ms": 1930.3971670015017,
+      "process_ms": 2091.284125001039
+    }
+  ],
+  "exit_code": 0
+}

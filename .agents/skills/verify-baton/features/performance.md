@@ -75,3 +75,36 @@ uv run --no-project python scripts/rss_probe.py \
 ## Non-goals
 
 These probes do not measure terminal compositor GPU time. Fewer draws remove redraw work from the terminal, but the CPU result is the product gate. They also do not replace the RSS, startup, typing, or slash baselines.
+
+# Provider turn latency
+
+## User path
+
+Run `baton exec` with a local provider. The first streamed delta should appear promptly, and the process should exit soon after the provider's last delta.
+
+## Drive
+
+```sh
+uv run --no-project python scripts/turn_latency_probe.py \
+  --binary target/debug/baton \
+  --runs 5 \
+  --check scripts/turn-latency-baseline.json \
+  --json
+```
+
+The probe starts an isolated home and working directory with a fake Codex app server. The fake emits 30 deltas 50 ms apart. The probe records process start to the first delta, to the last delta, and to exit. Five runs are summarized by the median and p95.
+
+## Expected
+
+- First delta p50 at most 500 ms and p95 at most 1000 ms.
+- Process exit at most 5000 ms.
+- The recorded baseline is 451 ms first delta p50, 589 ms p95, 2011 ms last delta, and 2223 ms process on Darwin arm64 debug. Three consecutive checks pass. A baseline scaled to 50 percent fails all four metrics.
+- The provider's own schedule is 1500 ms, so the last-delta and process metrics include that delay.
+
+## Proof surface
+
+`scripts/turn_latency_probe.py` and `scripts/turn-latency-baseline.json`.
+
+## Non-goals
+
+This measures the CLI turn path against a fake local provider. It does not measure the TUI render path, live model latency, or network time.

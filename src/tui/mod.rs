@@ -23503,6 +23503,9 @@ impl TuiState {
     fn poll_interval(&self) -> Duration {
         let waiting = self.running
             || self.orchestration_pending
+            || self.orchestration_integrating
+            || self.orchestration_shipping
+            || self.orchestration_reviewing
             || !self.parallel_turns.is_empty()
             || !self.background_runs.is_empty()
             || self.native_rewind_running
@@ -28891,6 +28894,16 @@ mod tests {
             },
         );
         assert!(state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn a_background_orchestration_action_polls_fast_without_animation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_integrating = true;
+        assert!(!state.needs_animation());
         assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
     }
 

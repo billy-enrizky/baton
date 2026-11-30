@@ -117,6 +117,63 @@ pub fn grade_disk(free: Option<u64>, total: Option<u64>) -> Level {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    pub text: String,
+    pub level: Level,
+}
+
+fn level_marker(level: Level) -> &'static str {
+    match level {
+        Level::None => "",
+        Level::Elevated => "!",
+        Level::Severe => "!!",
+    }
+}
+
+fn format_bytes_compact(bytes: u64) -> String {
+    if bytes >= GIB {
+        format!("{:.1}G", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.0}M", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes}B")
+    }
+}
+
+/// A compact status-bar badge for the kinds under pressure. `None` while both
+/// are calm, so a healthy host leaves the status bar unchanged.
+pub fn badge(resources: &HostResources) -> Option<Badge> {
+    let mut parts = Vec::new();
+    let memory = resources.memory_level();
+    if memory != Level::None {
+        if let Some(share) = resources.memory_share() {
+            parts.push(format!(
+                "{} mem {:.0}%",
+                level_marker(memory),
+                share * 100.0
+            ));
+        }
+    }
+    let disk = resources.disk_level();
+    if disk != Level::None {
+        if let Some(free) = resources.disk_free_bytes {
+            parts.push(format!(
+                "{} disk {}",
+                level_marker(disk),
+                format_bytes_compact(free)
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(Badge {
+        text: parts.join(" | "),
+        level: resources.worst_level(),
+    })
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= GIB {
         format!("{:.1} GiB", bytes as f64 / GIB as f64)
@@ -449,6 +506,32 @@ mod tests {
             line,
             "memory unavailable | disk unavailable | load unavailable"
         );
+    }
+
+    #[test]
+    fn badge_names_only_the_kinds_under_pressure() {
+        assert_eq!(badge(&resources()), None);
+
+        let mut memory = resources();
+        memory.memory_available_bytes = Some(2 * GIB);
+        let elevated = badge(&memory).unwrap();
+        assert_eq!(elevated.text, "! mem 6%");
+        assert_eq!(elevated.level, Level::Elevated);
+
+        let mut disk = resources();
+        disk.disk_free_bytes = Some(4 * GIB);
+        let severe = badge(&disk).unwrap();
+        assert_eq!(severe.text, "!! disk 4.0G");
+        assert_eq!(severe.level, Level::Severe);
+
+        let both = HostResources {
+            memory_available_bytes: Some(2 * GIB),
+            disk_free_bytes: Some(4 * GIB),
+            ..resources()
+        };
+        let combined = badge(&both).unwrap();
+        assert_eq!(combined.text, "! mem 6% | !! disk 4.0G");
+        assert_eq!(combined.level, Level::Severe);
     }
 
     #[test]

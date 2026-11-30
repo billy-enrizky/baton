@@ -1873,6 +1873,31 @@ impl BatonStore {
         self.advance_schedule_without_run(id, expected_next_run_at, next_run_at)
     }
 
+    /// Consumes a missed tick and records its audit row in one transaction. A
+    /// lost compare-and-set writes no row, and a failed insert rolls the
+    /// advance back, so a consumed skip always has its `schedule.skip` event.
+    pub fn skip_schedule_with_audit(
+        &self,
+        id: &str,
+        expected_next_run_at: &str,
+        next_run_at: &str,
+        event: &NewAuditEvent,
+    ) -> Result<bool> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE schedules SET next_run_at = ?1 WHERE id = ?2 AND next_run_at = ?3 AND enabled = 1",
+            params![next_run_at, id, expected_next_run_at],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+        Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     fn advance_schedule_without_run(
         &self,
         id: &str,
@@ -5456,6 +5481,60 @@ mod tests {
                 "2026-11-27T11:00:00.000Z"
             )
             .unwrap());
+    }
+
+    #[test]
+    fn a_skipped_schedule_and_its_audit_commit_together() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "scheduled".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let row = store
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-27T10:15:00.000Z",
+            )
+            .unwrap();
+        let event = crate::audit::event(
+            crate::audit::SCHEDULER_ACTOR,
+            "test",
+            Some(&row.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::ScheduleSkip,
+            &serde_json::json!({"policy": "skip"}),
+        )
+        .unwrap();
+        assert!(store
+            .skip_schedule_with_audit(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T10:45:00.000Z",
+                &event
+            )
+            .unwrap());
+        let rows = store.list_schedules().unwrap();
+        assert_eq!(rows[0].next_run_at, "2026-11-27T10:45:00.000Z");
+        assert_eq!(rows[0].last_run_at, None);
+        let audit = store.list_audit_events(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "schedule.skip");
+
+        assert!(!store
+            .skip_schedule_with_audit(
+                &row.id,
+                "2026-11-27T10:15:00.000Z",
+                "2026-11-27T11:00:00.000Z",
+                &event
+            )
+            .unwrap());
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
     }
 
     #[test]

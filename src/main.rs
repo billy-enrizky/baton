@@ -305,7 +305,7 @@ fn main_result(started: Instant) -> Result<()> {
                 }
             }
 
-            let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
+            let tokio_runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             let adapters = baton::runtime::build_adapters(&store, &home, &cwd);

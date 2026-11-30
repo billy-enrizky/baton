@@ -1723,12 +1723,14 @@ pub fn run_tui(
     let mut spinner_frame = 0usize;
     let mut redraw = true;
     while !state.quit {
-        while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
-            apply_turn_event_for_thread(&mut state, event_thread, event);
-            redraw = true;
-        }
+        // Engine lifecycle first. A TurnStarted applied after a provider
+        // question would clear the freshly queued overlay before it renders.
         while let Ok(event) = engine_event_receiver.try_recv() {
             apply_engine_event(&mut state, &store, event, &engine_command_sender);
+            redraw = true;
+        }
+        while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
+            apply_turn_event_for_thread(&mut state, event_thread, event);
             redraw = true;
         }
         while let Ok(event) = orchestration_receiver.try_recv() {
@@ -2331,12 +2333,8 @@ fn apply_engine_event(
             ));
         }
         EngineEvent::TurnStarted { thread_id } => {
-            state
-                .approvals
-                .retain(|approval| approval.thread_id != thread_id);
-            state
-                .questions
-                .retain(|question| question.thread_id != thread_id);
+            // A provider can emit a question alongside the start of a turn.
+            // Start must not clear it; terminal events own request cleanup.
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
                 multi
                     .children
@@ -26957,6 +26955,58 @@ mod tests {
         assert_eq!(state.approvals[0].thread_id, other);
         assert_eq!(state.questions.len(), 1);
         assert_eq!(state.questions[0].thread_id, other);
+    }
+
+    #[test]
+    fn a_turn_start_keeps_a_pending_interaction() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let (approval, _) = tokio::sync::oneshot::channel();
+        let (question, _) = tokio::sync::oneshot::channel();
+        state.approvals.push(ApprovalState {
+            thread_id: thread_id.clone(),
+            id: "approval".into(),
+            kind: "permissions".into(),
+            summary: "run a command".into(),
+            choices: Vec::new(),
+            selected: 0,
+            respond: approval,
+        });
+        state.questions.push(QuestionState {
+            thread_id: thread_id.clone(),
+            id: "question".into(),
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Question".into(),
+                question: "Pick one".into(),
+                options: vec![QuestionOption {
+                    label: "One".into(),
+                    description: String::new(),
+                }],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond: question,
+        });
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted { thread_id },
+            &engine_command_sender,
+        );
+
+        assert_eq!(state.approvals.len(), 1);
+        assert_eq!(state.questions.len(), 1);
     }
 
     #[test]

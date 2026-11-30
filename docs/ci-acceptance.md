@@ -474,6 +474,14 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.11 curl install | Published `install.sh` installed 0.4.11 at `~/.local/bin/baton`; the binary reports 0.4.11 and measures 0.00 percent idle CPU in five two-second windows | Passed 2026-11-30 |
 | v0.4.11 installed feature smoke | Installed 0.4.11 passed the approval and question probe three consecutive times, the PTY slash probe at `slash-probe-1796026699`, the 66-command sweep at `slash-sweep-1796026846`, and the idle CPU budget | Passed 2026-11-30 |
 | v0.4.11 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the fake ACP approval and question probes pass | Blocked on provider credit |
+| v0.4.12 quiet terminal pane fix | PR #515, PR run 46393643929: Test 57 seconds, Build 45, Check 35, whole run 76 seconds; main push 46393888300 passed in 2 minutes 19 seconds. The fix passes 1,470 tests and all 60 formal gates | Passed 2026-11-30 |
+| v0.4.12 version bump | PR #516, PR run 46394412505: Test 67 seconds, whole run 83 seconds; main push 46394664702 passed in 1 minute 55 seconds with Test 70 and Check 101 | Passed 2026-11-30 |
+| v0.4.12 release assets and checksums | Release run [46394686112](https://github.com/billy-enrizky/baton/actions/runs/46394686112), tag `v0.4.12`, five archives plus `SHA256SUMS`; all five sums verified; the run took 13 minutes 59 seconds because the x86_64-apple-darwin job ran long | Passed 2026-11-30 |
+| v0.4.12 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.12` | Passed 2026-11-30 |
+| v0.4.12 Homebrew formula | Tap commit `dcf8e4a`, reinstall and `brew test` at 0.4.12 | Passed 2026-11-30 |
+| v0.4.12 curl install | Published `install.sh` installed 0.4.12 at `~/.local/bin/baton`; the binary reports 0.4.12 | Passed 2026-11-30 |
+| v0.4.12 installed feature smoke | Installed 0.4.12 passed three quiet-terminal idle checks at 0.487 to 0.492 percent p50, the terminal, typed-input, split, approval, and question probes, the PTY slash probe at `slash-probe-1796033391`, and the 66-command sweep at `slash-sweep-1796034049`. One earlier sweep run stopped on `/task` while its issue picker was still loading; the rerun passed every case | Passed 2026-11-30 |
+| v0.4.12 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the fake ACP approval and question probes pass | Blocked on provider credit |
 | Idle CPU redraw acceptance | PR #509, PR run 46371856570: Test 60 seconds, Check 40 seconds, whole run 76 seconds; main push 46372055212 passed in 2 minutes 5 seconds. Idle CPU moved from 12.81 percent p50 and 13.26 percent maximum to 0.00 percent p50 and maximum; the pre-change negative control measured 11.45 percent and failed the 1.0 percent budget. The suite is 1,466 tests and all 60 formal gates pass | Passed 2026-11-30 |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
@@ -628,6 +636,14 @@ The event loop drained provider turn frames before engine lifecycle frames. `Tur
 The fixed release build passed the approval probe five consecutive times. The installed 0.4.11 binary passed three more times and the Homebrew 0.4.11 binary passed once. Each run selected approval `opt-reject`, Antigravity question `opt-sqlite`, and xAI multi-select answers `CI` and `Installer`.
 
 The 0.4.10 release remains immutable and is marked superseded in its release notes. v0.4.11 is the current latest release.
+
+## Quiet terminal pane CPU
+
+A live terminal pane forced a 32 ms frame even when the child printed nothing. The before binary measured 7.86 percent p50 and 8.41 percent maximum idle CPU with a quiet `/term sleep 30` pane. `TerminalPane::pump` now reports output, a truncation reset, or an exit transition, and the loop draws only on that change while keeping the 32 ms poll. A cleared output-loss warning and a resize also request one redraw.
+
+The after binary measured at or below 0.50 percent p50 with maxima around 1 percent in repeat runs, and the installed 0.4.12 release measured 0.487 to 0.492 percent p50 across three checks. The pre-change binary measured 7.91 percent and failed the 2.0 percent budget. The probe rejects a baseline for a different workload, preserves an explicit budget, and proves the child stays alive through every sample.
+
+Coverage: 1,470 tests, all 60 formal gates at `terminal-idle-formal-final-1796031707`, the PTY terminal probes including the split layout, the slash probe, the 66-command sweep, typing at 10.93 ms p50, format 487, Clippy 56, 15 doc links, 325 parity paths, and the CI, debt, and gate-integrity selftests. The slash ratio baseline drifted with the host: the pre-change binary failed the same ratio while the new binary was faster in absolute p95, so the baseline refresh is a separate change.
 
 ## Review record
 

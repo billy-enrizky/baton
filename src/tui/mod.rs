@@ -847,6 +847,11 @@ enum Overlay {
     SwitchPicker {
         selected: usize,
     },
+    MultiPicker {
+        selected: usize,
+        chosen: Vec<ProviderId>,
+        worktrees: bool,
+    },
     ModelPicker {
         provider: ProviderId,
         models: Vec<String>,
@@ -8342,6 +8347,81 @@ fn handle_key(
                 state.overlay = Overlay::SwitchPicker { selected };
             }
         },
+        Overlay::MultiPicker {
+            mut selected,
+            mut chosen,
+            mut worktrees,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                selected = (selected + PROVIDERS.len() - 1) % PROVIDERS.len();
+                state.overlay = Overlay::MultiPicker {
+                    selected,
+                    chosen,
+                    worktrees,
+                };
+            }
+            KeyCode::Down => {
+                selected = (selected + 1) % PROVIDERS.len();
+                state.overlay = Overlay::MultiPicker {
+                    selected,
+                    chosen,
+                    worktrees,
+                };
+            }
+            KeyCode::Char(' ') => {
+                if let Some(provider) = PROVIDERS.get(selected).copied() {
+                    match chosen.iter().position(|picked| *picked == provider) {
+                        Some(index) => {
+                            chosen.remove(index);
+                        }
+                        None => chosen.push(provider),
+                    }
+                }
+                state.overlay = Overlay::MultiPicker {
+                    selected,
+                    chosen,
+                    worktrees,
+                };
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                worktrees = !worktrees;
+                state.overlay = Overlay::MultiPicker {
+                    selected,
+                    chosen,
+                    worktrees,
+                };
+            }
+            KeyCode::Enter => {
+                if chosen.is_empty() {
+                    state.notice = Some("select at least one harness with space".into());
+                    state.overlay = Overlay::MultiPicker {
+                        selected,
+                        chosen,
+                        worktrees,
+                    };
+                } else {
+                    let mut parts: Vec<String> = vec!["/multi".to_string()];
+                    if worktrees {
+                        parts.push("--worktrees".to_string());
+                    }
+                    for provider in &chosen {
+                        parts.push(provider.as_str().to_string());
+                    }
+                    state.overlay = Overlay::None;
+                    state.set_input(format!("{} ", parts.join(" ")));
+                    state.notice =
+                        Some("type the prompt, then enter runs it on each harness".into());
+                }
+            }
+            _ => {
+                state.overlay = Overlay::MultiPicker {
+                    selected,
+                    chosen,
+                    worktrees,
+                };
+            }
+        },
         Overlay::ModelPicker {
             provider,
             models,
@@ -13089,6 +13169,15 @@ fn handle_command(
             }
         }
         "/multi" => {
+            if args.is_empty() {
+                state.overlay = Overlay::MultiPicker {
+                    selected: 0,
+                    chosen: Vec::new(),
+                    worktrees: false,
+                };
+                state.notice = None;
+                return;
+            }
             let parsed = match parse_multi_args(&args) {
                 Ok(parsed) => parsed,
                 Err(message) => {
@@ -16125,6 +16214,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::MultiPicker { .. } => PROVIDERS.len() + 5,
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
             Overlay::ModelPicker { models, filter, .. } => {
                 model_filter_indices(models, filter).len().min(8) + 4
@@ -16309,6 +16399,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SwitchPicker { selected } => {
                 draw_switch_picker(frame, chunks[2], state, *selected)
             }
+            Overlay::MultiPicker {
+                selected,
+                chosen,
+                worktrees,
+            } => draw_multi_picker(frame, chunks[2], state, *selected, chosen, *worktrees),
             Overlay::ModelPicker {
                 provider,
                 models,
@@ -17146,6 +17241,64 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
             style,
         ));
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_multi_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    selected: usize,
+    chosen: &[ProviderId],
+    worktrees: bool,
+) {
+    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let current_config = thread_provider_config(state, state.thread.current_provider);
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "multi harness | space pick | w worktrees | enter continue | esc cancel",
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, provider) in PROVIDERS.iter().enumerate() {
+        let provider_config = if *provider == state.thread.current_provider {
+            &current_config
+        } else {
+            resolved.for_provider(*provider)
+        };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let marker = if chosen.contains(provider) {
+            "[x]"
+        } else {
+            "[ ]"
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {marker} {} | {} | {}",
+                provider_label(*provider),
+                provider_config.model,
+                describe_auth_with_profile(provider_config)
+            ),
+            style,
+        ));
+    }
+    let count = chosen.len();
+    lines.push(Line::styled(
+        format!(
+            "{} selected | worktrees {}",
+            count,
+            if worktrees { "on" } else { "off" }
+        ),
+        Style::default().fg(COLORS.muted),
+    ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29804,6 +29957,109 @@ mod tests {
             "notice: {:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn bare_multi_opens_the_harness_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/multi");
+        assert!(matches!(
+            state.overlay,
+            Overlay::MultiPicker {
+                selected: 0,
+                ref chosen,
+                worktrees: false
+            } if chosen.is_empty()
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(text.contains("multi harness"), "{text}");
+        assert!(text.contains("space pick"), "{text}");
+        assert!(text.contains("worktrees off"), "{text}");
+        for provider in PROVIDERS {
+            let label = provider_label(provider);
+            assert!(text.contains(label.as_str()), "{text}");
+        }
+    }
+
+    #[test]
+    fn multi_picker_space_and_enter_fill_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/multi");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('w')),
+        );
+        let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(text.contains("2 selected"), "{text}");
+        assert!(text.contains("worktrees on"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "/multi --worktrees claude codex ");
+        assert_eq!(state.input_cursor, state.input.chars().count());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("type the prompt"));
+    }
+
+    #[test]
+    fn multi_picker_enter_without_a_choice_keeps_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/multi");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::MultiPicker { .. }));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("select at least one harness with space")
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Esc),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.input.is_empty());
     }
 
     #[test]

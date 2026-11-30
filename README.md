@@ -500,7 +500,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 |---|---|
 | `/memory` | Open instruction files, rules, auto-memory topics, parent `CLAUDE.md` or `AGENTS.md` files from the repository root down to the working directory, and Codex `project_doc_fallback_filenames` files at the working directory and its parents |
 | `/skills` | Pick a Claude or Codex skill, insert its invocation, or install, update, or remove its project copy |
-| `/mcp` | List, add, remove, or sync MCP servers; entries can be disabled and can expand environment references |
+| `/mcp` | List, add, remove, toggle, or sync MCP servers; entries can be disabled and can expand environment references |
 | `/init` | Create a starter `CLAUDE.md` project memory file |
 | `/export` | Export the conversation |
 | `/copy` | Choose an assistant reply to copy; `/copy 1` copies the latest |
@@ -667,7 +667,7 @@ Install and update copy the whole skill directory through a staging directory. S
 }
 ```
 
-Separately, `/mcp` manages the MCP servers Baton copies into harness configs. The registry is `~/.baton/mcp.json`. Each entry has `command`, `args`, `env`, and an optional `enabled` flag that defaults to true. Values expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}` from the environment Baton runs in. A missing variable, an empty command after expansion, an unsafe name, or `"enabled": false` skips that server and names it in the sync report. Server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`. Keep keys in the environment and reference them here; sync writes the expanded value into each harness config, so that config holds the key and needs the same protection. A skipped entry that is not disabled keeps the harness entry the previous sync wrote. A malformed registry is reported as an error, and `/mcp` will not overwrite it. Saves are atomic and write the file with mode 0600 on Unix.
+Separately, `/mcp` manages the MCP servers Baton copies into harness configs. The registry is `~/.baton/mcp.json`. Each entry has `command`, `args`, `env`, and an optional `enabled` flag that defaults to true. Values expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}` from the environment Baton runs in. A missing variable, an empty command after expansion, an unsafe name, or `"enabled": false` skips that server and names it in the sync report. `/mcp toggle <name>` or the picker flips an entry between enabled and disabled and saves it. Server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`. Keep keys in the environment and reference them here; sync writes the expanded value into each harness config, so that config holds the key and needs the same protection. A skipped entry that is not disabled keeps the harness entry the previous sync wrote. A malformed registry is reported as an error, and `/mcp` will not overwrite it. Saves are atomic and write the file with mode 0600 on Unix.
 
 For a remote agent, serve HTTP POST JSON-RPC on a loopback address with a private bearer-token file:
 

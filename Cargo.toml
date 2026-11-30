@@ -39,8 +39,11 @@ vt100 = "0.18"
 [dev-dependencies]
 tempfile = "3"
 
+# Ship smaller binaries. Panic messages keep their source location; release
+# backtraces lose function names.
 [profile.release]
 lto = true
+strip = "symbols"
 
 # CI rebuilds the test profile more often than it needs stack-frame line
 # numbers. Panic messages still carry the source location; raise this to 1

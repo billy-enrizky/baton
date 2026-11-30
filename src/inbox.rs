@@ -232,14 +232,14 @@ mod tests {
             .finish_turn_record(&notified.id, 1, TurnPhase::Completed, None)
             .unwrap();
         store
-            .add_notification(&notified.id, "schedule", "scheduled run started: 0 9 * * *")
+            .add_notification(&notified.id, "schedule", "scheduled run due: 0 9 * * *")
             .unwrap();
         let listed = items(&store).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].thread_id, notified.id);
         assert_eq!(
             listed[0].reasons,
-            vec!["scheduled run started: 0 9 * * *".to_string()]
+            vec!["scheduled run due: 0 9 * * *".to_string()]
         );
         store.mark_notifications_read(&notified.id).unwrap();
         assert!(items(&store).unwrap().is_empty());

@@ -122,7 +122,7 @@ impl ProcessRecorder {
             .and_then(|identity| identity.start.clone())
             .or_else(|| {
                 self.owner_start
-                    .get_or_init(|| crate::process::process_start(owner_pid))
+                    .get_or_init(crate::process::current_process_start)
                     .clone()
             });
         let store = store
@@ -150,6 +150,20 @@ impl ProcessRecorder {
             let _ = store.remove_provider_process(pid);
         }
     }
+}
+
+static CURRENT_PROCESS_START: OnceLock<String> = OnceLock::new();
+
+/// The current process cannot change its own start identity. Cache the first
+/// successful lookup so every turn and ownership check does not spawn another
+/// `ps`. A failed lookup stays uncached and can be retried.
+pub fn current_process_start() -> Option<String> {
+    if let Some(start) = CURRENT_PROCESS_START.get() {
+        return Some(start.clone());
+    }
+    let start = process_start(std::process::id())?;
+    let _ = CURRENT_PROCESS_START.set(start);
+    CURRENT_PROCESS_START.get().cloned()
 }
 
 #[cfg(unix)]
@@ -826,6 +840,13 @@ mod tests {
         assert!(report.reaped.is_empty());
         assert!(store.list_provider_processes().unwrap().is_empty());
         assert!(child.0.try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn current_process_start_is_stable_across_calls() {
+        let start = current_process_start();
+        assert!(start.is_some());
+        assert_eq!(current_process_start(), start);
     }
 
     #[test]

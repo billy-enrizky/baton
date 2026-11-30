@@ -3085,7 +3085,7 @@ fn run_with_worker_bin_and_progress(
     let run_id = uuid::Uuid::new_v4().to_string();
     let summary = plan.summary.clone();
     let owner_pid = std::process::id();
-    let owner_start = crate::process::process_start(owner_pid);
+    let owner_start = crate::process::current_process_start();
     let audit = crate::audit::event(
         crate::audit::LOCAL_CLI_ACTOR,
         &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),

@@ -544,6 +544,18 @@ struct SkillChoice {
     description: Option<String>,
     path: std::path::PathBuf,
     project: bool,
+    disabled: bool,
+}
+
+fn skills_project_root(state: &TuiState) -> String {
+    if let Some(root) = &state.thread.project_root {
+        return root.clone();
+    }
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    crate::worktree::project_identity_root(&cwd)
+        .unwrap_or(cwd)
+        .to_string_lossy()
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8588,7 +8600,10 @@ fn handle_key(
                 state.overlay = Overlay::CopyPicker { selected, replies };
             }
         },
-        Overlay::SkillsPicker { selected, skills } => match key.code {
+        Overlay::SkillsPicker {
+            selected,
+            mut skills,
+        } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
                 if !skills.is_empty() {
@@ -8609,6 +8624,14 @@ fn handle_key(
                 }
             }
             KeyCode::Enter => {
+                if let Some(skill) = skills.get(selected).filter(|skill| skill.disabled) {
+                    state.notice = Some(format!(
+                        "skill {} is disabled for this project; press x to enable it",
+                        skill.name
+                    ));
+                    state.overlay = Overlay::SkillsPicker { selected, skills };
+                    return;
+                }
                 let inserted = skills
                     .get(selected)
                     .map(|skill| insert_skill(state, &skill.name, &skill.source))
@@ -8645,6 +8668,53 @@ fn handle_key(
                     .unwrap_or(false);
                 if !updated {
                     state.overlay = Overlay::SkillsPicker { selected, skills };
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                let Some((name, disabled)) = skills
+                    .get(selected)
+                    .map(|skill| (skill.name.clone(), skill.disabled))
+                else {
+                    state.overlay = Overlay::SkillsPicker { selected, skills };
+                    return;
+                };
+                let project_root = skills_project_root(state);
+                let next = !disabled;
+                let result = crate::audit::event(
+                    crate::audit::TUI_ACTOR,
+                    &crate::claim::installation_id(&state.home)
+                        .unwrap_or_else(|| "unclaimed".into()),
+                    Some(&name),
+                    None,
+                    crate::audit::AuditAction::SkillToggle,
+                    &serde_json::json!({
+                        "project_root": project_root,
+                        "disabled": next,
+                    }),
+                )
+                .and_then(|event| {
+                    store.lock().unwrap().set_skill_disabled_with_audit(
+                        &project_root,
+                        &name,
+                        next,
+                        &event,
+                    )
+                });
+                match result {
+                    Ok(()) => {
+                        if let Some(skill) = skills.get_mut(selected) {
+                            skill.disabled = next;
+                        }
+                        state.notice = Some(format!(
+                            "skill {name} {} for this project",
+                            if next { "disabled" } else { "enabled" }
+                        ));
+                        state.overlay = Overlay::SkillsPicker { selected, skills };
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot update skill setting: {error}"));
+                        state.overlay = Overlay::SkillsPicker { selected, skills };
+                    }
                 }
             }
             KeyCode::Char('d') | KeyCode::Char('D') => {
@@ -13562,14 +13632,21 @@ fn handle_command(
             let repaired = crate::skills::reconcile_project_skills(&cwd)
                 .ok()
                 .filter(|outcome| !outcome.is_empty());
+            let project_root = skills_project_root(state);
+            let disabled = store
+                .lock()
+                .unwrap()
+                .disabled_skills(&project_root)
+                .unwrap_or_default();
             let skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
                 .into_iter()
                 .map(|skill| SkillChoice {
-                    name: skill.name,
+                    name: skill.name.clone(),
                     source: skill.source,
                     description: skill.description,
                     path: skill.path.clone(),
                     project: sync::is_project_skill(&cwd, &skill.path),
+                    disabled: disabled.contains(&skill.name),
                 })
                 .collect();
             if skills.is_empty() {
@@ -17525,7 +17602,7 @@ fn draw_skills_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | esc",
+            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | x off/on | esc",
             skills.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -17550,8 +17627,9 @@ fn draw_skills_picker(
             .filter(|description| !description.is_empty())
             .map(|description| format!(" | {description}"))
             .unwrap_or_default();
+        let off = if skill.disabled { " | off" } else { "" };
         lines.push(Line::styled(
-            format!("{cursor} {name} ({source} | {location}){description}"),
+            format!("{cursor} {name} ({source} | {location}){off}{description}"),
             style,
         ));
     }
@@ -23830,6 +23908,7 @@ mod tests {
             description: None,
             path: std::path::PathBuf::from("/skill"),
             project: false,
+            disabled: false,
         }
     }
     use crate::types::QuestionOption;
@@ -29679,6 +29758,53 @@ mod tests {
     }
 
     #[test]
+    fn skills_picker_toggles_a_disabled_skill_for_the_project() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let project_root = skills_project_root(&state);
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![skill_choice("demo", "codex")],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('x')));
+        assert!(store
+            .lock()
+            .unwrap()
+            .disabled_skills(&project_root)
+            .unwrap()
+            .contains("demo"));
+        let Overlay::SkillsPicker { skills, .. } = &state.overlay else {
+            panic!("the skills picker stays open");
+        };
+        assert!(skills[0].disabled);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("disabled for this project"), "{notice}");
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|row| row.action == "skill.toggle" && row.target.as_deref() == Some("demo")));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("| off"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("press x to enable"), "{notice}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('x')));
+        assert!(store
+            .lock()
+            .unwrap()
+            .disabled_skills(&project_root)
+            .unwrap()
+            .is_empty());
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("enabled for this project"), "{notice}");
+    }
+
+    #[test]
     fn skills_picker_shows_sanitized_descriptions() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -29692,6 +29818,7 @@ mod tests {
                     description: Some("Review the current diff".into()),
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
+                    disabled: false,
                 },
                 SkillChoice {
                     name: "spoof".into(),
@@ -29699,6 +29826,7 @@ mod tests {
                     description: Some("safe\u{1b}]0;title".into()),
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
+                    disabled: false,
                 },
                 SkillChoice {
                     name: "long".into(),
@@ -29706,6 +29834,7 @@ mod tests {
                     description: Some("x".repeat(200)),
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
+                    disabled: false,
                 },
             ],
         };
@@ -29741,6 +29870,7 @@ mod tests {
             description: None,
             path: source.clone(),
             project: false,
+            disabled: false,
         };
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SkillsPicker {
@@ -29807,6 +29937,7 @@ mod tests {
                 description: None,
                 path: project,
                 project: true,
+                disabled: false,
             }],
         };
         handle_key(
@@ -29833,6 +29964,7 @@ mod tests {
                 description: None,
                 path: source,
                 project: false,
+                disabled: false,
             }],
         };
         handle_key(
@@ -29865,6 +29997,7 @@ mod tests {
             description: None,
             path: project.clone(),
             project: true,
+            disabled: false,
         };
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SkillsPicker {
@@ -29955,6 +30088,7 @@ mod tests {
                     description: None,
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
+                    disabled: false,
                 })
                 .collect(),
         };
@@ -29995,6 +30129,7 @@ mod tests {
                     description: None,
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
+                    disabled: false,
                 })
                 .collect(),
         };

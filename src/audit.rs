@@ -61,6 +61,7 @@ pub enum AuditAction {
     ProjectTrust,
     ProjectUntrust,
     ProjectSetup,
+    SkillToggle,
 }
 
 impl AuditAction {
@@ -98,6 +99,7 @@ impl AuditAction {
             AuditAction::ProjectTrust => "project.trust",
             AuditAction::ProjectUntrust => "project.untrust",
             AuditAction::ProjectSetup => "project.setup",
+            AuditAction::SkillToggle => "skill.toggle",
         }
     }
 
@@ -130,9 +132,10 @@ impl AuditAction {
             AuditAction::SettingsWrite => SETTINGS_SCOPE,
             AuditAction::OrchestrationStart => ORCHESTRATE_SCOPE,
             AuditAction::OrchestrationSettle => ADMIN_SCOPE,
-            AuditAction::MemoryAdd | AuditAction::MemoryRemove | AuditAction::MemoryClear => {
-                SETTINGS_SCOPE
-            }
+            AuditAction::MemoryAdd
+            | AuditAction::MemoryRemove
+            | AuditAction::MemoryClear
+            | AuditAction::SkillToggle => SETTINGS_SCOPE,
             AuditAction::TurnSubmitRequest | AuditAction::QueueAdd => OPERATE_SCOPE,
         }
     }
@@ -333,6 +336,8 @@ mod tests {
         assert_eq!(AuditAction::ScheduleSkip.as_str(), "schedule.skip");
         assert_eq!(AuditAction::QueueAdd.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::QueueAdd.as_str(), "queue.add");
+        assert_eq!(AuditAction::SkillToggle.scope(), SETTINGS_SCOPE);
+        assert_eq!(AuditAction::SkillToggle.as_str(), "skill.toggle");
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ScheduleRemove.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectTrust.scope(), ADMIN_SCOPE);

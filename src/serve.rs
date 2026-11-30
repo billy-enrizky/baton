@@ -2557,7 +2557,7 @@ fn fire_due_schedules_at(
         } else if let Err(error) = store.lock().unwrap().add_notification(
             &thread.id,
             "schedule",
-            &format!("scheduled run started: {}", row.expression),
+            &format!("scheduled run due: {}", row.expression),
         ) {
             eprintln!("baton: schedule {short} notification failed: {error}");
         }
@@ -2635,7 +2635,7 @@ mod tests {
             .unread_notifications(&thread.id)
             .unwrap();
         assert_eq!(notifications.len(), 1);
-        assert!(notifications[0].message.contains("scheduled run started"));
+        assert!(notifications[0].message.contains("scheduled run due"));
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].last_run_at.as_deref(), Some(due.as_str()));
         assert_ne!(rows[0].next_run_at, due);

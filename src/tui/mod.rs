@@ -1,6 +1,7 @@
 use anyhow::Result;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
+use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -126,6 +127,12 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 /// checks for background events four times a second and draws when one arrives.
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(32);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Sustained terminal output is coalesced into one frame per interval.
+const TERMINAL_FRAME_INTERVAL: Duration = Duration::from_millis(32);
+
+fn terminal_frame_due(pending: bool, last: Instant) -> bool {
+    pending && last.elapsed() >= TERMINAL_FRAME_INTERVAL
+}
 const LOGO_ROWS: [&str; 6] = [
     "██████╗  █████╗ █████████╗  ██████╗ ███╗   ██╗",
     "██╔══██╗██╔══██╗╚══██╔══╝ ██╔═══██╗████╗  ██║",
@@ -1719,9 +1726,21 @@ pub fn run_tui(
         &BASIC_FALLBACKS,
     );
     let mut terminal = Terminal::new(backend)?;
+    let event_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let mut events = crossterm::event::EventStream::new();
+
+    enum TuiWait {
+        Event(Option<std::io::Result<Event>>),
+        Output,
+        Timeout,
+    }
 
     let mut spinner_frame = 0usize;
     let mut redraw = true;
+    let mut last_terminal_draw = Instant::now();
+    let mut terminal_frame_pending = false;
     while !state.quit {
         // Engine lifecycle first. A TurnStarted applied after a provider
         // question would clear the freshly queued overlay before it renders.
@@ -1838,21 +1857,66 @@ pub fn run_tui(
         if state.needs_animation() {
             redraw = true;
         }
-        if crossterm::event::poll(state.poll_interval())? {
-            redraw = true;
-            match crossterm::event::read()? {
-                Event::Key(key) => {
-                    if key.kind == KeyEventKind::Press {
-                        if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
-                            eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
+        let overlay_notify = match &state.overlay {
+            Overlay::Terminal { pane } => Some(pane.output_notify()),
+            _ => None,
+        };
+        let secondary_notify = state
+            .secondary_terminal
+            .as_ref()
+            .map(|pane| pane.output_notify());
+        let wait_for_output = async {
+            if terminal_frame_pending {
+                // A frame is already queued. Let output accumulate until the
+                // frame deadline instead of parsing every reader chunk.
+                std::future::pending::<()>().await;
+            } else {
+                match (overlay_notify, secondary_notify) {
+                    (Some(first), Some(second)) => {
+                        tokio::select! {
+                            _ = first.notified() => {}
+                            _ = second.notified() => {}
                         }
-                        handle_key(&mut state, &store, &engine_command_sender, key);
                     }
+                    (Some(only), None) | (None, Some(only)) => only.notified().await,
+                    (None, None) => std::future::pending::<()>().await,
                 }
-                Event::Mouse(mouse) => handle_mouse(&mut state, mouse),
-                Event::Paste(text) => handle_paste(&mut state, &text),
-                _ => {}
             }
+        };
+        let interval = if terminal_frame_pending {
+            TERMINAL_FRAME_INTERVAL
+                .saturating_sub(last_terminal_draw.elapsed())
+                .max(Duration::from_millis(1))
+        } else {
+            state.poll_interval()
+        };
+        let wait = event_runtime.block_on(async {
+            tokio::select! {
+                maybe = events.next() => TuiWait::Event(maybe),
+                _ = wait_for_output => TuiWait::Output,
+                _ = tokio::time::sleep(interval) => TuiWait::Timeout,
+            }
+        });
+        match wait {
+            TuiWait::Event(Some(Ok(event))) => {
+                redraw = true;
+                match event {
+                    Event::Key(key) => {
+                        if key.kind == KeyEventKind::Press {
+                            if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
+                                eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
+                            }
+                            handle_key(&mut state, &store, &engine_command_sender, key);
+                        }
+                    }
+                    Event::Mouse(mouse) => handle_mouse(&mut state, mouse),
+                    Event::Paste(text) => handle_paste(&mut state, &text),
+                    _ => {}
+                }
+            }
+            TuiWait::Event(Some(Err(error))) => return Err(error.into()),
+            TuiWait::Event(None) => std::thread::sleep(interval),
+            TuiWait::Output | TuiWait::Timeout => {}
         }
         let mut terminal_changed = false;
         if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -1881,12 +1945,17 @@ pub fn run_tui(
             }
         }
         if terminal_changed {
+            terminal_frame_pending = true;
+        }
+        if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
             redraw = true;
         }
         if redraw {
             spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
             terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
             redraw = false;
+            last_terminal_draw = Instant::now();
+            terminal_frame_pending = false;
         }
         // Sample after the first draw so startup is never delayed by a sampler;
         // the next frame shows the badge.
@@ -23506,14 +23575,11 @@ impl TuiState {
         turn_spinner || background_spinner || self.orchestration_pending || loading_picker
     }
 
-    /// Fast polling is only for work that can produce an event soon. With no
-    /// work in flight, the OS wakes the key poll and the 250 ms timer is only a
-    /// background-channel check.
+    /// Fast polling is only for animation or work that can produce an event
+    /// soon. With no animation, the 250 ms timer is a background-channel
+    /// check; terminal output wakes the loop through its own notifier.
     fn poll_interval(&self) -> Duration {
-        let terminal_active =
-            self.secondary_terminal.is_some() || matches!(self.overlay, Overlay::Terminal { .. });
-        let waiting = terminal_active
-            || self.running
+        let waiting = self.running
             || self.orchestration_pending
             || self.orchestration_integrating
             || self.orchestration_shipping
@@ -28972,7 +29038,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_terminal_polls_fast_without_animation() {
+    fn a_live_terminal_waits_for_output_without_animation() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -28987,7 +29053,15 @@ mod tests {
             .unwrap(),
         ));
         assert!(!state.needs_animation());
-        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+        assert_eq!(state.poll_interval(), IDLE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn terminal_frames_are_capped_to_the_frame_interval() {
+        let now = Instant::now();
+        assert!(!terminal_frame_due(false, now - TERMINAL_FRAME_INTERVAL));
+        assert!(!terminal_frame_due(true, now));
+        assert!(terminal_frame_due(true, now - TERMINAL_FRAME_INTERVAL));
     }
 
     #[test]

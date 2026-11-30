@@ -52,7 +52,7 @@ COMMANDS = [
     ("/settings", ["+ global", "default session mode", "enter apply"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
-    ("/skills", ["skills (2)", "claude-demo", "codex-demo"]),
+    ("/skills", ["skills (2)", "claude-demo", "codex-demo", "x off/on"]),
     ("/memory", ["Memory |", "Auto-memory"]),
     ("/threads", ["threads |", "New thread"]),
     ("/projects", ["projects |", "enter opens:"]),

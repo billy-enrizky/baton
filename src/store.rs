@@ -575,7 +575,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -737,6 +737,13 @@ CREATE TABLE IF NOT EXISTS project_trust (
   root TEXT PRIMARY KEY,
   config_sha256 TEXT NOT NULL,
   trusted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_disabled_skills (
+  project_root TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (project_root, name)
 );
 CREATE TABLE IF NOT EXISTS side_chats (
   thread_id TEXT PRIMARY KEY,
@@ -2005,6 +2012,48 @@ impl BatonStore {
         let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((changed, Self::audit_event_row(event_id, created_at, event)))
+    }
+
+    /// Skill names hidden in one project. The project root is the repository
+    /// identity root, so linked worktrees share the choice.
+    pub fn disabled_skills(
+        &self,
+        project_root: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut statement = self.db.prepare(
+            "SELECT name FROM project_disabled_skills WHERE project_root = ? ORDER BY name",
+        )?;
+        let rows = statement
+            .query_map(params![project_root], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Enables or disables one skill and records the choice with its audit row
+    /// in one transaction.
+    pub fn set_skill_disabled_with_audit(
+        &self,
+        project_root: &str,
+        name: &str,
+        disabled: bool,
+        event: &NewAuditEvent,
+    ) -> Result<()> {
+        let created_at = now_iso();
+        let tx = self.write()?;
+        if disabled {
+            tx.execute(
+                "INSERT OR IGNORE INTO project_disabled_skills (project_root, name, created_at) VALUES (?, ?, ?)",
+                params![project_root, name, created_at],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM project_disabled_skills WHERE project_root = ? AND name = ?",
+                params![project_root, name],
+            )?;
+        }
+        Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_project_trust(&self) -> Result<Vec<(String, String, String)>> {
@@ -5511,6 +5560,35 @@ mod tests {
     }
 
     #[test]
+    fn a_disabled_skill_is_per_project_and_can_be_enabled_again() {
+        let store = BatonStore::memory().unwrap();
+        let event = |disabled: bool| {
+            crate::audit::event(
+                crate::audit::TUI_ACTOR,
+                "test",
+                Some("demo"),
+                None,
+                crate::audit::AuditAction::SkillToggle,
+                &serde_json::json!({"project_root": "/repo", "disabled": disabled}),
+            )
+            .unwrap()
+        };
+        store
+            .set_skill_disabled_with_audit("/repo", "demo", true, &event(true))
+            .unwrap();
+        let disabled = store.disabled_skills("/repo").unwrap();
+        assert!(disabled.contains("demo"));
+        assert!(store.disabled_skills("/other").unwrap().is_empty());
+        store
+            .set_skill_disabled_with_audit("/repo", "demo", false, &event(false))
+            .unwrap();
+        assert!(store.disabled_skills("/repo").unwrap().is_empty());
+        let audit = store.list_audit_events(10).unwrap();
+        assert_eq!(audit.len(), 2);
+        assert!(audit.iter().all(|row| row.action == "skill.toggle"));
+    }
+
+    #[test]
     fn a_queued_message_and_its_audit_commit_together() {
         let store = BatonStore::memory().unwrap();
         let thread = store
@@ -5836,6 +5914,31 @@ mod tests {
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
         );
+    }
+
+    #[test]
+    fn a_version_fourteen_store_gains_disabled_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", 14).unwrap();
+        drop(db);
+
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.disabled_skills("/repo").unwrap().is_empty());
+        let db = Connection::open(&path).unwrap();
+        let table: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_disabled_skills'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 1, "the migration creates the disabled-skills table");
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

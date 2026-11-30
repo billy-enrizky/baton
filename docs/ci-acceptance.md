@@ -443,6 +443,14 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.7 Homebrew formula | Tap commit `666039b`, `brew audit --strict --online`, reinstall, and `brew test`, version 0.4.7 | Passed 2026-11-29 |
 | v0.4.7 curl install | Published `install.sh` with `BATON_VERSION=v0.4.7` into a clean `bin`, `baton 0.4.7`, `doctor --json` with schema 1 and six ready providers, no source fallback | Passed 2026-11-29 |
 | v0.4.7 installed feature smoke | The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the question and approval plus question probes | Passed 2026-11-29 |
+| v0.4.8 version bump | PR #497, PR run 46327628178: Test 54 seconds, Check 50 seconds, whole run 66 seconds; main push 46327790118 passed in 2 minutes 4 seconds | Passed 2026-11-30 |
+| v0.4.8 formal gates | All 59 suites at `aab759f`; log `local_docs/verification/evidence/formal-v0.4.8-aab759f-1795999068.log` | Passed 2026-11-30 |
+| v0.4.8 release assets and checksums | Release run [46328035971](https://github.com/billy-enrizky/baton/actions/runs/46328035971), tag `v0.4.8`, five archives plus `SHA256SUMS`; all five sums verified; the run took 7 minutes 50 seconds | Passed 2026-11-30 |
+| v0.4.8 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.8` | Passed 2026-11-30 |
+| v0.4.8 Homebrew formula | Tap commit `b8e985d`, `brew audit --strict`, reinstall, and `brew test`, version 0.4.8 | Passed 2026-11-30 |
+| v0.4.8 curl install | Published `install.sh` with `BATON_VERSION=0.4.8` into a clean `bin`, `baton 0.4.8`, `doctor --json` with schema 1 and six providers whose executables are installed, no source fallback | Passed 2026-11-30 |
+| v0.4.8 installed feature smoke | The release binary passed the PTY slash probe, the 65-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe; the curl and Homebrew binaries passed the PTY slash probe; the Homebrew binary also passed the question and approval plus question probes | Passed 2026-11-30 |
+| v0.4.8 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets

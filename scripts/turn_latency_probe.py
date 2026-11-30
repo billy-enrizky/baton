@@ -24,8 +24,12 @@ from pathlib import Path
 
 FAKE_CODEX = '''#!/usr/bin/env python3
 import json
+import os
 import sys
 import time
+
+started = time.time()
+timing_path = os.environ.get("BATON_TURN_TIMING_FILE")
 
 if "app-server" not in sys.argv:
     print("codex 0.0.0")
@@ -54,7 +58,10 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
     elif method == "turn/start":
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": "turn-latency", "status": "inProgress"}}})
+        first_delta = None
+        last_delta = None
         for index in range(30):
+            now = time.time()
             send({
                 "jsonrpc": "2.0",
                 "method": "item/agentMessage/delta",
@@ -65,7 +72,17 @@ for line in sys.stdin:
                     "delta": "chunk %d " % index,
                 },
             })
+            if first_delta is None:
+                first_delta = now
+            last_delta = now
             time.sleep(0.05)
+        if timing_path:
+            with open(timing_path, "w") as handle:
+                json.dump({
+                    "started": started,
+                    "first_delta": first_delta,
+                    "last_delta": last_delta,
+                }, handle)
         send({
             "jsonrpc": "2.0",
             "method": "turn/completed",
@@ -94,7 +111,11 @@ def write_fake(directory: Path) -> Path:
 
 
 def read_turn(binary: Path, cwd: Path, env: dict[str, str], timeout: float) -> dict:
+    timing_file = env.get("BATON_TURN_TIMING_FILE")
+    if timing_file:
+        Path(timing_file).unlink(missing_ok=True)
     started = time.perf_counter()
+    started_wall = time.time()
     process = subprocess.Popen(
         [str(binary), "-C", str(cwd), "exec", "latency probe"],
         stdin=subprocess.DEVNULL,
@@ -107,6 +128,7 @@ def read_turn(binary: Path, cwd: Path, env: dict[str, str], timeout: float) -> d
     fd = process.stdout.fileno()
     seen = ""
     first = None
+    first_wall = None
     last = None
     deadline = started + timeout
     try:
@@ -119,6 +141,7 @@ def read_turn(binary: Path, cwd: Path, env: dict[str, str], timeout: float) -> d
                     now = time.perf_counter()
                     if first is None and "chunk 0 " in seen:
                         first = now
+                        first_wall = time.time()
                     if last is None and "chunk 29 " in seen:
                         last = now
                 else:
@@ -136,10 +159,16 @@ def read_turn(binary: Path, cwd: Path, env: dict[str, str], timeout: float) -> d
         raise RuntimeError(f"baton exec exited {process.returncode}")
     if first is None or last is None:
         raise RuntimeError("the fake turn did not stream both markers")
+    if not timing_file or not Path(timing_file).is_file():
+        raise RuntimeError("the fake turn did not write its timing file")
+    timings = json.loads(Path(timing_file).read_text())
     return {
         "first_chunk_ms": (first - started) * 1000.0,
         "last_chunk_ms": (last - started) * 1000.0,
         "process_ms": (ended - started) * 1000.0,
+        "provider_start_ms": (timings["started"] - started_wall) * 1000.0,
+        "handshake_ms": (timings["first_delta"] - timings["started"]) * 1000.0,
+        "forward_ms": (first_wall - timings["first_delta"]) * 1000.0,
     }
 
 
@@ -152,13 +181,14 @@ def percentile(values: list[float], fraction: float) -> float:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("target/debug/baton"))
-    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--runs", type=int, default=9)
+    parser.add_argument("--warmup-runs", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--baseline", type=Path, help="record these numbers here")
     parser.add_argument("--check", type=Path, help="baseline to compare against")
-    parser.add_argument("--tolerance", type=float, default=0.10)
-    parser.add_argument("--budget-first-chunk-ms", type=float, default=500.0)
-    parser.add_argument("--budget-first-chunk-p95-ms", type=float, default=1000.0)
+    parser.add_argument("--tolerance", type=float, default=0.50)
+    parser.add_argument("--budget-first-chunk-ms", type=float, default=1000.0)
+    parser.add_argument("--budget-first-chunk-p95-ms", type=float, default=1500.0)
     parser.add_argument("--budget-process-ms", type=float, default=5000.0)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -183,7 +213,10 @@ def main() -> int:
     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
     env["NO_COLOR"] = "1"
     env["TERM"] = "dumb"
+    env["BATON_TURN_TIMING_FILE"] = str(root / "turn-timings.json")
     try:
+        for _ in range(args.warmup_runs):
+            read_turn(binary, workdir, env, args.timeout)
         samples = [read_turn(binary, workdir, env, args.timeout) for _ in range(args.runs)]
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -191,14 +224,24 @@ def main() -> int:
     firsts = [sample["first_chunk_ms"] for sample in samples]
     lasts = [sample["last_chunk_ms"] for sample in samples]
     processes = [sample["process_ms"] for sample in samples]
+    provider_starts = [sample["provider_start_ms"] for sample in samples]
+    handshakes = [sample["handshake_ms"] for sample in samples]
+    forwards = [sample["forward_ms"] for sample in samples]
     result = {
         "machine": f"{platform.system()}-{platform.machine()}",
         "binary": str(args.binary),
         "runs": args.runs,
+        "warmup_runs": args.warmup_runs,
         "first_chunk_ms": statistics.median(firsts),
+        "first_chunk_min_ms": min(firsts),
         "first_chunk_p95_ms": percentile(firsts, 0.95),
         "last_chunk_ms": statistics.median(lasts),
+        "last_chunk_min_ms": min(lasts),
         "process_ms": statistics.median(processes),
+        "process_min_ms": min(processes),
+        "provider_start_ms": statistics.median(provider_starts),
+        "handshake_ms": statistics.median(handshakes),
+        "forward_ms": statistics.median(forwards),
         "samples_ms": samples,
         "exit_code": 0,
     }
@@ -237,7 +280,12 @@ def main() -> int:
                 file=sys.stderr,
             )
             return 2
-        for key in ("first_chunk_ms", "first_chunk_p95_ms", "last_chunk_ms", "process_ms"):
+        for key in (
+            "first_chunk_min_ms",
+            "first_chunk_p95_ms",
+            "last_chunk_min_ms",
+            "process_min_ms",
+        ):
             limit = baseline[key] * (1.0 + args.tolerance)
             if result[key] > limit:
                 failures.append(

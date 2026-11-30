@@ -1854,18 +1854,34 @@ pub fn run_tui(
                 _ => {}
             }
         }
+        let mut terminal_changed = false;
         if let Overlay::Terminal { pane } = &mut state.overlay {
             let size = terminal.size()?;
             let rows = size.height.saturating_sub(2).max(1);
-            let _ = pane.resize(size.width.max(1), rows);
-            let _ = pane.pump();
+            match pane.resize(size.width.max(1), rows) {
+                Ok(changed) => terminal_changed |= changed,
+                Err(_) => terminal_changed = true,
+            }
+            match pane.pump() {
+                Ok(changed) => terminal_changed |= changed,
+                Err(_) => terminal_changed = true,
+            }
         }
         if let Some(pane) = state.secondary_terminal.as_mut() {
             let (width, height) = state.terminal_area.get();
             if width > 0 && height > 2 {
-                let _ = pane.resize(width, height - 2);
+                match pane.resize(width, height - 2) {
+                    Ok(changed) => terminal_changed |= changed,
+                    Err(_) => terminal_changed = true,
+                }
             }
-            let _ = pane.pump();
+            match pane.pump() {
+                Ok(changed) => terminal_changed |= changed,
+                Err(_) => terminal_changed = true,
+            }
+        }
+        if terminal_changed {
+            redraw = true;
         }
         if redraw {
             spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
@@ -23466,8 +23482,8 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
 }
 
 impl TuiState {
-    /// A current turn, background turn, orchestration, loading picker, or live
-    /// terminal needs continuous frame ticks for its spinner or PTY output.
+    /// A current turn, background turn, orchestration, or loading picker needs
+    /// continuous frame ticks for its spinner. A PTY redraws on output instead.
     fn needs_animation(&self) -> bool {
         let turn_spinner = self.running
             && (self
@@ -23487,19 +23503,17 @@ impl TuiState {
             self.overlay,
             Overlay::FilesPicker { loading: true, .. } | Overlay::GrepPicker { loading: true, .. }
         );
-        turn_spinner
-            || background_spinner
-            || self.orchestration_pending
-            || loading_picker
-            || self.secondary_terminal.is_some()
-            || matches!(self.overlay, Overlay::Terminal { .. })
+        turn_spinner || background_spinner || self.orchestration_pending || loading_picker
     }
 
     /// Fast polling is only for work that can produce an event soon. With no
     /// work in flight, the OS wakes the key poll and the 250 ms timer is only a
     /// background-channel check.
     fn poll_interval(&self) -> Duration {
-        let waiting = self.running
+        let terminal_active =
+            self.secondary_terminal.is_some() || matches!(self.overlay, Overlay::Terminal { .. });
+        let waiting = terminal_active
+            || self.running
             || self.orchestration_pending
             || self.orchestration_integrating
             || self.orchestration_shipping
@@ -28953,6 +28967,25 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.orchestration_integrating = true;
+        assert!(!state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn a_live_terminal_polls_fast_without_animation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.secondary_terminal = Some(Box::new(
+            crate::terminal::TerminalPane::open(
+                "/bin/cat",
+                &[],
+                std::path::Path::new("/tmp"),
+                80,
+                24,
+            )
+            .unwrap(),
+        ));
         assert!(!state.needs_animation());
         assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
     }

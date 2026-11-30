@@ -33,6 +33,9 @@ one `PtySession` through a VT parser and encodes keystrokes back to the child.
   pane stays open so its last output is readable until Ctrl+G.
 - The event loop resizes the pty and the parser from the real terminal size
   every frame, so a resize reaches the child.
+- The event loop polls the child every 32 ms while the pane is open and draws
+  only when `TerminalPane::pump` reports new output, a truncation reset, or the
+  child's exit. A quiet child costs no frames.
 - If the pane falls behind and the pending output window overflows, the parser
   is reset rather than rendering a gap, and the header says the screen was
   reset.
@@ -93,14 +96,16 @@ and Baton keeps no protocol, thread, or model state for it.
 cargo test --locked --lib terminal:: -- --nocapture
 ```
 
-Sixteen tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
+Nineteen tests cover key encoding (plain, ctrl, alt, arrows, function keys, and
 unencodable keys), rendering command output, refusing keys after exit, resizing
 both sides, scrolling through history and back to live, clamping the offset to
 available history, returning to live before a keystroke is written, capturing
 the visible screen without trailing blank rows, the empty-screen capture, copy
 mode bounds, selection order, the line fallback, search hitting an older match,
-search missing without moving the view, search typing, and clearing search when
-copy mode ends.
+search missing without moving the view, search typing, clearing search when
+copy mode ends, sanitizing parser cells, a quiet finished pane reporting no
+change to the event loop, and a cleared output-loss warning requesting one
+redraw. The resize test also proves an unchanged size reports no change.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/tui_probe.py \

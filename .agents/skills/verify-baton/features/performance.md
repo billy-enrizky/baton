@@ -33,7 +33,7 @@ uv run --no-project python scripts/idle_cpu_probe.py \
   --json
 ```
 
-The terminal baseline carries a 2.0 percent worst-window budget. A quiet child that still redraws every frame fails it.
+The terminal baseline carries a 1.0 percent worst-window budget. A quiet child that spends more than that budget fails it; the pre-change 32 ms poll measured 8.36 percent.
 
 Prove input latency and real events still repaint:
 
@@ -61,15 +61,16 @@ uv run --no-project python scripts/rss_probe.py \
 - The idle probe reports 0.00 percent p50 and maximum on this host. The pre-change binary reports a positive maximum and fails the 1.0 percent budget.
 - Between input events, the TUI does not call `terminal.draw`.
 - A visible transcript spinner, orchestration spinner, and loading file or grep picker keep 32 ms frames.
-- An open terminal polls its child every 32 ms and draws only when output arrived, a truncation reset happened, or the child exited.
+- The PTY reader wakes the loop when output arrives, a truncation reset happens, or the child exits. A quiet pane waits on that notifier, the 250 ms timer checks background channels and pumps the pane, and sustained output is coalesced into one frame every 32 ms.
 - A running turn with streaming text, a shell command, setup, native rewind, or an in-flight limits read polls quickly but draws only when an event changes state.
 - `poll_interval` falls back to 250 ms only when no work is in flight.
-- The terminal probe measured 7.86 percent p50 and 8.41 percent maximum with a quiet `sleep 30` pane before the fix. Repeat runs after the fix measured at or below 0.50 percent p50 and about 1 percent maximum, and the pre-change binary measured 7.92 percent and failed the 2.0 percent budget.
+- The terminal probe measured 7.86 percent p50 and 8.41 percent maximum with a quiet `sleep 30` pane before the fix. Repeat runs after the event-driven wake measured 0.00 percent p50 with maxima of 0.489 to 0.497 percent, and the pre-change binary measured 8.36 percent and failed the 1.0 percent budget.
+- A 200-chunk-per-second command measured 6.45 percent p50 and 7.47 percent maximum on the coalesced loop, against 6.46 and 6.99 percent for the previous 32 ms poll, so sustained output does not raise render CPU.
 - Typing passes, and the provider stream in `rss_probe.py` still appears. The slash ratio gate drifts with the host's spawn control: the pre-change binary failed the same ratio on this host while the new binary was faster in absolute p95, so the baseline refresh is a separate change.
 
 ## Proof surface
 
-`src/tui/mod.rs` owns `needs_animation`, `poll_interval`, the event-driven `redraw` loop, and six scheduling tests: idle, a thinking turn versus streaming text, a background thinking turn, a background orchestration action, a loading file picker, and a live terminal that polls fast without animating. `src/terminal.rs` `TerminalPane::pump` reports whether output, a reset, or an exit changed the pane, `resize` reports a size change so the first split layout and a window resize redraw, and `a_pane_reports_output_then_no_change_after_exit` proves a quiet finished pane reports no change.
+`src/tui/mod.rs` owns `needs_animation`, `poll_interval`, the event-driven `redraw` loop, and six scheduling tests: idle, a thinking turn versus streaming text, a background thinking turn, a background orchestration action, a loading file picker, and a live terminal that waits for output without animating. `src/pty.rs` `output_notify` and `a_pty_notifies_when_output_arrives` prove the reader wakes the loop. `TERMINAL_FRAME_INTERVAL` and `terminal_frames_are_capped_to_the_frame_interval` cap sustained output to one frame every 32 ms. `src/terminal.rs` `TerminalPane::pump` reports whether output, a reset, or an exit changed the pane, `resize` reports a size change so the first split layout and a window resize redraw, and `a_pane_reports_output_then_no_change_after_exit` proves a quiet finished pane reports no change.
 
 ## Non-goals
 

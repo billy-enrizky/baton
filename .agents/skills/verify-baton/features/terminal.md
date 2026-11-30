@@ -52,8 +52,10 @@ typing does not reach the composer. Ctrl+Y still carries the screen into the
 composer and closes the pane, and Ctrl+G closes it and returns the keys.
 
 The split needs room: the layout uses a horizontal split at 100 columns or
-wider, a vertical split at 24 rows or taller, and falls back to the full
-transcript when neither fits, in which case the terminal is not drawn.
+wider and a vertical split at 24 rows or taller. `/term --split` opens the
+terminal full screen when neither fits and names the reason in the notice. A
+resize that leaves no room drops terminal focus and says the pane is hidden;
+widen the window and press Ctrl+B to return to it.
 
 ## Configuration
 

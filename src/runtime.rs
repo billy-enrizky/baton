@@ -1452,7 +1452,9 @@ async fn execute_turn(
     let start_head = start_state.as_ref().and_then(|state| state.head.clone());
     let start_reference = match (start_clean, start_head.clone()) {
         (true, Some(head)) => Some(head),
-        _ if start_path.exists() => {
+        // A path that is not a git worktree has no diff to checkpoint; creating
+        // one would spend a git init and commit on a turn that cannot use it.
+        _ if start_state.is_some() && start_path.exists() => {
             let start_ref = crate::checkpoints::checkpoint_start_ref(thread_id, turn);
             crate::checkpoints::capture_checkpoint_at(
                 &start_path,

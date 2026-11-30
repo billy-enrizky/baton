@@ -3259,6 +3259,32 @@ fn recent_thread_notice(
     (count > 0).then(|| format!("{count} recent thread(s) in this folder | /threads to open one"))
 }
 
+fn record_user_message(state: &mut TuiState, text: String) {
+    let provider = state.thread.current_provider;
+    let model = state.thread.current_model.clone();
+    let result = state.store.lock().unwrap().add_message(
+        &state.thread.id,
+        0,
+        "user",
+        Some(provider.as_str()),
+        model.as_deref(),
+        &text,
+    );
+    if let Ok(id) = result {
+        state.history.push(MessageRow {
+            id,
+            thread_id: state.thread.id.clone(),
+            turn: 0,
+            role: "user".to_string(),
+            provider: Some(provider.as_str().to_string()),
+            model,
+            text,
+            created_at: String::new(),
+        });
+        state.scroll_offset = 0;
+    }
+}
+
 fn record_orchestration_message(state: &mut TuiState, text: String) {
     let result = state.store.lock().unwrap().add_message(
         &state.thread.id,
@@ -3602,8 +3628,7 @@ fn start_orchestration(
         let guard = state.store.lock().unwrap();
         let _ = guard.record_prompt(&state.thread.cwd, &effective_goal);
     }
-    let goal_message = format!("goal | {effective_goal}");
-    record_orchestration_message(state, goal_message);
+    record_user_message(state, effective_goal.clone());
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -45166,6 +45191,24 @@ exit 1
         assert_eq!(report.tasks.len(), 1);
         assert_eq!(report.tasks[0].title, "answer");
         assert_eq!(report.tasks[0].text.as_deref(), Some("fixed"));
+    }
+
+    #[test]
+    fn orchestration_goal_is_recorded_as_a_user_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        ensure_persisted(&store.lock().unwrap(), &mut state.thread).unwrap();
+        record_user_message(&mut state, "show me the failing test".to_string());
+        let last = state.history.last().expect("recorded user message");
+        assert_eq!(last.role, "user");
+        assert_eq!(last.text, "show me the failing test");
+        let stored = store.lock().unwrap().list_messages(&state.thread.id).unwrap();
+        assert_eq!(stored.last().map(|row| row.role.as_str()), Some("user"));
+        assert_eq!(
+            stored.last().map(|row| row.text.as_str()),
+            Some("show me the failing test")
+        );
     }
 
     #[test]

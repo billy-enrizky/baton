@@ -1,8 +1,8 @@
 {
   "machine": "Darwin-arm64",
   "binary": "target/debug/baton",
-  "idle_mb": 20.171875,
-  "load_peak_mb": 20.421875,
-  "provider_peak_mb": 22.125,
+  "idle_mb": 22.796875,
+  "load_peak_mb": 23.234375,
+  "provider_peak_mb": 25.734375,
   "exit_code": 0
 }

@@ -866,8 +866,14 @@ def main() -> int:
             missing.append("settings bell notice")
         (evidence / "settings-result-screen.txt").write_text(settings_result + "\n")
 
-        os.write(master, b"\x1b[B")
-        pump(master, 0.2, transcript)
+        # Settings categories can grow (the schedule policy added one); move
+        # until the first harness row is focused instead of counting presses.
+        for _ in range(6):
+            settings_harness = screen_text(transcript, args.width, args.height)
+            if "options: [default] | acceptEdits" in settings_harness:
+                break
+            os.write(master, b"\x1b[B")
+            pump(master, 0.2, transcript)
         settings_harness = screen_text(transcript, args.width, args.height)
         if "options: [default] | acceptEdits | bypassPermissions | plan" not in settings_harness:
             missing.append("settings harness option row")
@@ -888,6 +894,38 @@ def main() -> int:
                 missing.append("settings persisted default mode")
             if config.get("notifications", {}).get("bell") is not True:
                 missing.append("settings persisted bell")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
+
+        os.write(master, b"/keymap\r")
+        pump(master, 0.8, transcript)
+        keymap_picker = screen_text(transcript, args.width, args.height)
+        keymap_required = [
+            "keymap |",
+            "expand or collapse long diffs | ctrl+t",
+            "open the command palette | ctrl+k",
+            "enter rebind",
+            "esc",
+        ]
+        missing.extend(value for value in keymap_required if value not in keymap_picker)
+        (evidence / "keymap-picker-screen.txt").write_text(keymap_picker + "\n")
+        os.write(master, b"\r")
+        pump(master, 0.2, transcript)
+        os.write(master, b"\x18")
+        pump(master, 0.5, transcript)
+        keymap_result = screen_text(transcript, args.width, args.height)
+        if "expand_diffs bound to ctrl+x" not in keymap_result:
+            missing.append("keymap rebind notice")
+        (evidence / "keymap-result-screen.txt").write_text(keymap_result + "\n")
+        if config_path.is_file():
+            keymap_config = json.loads(config_path.read_text())
+            if keymap_config.get("keymap", {}).get("expand_diffs") != "ctrl+x":
+                missing.append("keymap persisted expand_diffs")
+            if keymap_config.get("defaultMode") != "single":
+                missing.append("keymap save preserved defaultMode")
+            (evidence / "keymap-config.json").write_text(
+                json.dumps(keymap_config, indent=2) + "\n"
+            )
         os.write(master, b"\x1b")
         pump(master, 0.2, transcript)
 

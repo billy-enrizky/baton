@@ -260,6 +260,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/settings",
         "configure global preferences and inspect harness settings",
     ),
+    ("/keymap", "rebind the global expand and palette keys"),
     ("/mcp", "manage MCP servers and sync across harnesses"),
     ("/skills", "insert, install, update, or remove a skill"),
     (
@@ -352,7 +353,7 @@ Common
   /retry                      retry a failed or unverified turn
   /quit                       exit
 
-/help all  every command | shift+enter newline | up/down history | ctrl+t expand/collapse long diffs | alt+d close diff pane";
+/help all  every command | shift+enter newline | up/down history | the expand-diffs key (default ctrl+t) | alt+d close diff pane";
 
 #[derive(Debug, Clone)]
 struct RunChoice {
@@ -845,6 +846,10 @@ enum Overlay {
         selected: usize,
         servers: Vec<(String, bool)>,
     },
+    KeymapPicker {
+        selected: usize,
+        capturing: bool,
+    },
     SkillsPicker {
         selected: usize,
         skills: Vec<SkillChoice>,
@@ -1268,8 +1273,12 @@ pub struct TuiState {
     bell_enabled: bool,
     /// Palette colors are stripped; selections use reverse video instead.
     monochrome: bool,
-    /// Ctrl+T expands long diff cells in the transcript.
+    /// Expands long diff cells in the transcript.
     expand_diffs: bool,
+    /// Live global key bindings; `keymap_error` names a config that fell back
+    /// to the defaults.
+    keymap: crate::keymap::Keymap,
+    keymap_error: Option<String>,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
     host_pressure: Option<crate::resources::Badge>,
     last_pressure_sample: Option<Instant>,
@@ -1464,6 +1473,7 @@ pub fn run_tui(
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::notifications(&home).bell;
+    let (keymap, keymap_error) = crate::keymap::load(&home);
     let side_chat_of = store
         .lock()
         .unwrap()
@@ -1478,6 +1488,8 @@ pub fn run_tui(
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
+        keymap,
+        keymap_error,
         host_pressure: None,
         last_pressure_sample: None,
         bell: crate::notify::BellLimiter::new(),
@@ -4736,6 +4748,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/init", _) => Some("init (no arguments)"),
         ("/export", _) => Some("export (no arguments)"),
         ("/settings", _) => Some("settings (no arguments)"),
+        ("/keymap", _) => Some("keymap (no arguments; opens the rebind picker)"),
         ("/skills", _) => {
             Some("skills (enter insert | i install | u update | d remove)")
         }
@@ -6986,6 +6999,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
             "/skills",
         ),
         ("Settings", "global mode and bell", "/settings"),
+        ("Keymap", "rebind global keys", "/keymap"),
         ("MCP servers", "list, add, remove, toggle, sync", "/mcp"),
         ("Review", "diff the latest turn", "/review"),
         ("Rewind", "restore a turn", "/rewind"),
@@ -7239,6 +7253,14 @@ fn handle_key(
         }
         return;
     }
+    if let Overlay::KeymapPicker {
+        selected,
+        capturing: true,
+    } = state.overlay
+    {
+        handle_keymap_capture(state, store, selected, key);
+        return;
+    }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if state.running {
             let _ = engine_command_sender.send(EngineCommand::Interrupt {
@@ -7431,28 +7453,27 @@ fn handle_key(
         return;
     }
 
-    if key.code == KeyCode::Char('k')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(state.overlay, Overlay::None)
-    {
-        open_command_palette(state, store);
-        return;
-    }
-
-    if key.code == KeyCode::Char('t')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(state.overlay, Overlay::None)
-        && state.review.is_none()
-        && state.activity.is_none()
-        && state.orchestration_report.is_none()
-    {
-        state.expand_diffs = !state.expand_diffs;
-        state.notice = Some(if state.expand_diffs {
-            "long diffs expanded".into()
-        } else {
-            "long diffs collapsed".into()
-        });
-        return;
+    if matches!(state.overlay, Overlay::None) {
+        match state.keymap.action_for(&key) {
+            Some("command_palette") => {
+                open_command_palette(state, store);
+                return;
+            }
+            Some("expand_diffs")
+                if state.review.is_none()
+                    && state.activity.is_none()
+                    && state.orchestration_report.is_none() =>
+            {
+                state.expand_diffs = !state.expand_diffs;
+                state.notice = Some(if state.expand_diffs {
+                    "long diffs expanded".into()
+                } else {
+                    "long diffs collapsed".into()
+                });
+                return;
+            }
+            _ => {}
+        }
     }
 
     if state.review.is_some() {
@@ -8450,6 +8471,38 @@ fn handle_key(
             }
             _ => {
                 state.overlay = Overlay::McpTogglePicker { selected, servers };
+            }
+        },
+        Overlay::KeymapPicker {
+            mut selected,
+            capturing,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                selected = (selected + KEYMAP_ACTIONS.len() - 1) % KEYMAP_ACTIONS.len();
+                state.overlay = Overlay::KeymapPicker {
+                    selected,
+                    capturing,
+                };
+            }
+            KeyCode::Down => {
+                selected = (selected + 1) % KEYMAP_ACTIONS.len();
+                state.overlay = Overlay::KeymapPicker {
+                    selected,
+                    capturing,
+                };
+            }
+            KeyCode::Enter => {
+                state.overlay = Overlay::KeymapPicker {
+                    selected,
+                    capturing: true,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::KeymapPicker {
+                    selected,
+                    capturing,
+                };
             }
         },
         Overlay::RunPicker { selected, runs } => match key.code {
@@ -13437,6 +13490,12 @@ fn handle_command(
             }
             Err(error) => state.notice = Some(format!("cannot load roles: {error}")),
         },
+        "/keymap" => {
+            state.overlay = Overlay::KeymapPicker {
+                selected: 0,
+                capturing: false,
+            };
+        }
         "/settings" => {
             let categories = settings_categories(state);
             let value_index = categories
@@ -15789,6 +15848,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
+            Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 5,
             Overlay::McpTogglePicker { servers, .. } => servers.len().min(8) + 4,
             Overlay::SkillsPicker { skills, .. } => skills.len().min(8) + 4,
             Overlay::SkillRemoveConfirm { .. } => 5,
@@ -15991,6 +16051,17 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::McpTogglePicker { selected, servers } => {
                 draw_mcp_toggle_picker(frame, chunks[2], servers, *selected)
             }
+            Overlay::KeymapPicker {
+                selected,
+                capturing,
+            } => draw_keymap_picker(
+                frame,
+                chunks[2],
+                &state.keymap,
+                state.keymap_error.as_deref(),
+                *selected,
+                *capturing,
+            ),
             Overlay::RolesPicker { selected, roles } => {
                 draw_roles_picker(frame, chunks[2], roles, *selected)
             }
@@ -16941,6 +17012,11 @@ fn draw_settings_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+const KEYMAP_ACTIONS: [(&str, &str); 2] = [
+    ("expand_diffs", "expand or collapse long diffs"),
+    ("command_palette", "open the command palette"),
+];
+
 const MCP_PICKER_ACTIONS: [&str; 5] = [
     "list servers",
     "add server (typed)",
@@ -16948,6 +17024,109 @@ const MCP_PICKER_ACTIONS: [&str; 5] = [
     "toggle a server",
     "sync to all harnesses",
 ];
+
+fn handle_keymap_capture(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    selected: usize,
+    key: KeyEvent,
+) {
+    if key.code == KeyCode::Esc {
+        state.overlay = Overlay::KeymapPicker {
+            selected,
+            capturing: false,
+        };
+        return;
+    }
+    let Some((action, _)) = KEYMAP_ACTIONS.get(selected).copied() else {
+        return;
+    };
+    let Some(binding) = crate::keymap::Binding::from_key(&key) else {
+        state.notice = Some("use ctrl+<letter> to bind a key, or esc to cancel".into());
+        return;
+    };
+    let next = match state.keymap.with_binding(action, binding) {
+        Ok(next) => next,
+        Err(error) => {
+            state.notice = Some(error);
+            return;
+        }
+    };
+    let config_result = (|| -> std::result::Result<(), String> {
+        let mut file = load_config_file_strict(&state.home)
+            .map_err(|error| format!("cannot save keymap: {error}"))?
+            .unwrap_or_default();
+        file.keymap.insert(action.to_string(), binding.spec());
+        save_config_file(&state.home, &file).map_err(|error| format!("cannot save keymap: {error}"))
+    })();
+    if let Err(error) = config_result {
+        state.notice = Some(error);
+        return;
+    }
+    state.keymap = next;
+    state.keymap_error = None;
+    state.overlay = Overlay::KeymapPicker {
+        selected,
+        capturing: false,
+    };
+    let mut notice = format!("{action} bound to {}", binding.label());
+    let audit = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(&format!("keymap.{action}")),
+        None,
+        crate::audit::AuditAction::SettingsWrite,
+        &serde_json::json!({ "key": format!("keymap.{action}"), "value": binding.spec() }),
+    );
+    let recorded = audit.and_then(|event| store.lock().unwrap().append_audit_event(&event));
+    if let Err(error) = recorded {
+        notice.push_str(&format!(" | not recorded: {error}"));
+    }
+    state.notice = Some(notice);
+}
+
+fn draw_keymap_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    keymap: &crate::keymap::Keymap,
+    error: Option<&str>,
+    selected: usize,
+    capturing: bool,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        if capturing {
+            "keymap | press ctrl+<letter> to bind | esc cancels"
+        } else {
+            "keymap | enter rebind | esc close"
+        },
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, (action, label)) in KEYMAP_ACTIONS.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let binding = keymap
+            .binding(action)
+            .map(|binding| binding.label())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(Line::styled(format!("{cursor} {label} | {binding}"), style));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_single_line(error),
+            Style::default().fg(COLORS.error),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 
 fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     let mut lines: Vec<Line> = vec![Line::styled(
@@ -23222,6 +23401,7 @@ impl TuiState {
     ) -> Vec<Line<'static>> {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
+        let expand_label = self.keymap.expand_diffs.label();
         for message in &self.history {
             if message.role == "tool" {
                 let style = if message.text.starts_with("✗") {
@@ -23260,7 +23440,7 @@ impl TuiState {
                     all_lines.extend(rendered.iter().cloned());
                     if self.expand_diffs && clipped {
                         all_lines.push(Line::styled(
-                            "ctrl+t collapse",
+                            format!("{expand_label} collapse"),
                             Style::default().fg(COLORS.muted),
                         ));
                     }
@@ -23272,7 +23452,7 @@ impl TuiState {
                     all_lines.extend(preview.iter().cloned());
                     all_lines.push(Line::styled(
                         format!(
-                            "… {} more lines | ctrl+t expand",
+                            "… {} more lines | {expand_label} expand",
                             rendered.len().saturating_sub(preview.len())
                         ),
                         Style::default().fg(COLORS.muted),
@@ -23912,6 +24092,8 @@ mod tests {
             bell_enabled: crate::config::notifications(home).bell,
             monochrome: false,
             expand_diffs: false,
+            keymap: Default::default(),
+            keymap_error: None,
             host_pressure: None,
             last_pressure_sample: None,
             bell: crate::notify::BellLimiter::new(),
@@ -30152,6 +30334,100 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(text.contains("ctrl+t expand"), "{text}");
         assert!(!text.contains("line-15"), "{text}");
+    }
+
+    #[test]
+    fn keymap_command_rebinds_expand_diffs_and_updates_the_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let added = (0..16)
+            .map(|index| format!("+line-{index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.history = vec![MessageRow {
+            id: 92,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "diff".to_string(),
+            provider: None,
+            model: None,
+            text: format!(
+                "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,16 @@\n{added}\n"
+            ),
+            created_at: String::new(),
+        }];
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/keymap");
+        assert!(matches!(
+            state.overlay,
+            Overlay::KeymapPicker {
+                selected: 0,
+                capturing: false
+            }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+
+        assert_eq!(state.keymap.expand_diffs.spec(), "ctrl+x");
+        let config = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(config.keymap["expand_diffs"], "ctrl+x");
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events.iter().any(|event| event.action == "settings.write"
+            && event.target.as_deref() == Some("keymap.expand_diffs")));
+
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("ctrl+x expand"), "{text}");
+        assert!(!text.contains("ctrl+t expand"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        assert!(!state.expand_diffs, "the old key no longer toggles");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        );
+        assert!(state.expand_diffs, "the new key toggles");
+    }
+
+    #[test]
+    fn keymap_capture_rejects_a_reserved_key_and_keeps_the_picker_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/keymap");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::KeymapPicker {
+                selected: 0,
+                capturing: true
+            }
+        ));
+        assert_eq!(state.keymap.expand_diffs.spec(), "ctrl+t");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("ctrl+<letter>"), "{notice}");
+        assert!(!home.path().join("config.json").exists());
     }
 
     #[test]

@@ -27,6 +27,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
   "defaultMode": "single",
   "notifications": { "bell": false },
   "schedule": { "missedRun": "coalesce" },
+  "keymap": { "expand_diffs": "ctrl+t", "command_palette": "ctrl+k" },
   "defaultModels": {
     "claude": "claude-sonnet-5-5",
     "codex/work": "gateway-model"
@@ -49,6 +50,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultMode` | `orchestrate` or `single` |
 | `notifications.bell` | Ring on turn end, an approval, and a provider question |
 | `schedule.missedRun` | `coalesce` fires one late run; `skip` advances past a missed tick without a run. A tick is missed only when a later occurrence was also due. Unknown values fall back to `coalesce` |
+| `keymap.<action>` | `ctrl+<letter>` for `expand_diffs` or `command_palette`; fixed shortcuts and duplicates are refused, and an invalid map falls back to the defaults |
 | `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
 | `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins. A malformed entry is ignored without rejecting the rest of the file |
 | `<provider>.mode` | `subscription` or `api` |

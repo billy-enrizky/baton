@@ -4261,6 +4261,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .map(|source| source.title);
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
+    let _ = guard.mark_notifications_read(&thread.id);
     state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;
@@ -6966,6 +6967,7 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .map(|source| source.title);
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
+    let _ = guard.mark_notifications_read(&thread.id);
     state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;

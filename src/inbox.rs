@@ -33,6 +33,7 @@ pub fn items_at(store: &BatonStore, now: DateTime<Utc>) -> Result<Vec<InboxItem>
             .orchestration_task_for_thread(&thread.id)
             .ok()
             .flatten();
+        let notifications = store.unread_notifications(&thread.id).unwrap_or_default();
         let mut reasons = Vec::new();
 
         if let Some(task) = task.as_ref() {
@@ -55,6 +56,9 @@ pub fn items_at(store: &BatonStore, now: DateTime<Utc>) -> Result<Vec<InboxItem>
         if !queued.is_empty() {
             reasons.push(format!("{} queued", queued.len()));
         }
+        for notification in notifications.iter().take(3) {
+            reasons.push(notification.message.clone());
+        }
         if reasons.is_empty() {
             continue;
         }
@@ -65,7 +69,18 @@ pub fn items_at(store: &BatonStore, now: DateTime<Utc>) -> Result<Vec<InboxItem>
                 .snoozed_at
                 .as_deref()
                 .and_then(crate::snooze::parse_timestamp);
-            if !wakes_during_snooze(snoozed_at, attention_at(&thread, &turns, task.as_ref())) {
+            let notification_at = notifications
+                .iter()
+                .filter_map(|notification| crate::snooze::parse_timestamp(&notification.created_at))
+                .max();
+            let attention = [
+                attention_at(&thread, &turns, task.as_ref()),
+                notification_at,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if !wakes_during_snooze(snoozed_at, attention) {
                 continue;
             }
         }
@@ -204,6 +219,30 @@ mod tests {
         );
         let later = items_at(&store, until + chrono::Duration::seconds(1)).unwrap();
         assert_eq!(later.len(), 1, "the wake time brings it back");
+    }
+
+    #[test]
+    fn an_unread_notification_puts_a_clean_thread_in_the_inbox() {
+        let store = BatonStore::memory().unwrap();
+        let notified = thread(&store, "scheduled work");
+        store
+            .start_turn_record(&notified.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        store
+            .finish_turn_record(&notified.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+        store
+            .add_notification(&notified.id, "schedule", "scheduled run started: 0 9 * * *")
+            .unwrap();
+        let listed = items(&store).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].thread_id, notified.id);
+        assert_eq!(
+            listed[0].reasons,
+            vec!["scheduled run started: 0 9 * * *".to_string()]
+        );
+        store.mark_notifications_read(&notified.id).unwrap();
+        assert!(items(&store).unwrap().is_empty());
     }
 
     #[test]

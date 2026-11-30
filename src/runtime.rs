@@ -1223,7 +1223,7 @@ async fn execute_turn(
     engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
-    let (provider, cwd, thread_title, thread_model, reasoning_effort) = {
+    let (provider, cwd, thread_title, thread_model, reasoning_effort, project_root) = {
         let store = store.lock().unwrap();
         let thread = store
             .get_thread(thread_id)?
@@ -1237,8 +1237,24 @@ async fn execute_turn(
             thread.title,
             thread.current_model,
             thread.reasoning_effort,
+            thread.project_root,
         )
     };
+    let mut project_root = project_root;
+    if crate::worktree::project_root_needs_refresh(
+        std::path::Path::new(&cwd),
+        project_root.as_deref(),
+    ) {
+        if let Some(refreshed) = crate::worktree::project_identity_root(std::path::Path::new(&cwd))
+        {
+            let refreshed = refreshed.to_string_lossy().to_string();
+            store
+                .lock()
+                .unwrap()
+                .set_thread_project_root(thread_id, &refreshed)?;
+            project_root = Some(refreshed);
+        }
+    }
     let adapter_index = adapter_indices
         .get(&provider)
         .copied()
@@ -1279,7 +1295,10 @@ async fn execute_turn(
     let memories = store
         .lock()
         .unwrap()
-        .list_memories(&crate::memory::project_key(&cwd))?;
+        .list_memories(&crate::memory::project_key_with_root(
+            &cwd,
+            project_root.as_deref(),
+        ))?;
     let prompt_text = crate::memory::expand_memories(&memories, text);
     let auth_env = provider_auth_env(&provider_config);
 

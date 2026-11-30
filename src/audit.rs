@@ -49,6 +49,7 @@ pub enum AuditAction {
     SnippetAdd,
     SnippetRemove,
     TurnSubmitRequest,
+    QueueAdd,
     QueueClear,
     ThreadFork,
     ScheduleAdd,
@@ -85,6 +86,7 @@ impl AuditAction {
             AuditAction::SnippetAdd => "snippet.add",
             AuditAction::SnippetRemove => "snippet.remove",
             AuditAction::TurnSubmitRequest => "turn.submit_request",
+            AuditAction::QueueAdd => "queue.add",
             AuditAction::QueueClear => "queue.clear",
             AuditAction::ThreadFork => "thread.fork",
             AuditAction::ScheduleAdd => "schedule.add",
@@ -131,7 +133,7 @@ impl AuditAction {
             AuditAction::MemoryAdd | AuditAction::MemoryRemove | AuditAction::MemoryClear => {
                 SETTINGS_SCOPE
             }
-            AuditAction::TurnSubmitRequest => OPERATE_SCOPE,
+            AuditAction::TurnSubmitRequest | AuditAction::QueueAdd => OPERATE_SCOPE,
         }
     }
 }
@@ -329,6 +331,8 @@ mod tests {
         assert_eq!(AuditAction::ScheduleTrigger.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::ScheduleSkip.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ScheduleSkip.as_str(), "schedule.skip");
+        assert_eq!(AuditAction::QueueAdd.scope(), OPERATE_SCOPE);
+        assert_eq!(AuditAction::QueueAdd.as_str(), "queue.add");
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ScheduleRemove.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectTrust.scope(), ADMIN_SCOPE);

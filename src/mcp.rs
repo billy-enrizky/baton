@@ -1,6 +1,6 @@
 //! Minimal MCP server exposing baton's durable thread state to coding agents.
-//! The default is read-only except for explicit queue clear and fork; `--read-only`
-//! hides fork and refuses queue clear.
+//! The default is read-only except for queue add, queue clear, and fork;
+//! `--read-only` hides fork and send and refuses queue clear.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -88,9 +88,9 @@ impl McpServer {
         let result = match method {
             "initialize" => {
                 let mut instructions = if self.access == McpAccess::ReadOnly {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork and queue clearing are disabled.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, and queue clearing are disabled.".to_string()
                 } else {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
                 if let Some(allowed) = &self.allowed_tools {
                     instructions.push_str(&format!(
@@ -154,6 +154,9 @@ impl McpServer {
         }
         if name == "baton_fork" {
             return Some("read-only MCP server refuses baton_fork".to_string());
+        }
+        if name == "baton_send" {
+            return Some("read-only MCP server refuses baton_send".to_string());
         }
         if name == "baton_queue"
             && params
@@ -316,6 +319,41 @@ impl McpServer {
                     "thread_id": thread.id,
                     "title": thread.title,
                     "cleared": false,
+                    "count": messages.len(),
+                    "messages": messages,
+                }))
+            }
+            "baton_send" => {
+                let thread = self.resolve_thread(argument_thread(arguments))?;
+                if thread.archived_at.is_some() {
+                    anyhow::bail!("thread {} is archived", thread.id);
+                }
+                let text = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("text is required"))?;
+                if text.trim().is_empty() {
+                    anyhow::bail!("text cannot be empty");
+                }
+                if text.len() > 64 * 1024 {
+                    anyhow::bail!("text is too long (max 65536 bytes)");
+                }
+                let audit = self.mutation_audit(
+                    &thread.id,
+                    crate::audit::AuditAction::QueueAdd,
+                    &json!({
+                        "thread_id": thread.id,
+                        "bytes": text.len(),
+                    }),
+                )?;
+                self.store
+                    .enqueue_message_with_audit(&thread.id, text, &audit)?;
+                let messages = self.store.list_queued_messages(&thread.id)?;
+                Ok(json!({
+                    "schema_version": status::SCHEMA_VERSION,
+                    "thread_id": thread.id,
+                    "title": thread.title,
+                    "queued": true,
                     "count": messages.len(),
                     "messages": messages,
                 }))
@@ -780,6 +818,20 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
             }
         }),
         json!({
+            "name": "baton_send",
+            "description": "Queue a follow-up message for a thread. It waits in the durable queue and runs after the current turn; with no turn running it waits until the next turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "string", "description": "Thread id or unique prefix. Omit for the newest thread in the server cwd." },
+                    "text": { "type": "string", "description": "Follow-up text to queue. It is not sent until the current turn finishes." }
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
             "name": "baton_messages",
             "description": "Read the newest conversation rows for a thread, including user, assistant, tool, and diff rows.",
             "inputSchema": {
@@ -871,7 +923,7 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
     ];
     if access == McpAccess::ReadOnly {
-        tools.retain(|tool| tool["name"] != "baton_fork");
+        tools.retain(|tool| tool["name"] != "baton_fork" && tool["name"] != "baton_send");
         if let Some(queue) = tools.iter_mut().find(|tool| tool["name"] == "baton_queue") {
             queue["description"] = json!(
                 "List a thread's durable queued follow-ups. This server is read-only, so clear is refused."
@@ -2430,6 +2482,48 @@ mod tests {
     }
 
     #[test]
+    fn send_queues_a_follow_up_with_an_audit_row() {
+        let server = server();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        let sent = tool_json(&server, "baton_send", json!({ "text": "second follow up" }));
+        assert_eq!(sent["queued"], true);
+        assert_eq!(sent["count"], 2);
+        assert_eq!(
+            server.store.list_queued_messages(&thread_id).unwrap(),
+            vec!["follow up".to_string(), "second follow up".to_string()]
+        );
+        let audit = crate::audit::list(&server.store, 10).unwrap();
+        assert_eq!(audit[0].action, "queue.add");
+        assert_eq!(audit[0].actor, "mcp_stdio");
+        assert_eq!(audit[0].scope, crate::audit::OPERATE_SCOPE);
+        assert_eq!(audit[0].thread_id.as_deref(), Some(thread_id.as_str()));
+        assert!(!audit[0].payload_digest.contains("second follow up"));
+
+        let empty = tool_json(&server, "baton_send", json!({ "text": "  " }));
+        assert!(empty["error"].as_str().unwrap().contains("empty"));
+        assert_eq!(
+            server.store.list_queued_messages(&thread_id).unwrap().len(),
+            2
+        );
+
+        server.store.archive_thread(&thread_id).unwrap();
+        let archived = tool_json(
+            &server,
+            "baton_send",
+            json!({ "thread": thread_id, "text": "third follow up" }),
+        );
+        assert!(
+            archived["error"].as_str().unwrap().contains("archived"),
+            "{archived}"
+        );
+        assert_eq!(
+            server.store.list_queued_messages(&thread_id).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
     fn read_only_scope_hides_fork_and_refuses_mutations() {
         let server = server().read_only();
         let tools = request(&server, 1, "tools/list", json!({}));
@@ -2440,6 +2534,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect::<Vec<_>>();
         assert!(!names.contains(&"baton_fork"));
+        assert!(!names.contains(&"baton_send"));
         assert!(names.contains(&"baton_queue"));
 
         let init = request(&server, 2, "initialize", json!({}));
@@ -2473,7 +2568,18 @@ mod tests {
             json!({ "name": "baton_fork", "arguments": {} }),
         );
         assert_eq!(fork["error"]["code"], -32003);
+        let send = request(
+            &server,
+            5,
+            "tools/call",
+            json!({ "name": "baton_send", "arguments": { "text": "blocked" } }),
+        );
+        assert_eq!(send["error"]["code"], -32003);
         assert_eq!(server.store.list_threads(None).unwrap().len(), 1);
+        assert_eq!(
+            server.store.list_queued_messages(&thread_id).unwrap().len(),
+            1
+        );
         assert!(crate::audit::list(&server.store, 10).unwrap().is_empty());
 
         let queue = tool_json(&server, "baton_queue", json!({}));
@@ -2529,8 +2635,9 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert_eq!(names, descriptors);
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(names.contains(&"baton_fork".to_string()));
+        assert!(names.contains(&"baton_send".to_string()));
     }
 
     #[test]

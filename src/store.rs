@@ -4138,6 +4138,25 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Enqueues one follow-up and its audit event in one transaction, so a
+    /// queued message always has a `queue.add` row.
+    pub fn enqueue_message_with_audit(
+        &self,
+        thread_id: &str,
+        text: &str,
+        event: &NewAuditEvent,
+    ) -> Result<AuditEventRow> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "INSERT INTO queued_messages (thread_id, text, created_at) VALUES (?, ?, ?)",
+            params![thread_id, text, created_at],
+        )?;
+        let id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.commit()?;
+        Ok(Self::audit_event_row(id, created_at, event))
+    }
+
     pub fn list_queued_messages(&self, thread_id: &str) -> Result<Vec<String>> {
         let mut statement = self
             .db
@@ -5443,6 +5462,39 @@ mod tests {
         );
         assert!(store.remove_schedule(&row.id).unwrap());
         assert!(store.list_schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_queued_message_and_its_audit_commit_together() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queued".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(&thread.id),
+            Some(&thread.id),
+            crate::audit::AuditAction::QueueAdd,
+            &serde_json::json!({"thread_id": thread.id, "bytes": 8}),
+        )
+        .unwrap();
+        store
+            .enqueue_message_with_audit(&thread.id, "follow up", &event)
+            .unwrap();
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["follow up".to_string()]
+        );
+        let audit = store.list_audit_events(10).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].action, "queue.add");
+        assert_eq!(audit[0].scope, crate::audit::OPERATE_SCOPE);
     }
 
     #[test]

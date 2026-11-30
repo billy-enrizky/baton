@@ -460,6 +460,20 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.9 installed feature smoke | The release binary passed the PTY slash probe, the 66-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe with a live send; the installed and Homebrew binaries passed `/keymap` and `/skills` real-TUI probes | Passed 2026-11-30 |
 | v0.4.9 keymap regression proof | The installed 0.4.8 binary on a schema-14 copy of the real store showed `unknown command /keymap`; the 0.4.9 release and installed binaries show the rebind picker in the same real config and cwd | Passed 2026-11-30 |
 | v0.4.9 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
+| v0.4.10 version bump | PR #511, PR run 46373391428: Test 71 seconds, Check 42 seconds, whole run 85 seconds; main push 46373616449 passed in 1 minute 59 seconds | Passed 2026-11-30 |
+| v0.4.10 release assets and checksums | Release run [46373908967](https://github.com/billy-enrizky/baton/actions/runs/46373908967), tag `v0.4.10`, five archives plus `SHA256SUMS`; all five sums verified; the run took 9 minutes 48 seconds | Passed 2026-11-30 |
+| v0.4.10 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`; the release was latest until v0.4.11 | Superseded |
+| v0.4.10 Homebrew formula | Tap commit `f8bdbd3`, strict audit, reinstall, and `brew test` at 0.4.10 | Passed 2026-11-30 |
+| v0.4.10 curl install | Published `install.sh` installed 0.4.10 into a clean `bin` and `~/.local/bin`; the binaries report 0.4.10 | Passed 2026-11-30 |
+| v0.4.10 approval regression | The installed 0.4.10 approval probe failed twice while the debug binary passed: the Antigravity question was cancelled before the overlay rendered. The release notes now mark 0.4.10 superseded | Superseded by 0.4.11 |
+| v0.4.11 question-order fix | PR #512, PR run 46377931828: Test 68 seconds, whole run 84 seconds; main push 46378680336 passed in 2 minutes 11 seconds. The fix passes 1,467 tests and all 60 formal gates | Passed 2026-11-30 |
+| v0.4.11 version bump | PR #513, PR run 46378379957: Test 73 seconds, whole run 85 seconds; main push 46378680336 passed with Test 60 seconds and Check 117 seconds | Passed 2026-11-30 |
+| v0.4.11 release assets and checksums | Release run [46379015499](https://github.com/billy-enrizky/baton/actions/runs/46379015499), tag `v0.4.11`, five archives plus `SHA256SUMS`; all five sums verified; the run took 6 minutes 40 seconds | Passed 2026-11-30 |
+| v0.4.11 immutable latest release | `isDraft=false`, `isPrerelease=false`, `isImmutable=true`, `releases/latest=v0.4.11` | Passed 2026-11-30 |
+| v0.4.11 Homebrew formula | Tap commit `118b3d8`, strict audit, reinstall, and `brew test` at 0.4.11; the Homebrew binary passed the approval plus question probe and the idle CPU budget | Passed 2026-11-30 |
+| v0.4.11 curl install | Published `install.sh` installed 0.4.11 at `~/.local/bin/baton`; the binary reports 0.4.11 and measures 0.00 percent idle CPU in five two-second windows | Passed 2026-11-30 |
+| v0.4.11 installed feature smoke | Installed 0.4.11 passed the approval and question probe three consecutive times, the PTY slash probe at `slash-probe-1796026699`, the 66-command sweep at `slash-sweep-1796026846`, and the idle CPU budget | Passed 2026-11-30 |
+| v0.4.11 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the fake ACP approval and question probes pass | Blocked on provider credit |
 | Idle CPU redraw acceptance | PR #509, PR run 46371856570: Test 60 seconds, Check 40 seconds, whole run 76 seconds; main push 46372055212 passed in 2 minutes 5 seconds. Idle CPU moved from 12.81 percent p50 and 13.26 percent maximum to 0.00 percent p50 and maximum; the pre-change negative control measured 11.45 percent and failed the 1.0 percent budget. The suite is 1,466 tests and all 60 formal gates pass | Passed 2026-11-30 |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
@@ -604,6 +618,16 @@ The loop now starts each pass clean and sets a redraw flag only for an input eve
 The change did not trade responsiveness or memory for CPU. Debug typing p50 passed at 11.46 ms, slash p50 at 2.41 ms, and debug and release startup gates passed at 1.39 and 1.38 spawn ratios. A direct binary A/B measured 21.70 MB idle and 23.95 MB provider peak against 21.80 MB and 24.38 MB before. Format debt stayed at 487 and Clippy debt at 56.
 
 Coverage: 1,466 tests, all 60 formal gates, the PTY slash probe, the 66-command sweep, background-turn, pane, plan, question, approval, typing, slash, startup, RSS A/B, doc links, 325 parity paths, the Mintlify export, gate integrity, and the CI and debt selftests. The formal log is `local_docs/verification/evidence/idle-cpu-formal-final-1796022342.log`.
+
+## Provider question delivery order
+
+The installed 0.4.10 approval probe failed twice while the debug binary passed. The fake Antigravity agent sent a question for the next turn, but the TUI never painted it and cancelled the request when the probe timed out.
+
+The event loop drained provider turn frames before engine lifecycle frames. `TurnStarted` also cleared every pending approval and question. Release timing let the new question enter the TUI, then let a queued start or finish frame clear it before the first draw. The fixed loop applies engine lifecycle first. `TurnStarted` no longer clears pending interactions; `TurnFinished`, `TurnFailed`, and `TurnInterrupted` own that cleanup. `a_turn_start_keeps_a_pending_interaction` covers the start side.
+
+The fixed release build passed the approval probe five consecutive times. The installed 0.4.11 binary passed three more times and the Homebrew 0.4.11 binary passed once. Each run selected approval `opt-reject`, Antigravity question `opt-sqlite`, and xAI multi-select answers `CI` and `Installer`.
+
+The 0.4.10 release remains immutable and is marked superseded in its release notes. v0.4.11 is the current latest release.
 
 ## Review record
 

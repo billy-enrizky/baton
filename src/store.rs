@@ -4212,17 +4212,28 @@ impl BatonStore {
         Ok(Some(text))
     }
 
-    /// Rewrites the whole queue in one transaction, preserving the given order.
-    pub fn replace_queued_messages(&self, thread_id: &str, messages: &[String]) -> Result<()> {
+    /// Rewrites the caller's snapshot of the queue in one transaction,
+    /// preserving the given order. `expected_len` is the number of rows the
+    /// caller read; rows appended after that (a concurrent `baton_send`) are
+    /// preserved and the new list is inserted after them.
+    pub fn replace_queued_messages(
+        &self,
+        thread_id: &str,
+        messages: &[String],
+        expected_len: usize,
+    ) -> Result<()> {
         let tx = self.write()?;
         tx.execute(
-            "DELETE FROM queued_messages WHERE thread_id = ?",
-            params![thread_id],
+            "DELETE FROM queued_messages WHERE id IN (
+                SELECT id FROM queued_messages WHERE thread_id = ? ORDER BY id LIMIT ?
+             )",
+            params![thread_id, expected_len as i64],
         )?;
+        let created_at = now_iso();
         for text in messages {
             tx.execute(
                 "INSERT INTO queued_messages (thread_id, text, created_at) VALUES (?, ?, ?)",
-                params![thread_id, text, now_iso()],
+                params![thread_id, text, created_at],
             )?;
         }
         tx.commit()?;
@@ -5462,6 +5473,41 @@ mod tests {
         );
         assert!(store.remove_schedule(&row.id).unwrap());
         assert!(store.list_schedules().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_the_queue_preserves_a_follow_up_added_after_the_snapshot() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queued".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.enqueue_message(&thread.id, "first").unwrap();
+        let snapshot = store.list_queued_messages(&thread.id).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        store.enqueue_message(&thread.id, "from mcp").unwrap();
+        store
+            .replace_queued_messages(&thread.id, &["edited".to_string()], snapshot.len())
+            .unwrap();
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["from mcp".to_string(), "edited".to_string()]
+        );
+        store
+            .replace_queued_messages(
+                &thread.id,
+                &["a".to_string(), "b".to_string()],
+                store.list_queued_messages(&thread.id).unwrap().len(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["a".to_string(), "b".to_string()]
+        );
     }
 
     #[test]

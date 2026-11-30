@@ -19,6 +19,7 @@
 - `/mcp` reads and writes `~/.baton/mcp.json`; entries carry `command`, `args`, `env`, and `enabled`
 - `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, and env values, skips disabled or incomplete servers, and names them in the notice
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
+- `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
 
 ## How to get to it
 Point an MCP client at `baton mcp`. The server's working directory decides the
@@ -48,6 +49,8 @@ cargo test --locked --lib sync::tests::mcp_sync_json_carries_only_the_harness_fi
 cargo test --locked --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
 cargo test --locked --lib sync::tests::mcp_registry_is_saved_with_private_permissions
 cargo test --locked --lib mcp_list_names_disabled_and_incomplete_servers
+cargo test --locked --lib mcp_toggle_flips_enabled_and_persists
+cargo test --locked --lib mcp_toggle_picker_flips_the_selected_server
 ```
 
 The TUI test writes a registry with one disabled server and one missing

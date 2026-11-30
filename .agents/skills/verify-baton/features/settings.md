@@ -3,6 +3,7 @@
 ## Sub-features
 - Global default session mode: `orchestrate` or `single`, persisted in `config.json` and applied to new sessions and `/new`.
 - Global terminal bell: `off` or `on`, persisted in `config.json` and applied to the current TUI immediately.
+- Global schedule missed-run policy: `coalesce` or `skip`, persisted as `schedule.missedRun` and read by the next host scan.
 - Available harness settings: permission, approval, sandbox, and key-name values shown read-only. The row does not claim to mirror every provider-owned current value.
 - The selected category's full option list, with the pending value marked.
 
@@ -12,7 +13,7 @@ The old `/settings` picker showed harness values as if Enter applied them, but E
 
 ## Goals and non-goals
 
-Goals: make Baton-owned preferences writable, show their current value, list the selected category's complete choices, update the live bell, preserve unrelated config keys, and refuse to overwrite a malformed config.
+Goals: make Baton-owned preferences writable, show their current value, list the selected category's complete choices, update the live bell, apply the schedule policy on the next host scan, preserve unrelated config keys, and refuse to overwrite a malformed config.
 
 Non-goals: writing harness-owned configuration from a generic picker, editing keymap or managed policy files, profile management, and synchronized edits from another process.
 

@@ -18,7 +18,7 @@ Non-goals:
 
 - Adding or removing a schedule while a detached host owns the store. The TUI manages the store it owns, and a socket path is the next slice.
 - Per-schedule enable flags beyond pause and resume.
-- A configurable missed-run policy, or a DST policy beyond resolving a skipped wall time to the next matching minute.
+- A DST policy beyond resolving a skipped wall time to the next matching minute.
 - Notifications, retries, or a per-schedule concurrency limit.
 
 ## Sub-features
@@ -34,7 +34,7 @@ Non-goals:
 - `/schedule` opens a TUI view of every row with its on or off state, id, next run, thread, expression, and prompt. `p` pauses or resumes the selected row, `d` removes it after a second press, and Enter opens its thread. `/schedule pause <id>`, `/schedule resume <id>`, and `/schedule remove <id>` act directly. Each real change writes an audit row as `tui`.
 - `/schedule add [thread]` opens a three-field form: the thread, the cron, and the prompt. A full id or unique prefix in the command resolves into the thread field before the form opens, an unknown or ambiguous prefix is refused with a notice, and a blank field uses the active thread. Typing `/schedule add ` completes every thread by id and title. Tab cycles fields, Enter advances and then submits, and Esc cancels. An invalid expression, an empty prompt, or an unknown or ambiguous thread prefix shows an error in the form and changes nothing. A successful add inserts the row, writes `schedule.add` as `tui`, and opens the refreshed view; a failed audit deletes the row.
 - A claimed run writes `schedule.trigger` with actor `scheduler`, confirmation `host_schedule`, the schedule id as the target, and the thread id. A failed audit write skips the run instead of starting an unaudited turn.
-- Each fire computes the next occurrence from the current time, so an outage that passed several occurrences produces one run when the host returns and then moves to the next future occurrence. Missed ticks are not replayed.
+- A tick counts as missed when at least one later occurrence was also due before the host scanned. The default `schedule.missedRun` value `coalesce` fires one run and moves to the next future occurrence. `skip` advances with `skip_schedule` and no run, writes `schedule.skip`, and leaves `last_run_at` unchanged. An on-time tick always fires under either policy. `/settings` writes the policy as `schedule_missed_run`.
 - An invalid stored expression, or one whose next occurrence cannot be computed, moves the row forward one hour with `defer_schedule` instead of `claim_schedule`. The tick is consumed so the row cannot spin, but `last_run_at` stays empty because no run happened.
 - The host posts the prompt into the thread through its project engine pool, using the thread's permission mode and prepending its active goal.
 - An archived thread or a stored expression that no longer parses is skipped and logged. The claim has already advanced, so neither path hot-loops.
@@ -45,7 +45,7 @@ Non-goals:
 
 `src/store.rs` adds the `schedules` table and the optimistic `claim_schedule` update. The claim sets `last_run_at` to the expected due time and `next_run_at` to the new run only when the stored due time still matches.
 
-`src/serve.rs` runs `schedule_loop` on the host runtime. `fire_due_schedules` is a separate function so a test can call one tick against a real store and a fake engine link. The loop is aborted before the host engine stops.
+`src/serve.rs` runs `schedule_loop` on the host runtime. `fire_due_schedules_at` takes the clock so a test can pin a missed tick, and `due_tick_was_missed` compares the due time with the next occurrence after it. The policy comes from `config::missed_run_policy`, whose unknown values fall back to `coalesce`. The loop is aborted before the host engine stops. The `schedule-policy-state-machine` gate checks that a skip never runs, a coalesced tick fires once, an on-time tick fires, and the next run always moves forward.
 
 ## Alternatives considered
 

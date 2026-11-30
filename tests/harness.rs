@@ -269,6 +269,7 @@ fn resolve_config_precedence() {
         &baton::config::BatonConfigFile {
             notifications: Default::default(),
             terminal: Default::default(),
+            schedule: Default::default(),
             profiles: Default::default(),
             active_profiles: Default::default(),
             providers,

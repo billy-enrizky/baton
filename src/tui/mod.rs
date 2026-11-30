@@ -1105,6 +1105,7 @@ enum Overlay {
 enum SettingsAction {
     DefaultMode,
     Bell,
+    ScheduleMissedRun,
     ReadOnly,
 }
 
@@ -1114,6 +1115,7 @@ impl SettingsAction {
         match self {
             SettingsAction::DefaultMode => "default_mode",
             SettingsAction::Bell => "bell",
+            SettingsAction::ScheduleMissedRun => "schedule_missed_run",
             SettingsAction::ReadOnly => "read_only",
         }
     }
@@ -12527,6 +12529,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
     let mode_values = ["orchestrate", "single"];
     let default_mode = crate::config::get_default_session_mode(&state.home);
     let bell = crate::config::notifications(&state.home).bell;
+    let missed_run = crate::config::missed_run_policy(&state.home);
     let mut categories = vec![
         SettingsCategory {
             label: "default session mode".to_string(),
@@ -12542,6 +12545,17 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             values: vec!["off".to_string(), "on".to_string()],
             current: usize::from(bell),
             action: SettingsAction::Bell,
+        },
+        SettingsCategory {
+            label: "schedule missed run".to_string(),
+            values: vec![
+                crate::config::MissedRunPolicy::Coalesce
+                    .as_str()
+                    .to_string(),
+                crate::config::MissedRunPolicy::Skip.as_str().to_string(),
+            ],
+            current: usize::from(missed_run == crate::config::MissedRunPolicy::Skip),
+            action: SettingsAction::ScheduleMissedRun,
         },
     ];
     categories.extend(
@@ -12577,6 +12591,12 @@ fn write_global_setting(
             let enabled = value == "on";
             file.notifications.bell = enabled;
             format!("notifications bell {}", if enabled { "on" } else { "off" })
+        }
+        SettingsAction::ScheduleMissedRun => {
+            let policy = crate::config::MissedRunPolicy::parse(value)
+                .ok_or_else(|| "invalid missed-run choice".to_string())?;
+            file.schedule.missed_run = Some(policy.as_str().to_string());
+            format!("schedule missed run set to {}", policy.as_str())
         }
         SettingsAction::ReadOnly => return Err("setting is read-only".to_string()),
     };
@@ -25766,6 +25786,7 @@ mod tests {
         assert!(text.contains("claude + global"), "{text}");
         assert!(text.contains("default session mode: single"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
+        assert!(text.contains("schedule missed run: coalesce"), "{text}");
         assert!(text.contains("options: orchestrate | [single]"), "{text}");
         assert!(text.contains("permission mode | read-only"), "{text}");
         assert!(text.contains("api key | read-only"), "{text}");
@@ -25856,6 +25877,51 @@ mod tests {
     }
 
     #[test]
+    fn settings_picker_writes_the_schedule_missed_run_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            crate::config::missed_run_policy(home.path()),
+            crate::config::MissedRunPolicy::Coalesce
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/settings");
+        for _ in 0..2 {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Down),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Right),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(
+            crate::config::missed_run_policy(home.path()),
+            crate::config::MissedRunPolicy::Skip
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("schedule missed run set to skip")
+        );
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(events
+            .iter()
+            .any(|event| event.target.as_deref() == Some("schedule_missed_run")));
+    }
+
+    #[test]
     fn a_setting_that_cannot_be_recorded_still_saves_and_says_so() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("baton.sqlite");
@@ -25895,7 +25961,7 @@ mod tests {
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
 
-        for _ in 0..2 {
+        for _ in 0..3 {
             handle_key(
                 &mut state,
                 &store,

@@ -2394,14 +2394,40 @@ pub async fn schedule_loop(store: Arc<Mutex<BatonStore>>, home: PathBuf, pool: E
     }
 }
 
+/// A due tick was missed when at least one later occurrence was also due
+/// before `now`, so no host was running through that tick's period.
+pub fn due_tick_was_missed(
+    expression: &crate::schedule::CronSchedule,
+    fired_for: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let Ok(due_at) = chrono::DateTime::parse_from_rfc3339(fired_for) else {
+        return false;
+    };
+    match crate::schedule::next_after_in(expression, due_at.with_timezone(&chrono::Utc)) {
+        Ok(next_after_due) => now >= next_after_due,
+        Err(_) => false,
+    }
+}
+
 pub fn fire_due_schedules(
     store: &Arc<Mutex<BatonStore>>,
     home: &Path,
     pool: &EnginePool,
 ) -> anyhow::Result<()> {
-    let now = chrono::Utc::now();
-    let now_local = chrono::Local::now();
+    fire_due_schedules_at(store, home, pool, chrono::Utc::now())
+}
+
+fn fire_due_schedules_at(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &Path,
+    pool: &EnginePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let now_local = now.with_timezone(&chrono::Local);
     let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let policy = crate::config::missed_run_policy(home);
+    let installation = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
     let due = store.lock().unwrap().due_schedules_at(&now_text)?;
     for row in due {
         let short = &row.id[..8.min(row.id.len())];
@@ -2431,6 +2457,43 @@ pub fn fire_due_schedules(
                 continue;
             }
         };
+        let missed = due_tick_was_missed(&expression, &row.next_run_at, now);
+        if missed && policy == crate::config::MissedRunPolicy::Skip {
+            if !store
+                .lock()
+                .unwrap()
+                .skip_schedule(&row.id, &row.next_run_at, &next)?
+            {
+                continue;
+            }
+            let payload = serde_json::json!({
+                "thread_id": row.thread_id,
+                "expression": row.expression,
+                "missed_for": row.next_run_at,
+                "next_run_at": next,
+                "policy": "skip",
+            });
+            match crate::audit::event(
+                crate::audit::SCHEDULER_ACTOR,
+                &installation,
+                Some(&row.id),
+                Some(&row.thread_id),
+                crate::audit::AuditAction::ScheduleSkip,
+                &payload,
+            ) {
+                Ok(audit) => {
+                    if let Err(error) = store.lock().unwrap().append_audit_event(&audit) {
+                        eprintln!("baton: schedule {short} skip audit failed: {error}");
+                    }
+                }
+                Err(error) => eprintln!("baton: schedule {short} skip audit failed: {error}"),
+            }
+            eprintln!("baton: schedule {short} skipped a missed run");
+            continue;
+        }
+        if missed {
+            eprintln!("baton: schedule {short} fired a missed run once");
+        }
         if !store
             .lock()
             .unwrap()
@@ -2455,10 +2518,11 @@ pub fn fire_due_schedules(
             "expression": row.expression,
             "fired_for": row.next_run_at,
             "next_run_at": next,
+            "missed": missed,
         });
         let audit = crate::audit::event(
             crate::audit::SCHEDULER_ACTOR,
-            &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+            &installation,
             Some(&row.id),
             Some(&thread.id),
             crate::audit::AuditAction::ScheduleTrigger,
@@ -2596,6 +2660,100 @@ mod tests {
             receiver.try_recv().is_err(),
             "the skipped occurrences are not replayed"
         );
+    }
+
+    #[test]
+    fn due_tick_is_missed_only_after_a_later_occurrence_was_due() {
+        let expression = crate::schedule::parse("*/15 * * * *").unwrap();
+        let fired_for = "2026-11-27T10:15:00.000Z";
+        let at = |text: &str| text.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        assert!(!due_tick_was_missed(
+            &expression,
+            fired_for,
+            at("2026-11-27T10:29:00.000Z")
+        ));
+        assert!(due_tick_was_missed(
+            &expression,
+            fired_for,
+            at("2026-11-27T10:30:00.000Z")
+        ));
+        assert!(!due_tick_was_missed(
+            &expression,
+            "not a timestamp",
+            at("2026-11-27T10:30:00.000Z")
+        ));
+    }
+
+    #[test]
+    fn fire_due_schedules_skips_a_missed_run_under_the_skip_policy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"schedule":{"missedRun":"skip"}}"#,
+        )
+        .unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let row = store
+            .lock()
+            .unwrap()
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "0 * * * *",
+                "2026-11-30T09:00:00.000Z",
+            )
+            .unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_schedules_at(
+            &store,
+            home.path(),
+            &pool,
+            "2026-11-30T12:03:00.000Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(receiver.try_recv().is_err(), "a missed run is not replayed");
+        let rows = store.lock().unwrap().list_schedules().unwrap();
+        assert_eq!(rows[0].last_run_at, None);
+        assert_eq!(rows[0].next_run_at, "2026-11-30T13:00:00.000Z");
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit.iter().any(|event| {
+            event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)
+        }));
+        assert!(!audit.iter().any(|event| event.action == "schedule.trigger"));
+    }
+
+    #[test]
+    fn fire_due_schedules_still_runs_on_time_under_the_skip_policy() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"schedule":{"missedRun":"skip"}}"#,
+        )
+        .unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        store
+            .lock()
+            .unwrap()
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "0 * * * *",
+                "2026-11-30T12:00:00.000Z",
+            )
+            .unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_schedules_at(
+            &store,
+            home.path(),
+            &pool,
+            "2026-11-30T12:03:00.000Z".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(receiver.try_recv().is_ok(), "an on-time tick still runs");
     }
 
     #[test]

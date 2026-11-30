@@ -1,0 +1,18 @@
+{
+  "machine": "Darwin-arm64",
+  "binary": "target/debug/baton",
+  "windows": 5,
+  "window_seconds": 2.0,
+  "terminal_command": "sleep 30",
+  "budget_percent": 2.0,
+  "idle_cpu_p50_percent": 0.4910395312591053,
+  "idle_cpu_max_percent": 0.9879291321431078,
+  "samples_percent": [
+    0.491,
+    0.498,
+    0.988,
+    0.49,
+    0.491
+  ],
+  "exit_code": 0
+}

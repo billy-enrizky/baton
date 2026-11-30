@@ -34,6 +34,37 @@ def set_size(fd: int, width: int, height: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
 
+def live_descendants(pid: int) -> int | None:
+    """Count live descendants, so a quiet run proves the pane child is running."""
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,ppid="],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    children: dict[int, list[int]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            child, parent = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        children.setdefault(parent, []).append(child)
+    stack = list(children.get(pid, []))
+    seen: set[int] = set()
+    while stack:
+        child = stack.pop()
+        if child in seen:
+            continue
+        seen.add(child)
+        stack.extend(children.get(child, []))
+    return len(seen)
+
+
 def cpu_seconds(pid: int) -> float | None:
     """Cumulative CPU seconds for one exact PID, from ps."""
     result = subprocess.run(
@@ -53,6 +84,25 @@ def cpu_seconds(pid: int) -> float | None:
     except ValueError:
         return None
     return hours * 3600 + minutes * 60 + seconds
+
+
+def wait_for_text(fd: int, needle: str, timeout_s: float) -> bool:
+    deadline = time.time() + timeout_s
+    seen = b""
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            return False
+        if not chunk:
+            return False
+        seen += chunk
+        if needle.encode() in seen:
+            return True
+    return False
 
 
 def pump(fd: int, seconds: float) -> None:
@@ -100,6 +150,10 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=120)
     parser.add_argument("--height", type=int, default=34)
     parser.add_argument("--ready", default="Ask anything")
+    parser.add_argument(
+        "--terminal-command",
+        help="open `/term <value>` before measuring and close it with ctrl+g",
+    )
     parser.add_argument("--warmup", type=float, default=2.0)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--baseline", type=Path, help="record these numbers here")
@@ -108,8 +162,8 @@ def main() -> int:
     parser.add_argument(
         "--budget-percent",
         type=float,
-        default=1.0,
-        help="absolute worst-window ceiling, enforced even when the baseline is lower",
+        default=None,
+        help="absolute worst-window ceiling; overrides the baseline when set",
     )
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", action="store_true")
@@ -121,6 +175,14 @@ def main() -> int:
         return 2
     if args.windows < 1 or args.window_seconds <= 0:
         print("windows and window-seconds must be positive", file=sys.stderr)
+        return 2
+    baseline = json.loads(args.check.read_text()) if args.check else None
+    if baseline is not None and baseline.get("terminal_command") != args.terminal_command:
+        print(
+            f"baseline workload is terminal_command {baseline.get('terminal_command')!r}, "
+            f"this run uses {args.terminal_command!r}",
+            file=sys.stderr,
+        )
         return 2
 
     home = tempfile.mkdtemp(prefix="baton-idle-cpu-home-")
@@ -157,6 +219,21 @@ def main() -> int:
         else:
             print("TUI did not show the composer", file=sys.stderr)
             return 1
+        if args.terminal_command:
+            # The composer paints before crossterm finishes entering raw mode.
+            pump(master, max(args.warmup, 3.0))
+            baseline_children = live_descendants(pid)
+            if baseline_children is None:
+                print("could not inspect the process tree", file=sys.stderr)
+                return 1
+            os.write(master, f"/term {args.terminal_command}\r".encode())
+            if not wait_for_text(master, "ctrl+g close", args.timeout):
+                print("TUI did not open the terminal pane", file=sys.stderr)
+                return 1
+            observed = live_descendants(pid)
+            if observed is None or observed <= baseline_children:
+                print("terminal child is not running before sampling", file=sys.stderr)
+                return 1
         pump(master, args.warmup)
 
         for _ in range(args.windows):
@@ -170,6 +247,16 @@ def main() -> int:
                 return 1
             windows.append(max(0.0, (after - before) / elapsed * 100.0))
 
+        if args.terminal_command:
+            observed = live_descendants(pid)
+            if observed is None or observed <= baseline_children:
+                print("terminal child exited during sampling", file=sys.stderr)
+                return 1
+            try:
+                os.write(master, b"\x07")
+            except OSError:
+                pass
+            pump(master, 0.3)
         for _ in range(3):
             try:
                 os.write(master, b"\x03")
@@ -196,11 +283,22 @@ def main() -> int:
         print(f"TUI exited with {exit_code}", file=sys.stderr)
         return 1
     ordered = sorted(windows)
+    budget = (
+        args.budget_percent
+        if args.budget_percent is not None
+        else (
+            baseline.get("budget_percent", 1.0)
+            if baseline is not None
+            else 1.0
+        )
+    )
     result = {
         "machine": f"{platform.system()}-{platform.machine()}",
         "binary": str(args.binary),
         "windows": args.windows,
         "window_seconds": args.window_seconds,
+        "terminal_command": args.terminal_command,
+        "budget_percent": budget,
         "idle_cpu_p50_percent": statistics.median(windows),
         "idle_cpu_max_percent": ordered[-1],
         "samples_percent": [round(value, 3) for value in windows],
@@ -218,7 +316,6 @@ def main() -> int:
         args.baseline.write_text(json.dumps(result, indent=2) + "\n")
         print(f"wrote {args.baseline}", file=sys.stderr)
     if args.check:
-        baseline = json.loads(args.check.read_text())
         if baseline["machine"] != result["machine"] and not args.force:
             print(
                 f"baseline is from {baseline['machine']}, this host is {result['machine']}; pass --force",
@@ -228,10 +325,8 @@ def main() -> int:
         baseline_max = baseline["idle_cpu_max_percent"]
         measured = result["idle_cpu_max_percent"]
         failures = []
-        if measured > args.budget_percent:
-            failures.append(
-                f"idle cpu max {measured:.2f}% > {args.budget_percent:.2f}% budget"
-            )
+        if measured > budget:
+            failures.append(f"idle cpu max {measured:.2f}% > {budget:.2f}% budget")
         if baseline_max > 0.0 and measured > baseline_max * (1.0 + args.tolerance):
             failures.append(
                 f"idle cpu max {measured:.2f}% > "

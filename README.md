@@ -685,13 +685,13 @@ The token file must be a regular file with mode 0600 and a value of 32 to 512 ch
 
 Baton reads the token at startup. On Unix, replace the file and send SIGHUP to reload it without dropping the listener. An invalid file keeps the current token. On Windows, restart the server.
 
-Add `--read-only` to hide `baton_fork` and refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
+Add `--read-only` to hide `baton_fork` and `baton_send` and refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
 
 ### 11.2 Tools
 
-The server exposes 15 tools: `baton_doctor`, `baton_status`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_activity`, `baton_memories`, and `baton_fork`.
+The server exposes 16 tools: `baton_doctor`, `baton_status`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_send`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_activity`, `baton_memories`, and `baton_fork`.
 
-The server only reads state, except for `baton_queue` clear and `baton_fork`, which creates a new thread and leaves the source unchanged.
+The server only reads state, except for `baton_send`, which queues a follow-up for an existing thread, `baton_queue` clear, and `baton_fork`, which creates a new thread and leaves the source unchanged. A queued follow-up runs after the current turn through the same durable queue the TUI drains; with no turn running it waits until the next turn. Every send writes a `queue.add` audit row with the actor recorded as `mcp_stdio`.
 
 ### 11.3 JSON streams
 

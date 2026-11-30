@@ -97,13 +97,19 @@ def run(binary: str, evidence: Path) -> dict:
             "baton_messages", "baton_search", "baton_latest_diff", "baton_doctor",
             "baton_processes", "baton_orchestration_runs",
             "baton_orchestration_report", "baton_fork", "baton_activity",
-            "baton_memories",
+            "baton_memories", "baton_send",
         }
         status_error, status = rpc.tool("baton_status")
         turns_error, turns = rpc.tool("baton_turns")
         agents_error, agents = rpc.tool("baton_agents")
         threads_error, threads = rpc.tool("baton_threads")
         doctor_error, doctor = rpc.tool("baton_doctor")
+        send_error, send = rpc.tool(
+            "baton_send", {"thread": thread_id, "text": "probe follow-up"}
+        )
+        clear_error, cleared = rpc.tool(
+            "baton_queue", {"thread": thread_id, "clear": True}
+        )
         unknown_error, unknown = rpc.tool("baton_not_a_tool")
 
         process.stdin.close()
@@ -130,6 +136,10 @@ def run(binary: str, evidence: Path) -> dict:
         queue_clear_response = read_only.call(
             "tools/call",
             {"name": "baton_queue", "arguments": {"clear": True, "thread": thread_id}},
+        )
+        send_read_only_response = read_only.call(
+            "tools/call",
+            {"name": "baton_send", "arguments": {"text": "blocked"}},
         )
         queue_read_error, queue_read = read_only.tool(
             "baton_queue", {"thread": thread_id}
@@ -194,15 +204,22 @@ def run(binary: str, evidence: Path) -> dict:
             "doctor_error": doctor_error,
             "doctor_ready": doctor.get("ready"),
             "doctor_next_action": doctor.get("next_action"),
+            "send_error": send_error,
+            "send_queued": send.get("queued"),
+            "send_count": send.get("count"),
+            "send_clear_error": clear_error,
+            "send_clear_count": cleared.get("count"),
             "unknown_error": unknown_error,
             "unknown_text": unknown,
             "exit_code": exit_code,
             "stderr": stderr[-300:],
             "read_only_tool_count": len(read_only_tools),
             "read_only_fork_hidden": "baton_fork" not in read_only_tools,
+            "read_only_send_hidden": "baton_send" not in read_only_tools,
             "read_only_queue_listed": "baton_queue" in read_only_tools,
             "read_only_instructions": read_only_init["result"]["instructions"],
             "read_only_fork_error": (fork_response.get("error") or {}).get("code"),
+            "read_only_send_error": (send_read_only_response.get("error") or {}).get("code"),
             "read_only_queue_clear_error": (queue_clear_response.get("error") or {}).get("code"),
             "read_only_queue_list_error": queue_read_error,
             "read_only_queue_count": queue_read.get("count"),
@@ -233,6 +250,13 @@ def run(binary: str, evidence: Path) -> dict:
             and not agents_error
             and agents.get("count") == 0
             and not turns_error
+            and not send_error
+            and send.get("queued") is True
+            and send.get("count") == 1
+            and not clear_error
+            and cleared.get("count") == 0
+            and "baton_send" not in read_only_tools
+            and (send_read_only_response.get("error") or {}).get("code") == -32003
             and turns.get("count") == 0
             and not threads_error
             and threads.get("count") == 1
@@ -241,7 +265,7 @@ def run(binary: str, evidence: Path) -> dict:
             and unknown_error
             and "unknown baton tool" in json.dumps(unknown)
             and exit_code == 0
-            and result["read_only_tool_count"] == len(required) - 1
+            and result["read_only_tool_count"] == len(required) - 2
             and result["read_only_fork_hidden"]
             and result["read_only_queue_listed"]
             and "read-only" in result["read_only_instructions"]

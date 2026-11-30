@@ -17,6 +17,7 @@ pub mod grep;
 pub mod handoff;
 pub mod harness_config;
 pub mod inbox;
+pub mod keymap;
 pub mod mcp;
 pub mod memory;
 pub mod memory_files;

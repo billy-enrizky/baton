@@ -122,6 +122,10 @@ impl ColorConstants {
 }
 
 const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// A live spinner or terminal needs a frame every 32 ms. A settled TUI only
+/// checks for background events four times a second and draws when one arrives.
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(32);
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const LOGO_ROWS: [&str; 6] = [
     "██████╗  █████╗ █████████╗  ██████╗ ███╗   ██╗",
     "██╔══██╗██╔══██╗╚══██╔══╝ ██╔═══██╗████╗  ██║",
@@ -1717,46 +1721,62 @@ pub fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut spinner_frame = 0usize;
+    let mut redraw = true;
     while !state.quit {
         while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
             apply_turn_event_for_thread(&mut state, event_thread, event);
+            redraw = true;
         }
         while let Ok(event) = engine_event_receiver.try_recv() {
             apply_engine_event(&mut state, &store, event, &engine_command_sender);
+            redraw = true;
         }
         while let Ok(event) = orchestration_receiver.try_recv() {
             apply_orchestration_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = native_rewind_receiver.try_recv() {
             apply_native_rewind_event(&mut state, &store, event);
+            redraw = true;
         }
         let mut files_events = Vec::new();
         while let Ok(event) = state.files_picker_receiver.try_recv() {
             files_events.push(event);
+        }
+        if !files_events.is_empty() {
+            redraw = true;
         }
         for event in files_events {
             apply_files_picker_event(&mut state, event);
         }
         while let Ok(event) = state.file_ref_receiver.try_recv() {
             apply_file_ref_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = state.issue_picker_receiver.try_recv() {
             apply_issue_picker_event(&mut state, event);
+            redraw = true;
         }
         let mut grep_events = Vec::new();
         while let Ok(event) = state.grep_picker_receiver.try_recv() {
             grep_events.push(event);
+        }
+        if !grep_events.is_empty() {
+            redraw = true;
         }
         for event in grep_events {
             apply_grep_picker_event(&mut state, event);
         }
         while let Ok(event) = state.shell_receiver.try_recv() {
             apply_shell_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = state.setup_receiver.try_recv() {
             apply_setup_event(&mut state, event);
+            redraw = true;
         }
         if let Some(open) = state.pending_editor_open.take() {
+            redraw = true;
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             match suspend_tui(&mut terminal) {
                 Ok(()) => {
@@ -1782,6 +1802,7 @@ pub fn run_tui(
             }
         }
         if let Some(login) = state.pending_login.take() {
+            redraw = true;
             let PendingLogin { provider, command } = login;
             match suspend_tui(&mut terminal) {
                 Ok(()) => {
@@ -1812,7 +1833,11 @@ pub fn run_tui(
                 }
             }
         }
-        if crossterm::event::poll(Duration::from_millis(32))? {
+        if state.needs_animation() {
+            redraw = true;
+        }
+        if crossterm::event::poll(state.poll_interval())? {
+            redraw = true;
             match crossterm::event::read()? {
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Press {
@@ -1840,11 +1865,18 @@ pub fn run_tui(
             }
             let _ = pane.pump();
         }
-        spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
-        terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+        if redraw {
+            spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
+            terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+            redraw = false;
+        }
         // Sample after the first draw so startup is never delayed by a sampler;
         // the next frame shows the badge.
+        let previous_pressure = state.host_pressure.clone();
         state.refresh_host_pressure();
+        if state.host_pressure != previous_pressure {
+            redraw = true;
+        }
     }
 
     terminal::disable_raw_mode()?;
@@ -23436,6 +23468,61 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
 }
 
 impl TuiState {
+    /// A current turn, background turn, orchestration, loading picker, or live
+    /// terminal needs continuous frame ticks for its spinner or PTY output.
+    fn needs_animation(&self) -> bool {
+        let turn_spinner = self.running
+            && (self
+                .tool_lines
+                .iter()
+                .any(|line| matches!(line.status, ToolStatus::Running))
+                || (self.tool_lines.is_empty() && self.streaming_text.is_empty()));
+        let background_spinner = self.background_runs.values().any(|run| {
+            run.running
+                && (run
+                    .tool_lines
+                    .iter()
+                    .any(|line| matches!(line.status, ToolStatus::Running))
+                    || (run.tool_lines.is_empty() && run.streaming_text.is_empty()))
+        });
+        let loading_picker = matches!(
+            self.overlay,
+            Overlay::FilesPicker { loading: true, .. } | Overlay::GrepPicker { loading: true, .. }
+        );
+        turn_spinner
+            || background_spinner
+            || self.orchestration_pending
+            || loading_picker
+            || self.secondary_terminal.is_some()
+            || matches!(self.overlay, Overlay::Terminal { .. })
+    }
+
+    /// Fast polling is only for work that can produce an event soon. With no
+    /// work in flight, the OS wakes the key poll and the 250 ms timer is only a
+    /// background-channel check.
+    fn poll_interval(&self) -> Duration {
+        let waiting = self.running
+            || self.orchestration_pending
+            || !self.parallel_turns.is_empty()
+            || !self.background_runs.is_empty()
+            || self.native_rewind_running
+            || self.shell_running
+            || self.setup_run.as_ref().is_some_and(|run| run.running)
+            || self.file_ref.loading
+            || self.limits_refreshing.is_some()
+            || matches!(
+                self.overlay,
+                Overlay::FilesPicker { loading: true, .. }
+                    | Overlay::GrepPicker { loading: true, .. }
+                    | Overlay::IssuePicker { loading: true, .. }
+            );
+        if waiting || self.needs_animation() {
+            ACTIVE_POLL_INTERVAL
+        } else {
+            IDLE_POLL_INTERVAL
+        }
+    }
+
     /// Refreshes the status-bar badge at most once per interval, so a draw
     /// never spawns a sampler and an idle terminal costs one small read per 30
     /// seconds.
@@ -28763,6 +28850,70 @@ mod tests {
                 .any(|line| line.contains("! mem 6% | !! disk 4.0G")),
             "pressure badge missing from the status bar: {lines:?}"
         );
+    }
+
+    #[test]
+    fn idle_tui_does_not_request_frames_or_fast_polls() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        assert!(!state.needs_animation());
+        assert_eq!(state.poll_interval(), IDLE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn a_thinking_turn_animates_but_streaming_text_only_polls_fast() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        assert!(state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+
+        state.streaming_text = "answer".into();
+        assert!(!state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn a_background_thinking_turn_animates() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.background_runs.insert(
+            state.thread.id.clone(),
+            ThreadRunState {
+                running: true,
+                queued_provider: None,
+                streaming_text: String::new(),
+                tool_lines: Vec::new(),
+                live_subagents: Vec::new(),
+            },
+        );
+        assert!(state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
+    }
+
+    #[test]
+    fn a_loading_file_picker_animates() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: String::new(),
+            entries: Vec::new(),
+            filtered: Vec::new(),
+            base_query: String::new(),
+            line: None,
+            command_line: None,
+            recent: Vec::new(),
+            truncated: false,
+            loading: true,
+            request: 1,
+        };
+        assert!(state.needs_animation());
+        assert_eq!(state.poll_interval(), ACTIVE_POLL_INTERVAL);
     }
 
     #[test]

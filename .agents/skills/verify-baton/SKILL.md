@@ -105,6 +105,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 
 The slash sweep prints its own case count in `summary.json`, so this map never repeats the number and cannot go stale when a case is added; `ci/selftest.sh` rejects a restated count. The latest recorded run on 2026-11-28 at commit `0aff17c` used binary `54b429ab57aa154a8a2ab96eae3d781d43701a8f4499dac8f47a45a0dbf3adc3` and wrote evidence to `local_docs/verification/evidence/slash-sweep-1795861488`.
 | All advertised harnesses with ICA or an explicit account block | `scripts/harness_matrix_probe.py` | four small ICA turns; the live Claude turn is opt-in and Cursor is capability-only |
+| Idle CPU and redraw scheduling | `scripts/idle_cpu_probe.py` | zero; five two-second idle windows |
 
 Every probe accepts `--binary` (default `~/.cargo/bin/baton`) and `--evidence-dir`. To run it against a change before merge, pass `--binary target/debug/baton`.
 

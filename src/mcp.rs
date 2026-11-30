@@ -633,11 +633,19 @@ impl McpServer {
                 if let Some(thread) = self.store.get_thread(thread_id)? {
                     return Ok(thread);
                 }
-                self.store
+                let matches = self
+                    .store
                     .list_threads(None)?
                     .into_iter()
-                    .find(|thread| thread.id.starts_with(thread_id))
-                    .ok_or_else(|| anyhow::anyhow!("no thread matches {thread_id}"))
+                    .filter(|thread| thread.id.starts_with(thread_id))
+                    .collect::<Vec<_>>();
+                match matches.len() {
+                    0 => anyhow::bail!("no thread matches {thread_id}"),
+                    1 => Ok(matches.into_iter().next().unwrap()),
+                    _ => anyhow::bail!(
+                        "thread prefix {thread_id} is ambiguous; use a longer prefix or the full id"
+                    ),
+                }
             }
             None => self
                 .store
@@ -2479,6 +2487,24 @@ mod tests {
         assert_eq!(audit[0].actor, "mcp_stdio");
         assert_eq!(audit[0].confirmation, "stdio_spawner");
         assert_eq!(audit[0].thread_id.as_deref(), Some(thread_id.as_str()));
+    }
+
+    #[test]
+    fn resolve_thread_rejects_an_ambiguous_prefix() {
+        let server = server();
+        let second = server
+            .store
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: server.cwd.to_string_lossy().to_string(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let error = server.resolve_thread(Some("")).unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        let exact = server.resolve_thread(Some(&second.id)).unwrap();
+        assert_eq!(exact.id, second.id);
     }
 
     #[test]

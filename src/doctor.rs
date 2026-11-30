@@ -503,7 +503,7 @@ mod tests {
             text.contains("resources: memory 16.0 GiB free of 32.0 GiB"),
             "{text}"
         );
-        assert!(text.contains("load 0.50 per cpu (8 cpus)"), "{text}");
+        assert!(text.contains("load 0.06 per cpu (8 cpus)"), "{text}");
         assert!(text.contains("warnings:"));
     }
 

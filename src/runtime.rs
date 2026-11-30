@@ -231,7 +231,7 @@ impl Drop for TurnRunGuard {
 
 fn record_is_owned_here(record: &crate::store::TurnRow) -> bool {
     let pid = std::process::id();
-    record.owner_pid == Some(pid) && record.owner_start == crate::process::process_start(pid)
+    record.owner_pid == Some(pid) && record.owner_start == crate::process::current_process_start()
 }
 
 const QUIT_DISPOSE_TIMEOUT: Duration = Duration::from_secs(1);

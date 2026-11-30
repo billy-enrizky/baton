@@ -18,7 +18,11 @@ pub struct SystemProbe;
 
 impl ProcessProbe for SystemProbe {
     fn start(&self, pid: u32) -> Option<String> {
-        crate::process::process_start(pid)
+        if pid == std::process::id() {
+            crate::process::current_process_start()
+        } else {
+            crate::process::process_start(pid)
+        }
     }
 
     fn alive(&self, pid: u32, expected_start: Option<&str>) -> bool {

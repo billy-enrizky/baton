@@ -3349,9 +3349,8 @@ impl BatonStore {
         provider: ProviderId,
         model: Option<&str>,
     ) -> Result<()> {
-        let pid = std::process::id();
-        let owner_pid = i64::from(pid);
-        let owner_start = crate::process::process_start(pid);
+        let owner_pid = i64::from(std::process::id());
+        let owner_start = crate::process::current_process_start();
         self.write_execute(
             r#"INSERT INTO turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
                VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)
@@ -3430,9 +3429,8 @@ impl BatonStore {
             "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, 'user', ?, ?, ?, ?)",
             params![thread_id, turn, provider.as_str(), model, text, now_iso()],
         )?;
-        let pid = std::process::id();
-        let owner_pid = i64::from(pid);
-        let owner_start = crate::process::process_start(pid);
+        let owner_pid = i64::from(std::process::id());
+        let owner_start = crate::process::current_process_start();
         tx.execute(
             r#"INSERT INTO turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
                VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)

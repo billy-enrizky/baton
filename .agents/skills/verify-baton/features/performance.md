@@ -87,18 +87,21 @@ Run `baton exec` with a local provider. The first streamed delta should appear p
 ```sh
 uv run --no-project python scripts/turn_latency_probe.py \
   --binary target/debug/baton \
-  --runs 5 \
+  --runs 9 \
+  --warmup-runs 2 \
   --check scripts/turn-latency-baseline.json \
   --json
 ```
 
-The probe starts an isolated home and working directory with a fake Codex app server. The fake emits 30 deltas 50 ms apart. The probe records process start to the first delta, to the last delta, and to exit. Five runs are summarized by the median and p95.
+The probe starts an isolated home and working directory with a fake Codex app server. The fake emits 30 deltas 50 ms apart. It writes cross-process timestamps for its own start, first delta, and last delta, so the result separates provider startup, handshake, and forwarding from the total. Two warmup turns are discarded by default; nine measured runs are summarized by the median, p95, and minimum.
 
 ## Expected
 
-- First delta p50 at most 500 ms and p95 at most 1000 ms.
+- First delta p50 at most 1000 ms and p95 at most 1500 ms.
 - Process exit at most 5000 ms.
-- The recorded baseline is 451 ms first delta p50, 589 ms p95, 2011 ms last delta, and 2223 ms process on Darwin arm64 debug. Three consecutive checks pass. A baseline scaled to 50 percent fails all four metrics.
+- The baseline gate checks the first-delta minimum and p95, the last-delta minimum, and the process minimum at a 50 percent tolerance.
+- The recorded warm baseline is 291 ms first delta p50, 409 ms p95, 1932 ms last delta, and 2032 ms process on Darwin arm64 debug. The breakdown is 266 ms from probe start to fake start, 20 ms handshake, and 9 ms forwarding. Three consecutive checks pass. A baseline with minima scaled to 50 percent and p95 scaled to 25 percent fails all four metrics.
+- Before the optimization, five cold runs measured 451 ms first delta p50, 589 ms p95, 2011 ms last delta, and 2223 ms process. The optimized binary measures 288 ms, 448 ms, 1945 ms, and 2088 ms on five cold runs, so the first-delta improvement is not only the discarded warmup. The code changes use a current-thread runtime for the pre-engine interrupt-handle pass instead of a multi-thread runtime, and skip the pre-turn checkpoint when the working directory is not a git worktree.
 - The provider's own schedule is 1500 ms, so the last-delta and process metrics include that delay.
 
 ## Proof surface

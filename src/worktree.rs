@@ -174,14 +174,36 @@ pub fn repo_root(cwd: &Path) -> Result<PathBuf> {
 /// the main checkout's root, so memories and other project state do not split
 /// between the main tree and its workers.
 pub fn project_identity_root(cwd: &Path) -> Option<PathBuf> {
-    if let Ok(common) = git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
-        let common = PathBuf::from(common.trim());
-        if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
-            return common.parent().map(Path::to_path_buf);
+    match git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
+        Ok(common) => {
+            let common = PathBuf::from(common.trim());
+            if common.file_name().and_then(|name| name.to_str()) == Some(".git") {
+                return common.parent().map(Path::to_path_buf);
+            }
+            Some(common)
         }
-        return Some(common);
+        // A directory outside a repository is a normal project root, not a
+        // reason to ask git the same question a second time.
+        Err(error) if error.to_string().contains("not a git repository") => None,
+        Err(_) => repo_root(cwd).ok(),
     }
-    repo_root(cwd).ok()
+}
+
+/// A stored project root can become stale when a directory that was outside
+/// Git is later placed inside a repository. Only an exact non-Git root needs a
+/// second look; a real repository root or a worktree root already has a `.git`
+/// marker at the root itself.
+pub fn project_root_needs_refresh(cwd: &Path, stored_root: Option<&str>) -> bool {
+    let Some(stored_root) = stored_root else {
+        return false;
+    };
+    let stored_root = Path::new(stored_root);
+    if stored_root != cwd || cwd.join(".git").exists() {
+        return false;
+    }
+    cwd.ancestors()
+        .skip(1)
+        .any(|ancestor| ancestor.join(".git").exists())
 }
 
 /// The checkout that owns Claude's auto-memory for `cwd`. Unlike
@@ -1136,6 +1158,25 @@ mod tests {
             git(root.path(), &["show-ref", "--verify", &shipped_ref]).is_err(),
             "the local shipped branch is deleted after the worktree is removed"
         );
+    }
+
+    #[test]
+    fn project_identity_root_is_none_outside_git() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(project_identity_root(dir.path()), None);
+    }
+
+    #[test]
+    fn a_stored_non_git_root_refreshes_inside_a_repository() {
+        let outer = tempfile::tempdir().unwrap();
+        let cwd = outer.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let cwd_text = cwd.to_string_lossy().to_string();
+        assert!(!project_root_needs_refresh(&cwd, Some(&cwd_text)));
+        std::fs::create_dir(outer.path().join(".git")).unwrap();
+        assert!(project_root_needs_refresh(&cwd, Some(&cwd_text)));
+        std::fs::create_dir(cwd.join(".git")).unwrap();
+        assert!(!project_root_needs_refresh(&cwd, Some(&cwd_text)));
     }
 
     #[test]

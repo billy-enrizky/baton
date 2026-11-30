@@ -3015,6 +3015,14 @@ impl BatonStore {
         Ok(())
     }
 
+    pub fn set_thread_project_root(&self, id: &str, project_root: &str) -> Result<()> {
+        self.write_execute(
+            "UPDATE threads SET project_root = ?, updated_at = ? WHERE id = ?",
+            params![project_root, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
     /// Pins one provider's profile for this thread. An empty name means the
     /// provider entry; a missing row means "follow the global active profile".
     pub fn set_thread_profile(
@@ -6421,6 +6429,19 @@ mod tests {
         assert_eq!(
             thread.project_root.as_deref(),
             Some(work.path().to_string_lossy().as_ref())
+        );
+
+        store
+            .set_thread_project_root(&thread.id, "/new/project/root")
+            .unwrap();
+        assert_eq!(
+            store
+                .get_thread(&thread.id)
+                .unwrap()
+                .unwrap()
+                .project_root
+                .as_deref(),
+            Some("/new/project/root")
         );
 
         {

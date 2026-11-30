@@ -841,6 +841,10 @@ enum Overlay {
     McpPicker {
         selected: usize,
     },
+    McpTogglePicker {
+        selected: usize,
+        servers: Vec<(String, bool)>,
+    },
     SkillsPicker {
         selected: usize,
         skills: Vec<SkillChoice>,
@@ -4701,7 +4705,8 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/queue", _) => Some("queue [send <n> | edit <n> <text> | move <from> <to> | clear]"),
         ("/mcp", "add") => Some("mcp add <name> <command> [args...]"),
         ("/mcp", "remove") => Some("mcp remove <name>"),
-        ("/mcp", _) => Some("mcp list|add|remove|sync"),
+        ("/mcp", "toggle") => Some("mcp toggle <name>"),
+        ("/mcp", _) => Some("mcp list|add|remove|toggle|sync"),
         ("/copy", _) => Some("copy [reply number, 1 = latest]"),
         ("/help", _) => Some("help [all]"),
         ("/status", _) => Some("status (no arguments)"),
@@ -5153,6 +5158,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ("list", "list configured servers"),
                 ("add", "add a server"),
                 ("remove", "remove a server"),
+                ("toggle", "enable or disable a server"),
                 ("sync", "sync to all harnesses"),
             ] {
                 push_suggestion(&mut suggestions, command, action, description);
@@ -5164,6 +5170,12 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         command,
                         &format!("remove {name}"),
                         format!("remove MCP server {name}"),
+                    );
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("toggle {name}"),
+                        format!("enable or disable MCP server {name}"),
                     );
                 }
             }
@@ -6964,7 +6976,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
             "/skills",
         ),
         ("Settings", "global mode and bell", "/settings"),
-        ("MCP servers", "list, add, remove, sync", "/mcp"),
+        ("MCP servers", "list, add, remove, toggle, sync", "/mcp"),
         ("Review", "diff the latest turn", "/review"),
         ("Rewind", "restore a turn", "/rewind"),
         ("Retry", "retry a failed turn", "/retry"),
@@ -8273,11 +8285,11 @@ fn handle_key(
         Overlay::McpPicker { mut selected } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
-                selected = (selected + 4 - 1) % 4;
+                selected = (selected + MCP_PICKER_ACTIONS.len() - 1) % MCP_PICKER_ACTIONS.len();
                 state.overlay = Overlay::McpPicker { selected };
             }
             KeyCode::Down => {
-                selected = (selected + 1) % 4;
+                selected = (selected + 1) % MCP_PICKER_ACTIONS.len();
                 state.overlay = Overlay::McpPicker { selected };
             }
             KeyCode::Enter => match selected {
@@ -8326,6 +8338,30 @@ fn handle_key(
                             return;
                         }
                     };
+                    if registry.servers.is_empty() {
+                        state.notice = Some(
+                            "no MCP servers configured. Use /mcp add <name> <command> [args...]"
+                                .into(),
+                        );
+                    } else {
+                        state.overlay = Overlay::McpTogglePicker {
+                            selected: 0,
+                            servers: registry
+                                .servers
+                                .iter()
+                                .map(|(name, server)| (name.clone(), server.enabled))
+                                .collect(),
+                        };
+                    }
+                }
+                4 => {
+                    let registry = match sync::load_mcp_registry(&state.home) {
+                        Ok(registry) => registry,
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read MCP registry: {error}"));
+                            return;
+                        }
+                    };
                     match sync::sync_mcp_to_all(&registry) {
                         Ok(report) => {
                             let mut lines: Vec<String> = report
@@ -8350,6 +8386,60 @@ fn handle_key(
             },
             _ => {
                 state.overlay = Overlay::McpPicker { selected };
+            }
+        },
+        Overlay::McpTogglePicker {
+            mut selected,
+            mut servers,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !servers.is_empty() {
+                    selected = (selected + servers.len() - 1) % servers.len();
+                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                }
+            }
+            KeyCode::Down => {
+                if !servers.is_empty() {
+                    selected = (selected + 1) % servers.len();
+                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                }
+            }
+            KeyCode::Enter => {
+                let Some((name, enabled)) = servers.get(selected).cloned() else {
+                    return;
+                };
+                let mut registry = match sync::load_mcp_registry(&state.home) {
+                    Ok(registry) => registry,
+                    Err(error) => {
+                        state.notice = Some(format!("cannot read MCP registry: {error}"));
+                        return;
+                    }
+                };
+                let next = !enabled;
+                let Some(server) = registry.servers.get_mut(&name) else {
+                    servers.retain(|(row, _)| row != &name);
+                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                    state.notice = Some(format!("no MCP server named {name}"));
+                    return;
+                };
+                server.enabled = next;
+                match sync::save_mcp_registry(&state.home, &registry) {
+                    Ok(()) => {
+                        servers[selected].1 = next;
+                        state.overlay = Overlay::McpTogglePicker { selected, servers };
+                        state.notice = Some(format!(
+                            "MCP server {name} {}",
+                            if next { "enabled" } else { "disabled" }
+                        ));
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot save MCP registry: {error}"));
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::McpTogglePicker { selected, servers };
             }
         },
         Overlay::RunPicker { selected, runs } => match key.code {
@@ -15670,7 +15760,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 model_filter_indices(models, filter).len().min(8) + 4
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
-            Overlay::McpPicker { .. } => 8,
+            Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
+            Overlay::McpTogglePicker { servers, .. } => servers.len().min(8) + 4,
             Overlay::SkillsPicker { skills, .. } => skills.len().min(8) + 4,
             Overlay::SkillRemoveConfirm { .. } => 5,
             Overlay::MemoryPicker { listing, .. } => {
@@ -15869,6 +15960,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *value_index,
             ),
             Overlay::McpPicker { selected } => draw_mcp_picker(frame, chunks[2], *selected),
+            Overlay::McpTogglePicker { selected, servers } => {
+                draw_mcp_toggle_picker(frame, chunks[2], servers, *selected)
+            }
             Overlay::RolesPicker { selected, roles } => {
                 draw_roles_picker(frame, chunks[2], roles, *selected)
             }
@@ -16437,6 +16531,27 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             }
             None => state.notice = Some("usage: /mcp remove <name>".into()),
         },
+        "toggle" => {
+            let Some(name) = args.first() else {
+                state.notice = Some("usage: /mcp toggle <name>".into());
+                return;
+            };
+            let Some(server) = registry.servers.get_mut(name) else {
+                state.notice = Some(format!("no MCP server named {name}"));
+                return;
+            };
+            server.enabled = !server.enabled;
+            let enabled = server.enabled;
+            match sync::save_mcp_registry(&state.home, &registry) {
+                Ok(()) => {
+                    state.notice = Some(format!(
+                        "MCP server {name} {}",
+                        if enabled { "enabled" } else { "disabled" }
+                    ))
+                }
+                Err(error) => state.notice = Some(format!("cannot save MCP registry: {error}")),
+            }
+        }
         "sync" => match sync::sync_mcp_to_all(&registry) {
             Ok(report) => {
                 let mut lines: Vec<String> = report
@@ -16798,18 +16913,20 @@ fn draw_settings_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+const MCP_PICKER_ACTIONS: [&str; 5] = [
+    "list servers",
+    "add server (typed)",
+    "remove server (typed)",
+    "toggle a server",
+    "sync to all harnesses",
+];
+
 fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
-    let actions = [
-        "list servers",
-        "add server (typed)",
-        "remove server (typed)",
-        "sync to all harnesses",
-    ];
     let mut lines: Vec<Line> = vec![Line::styled(
         "MCP servers | enter select | esc close",
         Style::default().fg(COLORS.muted),
     )];
-    for (index, action) in actions.iter().enumerate() {
+    for (index, action) in MCP_PICKER_ACTIONS.iter().enumerate() {
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -16819,6 +16936,40 @@ fn draw_mcp_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         };
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} {action}"), style));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_mcp_toggle_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    servers: &[(String, bool)],
+    selected: usize,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "toggle MCP server | enter flip | esc close",
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, (name, enabled)) in servers.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let state = if *enabled { "enabled" } else { "disabled" };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {} | {state}",
+                crate::sanitize::sanitize_single_line(name)
+            ),
+            style,
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -25906,6 +26057,65 @@ mod tests {
             builds + 3,
             "a banner change rebuilt the cache"
         );
+    }
+
+    #[test]
+    fn mcp_toggle_flips_enabled_and_persists() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::sync::mcp_registry_path(home.path()),
+            r#"{"alpha":{"command":"npx"},"beta":{"command":"run","enabled":false}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+
+        handle_mcp_command(&mut state, "toggle", &["alpha".to_string()]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("MCP server alpha disabled"), "{notice}");
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert!(!registry.servers["alpha"].enabled);
+        assert!(!registry.servers["beta"].enabled);
+
+        handle_mcp_command(&mut state, "toggle", &["beta".to_string()]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("MCP server beta enabled"), "{notice}");
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert!(registry.servers["beta"].enabled);
+
+        handle_mcp_command(&mut state, "toggle", &["missing".to_string()]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("no MCP server named missing"), "{notice}");
+
+        handle_mcp_command(&mut state, "toggle", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("usage: /mcp toggle <name>"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_toggle_picker_flips_the_selected_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::sync::mcp_registry_path(home.path()),
+            r#"{"alpha":{"command":"npx"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpTogglePicker {
+            selected: 0,
+            servers: vec![("alpha".to_string(), true)],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("MCP server alpha disabled"), "{notice}");
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert!(!registry.servers["alpha"].enabled);
+        let Overlay::McpTogglePicker { servers, .. } = &state.overlay else {
+            panic!("the picker stays open after a flip");
+        };
+        assert_eq!(servers[0], ("alpha".to_string(), false));
     }
 
     #[test]

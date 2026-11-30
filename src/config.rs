@@ -568,6 +568,10 @@ pub struct BatonConfigFile {
     pub terminal: TerminalConfig,
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    /// Global key overrides, `action -> ctrl+<letter>`. Unknown actions are
+    /// ignored; an invalid spec falls back to the defaults in `keymap.rs`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub keymap: BTreeMap<String, String>,
     /// Alternate auth entries addressed by `/profile`. The outer key is the
     /// provider and the inner key is the profile name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

@@ -50,6 +50,7 @@ COMMANDS = [
     ("/login", ["sign in |", "run claude auth login", "antigravity", "enter run"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
     ("/settings", ["+ global", "default session mode", "enter apply"]),
+    ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
     ("/skills", ["skills (2)", "claude-demo", "codex-demo"]),
     ("/memory", ["Memory |", "Auto-memory"]),

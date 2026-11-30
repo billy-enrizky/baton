@@ -65,9 +65,9 @@ Approval requests also accept `y` for allow once, `a` for allow for the session,
 
 | Key | Action |
 |---|---|
-| Ctrl+T | Expand or collapse every long diff |
+| Ctrl+T | Expand or collapse every long diff (rebind with `/keymap`) |
 | Drag | Select text across wrapped rows |
-| Ctrl+K | Open the command palette |
+| Ctrl+K | Open the command palette (rebind with `/keymap`) |
 
 The transcript follows the bottom while a turn streams. Scroll up to stop following, and press End to return to the bottom.
 
@@ -92,6 +92,10 @@ The transcript follows the bottom while a turn streams. Scroll up to stop follow
 | `d` | Delete it |
 | `c` twice | Clear the queue |
 | Ctrl+Up, Ctrl+Down | Reorder |
+
+## Custom keys
+
+`/keymap` rebinds two global keys: expand or collapse long diffs, and open the command palette. Enter on a row starts key capture; press `ctrl+<letter>` to bind it, or Esc to cancel. Bindings are limited to Ctrl plus a letter, and a key already used by another action or by a fixed shortcut such as Ctrl+C is refused. The diff hint uses the live binding. The choice is stored under `keymap` in `config.json`.
 
 ## Next
 

@@ -46,7 +46,7 @@ The picker lists installed harnesses, then the models that harness reports. `/mo
 
 ## What the status bar tells you
 
-The top of the screen shows the version, the working directory, the session mode, the current harness and model, the reasoning effort when set, the permission mode, and the billing source. A queue, goal, or stale-turn warning appears there when it applies.
+The top of the screen shows the version, the working directory, the session mode, the current harness and model, the reasoning effort when set, the permission mode, and the billing source. A queue, goal, or stale-turn warning appears there when it applies. When host memory or disk is short, a compact badge appears beside the mode: `!` means elevated and `!!` means severe. Baton samples it in the background every 30 seconds without delaying startup, and `/status` prints the full resource line on demand.
 
 ## Send a prompt while a turn runs
 

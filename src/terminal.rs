@@ -833,7 +833,7 @@ mod tests {
         let (program, args) = sh("printf 'alpha\nbeta\n'");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 20, 8).unwrap();
         pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("beta"));
 
         pane.enter_copy_mode();
         pane.copy_move(-100, -100);

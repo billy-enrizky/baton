@@ -1326,6 +1326,8 @@ pub struct TuiState {
     /// The secondary terminal's drawn size, so the event loop can forward a
     /// resize without recomputing the layout.
     terminal_area: std::cell::Cell<(u16, u16)>,
+    /// Whether the transcript area can show a secondary pane.
+    secondary_pane_fits: std::cell::Cell<bool>,
     /// The last model-reported context window for each thread. Session-only:
     /// a harness that never reports one leaves the percentage unknown.
     context_windows: std::collections::HashMap<String, i64>,
@@ -1532,6 +1534,7 @@ pub fn run_tui(
         secondary_terminal: None,
         terminal_focus: false,
         terminal_area: std::cell::Cell::new((0, 0)),
+        secondary_pane_fits: std::cell::Cell::new(false),
         context_windows: std::collections::HashMap::new(),
         context_used: std::collections::HashMap::new(),
         secondary_split: 50,
@@ -1957,6 +1960,7 @@ pub fn run_tui(
             last_terminal_draw = Instant::now();
             terminal_frame_pending = false;
         }
+        drop_hidden_terminal_focus(&mut state);
         // Sample after the first draw so startup is never delayed by a sampler;
         // the next frame shows the badge.
         let previous_pressure = state.host_pressure.clone();
@@ -7361,6 +7365,16 @@ fn terminal_key(
     TerminalOutcome::Handled
 }
 
+fn drop_hidden_terminal_focus(state: &mut TuiState) {
+    if state.terminal_focus
+        && state.secondary_terminal.is_some()
+        && !state.secondary_pane_fits.get()
+    {
+        state.terminal_focus = false;
+        state.notice = Some("terminal hidden; widen the window or use /term".into());
+    }
+}
+
 fn handle_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -7610,6 +7624,28 @@ fn handle_key(
                 } else {
                     "long diffs collapsed".into()
                 });
+                return;
+            }
+            Some("open_terminal")
+                if state.review.is_none()
+                    && state.activity.is_none()
+                    && state.orchestration_report.is_none() =>
+            {
+                if !state.secondary_pane_fits.get() {
+                    if state.secondary_terminal.is_some() {
+                        state.notice =
+                            Some("terminal hidden; widen the window or use /term".into());
+                    } else {
+                        handle_command(state, store, engine_command_sender, "/term");
+                    }
+                    return;
+                }
+                if state.secondary_terminal.is_some() {
+                    state.terminal_focus = true;
+                    state.notice = Some("terminal focused | ctrl+g closes".into());
+                } else {
+                    handle_command(state, store, engine_command_sender, "/term --split");
+                }
                 return;
             }
             _ => {}
@@ -13804,8 +13840,13 @@ fn handle_command(
         "/term" => {
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             let terminal = crate::config::load_terminal_config(&state.home);
-            let split = args.first().map(String::as_str) == Some("--split");
-            let args = if split { &args[1..] } else { &args[..] };
+            let requested_split = args.first().map(String::as_str) == Some("--split");
+            let split = requested_split && state.secondary_pane_fits.get();
+            let args = if requested_split {
+                &args[1..]
+            } else {
+                &args[..]
+            };
             let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
                 let (program, program_args) =
                     terminal.configured_shell().unwrap_or_else(terminal_shell);
@@ -13853,7 +13894,13 @@ fn handle_command(
                         state.overlay = Overlay::Terminal {
                             pane: Box::new(pane),
                         };
-                        state.notice = Some(format!("terminal | {program} | ctrl+g close"));
+                        state.notice = Some(if requested_split {
+                            format!(
+                                "split needs 100 columns or 24 rows; terminal opened full screen | {program} | ctrl+g close"
+                            )
+                        } else {
+                            format!("terminal | {program} | ctrl+g close")
+                        });
                     }
                 }
                 Err(error) => {
@@ -16189,8 +16236,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     let has_secondary_pane = state.secondary_tab.is_some()
         || state.secondary_diff.is_some()
         || state.secondary_terminal.is_some();
-    let pane_split =
-        has_secondary_pane && (transcript_area.width >= 100 || transcript_area.height >= 24);
+    let pane_fits = transcript_area.width >= 100 || transcript_area.height >= 24;
+    state.secondary_pane_fits.set(pane_fits);
+    let pane_split = has_secondary_pane && pane_fits;
     state
         .diff_pane_visible
         .set(pane_split && state.secondary_diff.is_some());
@@ -17219,9 +17267,10 @@ fn draw_settings_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-const KEYMAP_ACTIONS: [(&str, &str); 2] = [
+const KEYMAP_ACTIONS: [(&str, &str); 3] = [
     ("expand_diffs", "expand or collapse long diffs"),
     ("command_palette", "open the command palette"),
+    ("open_terminal", "open or focus the terminal pane"),
 ];
 
 const MCP_PICKER_ACTIONS: [&str; 5] = [
@@ -24379,6 +24428,7 @@ mod tests {
             secondary_terminal: None,
             terminal_focus: false,
             terminal_area: std::cell::Cell::new((0, 0)),
+            secondary_pane_fits: std::cell::Cell::new(true),
             context_windows: std::collections::HashMap::new(),
             context_used: std::collections::HashMap::new(),
             secondary_split: 50,
@@ -47516,6 +47566,126 @@ exit 1
                 .any(|suggestion| suggestion.description.starts_with("schedule |")),
             "{suggestions:?}"
         );
+    }
+
+    #[test]
+    fn the_terminal_keybinding_opens_and_focuses_the_secondary_pane() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/cat"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(state.secondary_terminal.is_some(), "no pane opened");
+        assert!(state.terminal_focus, "the new pane did not take the keys");
+        let first = state.secondary_terminal.as_ref().unwrap().output_notify();
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("terminal")),
+            "{:?}",
+            state.notice
+        );
+
+        state.terminal_focus = false;
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(state.terminal_focus, "the existing pane was not focused");
+        let second = state.secondary_terminal.as_ref().unwrap().output_notify();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the binding replaced the existing pane"
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("terminal focused | ctrl+g closes")
+        );
+    }
+
+    #[test]
+    fn the_terminal_keybinding_opens_full_screen_when_the_split_does_not_fit() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/cat"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.secondary_pane_fits.set(false);
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+        assert!(state.secondary_terminal.is_none());
+    }
+
+    #[test]
+    fn terminal_focus_is_dropped_when_the_split_no_longer_fits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.secondary_terminal = Some(Box::new(
+            crate::terminal::TerminalPane::open(
+                "/bin/cat",
+                &[],
+                std::path::Path::new("/tmp"),
+                80,
+                24,
+            )
+            .unwrap(),
+        ));
+        state.terminal_focus = true;
+        state.secondary_pane_fits.set(false);
+
+        drop_hidden_terminal_focus(&mut state);
+
+        assert!(!state.terminal_focus);
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("terminal hidden; widen the window or use /term")
+        );
+    }
+
+    #[test]
+    fn the_terminal_keybinding_does_nothing_behind_a_full_screen_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.orchestration_report = Some(sample_report(None));
+        state.secondary_pane_fits.set(true);
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+
+        assert!(state.secondary_terminal.is_none());
+        assert!(!state.terminal_focus);
     }
 
     #[test]

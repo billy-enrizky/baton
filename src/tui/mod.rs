@@ -4261,7 +4261,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .map(|source| source.title);
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
-    let _ = guard.mark_notifications_read(&thread.id);
+    let read_error = guard.mark_notifications_read(&thread.id).err();
     state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;
@@ -4270,7 +4270,13 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.restore_composer();
     state.restore_run_state();
     refresh_cwd_state(state, store, &thread.cwd);
-    state.notice = Some(format!("opened {}", thread.title));
+    state.notice = Some(match read_error {
+        Some(error) if state.client_refusal.is_none() => format!(
+            "opened {} | notifications not marked read: {error}",
+            thread.title
+        ),
+        _ => format!("opened {}", thread.title),
+    });
     hydrate_plans(state, &thread.id);
 }
 
@@ -6967,7 +6973,7 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         .map(|source| source.title);
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
-    let _ = guard.mark_notifications_read(&thread.id);
+    let read_error = guard.mark_notifications_read(&thread.id).err();
     state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;
@@ -6978,6 +6984,11 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     } else {
         format!("opened {}", thread.title)
     });
+    if let (Some(error), None) = (read_error, state.client_refusal.as_ref()) {
+        if let Some(notice) = &mut state.notice {
+            notice.push_str(&format!(" | notifications not marked read: {error}"));
+        }
+    }
     drop(guard);
     state.overlay = Overlay::None;
     state.restore_composer();
@@ -26223,6 +26234,39 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| event.target.as_deref() == Some("schedule_missed_run")));
+    }
+
+    #[test]
+    fn opening_a_thread_reports_a_failed_notification_read() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("baton.sqlite");
+        let writable = Arc::new(Mutex::new(BatonStore::open(&db).unwrap()));
+        let mut state = test_state(home.path(), &writable, Vec::new());
+        let thread = state.thread.clone();
+        writable
+            .lock()
+            .unwrap()
+            .add_notification(&thread.id, "schedule", "scheduled run due")
+            .unwrap();
+        let read_only = Arc::new(Mutex::new(BatonStore::open_read_only(&db).unwrap()));
+
+        load_thread_state(&mut state, &read_only, thread.clone());
+        let notice = state.notice.clone().expect("opened notice");
+        assert!(notice.contains("notifications not marked read"), "{notice}");
+
+        state.notice = None;
+        open_thread_by_id(&mut state, &read_only, &thread.id);
+        let notice = state.notice.clone().expect("opened notice");
+        assert!(notice.contains("notifications not marked read"), "{notice}");
+        assert_eq!(
+            writable
+                .lock()
+                .unwrap()
+                .unread_notifications(&thread.id)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

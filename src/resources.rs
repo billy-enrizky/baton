@@ -166,10 +166,11 @@ pub fn describe(resources: &HostResources) -> String {
         _ => parts.push("disk unavailable".to_string()),
     }
     match (resources.load1, resources.cpu_count) {
-        (Some(load), Some(count)) if count > 0 => {
-            parts.push(format!("load {load:.2} per cpu ({count} cpus)"))
-        }
-        (Some(load), _) => parts.push(format!("load {load:.2}")),
+        (Some(load), Some(count)) if count > 0 => parts.push(format!(
+            "load {:.2} per cpu ({count} cpus)",
+            load / count as f64
+        )),
+        (Some(load), _) => parts.push(format!("load {load:.2} total")),
         _ => parts.push("load unavailable".to_string()),
     }
     parts.join(" | ")
@@ -422,7 +423,7 @@ mod tests {
         let line = describe(&resources());
         assert!(line.contains("memory 8.0 GiB free of 32.0 GiB"), "{line}");
         assert!(line.contains("disk 40.0 GiB free of 100.0 GiB"), "{line}");
-        assert!(line.contains("load 2.00 per cpu (8 cpus)"), "{line}");
+        assert!(line.contains("load 0.25 per cpu (8 cpus)"), "{line}");
         assert!(!line.contains("elevated"), "{line}");
 
         let pressured = HostResources {

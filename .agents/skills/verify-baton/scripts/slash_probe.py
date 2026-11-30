@@ -348,12 +348,28 @@ def main() -> int:
             "i install",
             "u update",
             "d remove",
+            "x off/on",
             "claude-demo (claude | global)",
         ]
         missing.extend(value for value in skills_required if value not in skills_picker)
         if "codex-demo (codex | global) | Run the demo checks" not in skills_picker:
             missing.append("codex skill row")
         (evidence / "skills-picker-screen.txt").write_text(skills_picker + "\n")
+        os.write(master, b"x")
+        pump(master, 0.5, transcript)
+        skills_disabled = screen_text(transcript, args.width, args.height)
+        if "| off" not in skills_disabled:
+            missing.append("skills disabled marker")
+        if "disabled for this project" not in skills_disabled:
+            missing.append("skills disabled notice")
+        (evidence / "skills-disabled-screen.txt").write_text(skills_disabled + "\n")
+        os.write(master, b"\r")
+        pump(master, 0.5, transcript)
+        skills_refused = screen_text(transcript, args.width, args.height)
+        if "press x to enable" not in skills_refused:
+            missing.append("disabled skill insertion refusal")
+        os.write(master, b"x")
+        pump(master, 0.5, transcript)
         os.write(master, b"\x1b[B")
         pump(master, 0.2, transcript)
         os.write(master, b"\r")

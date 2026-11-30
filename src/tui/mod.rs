@@ -3533,7 +3533,7 @@ fn request_orchestration(
             max_tasks,
             plan_file,
         };
-        state.notice = None;
+        state.notice = Some("message held: enter orchestrate, s single, esc edit".into());
         return;
     }
     start_orchestration(state, goal, max_tasks, plan_file, None);
@@ -10871,7 +10871,10 @@ fn handle_key(
             max_tasks,
             plan_file,
         } => match key.code {
-            KeyCode::Enter => start_orchestration(state, goal, max_tasks, plan_file, None),
+            KeyCode::Enter => {
+                state.notice = None;
+                start_orchestration(state, goal, max_tasks, plan_file, None);
+            }
             KeyCode::Char('s') | KeyCode::Char('S') => {
                 if goal.trim().is_empty() {
                     state.overlay = Overlay::DirtyConfirm {
@@ -10883,6 +10886,7 @@ fn handle_key(
                         "a single harness needs a prompt; esc returns it to the composer".into(),
                     );
                 } else {
+                    state.notice = None;
                     submit(state, store, engine_command_sender, goal);
                 }
             }
@@ -22996,7 +23000,7 @@ fn draw_dirty_confirm(frame: &mut ratatui::Frame, area: Rect) {
     frame.render_widget(block, area);
     let lines = vec![
         Line::styled(
-            "source checkout has uncommitted changes",
+            "message not sent: source checkout has uncommitted changes",
             Style::default()
                 .fg(COLORS.warning)
                 .add_modifier(Modifier::BOLD),
@@ -45176,7 +45180,7 @@ exit 1
         };
         let buffer = render_state(&state, 120, 30);
         let text = buffer_lines(&buffer).join("\n");
-        assert!(text.contains("source checkout has uncommitted changes"));
+        assert!(text.contains("message not sent: source checkout has uncommitted changes"));
         assert!(text.contains("workers receive a snapshot"));
         assert!(text.contains("run single harness"));
     }
@@ -45333,6 +45337,14 @@ exit 1
         assert!(
             matches!(state.overlay, Overlay::DirtyConfirm { .. }),
             "dirty source must ask before orchestration"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("message held"),
+            "the user must see that the message was not sent"
         );
         assert!(receiver.try_recv().is_err(), "no turn may start yet");
 

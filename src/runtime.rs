@@ -1459,7 +1459,7 @@ async fn execute_turn(
     // A clean tree is exactly HEAD, so its commit id is the snapshot and the
     // five git processes a snapshot needs are skipped.
     let start_path = std::path::PathBuf::from(&cwd_for_checkpoint);
-    let start_state = if start_path.exists() {
+    let start_state = if start_path.exists() && crate::worktree::has_git_marker(&start_path) {
         crate::checkpoints::worktree_state(&start_path).ok()
     } else {
         None
@@ -1646,7 +1646,7 @@ async fn execute_turn(
             }
         }
         let cwd_path = std::path::PathBuf::from(&cwd_for_checkpoint);
-        if cwd_path.exists() {
+        if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
             let end_state = crate::checkpoints::worktree_state(&cwd_path).ok();
             if !turn_unchanged(start_clean, start_head.as_deref(), end_state.as_ref()) {
                 if let Ok(reference) = capture_checkpoint(&cwd_path, thread_id, turn) {

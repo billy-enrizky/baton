@@ -31,10 +31,12 @@ The registry is `~/.baton/mcp.json`. Each server has `command`, `args`, `env`,
 and `enabled`; omitted `args` and `env` default to empty and omitted `enabled`
 defaults to true. Values expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}`.
 A missing variable, an empty command after expansion, an unsafe name, or a
-disabled server is skipped and named in the `/mcp sync` report. Keys stay in
-the environment, not in the registry. A malformed registry is an error, and
-`/mcp add`, `remove`, `list`, and `sync` refuse to overwrite it. A save is
-atomic and writes the file with mode 0600.
+disabled server is skipped and named in the `/mcp sync` report. Keep keys in
+the environment and reference them here; sync writes the expanded value into
+the harness config, so that config holds the key. A skipped entry that is not
+disabled keeps the harness entry the previous sync wrote. A malformed registry
+is an error, and `/mcp add`, `remove`, `list`, and `sync` refuse to overwrite
+it. A save is atomic and writes the file with mode 0600 on Unix.
 
 The unit tests are:
 

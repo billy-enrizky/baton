@@ -363,6 +363,8 @@ Each harness keeps its own native session per Baton thread. Later turns send onl
 
 The top of the screen shows the Baton version, working directory, session mode, current harness and model, reasoning effort when set, permission mode, and billing source. A queue, goal, or stale-turn warning appears when relevant.
 
+An idle session does not repaint on a timer. Baton draws on input and background events, keeps 32 ms frames only while a spinner, loading picker, or terminal is active, and checks idle background work four times a second. This keeps an empty terminal near zero CPU and avoids unnecessary terminal and GPU work.
+
 ### 6.2 Composer
 
 The composer is where prompts, slash commands, and file mentions are typed. `@` followed by part of a project path offers matching directories with a trailing slash, then ranked files. Tab or Enter replaces only the mention. Ordinary text and addresses such as `a@b` never start a file search. Start a line with `!` to run a shell command in the thread working directory. Baton captures stdout and stderr, sanitizes and caps the output, and shows it with the exit code. The command is not sent to the harness, and it is not an interactive terminal: one command runs at a time with a 60-second limit.

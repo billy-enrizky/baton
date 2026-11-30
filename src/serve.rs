@@ -2554,6 +2554,12 @@ fn fire_due_schedules_at(
                 "baton: schedule {short} could not start a turn for {}",
                 &thread.id[..8.min(thread.id.len())]
             );
+        } else if let Err(error) = store.lock().unwrap().add_notification(
+            &thread.id,
+            "schedule",
+            &format!("scheduled run started: {}", row.expression),
+        ) {
+            eprintln!("baton: schedule {short} notification failed: {error}");
         }
     }
     Ok(())
@@ -2623,6 +2629,13 @@ mod tests {
             }
             other => panic!("expected a schedule submit, got {:?}", other.is_ok()),
         }
+        let notifications = store
+            .lock()
+            .unwrap()
+            .unread_notifications(&thread.id)
+            .unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("scheduled run started"));
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].last_run_at.as_deref(), Some(due.as_str()));
         assert_ne!(rows[0].next_run_at, due);

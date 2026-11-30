@@ -13633,11 +13633,13 @@ fn handle_command(
                 .ok()
                 .filter(|outcome| !outcome.is_empty());
             let project_root = skills_project_root(state);
-            let disabled = store
-                .lock()
-                .unwrap()
-                .disabled_skills(&project_root)
-                .unwrap_or_default();
+            let disabled = match store.lock().unwrap().disabled_skills(&project_root) {
+                Ok(disabled) => disabled,
+                Err(error) => {
+                    state.notice = Some(format!("cannot read disabled skills: {error}"));
+                    return;
+                }
+            };
             let skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
                 .into_iter()
                 .map(|skill| SkillChoice {

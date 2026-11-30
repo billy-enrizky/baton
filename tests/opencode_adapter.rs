@@ -317,9 +317,7 @@ async fn opencode_dispose_removes_the_tracked_process() {
                 .stdout(std::process::Stdio::null())
                 .spawn()?;
             let pid = child.id().expect("sleep child pid");
-            let command = baton::process::command_line(pid).unwrap_or_else(|| "sleep 60".to_string());
-            let start = baton::process::process_start(pid);
-            recorder.record(pid, ProviderId::OpenCode, Some(port), &command, start.as_deref())?;
+            recorder.record(pid, ProviderId::OpenCode, Some(port), "fallback-not-from-ps")?;
             Ok(OpenCodeChild { port, password: "pw".to_string(), child })
         })
     };
@@ -331,7 +329,12 @@ async fn opencode_dispose_removes_the_tracked_process() {
         })
         .await
         .unwrap();
-    assert_eq!(store.lock().unwrap().list_provider_processes().unwrap().len(), 1);
+    let rows = store.lock().unwrap().list_provider_processes().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].command.contains("sleep"));
+    assert!(!rows[0].command.contains("fallback-not-from-ps"));
+    assert!(rows[0].process_start.is_some());
+    assert!(rows[0].owner_start.is_some());
 
     adapter.dispose().await.unwrap();
 

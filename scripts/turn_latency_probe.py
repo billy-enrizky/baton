@@ -186,7 +186,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--baseline", type=Path, help="record these numbers here")
     parser.add_argument("--check", type=Path, help="baseline to compare against")
-    parser.add_argument("--tolerance", type=float, default=0.50)
+    parser.add_argument("--tolerance", type=float, default=0.20)
     parser.add_argument("--budget-first-chunk-ms", type=float, default=1000.0)
     parser.add_argument("--budget-first-chunk-p95-ms", type=float, default=1500.0)
     parser.add_argument("--budget-process-ms", type=float, default=5000.0)
@@ -282,8 +282,9 @@ def main() -> int:
             return 2
         for key in (
             "first_chunk_min_ms",
-            "first_chunk_p95_ms",
+            "first_chunk_ms",
             "last_chunk_min_ms",
+            "process_ms",
             "process_min_ms",
         ):
             limit = baseline[key] * (1.0 + args.tolerance)

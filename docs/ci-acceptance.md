@@ -460,6 +460,7 @@ Superseded runs 44981081994 and 44981120796 were cancelled without changing a de
 | v0.4.9 installed feature smoke | The release binary passed the PTY slash probe, the 66-command sweep, the Codex question probe, the Antigravity approval plus question probe, and the MCP stdio probe with a live send; the installed and Homebrew binaries passed `/keymap` and `/skills` real-TUI probes | Passed 2026-11-30 |
 | v0.4.9 keymap regression proof | The installed 0.4.8 binary on a schema-14 copy of the real store showed `unknown command /keymap`; the 0.4.9 release and installed binaries show the rebind picker in the same real config and cwd | Passed 2026-11-30 |
 | v0.4.9 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
+| Idle CPU redraw acceptance | PR #509, PR run 46371856570: Test 60 seconds, Check 40 seconds, whole run 76 seconds; main push 46372055212 passed in 2 minutes 5 seconds. Idle CPU moved from 12.81 percent p50 and 13.26 percent maximum to 0.00 percent p50 and maximum; the pre-change negative control measured 11.45 percent and failed the 1.0 percent budget. The suite is 1,466 tests and all 60 formal gates pass | Passed 2026-11-30 |
 | v0.4.7 Antigravity live turn | Not attempted because the ICA monthly cap from the v0.4.4 probe is still exhausted; the release carries the same ACP runtime | Blocked on provider credit |
 
 ## v0.4.0 release assets
@@ -591,6 +592,18 @@ On 2026-11-29, `scripts/bench.py --binary target/debug/baton --check scripts/ben
 The fast path checks `user_version` and prepares one no-row query that resolves every expected table and every column the migration path adds. A missing table, or a repair interrupted between `CREATE TABLE` and `ensure_column`, fails the prepare and falls back to the full migration. The path runs the pin backfill only when a pinned row needs it and uses one writable connection for the claim check and schema. `a_current_version_store_repairs_a_missing_added_column` proves an interrupted repair completes on the next open, and `a_client_open_refuses_a_live_host_without_running_ddl` proves a dropped table is restored after the host releases the claim.
 
 After the change, `startup.store` minimum fell from 1.56 ms to 0.551 ms and total from 1.63 ms to 0.613 ms. The process ratio was 1.38 against the 1.38 baseline, so the full bench check passes. `startup.process` remains reported, not enforced, because it includes runtime init outside Baton's work. The before and final runs are in gitignored `local_docs/perf/1795948171/bench.json` and `local_docs/perf/1795948171/bench-after6.json`.
+
+## Idle CPU and event-driven redraws
+
+On 2026-11-30, the real debug TUI used 12.81 percent CPU p50 and 13.26 percent maximum while sitting at an empty composer. The loop called `terminal.draw` every 32 ms whether or not the screen changed, so gap-free frames were paid for continuously.
+
+The loop now starts each pass clean and sets a redraw flag only for an input event, a background event, a changed host pressure badge, or an active animation. `needs_animation` keeps 32 ms frames for a visible turn or orchestration spinner, a running tool row, a loading files or grep picker, and a live PTY. A streaming turn without a visible spinner polls at 32 ms but draws from its token events. Orchestration integrate, ship, and review actions also poll at 32 ms while their background worker runs. With no work in flight, the background-channel check runs every 250 ms; a key press still wakes the OS poll immediately.
+
+`scripts/idle_cpu_probe.py` starts an isolated TUI with a fake Codex binary, waits for the composer, drains startup output, and samples process CPU over five two-second windows. The before binary measured 12.81 percent p50 and 13.26 percent maximum. Three consecutive after runs measured 0.00 percent p50 and maximum, below the two-decimal `ps` resolution. The release binary also measured 0.00 percent. A pre-change binary measured 11.45 percent and failed the 1.0 percent worst-window budget, so the negative control fires.
+
+The change did not trade responsiveness or memory for CPU. Debug typing p50 passed at 11.46 ms, slash p50 at 2.41 ms, and debug and release startup gates passed at 1.39 and 1.38 spawn ratios. A direct binary A/B measured 21.70 MB idle and 23.95 MB provider peak against 21.80 MB and 24.38 MB before. Format debt stayed at 487 and Clippy debt at 56.
+
+Coverage: 1,466 tests, all 60 formal gates, the PTY slash probe, the 66-command sweep, background-turn, pane, plan, question, approval, typing, slash, startup, RSS A/B, doc links, 325 parity paths, the Mintlify export, gate integrity, and the CI and debt selftests. The formal log is `local_docs/verification/evidence/idle-cpu-formal-final-1796022342.log`.
 
 ## Review record
 

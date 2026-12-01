@@ -716,7 +716,13 @@ struct OrchestrationWorkerView {
     status: String,
     worktree: Option<String>,
     error: Option<String>,
+    /// The worker's own tool and message rows, newest last. Bounded so a long
+    /// turn cannot push the rest of the run out of view.
+    activity: Vec<String>,
 }
+
+/// How many worker activity rows stay on screen per worker.
+const WORKER_ACTIVITY_ROWS: usize = 4;
 
 #[derive(Debug, Clone)]
 struct InputRow {
@@ -2884,6 +2890,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                         status: "queued".to_string(),
                         worktree: None,
                         error: None,
+                        activity: Vec::new(),
                     })
                     .collect();
                 state.notice = Some(format!(
@@ -2921,6 +2928,23 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                     status
                 };
                 view.error = error;
+            }
+            OrchestrationProgress::WorkerActivity {
+                index,
+                title,
+                kind,
+                text,
+            } => {
+                let view = orchestration_worker(state, index, &title);
+                let text = match kind {
+                    crate::orchestrate::WorkerActivityKind::Tool => text,
+                    crate::orchestrate::WorkerActivityKind::Text => format!("says {text}"),
+                };
+                view.activity.push(text);
+                if view.activity.len() > WORKER_ACTIVITY_ROWS {
+                    let excess = view.activity.len() - WORKER_ACTIVITY_ROWS;
+                    view.activity.drain(..excess);
+                }
             }
             OrchestrationProgress::WorkerPlanReported {
                 thread_id,
@@ -3062,6 +3086,7 @@ fn orchestration_worker<'a>(
         status: "queued".to_string(),
         worktree: None,
         error: None,
+        activity: Vec::new(),
     });
     let position = state.orchestration_workers.len() - 1;
     &mut state.orchestration_workers[position]
@@ -22357,6 +22382,13 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                     Style::default().fg(color),
                 ),
             ]));
+            for activity in &worker.activity {
+                live.push(Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled("- ", Style::default().fg(COLORS.muted)),
+                    Span::styled(activity.clone(), Style::default().fg(COLORS.muted)),
+                ]));
+            }
         }
     }
     if !live.is_empty() {
@@ -46566,6 +46598,40 @@ exit 1
         );
         assert_eq!(state.orchestration_workers[0].status, "running");
         assert_eq!(state.orchestration_workers[1].status, "failed");
+        apply_orchestration_event(
+            &mut state,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
+                index: 1,
+                title: "first task".to_string(),
+                kind: crate::orchestrate::WorkerActivityKind::Tool,
+                text: "shell cargo test --lib".to_string(),
+            }),
+        );
+        assert_eq!(
+            state.orchestration_workers[0].activity,
+            vec!["shell cargo test --lib".to_string()],
+            "a worker tool row lands under its own worker"
+        );
+        for step in 0..10 {
+            apply_orchestration_event(
+                &mut state,
+                OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
+                    index: 1,
+                    title: "first task".to_string(),
+                    kind: crate::orchestrate::WorkerActivityKind::Tool,
+                    text: format!("step {step}"),
+                }),
+            );
+        }
+        assert_eq!(
+            state.orchestration_workers[0].activity.len(),
+            WORKER_ACTIVITY_ROWS,
+            "the activity list is bounded"
+        );
+        assert_eq!(
+            state.orchestration_workers[0].activity.last().unwrap(),
+            "step 9"
+        );
         let buffer = render_state(&state, 120, 30);
         let text = buffer_lines(&buffer).join("\n");
         assert!(text.contains("Orchestrating"), "{text}");

@@ -727,6 +727,17 @@ pub fn config_path(home: &Path) -> PathBuf {
     home.join("config.json")
 }
 
+/// The model the user pinned for a provider in this home's config file.
+/// Unlike `resolve_config`, this never reads a harness's own config, so a
+/// caller that must answer the same way on every machine can use it.
+pub fn user_default_model(home: &Path, provider: ProviderId) -> Option<String> {
+    load_config_file(home)?
+        .default_models?
+        .get(provider.as_str())
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+}
+
 pub fn load_config_file(home: &Path) -> Option<BatonConfigFile> {
     let path = config_path(home);
     if !path.is_file() {

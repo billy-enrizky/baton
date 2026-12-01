@@ -277,6 +277,12 @@ Precedence is first-match over the classes in the order `unknown`, `code`, `meta
 
 A missing base commit, a failed `git diff`, or an unknown event selects every gate and reports reason `unknown`. Selection fails closed.
 
+## Windows cross-check degradation
+
+`Windows cross-check setup` installs `gcc-mingw-w64-x86-64` with apt and adds the Windows target. On 2026-12-01 the mirror stalled twice with no error output, consuming the whole ten-minute `Check` budget and leaving `main` red for a runner problem.
+
+Each apt attempt now runs under a 150-second budget with one retry. When both attempts miss, the step emits a `Windows cross-check skipped` warning annotation, writes the same line to the job summary, and the cross-check step does not run. The skip is visible in the run, and it is the only case where the Windows target goes unchecked on a main push. When apt works, the cross-check runs exactly as before.
+
 ## Performance budgets
 
 The recorded budgets run in a separate nightly workflow, `.github/workflows/perf.yml`, so pull-request feedback keeps its one-minute path while a regression still fails a job. The workflow builds the debug binary on `ubuntu-24.04` and runs seven gates with the probes in `scripts/`:

@@ -1,5 +1,14 @@
 # Baton CI acceptance record
 
+## 2026-12-01 Check runs the format gate in parallel
+
+Check ran `cargo check --all-targets`, format debt, and Clippy debt one after another. rustfmt takes no cargo lock, so the format gate now runs in the same job beside the compiler pair, both logs print, and either failure fails the step. The pull-request path measured Check at 55 s, down from 65 s, with Test (lib) 65 s, Test (integration) 38 s, and 84 s end to end.
+
+Two cold-cache runs preceded that measurement and are recorded as a trap: changing the Cargo cache key forces Clippy to rebuild every dependency with clippy-driver, which took 216 s and then 352 s on main. The explicit `hashFiles` key produced different values between runs with the same manifests, so Check and Build also let rust-cache hash the lockfile directly, matching the shards. Warm runs restore the cache in 5 to 11 s.
+
+Test (lib) is now the critical path at 63 to 65 s for a source change on the four-core standard runner: the crate's test binary is rebuilt every time the source differs from the cache. The remaining no-spend lever is gone; a larger runner (paid, spend item) is the only way left to bring a source-change pull request under one minute.
+
+
 ## 2026-12-01 recorded-time shards
 
 The recorded timings put the lib target at 14.46 s of the 21 s test run, and every integration target below 2 s. The Test job now runs as two standard-runner shards, `Test (lib)` and `Test (integration)`, which build in parallel. Each shard keeps its own inventory floor (1340 lib, 185 integration), its own cargo cache key, and its own timing artifact. Verify still gates on the matrix aggregate, and the branch-protection check is unchanged.

@@ -1,6 +1,6 @@
 //! Stable, line-oriented thread status for humans and agents.
 
-use crate::types::{PermissionMode, ProviderId, SessionMode, TurnPhase};
+use crate::types::{PermissionMode, ProviderKey, SessionMode, TurnPhase};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const STALE_HINT: &str = "if no baton process is attached, this turn is stale and will be marked unverified on the next open";
@@ -19,7 +19,7 @@ pub struct TurnStatus {
 pub struct ThreadStatus {
     pub thread_id: String,
     pub title: String,
-    pub provider: ProviderId,
+    pub provider: ProviderKey,
     pub model: String,
     pub reasoning_effort: Option<String>,
     pub permission_mode: PermissionMode,
@@ -181,12 +181,13 @@ pub fn render(status: &ThreadStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ProviderId;
 
     fn status() -> ThreadStatus {
         ThreadStatus {
             thread_id: "thread-1".into(),
             title: "fix login".into(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.into(),
             model: "model-1".into(),
             reasoning_effort: Some("high".into()),
             permission_mode: PermissionMode::Plan,
@@ -205,6 +206,14 @@ mod tests {
             queued: vec!["follow up".into(), "second\nline".into()],
             usage: Some("in 1.0k, out 100, cache 50%".into()),
         }
+    }
+
+    #[test]
+    fn names_a_configured_agent_instead_of_the_builtin_fallback() {
+        let mut status = status();
+        status.provider = ProviderKey::from_stored("my-agent");
+        assert!(render(&status).contains("provider: my-agent/model-1"));
+        assert_eq!(to_json(&status)["provider"], "my-agent");
     }
 
     #[test]

@@ -14241,9 +14241,28 @@ fn handle_command(
         }
         "/switch" => {
             let target = args.first().map(String::as_str);
-            match target.and_then(ProviderId::parse) {
+            match target {
                 None => state.overlay = Overlay::SwitchPicker { selected: 0 },
-                Some(provider) => perform_switch(state, store, provider, args.get(1).cloned()),
+                Some(value) => match ProviderId::parse(value) {
+                    Some(provider) => perform_switch(state, store, provider, args.get(1).cloned()),
+                    None => {
+                        let key = crate::types::ProviderKey::parse(value);
+                        let configured = key.as_ref().is_some_and(|key| {
+                            crate::config::configured_agents(&state.home)
+                                .map(|agents| agents.contains_key(key))
+                                .unwrap_or(false)
+                        });
+                        match (key, configured) {
+                            (Some(key), true) => apply_switch_agent(state, store, &key),
+                            _ => {
+                                state.overlay = Overlay::SwitchPicker { selected: 0 };
+                                state.notice = Some(format!(
+                                    "no harness or configured agent named {value}; pick a target"
+                                ));
+                            }
+                        }
+                    }
+                },
             }
         }
         "/model" => match args.first() {
@@ -32785,6 +32804,46 @@ mod tests {
             stored.provider_key.as_str(),
             "my-agent",
             "the store keeps the configured name"
+        );
+    }
+
+    #[test]
+    fn switch_by_name_applies_a_configured_agent() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/switch my-agent",
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.provider_key.as_str(), "my-agent");
+        assert_eq!(state.thread.current_model.as_deref(), Some("m-1"));
+        assert_eq!(state.notice.as_deref(), Some("switched to agent my-agent"));
+    }
+
+    #[test]
+    fn switch_by_unknown_name_opens_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/switch nope");
+        assert!(matches!(state.overlay, Overlay::SwitchPicker { .. }));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("no harness or configured agent named nope"),
+            "{notice}"
         );
     }
 

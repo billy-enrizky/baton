@@ -469,6 +469,50 @@ fn persist_tool_records(
 /// Builds one adapter per provider for a working directory. The spawners
 /// capture the directory because each provider CLI starts there; a host that
 /// serves one project reuses this set for every turn.
+/// Replaces a configured secret in every provider-originated text field before
+/// the event reaches the TUI, the `--json` stream, or the stored reply. Option
+/// and choice labels keep their text because an answer maps a label back to an
+/// option id, so rewriting one could change what a provider receives.
+pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    fn scrub(value: &mut String, secrets: &[String]) {
+        if let std::borrow::Cow::Owned(clean) = crate::redact::redact(value, secrets) {
+            *value = clean;
+        }
+    }
+    fn scrub_option(value: &mut Option<String>, secrets: &[String]) {
+        if let Some(value) = value {
+            scrub(value, secrets);
+        }
+    }
+    match event {
+        TurnEvent::TextDelta { text } | TurnEvent::AssistantText { text } => scrub(text, secrets),
+        TurnEvent::ToolStarted { detail, .. } | TurnEvent::ToolCompleted { detail, .. } => {
+            scrub_option(detail, secrets)
+        }
+        TurnEvent::ApprovalRequest { summary, .. } => scrub(summary, secrets),
+        TurnEvent::PlanUpdated {
+            explanation,
+            entries,
+            ..
+        } => {
+            scrub_option(explanation, secrets);
+            for entry in entries {
+                scrub(&mut entry.content, secrets);
+            }
+        }
+        TurnEvent::SubagentStarted { detail, .. } | TurnEvent::SubagentFinished { detail, .. } => {
+            scrub_option(detail, secrets)
+        }
+        TurnEvent::TurnCompleted { final_text, .. } => scrub(final_text, secrets),
+        TurnEvent::TurnInterrupted { reason } => scrub_option(reason, secrets),
+        TurnEvent::TurnFailed { error } => scrub(error, secrets),
+        _ => {}
+    }
+}
+
 pub fn build_adapters(
     store: &SharedStore,
     home: &std::path::Path,
@@ -1502,8 +1546,10 @@ async fn execute_turn(
     let subagents_for_thread = subagents_slot.clone();
     let store_for_forwarder = store.clone();
     let model_for_forwarder = model.clone();
+    let secrets_for_forwarder = secrets.clone();
     let forwarder = std::thread::spawn(move || {
-        for event in event_receiver {
+        for mut event in event_receiver {
+            redact_turn_event(&mut event, &secrets_for_forwarder);
             match &event {
                 TurnEvent::ProviderTurnId { id } => {
                     if let Ok(store) = store_for_forwarder.lock() {
@@ -1742,6 +1788,90 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_text_is_redacted_before_it_leaves_the_turn() {
+        use super::*;
+        let secrets = crate::redact::collect(["sk-live-abcdef123456"]);
+        let mut events = vec![
+            TurnEvent::TextDelta {
+                text: "key sk-live-abcdef123456".into(),
+            },
+            TurnEvent::ToolCompleted {
+                id: None,
+                tool: "shell".into(),
+                detail: Some("curl -H 'Authorization: sk-live-abcdef123456'".into()),
+                exit_code: Some(1),
+            },
+            TurnEvent::PlanUpdated {
+                provider: ProviderId::Codex,
+                plan_id: None,
+                turn_id: None,
+                entries: vec![crate::types::PlanEntry {
+                    content: "use sk-live-abcdef123456".into(),
+                    ..Default::default()
+                }],
+                explanation: Some("sk-live-abcdef123456".into()),
+            },
+            TurnEvent::TurnCompleted {
+                final_text: "the key is sk-live-abcdef123456".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+            TurnEvent::TurnFailed {
+                error: "401 for sk-live-abcdef123456".into(),
+            },
+        ];
+        for event in &mut events {
+            redact_turn_event(event, &secrets);
+        }
+        let rendered = format!("{events:?}");
+        assert!(!rendered.contains("sk-live-abcdef123456"), "{rendered}");
+        assert!(rendered.contains(crate::redact::PLACEHOLDER), "{rendered}");
+    }
+
+    #[test]
+    fn question_labels_keep_the_text_a_provider_sent() {
+        use super::*;
+        let secrets = crate::redact::collect(["sk-live-abcdef123456"]);
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        let mut event = TurnEvent::QuestionRequest {
+            id: "q1".into(),
+            questions: vec![crate::types::QuestionPrompt {
+                id: "p1".into(),
+                header: "Pick".into(),
+                question: "which key".into(),
+                options: vec![crate::types::QuestionOption {
+                    label: "sk-live-abcdef123456".into(),
+                    description: "option one".into(),
+                }],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            respond,
+        };
+        redact_turn_event(&mut event, &secrets);
+        let rendered = format!("{event:?}");
+        assert!(
+            rendered.contains("sk-live-abcdef123456"),
+            "an option label maps back to an option id and must not be rewritten: {rendered}"
+        );
+    }
+
+    #[test]
+    fn an_empty_secret_list_leaves_provider_text_alone() {
+        use super::*;
+        let mut event = TurnEvent::TextDelta {
+            text: "nothing to hide".into(),
+        };
+        redact_turn_event(&mut event, &[]);
+        match event {
+            TurnEvent::TextDelta { text } => assert_eq!(text, "nothing to hide"),
+            _ => panic!("expected a delta"),
+        }
+    }
+
     use super::*;
     use crate::adapters::TurnEventSender;
 

@@ -291,9 +291,23 @@ jobs:
             echo "pull request: Windows cross-check runs on main and merge groups"
             exit 0
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc-mingw-w64-x86-64
-          rustup target add x86_64-pc-windows-gnu
+          # apt has stalled long enough to consume the whole job budget twice, on
+          # 2026-12-01 and again on its retry. Bound each attempt so a stuck
+          # mirror fails this step in minutes with a named reason.
+          installed=0
+          for attempt in 1 2; do
+            if "$RUNNER_TEMP/trusted-ci/budget.sh" 150 sudo apt-get update -qq \
+              && "$RUNNER_TEMP/trusted-ci/budget.sh" 150 sudo apt-get install -y -qq gcc-mingw-w64-x86-64; then
+              installed=1
+              break
+            fi
+            echo "apt attempt $attempt stalled or failed; retrying" >&2
+          done
+          if [ "$installed" != 1 ]; then
+            echo "apt could not install gcc-mingw-w64-x86-64 within its budget" >&2
+            exit 1
+          fi
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 120 rustup target add x86_64-pc-windows-gnu
       - name: Windows cross-check
         run: |
           set -euo pipefail

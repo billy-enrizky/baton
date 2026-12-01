@@ -337,6 +337,7 @@ type SuggestionCacheKey = (
     usize,
     usize,
     bool,
+    Vec<String>,
 );
 
 const HELP_SUMMARY: &str = "\
@@ -1322,6 +1323,9 @@ pub struct TuiState {
     store: Arc<Mutex<BatonStore>>,
     prompt_history: Vec<String>,
     prompt_history_index: Option<usize>,
+    /// Slash commands this home used, newest first, so the suggestion list
+    /// prefers them without hiding the rest.
+    slash_usage: Vec<String>,
     queued_messages: Vec<String>,
     goal: Option<String>,
     goal_paused: bool,
@@ -1488,6 +1492,11 @@ pub fn run_tui(
         .unwrap()
         .list_prompt_history(&thread.cwd)
         .unwrap_or_default();
+    let slash_usage = store
+        .lock()
+        .unwrap()
+        .recent_slash_commands()
+        .unwrap_or_default();
     let branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     let permission_mode = permission_override.unwrap_or(thread.permission_mode);
     let goal = thread.goal.clone();
@@ -1541,6 +1550,7 @@ pub fn run_tui(
         store: store.clone(),
         prompt_history,
         prompt_history_index: None,
+        slash_usage,
         queued_messages,
         goal,
         goal_paused,
@@ -4618,6 +4628,7 @@ fn suggestions_for(state: &TuiState) -> Vec<CommandSuggestion> {
         state.history.len(),
         state.file_ref.entries.len(),
         state.file_ref.loading,
+        state.slash_usage.clone(),
     );
     if let Some((cached_key, suggestions)) = state.suggestion_cache.borrow().as_ref() {
         if cached_key == &key {
@@ -4805,9 +4816,23 @@ fn compute_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
         }
         return suggestions;
     }
-    SLASH_COMMANDS
+    let mut matches = SLASH_COMMANDS
         .iter()
         .filter(|(command, _)| command.starts_with(input))
+        .collect::<Vec<_>>();
+    if !state.slash_usage.is_empty() {
+        let rank = |command: &str| {
+            state
+                .slash_usage
+                .iter()
+                .position(|used| used == command)
+                .unwrap_or(usize::MAX)
+        };
+        // Stable sort: a command this home never ran keeps registry order.
+        matches.sort_by_key(|(command, _)| rank(command));
+    }
+    matches
+        .into_iter()
         .map(|(command, description)| CommandSuggestion {
             insert: (*command).to_string(),
             description: (*description).to_string(),
@@ -13229,6 +13254,16 @@ fn handle_command(
     {
         state.notice = state.client_refusal.clone();
         return;
+    }
+    if !matches!(command, "/quit" | "/exit")
+        && SLASH_COMMANDS
+            .iter()
+            .any(|(registered, _)| *registered == command)
+        && store.lock().unwrap().record_slash_use(command).is_ok()
+    {
+        state.slash_usage.retain(|used| used != command);
+        state.slash_usage.insert(0, command.to_string());
+        state.slash_usage.truncate(20);
     }
     match command {
         "/quit" | "/exit" => state.quit = true,
@@ -24983,6 +25018,11 @@ mod tests {
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
         let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+        let slash_usage = store
+            .lock()
+            .unwrap()
+            .recent_slash_commands()
+            .unwrap_or_default();
         let open_tabs = vec![OpenThreadTab {
             thread: thread.clone(),
         }];
@@ -24999,6 +25039,7 @@ mod tests {
             store: store.clone(),
             prompt_history: Vec::new(),
             prompt_history_index: None,
+            slash_usage,
             queued_messages,
             goal: None,
             goal_paused: false,
@@ -42764,6 +42805,73 @@ exit 1
         assert_eq!(
             registered, documented,
             "docs-site/reference/slash-commands.mdx must list every slash command and nothing else"
+        );
+    }
+
+    #[test]
+    fn two_test_states_can_share_one_store() {
+        // A struct literal keeps its temporaries until the whole value is
+        // built, so any store lock evaluated inside it must be the only one.
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let first = test_state(home.path(), &store, Vec::new());
+        drop(first);
+        let second = test_state(home.path(), &store, Vec::new());
+        drop(second);
+    }
+
+    #[test]
+    fn recent_slash_commands_rank_the_suggestion_list() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/".to_string();
+        assert_eq!(
+            suggestions_for(&state)[0].insert,
+            "/help",
+            "registry order applies until this home runs a command"
+        );
+
+        handle_command(&mut state, &store, &engine_command_sender, "/model");
+        state.input = "/".to_string();
+        let ranked = suggestions_for(&state);
+        assert_eq!(ranked[0].insert, "/model", "the newest command comes first");
+        let rest: Vec<String> = ranked
+            .iter()
+            .skip(1)
+            .map(|row| row.insert.clone())
+            .collect();
+        let registry: Vec<String> = SLASH_COMMANDS
+            .iter()
+            .map(|(command, _)| command.to_string())
+            .filter(|command| command != "/model")
+            .collect();
+        assert_eq!(rest, registry, "unused commands keep registry order");
+
+        handle_command(&mut state, &store, &engine_command_sender, "/help");
+        state.input = "/m".to_string();
+        let typed = suggestions_for(&state);
+        assert_eq!(
+            typed[0].insert, "/model",
+            "the newest matching command comes first"
+        );
+        assert!(
+            typed.iter().all(|row| row.insert != "/help"),
+            "a recent command that does not match the prefix is not offered"
+        );
+        state.input = "/".to_string();
+        assert_eq!(suggestions_for(&state)[0].insert, "/help");
+        state.input = "/mod".to_string();
+        assert_eq!(suggestions_for(&state)[0].insert, "/model");
+
+        let mut fresh = test_state(home.path(), &store, Vec::new());
+        fresh.input = "/".to_string();
+        assert_eq!(
+            suggestions_for(&fresh)[0].insert,
+            "/help",
+            "a reopened TUI loads the recorded order"
         );
     }
 

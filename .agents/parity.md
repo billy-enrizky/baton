@@ -52,7 +52,7 @@ The product problem is: a terminal user should be able to start, supervise, reco
 | T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `cb97e2dc08590018172acff419aaf1b1b6e68258` |
 | Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `60074315197ac62935b2265b19fc6b250d6814a6` |
 | Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `8c04e2529c7793ab55d4d29457f2aef3fbdb4125` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `0613859ee339ba8d58507b7a305b7bdafb7b6d5e` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `46c5321fe0a415364712dcf807f24fb24bbf8238` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-11-30. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 

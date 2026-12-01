@@ -820,7 +820,7 @@ async fn acp_adapter_maps_plan_updates() {
         events.iter().any(|event| matches!(
             event,
             baton::adapters::TurnEvent::PlanUpdated { provider, plan_id, turn_id, entries, explanation }
-                if *provider == ProviderId::Antigravity
+                if *provider == baton::types::ProviderKey::from(ProviderId::Antigravity)
                     && plan_id.as_deref() == Some("plan-1")
                     && turn_id.is_none()
                     && explanation.is_none()
@@ -843,7 +843,7 @@ async fn acp_adapter_maps_plan_updates() {
         events.iter().any(|event| matches!(
             event,
             baton::adapters::TurnEvent::PlanRemoved { provider, plan_id }
-                if *provider == ProviderId::Antigravity && plan_id == "plan-1"
+                if *provider == baton::types::ProviderKey::from(ProviderId::Antigravity) && plan_id == "plan-1"
         )),
         "plan_removed keeps its identity: {events:?}"
     );
@@ -988,7 +988,7 @@ async fn acp_adapter_maps_the_legacy_plan_frame() {
         events.iter().any(|event| matches!(
             event,
             baton::adapters::TurnEvent::PlanUpdated { provider, entries, .. }
-                if *provider == ProviderId::Grok
+                if *provider == baton::types::ProviderKey::from(ProviderId::Grok)
                     && entries.len() == 1
                     && entries[0].content == "Read the request"
         )),

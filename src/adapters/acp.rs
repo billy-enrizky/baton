@@ -859,7 +859,7 @@ fn handle_session_update(
         }
         "plan" => {
             let _ = emit.send(TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: plan_entries(update.get("entries")),
@@ -893,7 +893,7 @@ fn handle_session_update(
                 None => return,
             };
             let _ = emit.send(TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: plan
                     .get("planId")
                     .and_then(Value::as_str)
@@ -906,7 +906,7 @@ fn handle_session_update(
         "plan_removed" => {
             if let Some(plan_id) = update.get("planId").and_then(Value::as_str) {
                 let _ = emit.send(TurnEvent::PlanRemoved {
-                    provider,
+                    provider: provider.into(),
                     plan_id: plan_id.to_string(),
                 });
             }

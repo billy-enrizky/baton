@@ -420,7 +420,7 @@ jobs:
           (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
 
   test:
-    name: Test
+    name: Test (${{ matrix.shard }})
     needs: changes
     if: needs.changes.outputs.test_needed == 'true'
     runs-on: ubuntu-24.04

@@ -560,6 +560,111 @@ impl TerminalConfig {
     }
 }
 
+/// One configured agent, as written in the config file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfiguredAgentFile {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// A configured agent that passed validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredAgent {
+    pub key: crate::types::ProviderKey,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub model: Option<String>,
+}
+
+const MAX_AGENT_ARGS: usize = 32;
+const MAX_AGENT_ARG_BYTES: usize = 512;
+
+/// A configured command is spawned directly, never through a shell, so a
+/// metacharacter has no job here and is refused rather than escaped.
+pub fn is_safe_agent_command(command: &str) -> bool {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    !trimmed.chars().any(|ch| {
+        matches!(
+            ch,
+            ';' | '&' | '|' | '$' | '`' | '<' | '>' | '"' | '\'' | '\n'
+        )
+    })
+}
+
+/// Reads and validates every configured agent in this home's config file.
+pub fn configured_agents(
+    home: &Path,
+) -> anyhow::Result<BTreeMap<crate::types::ProviderKey, ConfiguredAgent>> {
+    let Some(file) = load_config_file(home) else {
+        return Ok(BTreeMap::new());
+    };
+    let mut agents = BTreeMap::new();
+    for (name, entry) in file.agents {
+        let key = crate::types::ProviderKey::parse(&name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "agent {name:?} has an invalid name; use letters, digits, '-', '_', '.', or '/'"
+            )
+        })?;
+        if key.builtin().is_some() {
+            anyhow::bail!("agent {name} shadows a built-in harness; choose another name");
+        }
+        if !is_safe_agent_command(&entry.command) {
+            anyhow::bail!("agent {name} has an unsafe command; give a path or a bare program name");
+        }
+        if entry.args.len() > MAX_AGENT_ARGS {
+            anyhow::bail!("agent {name} has more than {MAX_AGENT_ARGS} arguments");
+        }
+        for arg in &entry.args {
+            if arg.len() > MAX_AGENT_ARG_BYTES || arg.contains('\0') {
+                anyhow::bail!("agent {name} has an argument that is too long or contains NUL");
+            }
+        }
+        for (variable, value) in &entry.env {
+            if !is_safe_environment_name(variable) {
+                anyhow::bail!("agent {name} has an invalid environment name {variable:?}");
+            }
+            if !is_safe_environment_value(value) {
+                anyhow::bail!("agent {name} has an invalid value for {variable}");
+            }
+        }
+        if let Some(model) = entry.model.as_deref() {
+            let model = model.trim();
+            if model.is_empty()
+                || model.len() > 200
+                || !model.chars().all(|ch| {
+                    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':')
+                })
+            {
+                anyhow::bail!("agent {name} has an invalid model name");
+            }
+        }
+        let model = entry
+            .model
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty());
+        agents.insert(
+            key.clone(),
+            ConfiguredAgent {
+                key,
+                command: entry.command.trim().to_string(),
+                args: entry.args,
+                env: entry.env,
+                model,
+            },
+        );
+    }
+    Ok(agents)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
     #[serde(default)]
@@ -585,6 +690,10 @@ pub struct BatonConfigFile {
     pub active_profiles: BTreeMap<String, String>,
     #[serde(default, flatten)]
     pub providers: BTreeMap<String, ProviderAuthFile>,
+    /// Agents that speak ACP under a user-chosen name. The key is the stored
+    /// provider name and may not shadow a built-in harness.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, ConfiguredAgentFile>,
     #[serde(default, rename = "defaultModels")]
     pub default_models: Option<BTreeMap<String, String>>,
     #[serde(default, rename = "defaultProvider")]
@@ -1782,6 +1891,66 @@ mod tests {
         let text = format!("{effective:?}");
         assert!(!text.contains("sk-debug-secret-123456"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn configured_agents_parse_and_validate() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"agents":{"gemini-cli":{"command":"/usr/local/bin/gemini","args":["--acp"],"env":{"GEMINI_API_KEY":"k"},"model":"gemini-3"}}}"#,
+        )
+        .unwrap();
+        let agents = configured_agents(home.path()).unwrap();
+        let agent = agents
+            .get(&crate::types::ProviderKey::parse("gemini-cli").unwrap())
+            .expect("the configured agent");
+        assert_eq!(agent.command, "/usr/local/bin/gemini");
+        assert_eq!(agent.args, vec!["--acp".to_string()]);
+        assert_eq!(
+            agent.env.get("GEMINI_API_KEY").map(String::as_str),
+            Some("k")
+        );
+        assert_eq!(agent.model.as_deref(), Some("gemini-3"));
+    }
+
+    #[test]
+    fn configured_agents_refuse_a_builtin_name_and_unsafe_values() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"agents":{"codex":{"command":"/usr/local/bin/codex"}}}"#,
+        )
+        .unwrap();
+        let error = configured_agents(home.path()).unwrap_err().to_string();
+        assert!(error.contains("shadows a built-in harness"), "{error}");
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"agents":{"my-agent":{"command":"gemini; rm -rf /"}}}"#,
+        )
+        .unwrap();
+        let error = configured_agents(home.path()).unwrap_err().to_string();
+        assert!(error.contains("unsafe command"), "{error}");
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"agents":{"my-agent":{"command":"/bin/gemini","env":{"BAD NAME":"x"}}}}"#,
+        )
+        .unwrap();
+        let error = configured_agents(home.path()).unwrap_err().to_string();
+        assert!(error.contains("invalid environment name"), "{error}");
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"agents":{"my-agent":{"command":"/bin/gemini","model":"bad model"}}}"#,
+        )
+        .unwrap();
+        let error = configured_agents(home.path()).unwrap_err().to_string();
+        assert!(error.contains("invalid model name"), "{error}");
+
+        std::fs::write(config_path(home.path()), r#"{"agents":{}}"#).unwrap();
+        assert!(configured_agents(home.path()).unwrap().is_empty());
     }
 
     #[test]

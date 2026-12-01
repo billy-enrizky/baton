@@ -54,6 +54,37 @@ fn default_session_mode_is_orchestrate_and_config_can_opt_out() {
 }
 
 #[test]
+fn cli_reference_lists_exactly_the_registered_subcommands() {
+    use clap::CommandFactory;
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs-site/reference/cli.mdx");
+    let doc = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+    let mut documented = std::collections::BTreeSet::new();
+    for line in doc.lines() {
+        let mut words = line.trim().split_whitespace();
+        if words.next() != Some("baton") {
+            continue;
+        }
+        let Some(word) = words.next() else { continue };
+        let plain = word.starts_with(|ch: char| ch.is_ascii_lowercase())
+            && word.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-');
+        if plain {
+            documented.insert(word.to_string());
+        }
+    }
+    let registered: std::collections::BTreeSet<String> = baton::cli::Cli::command()
+        .get_subcommands()
+        .map(|command| command.get_name().to_string())
+        .filter(|name| name != "help")
+        .collect();
+    assert_eq!(
+        registered, documented,
+        "docs-site/reference/cli.mdx must list every CLI subcommand and nothing else"
+    );
+}
+
+#[test]
 fn resume_names_a_configured_agent_instead_of_a_missing_harness() {
     let home = tempfile::tempdir().unwrap();
     let thread = {

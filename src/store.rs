@@ -591,7 +591,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -935,6 +935,12 @@ CREATE TABLE IF NOT EXISTS host_claim (
   claimed_at TEXT NOT NULL,
   heartbeat_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS slash_history (
+  command TEXT PRIMARY KEY,
+  uses INTEGER NOT NULL,
+  seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS slash_history_recent_idx ON slash_history (seq DESC);
 "#;
 
 /// One schema path for on-disk and in-memory stores. A test store that skips a
@@ -986,7 +992,7 @@ SELECT
     provider_processes.owner_start,
     provider_processes.host_id,
     audit_events.target
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -2988,6 +2994,41 @@ impl BatonStore {
             .prepare("SELECT text FROM prompt_history WHERE cwd = ? ORDER BY id ASC")?;
         let rows = statement
             .query_map(params![cwd], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Records one executed slash command and keeps only the most recent
+    /// window, so the suggestion list can prefer what this home actually uses.
+    /// `seq` is a strict counter rather than a timestamp, so two commands in
+    /// the same millisecond still keep their order.
+    pub fn record_slash_use(&self, command: &str) -> Result<()> {
+        let write = self.write()?;
+        write.execute(
+            "INSERT INTO slash_history (command, uses, seq)
+             VALUES (?1, 1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM slash_history))
+             ON CONFLICT(command) DO UPDATE SET
+               uses = uses + 1,
+               seq = (SELECT COALESCE(MAX(seq), 0) + 1 FROM slash_history)",
+            params![command],
+        )?;
+        write.execute(
+            "DELETE FROM slash_history WHERE command NOT IN (
+               SELECT command FROM slash_history ORDER BY seq DESC LIMIT 20
+             )",
+            [],
+        )?;
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Slash commands this home used, newest first.
+    pub fn recent_slash_commands(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT command FROM slash_history ORDER BY seq DESC")?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -6103,6 +6144,36 @@ mod tests {
                 .as_deref(),
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
+        );
+    }
+
+    #[test]
+    fn slash_history_keeps_the_most_recent_twenty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            store.record_slash_use("/help").unwrap();
+            store.record_slash_use("/model").unwrap();
+            store.record_slash_use("/help").unwrap();
+            assert_eq!(
+                store.recent_slash_commands().unwrap(),
+                vec!["/help".to_string(), "/model".to_string()],
+                "a repeat moves the command back to the front"
+            );
+            for index in 0..25 {
+                store.record_slash_use(&format!("/cmd{index}")).unwrap();
+            }
+            let recent = store.recent_slash_commands().unwrap();
+            assert_eq!(recent.len(), 20, "the table keeps a bounded window");
+            assert_eq!(recent[0], "/cmd24");
+            assert_eq!(recent[19], "/cmd5");
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(
+            store.recent_slash_commands().unwrap()[0],
+            "/cmd24",
+            "the order survives reopening the store"
         );
     }
 

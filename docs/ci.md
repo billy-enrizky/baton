@@ -265,11 +265,11 @@ Triggers: `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review
 |---|---|---|---|---|---|---|---|
 | Any `*.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `build.rs` | true | true | true | true | false | true | `code` |
 | `.github/workflows/**`, `ci/**`, `docs/ci.md` | true | true | true | true | false | true | `meta` |
-| `docs/**`, `*.md`, `LICENSE`, `NOTICE`, `.agents/**` only | false | false | false | false | true | false | `docs` |
+| `docs/**`, `*.md`, `LICENSE`, `NOTICE`, `.agents/**`, `scripts/**` only | false | false | false | false | true | false | `docs` |
 | `.gitignore` or any other unknown path | true | true | true | true | false | true | `unknown` |
 | Empty diff | true | true | true | true | false | true | `empty` |
 
-Nothing under `.agents/` is executed by a gate: the verification skills and their probe scripts are agent tooling, and the only two files CI reads there are checked by `selection`, which runs its full self-test on every diff. `.agents/**` therefore classifies as `docs`. PR #543 changed only that file and still ran `Check` for 52 seconds and `Test` for 67 seconds against an 82-second run; the fixture `ci/fixtures/paths/ledger-only.txt` pins the new selection. A diff that also touches `ci/` or `*.rs` still takes the stronger class.
+Nothing under `.agents/` or `scripts/` is executed by a gate: the verification skills and their probe scripts are agent tooling, and the only two files CI reads there are checked by `selection`, which runs its full self-test on every diff. `.agents/**` therefore classifies as `docs`. PR #543 changed only that file and still ran `Check` for 52 seconds and `Test` for 67 seconds against an 82-second run; the fixture `ci/fixtures/paths/ledger-only.txt` pins the new selection. A diff that also touches `ci/` or `*.rs` still takes the stronger class.
 
 `debt_needed` is still emitted for compatibility, but no job gates on it: the ratchets run inside `check` whenever `check_needed` is true, and the selection guard reads their baselines from the trusted copy.
 

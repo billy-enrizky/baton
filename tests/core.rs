@@ -1696,6 +1696,31 @@ fn thread_reasoning_effort_persists_and_forks() {
 }
 
 #[test]
+fn store_fork_keeps_the_stored_provider_name() {
+    let store = BatonStore::memory().unwrap();
+    let source = store
+        .create_thread(NewThread {
+            title: "agent thread".into(),
+            cwd: "/tmp/project".into(),
+            provider_key: Some(baton::types::ProviderKey::parse("my-agent").unwrap()),
+            current_provider: ProviderId::Claude,
+            current_model: Some("m-1".into()),
+        })
+        .unwrap();
+    assert_eq!(source.provider_key.as_str(), "my-agent");
+    assert_eq!(source.current_provider, ProviderId::Claude);
+
+    let forked = store.fork_thread(&source.id, "agent fork").unwrap();
+    assert_eq!(
+        forked.provider_key.as_str(),
+        "my-agent",
+        "a fork keeps the name a configured agent thread was started with"
+    );
+    let stored = store.get_thread(&forked.id).unwrap().unwrap();
+    assert_eq!(stored.provider_key.as_str(), "my-agent");
+}
+
+#[test]
 fn store_fork_copies_conversation_and_config_but_not_sessions() {
     let store = BatonStore::memory().unwrap();
     let source = store

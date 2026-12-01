@@ -273,6 +273,7 @@ fn resolve_config_precedence() {
             keymap: Default::default(),
             profiles: Default::default(),
             active_profiles: Default::default(),
+            agents: Default::default(),
             providers,
             default_models: None,
             default_provider: None,

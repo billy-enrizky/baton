@@ -22,6 +22,21 @@ pub struct ProviderCheck {
     pub config_file: Option<PathBuf>,
 }
 
+/// A configured agent as doctor reports it.
+#[derive(Debug, Clone)]
+pub struct ConfiguredAgentCheck {
+    pub name: String,
+    pub command: String,
+    pub executable: Option<PathBuf>,
+    pub model: Option<String>,
+}
+
+impl ConfiguredAgentCheck {
+    pub fn installed(&self) -> bool {
+        self.executable.is_some()
+    }
+}
+
 impl ProviderCheck {
     pub fn installed(&self) -> bool {
         self.executable.is_some()
@@ -58,6 +73,8 @@ pub struct DoctorReport {
     pub config_exists: bool,
     pub default_provider: Option<ProviderId>,
     pub providers: Vec<ProviderCheck>,
+    /// Agents the user configured by name, with the command each one runs.
+    pub configured_agents: Vec<ConfiguredAgentCheck>,
     pub processes: Vec<ProcessCheck>,
     pub resources: crate::resources::HostResources,
     pub warnings: Vec<String>,
@@ -74,6 +91,7 @@ fn build_with_lookup(
     lookup: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<DoctorReport> {
     let config = resolve_config(home, cwd);
+    let mut warnings_from_config: Option<String> = None;
     let mut providers = Vec::new();
     for provider in ProviderId::all() {
         let effective = config.for_provider(*provider);
@@ -111,8 +129,34 @@ fn build_with_lookup(
         })
         .collect::<Vec<_>>();
 
+    let configured_agents = match crate::config::configured_agents(home) {
+        Ok(agents) => agents
+            .into_values()
+            .map(|agent| ConfiguredAgentCheck {
+                executable: lookup(&agent.command),
+                name: agent.key.to_string(),
+                command: agent.command,
+                model: agent.model,
+            })
+            .collect::<Vec<_>>(),
+        Err(error) => {
+            warnings_from_config = Some(format!("configured agents are unusable: {error}"));
+            Vec::new()
+        }
+    };
     let resources = crate::resources::HostResources::sample(home);
     let mut warnings = Vec::new();
+    if let Some(warning) = warnings_from_config {
+        warnings.push(warning);
+    }
+    for agent in &configured_agents {
+        if !agent.installed() {
+            warnings.push(format!(
+                "configured agent {}: command `{}` not found on PATH",
+                agent.name, agent.command
+            ));
+        }
+    }
     if config_exists && load_config_file(home).is_none() {
         warnings.push(format!(
             "baton config {} exists but could not be parsed",
@@ -153,6 +197,7 @@ fn build_with_lookup(
         config_exists,
         default_provider,
         providers,
+        configured_agents,
         processes,
         resources,
         warnings,
@@ -252,6 +297,26 @@ pub fn render(report: &DoctorReport) -> String {
             provider.config_state()
         ));
     }
+    if !report.configured_agents.is_empty() {
+        lines.push(format!(
+            "configured agents: {}",
+            report.configured_agents.len()
+        ));
+        for agent in &report.configured_agents {
+            let status = agent
+                .executable
+                .as_ref()
+                .map(|path| format!("ready ({})", path.display()))
+                .unwrap_or_else(|| "missing".to_string());
+            lines.push(format!(
+                "  {}: {} | command={} | model={}",
+                agent.name,
+                status,
+                agent.command,
+                agent.model.as_deref().unwrap_or("default")
+            ));
+        }
+    }
     if report.processes.is_empty() {
         lines.push("processes: none tracked".to_string());
     } else {
@@ -302,6 +367,19 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
             })
         })
         .collect::<Vec<_>>();
+    let configured_agents = report
+        .configured_agents
+        .iter()
+        .map(|agent| {
+            serde_json::json!({
+                "name": agent.name,
+                "command": agent.command,
+                "executable": agent.executable.as_ref().map(|path| path.display().to_string()),
+                "installed": agent.installed(),
+                "model": agent.model,
+            })
+        })
+        .collect::<Vec<_>>();
     let processes = report
         .processes
         .iter()
@@ -319,6 +397,7 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
         .collect::<Vec<_>>();
     serde_json::json!({
         "schema_version": SCHEMA_VERSION,
+        "configured_agents": configured_agents,
         "home": report.home.display().to_string(),
         "cwd": report.cwd.display().to_string(),
         "db": {
@@ -445,6 +524,12 @@ mod tests {
             config_file: PathBuf::from("/home/billy/.baton/config.json"),
             config_exists: true,
             default_provider: Some(ProviderId::Codex),
+            configured_agents: vec![ConfiguredAgentCheck {
+                name: "gemini-cli".into(),
+                command: "/usr/local/bin/gemini".into(),
+                executable: Some(PathBuf::from("/usr/local/bin/gemini")),
+                model: Some("gemini-3".into()),
+            }],
             providers: vec![
                 ProviderCheck {
                     provider: ProviderId::Codex,
@@ -508,11 +593,35 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_agent_without_its_command_warns() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"no-such-agent-binary","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = crate::store::BatonStore::memory().unwrap();
+        let report = build_with_lookup(home.path(), home.path(), &store, |_| None).unwrap();
+        assert_eq!(report.configured_agents.len(), 1);
+        assert!(!report.configured_agents[0].installed());
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("configured agent my-agent")));
+        let text = render(&report);
+        assert!(text.contains("configured agents: 1"), "{text}");
+        assert!(text.contains("my-agent: missing"), "{text}");
+    }
+
+    #[test]
     fn json_exposes_stable_schema() {
         let value = to_json(&report());
         assert_eq!(value["schema_version"], SCHEMA_VERSION);
         assert_eq!(value["config"]["default_provider"], "codex");
         assert_eq!(value["db"]["thread_count"], 3);
+        assert_eq!(value["configured_agents"][0]["name"], "gemini-cli");
+        assert_eq!(value["configured_agents"][0]["installed"], true);
+        assert_eq!(value["configured_agents"][0]["model"], "gemini-3");
         assert_eq!(value["providers"][0]["provider"], "codex");
         assert_eq!(value["providers"][0]["installed"], true);
         assert_eq!(value["providers"][0]["profile"], "work");

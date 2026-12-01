@@ -2383,16 +2383,18 @@ fn apply_engine_event(
             model,
         } => {
             if thread_id == state.thread.id {
-                state.history.push(MessageRow {
-                    id: -(turn as i64),
-                    thread_id,
-                    turn,
-                    role: "user".into(),
-                    provider: Some(provider.as_str().to_string()),
-                    model,
-                    text,
-                    created_at: String::new(),
-                });
+                if !adopt_pending_user_message(state, &text, turn, provider, model.clone()) {
+                    state.history.push(MessageRow {
+                        id: -(turn as i64),
+                        thread_id,
+                        turn,
+                        role: "user".into(),
+                        provider: Some(provider.as_str().to_string()),
+                        model,
+                        text,
+                        created_at: String::new(),
+                    });
+                }
                 state.scroll_offset = 0;
             }
         }
@@ -3289,6 +3291,51 @@ fn record_user_message(state: &mut TuiState, text: String) {
         });
         state.scroll_offset = 0;
     }
+}
+
+/// Shows a message the moment the TUI hands it to the engine, so a send never
+/// looks lost while the engine is starting. The row carries `id` 0 until the
+/// engine echo names its turn.
+fn push_pending_user_message(state: &mut TuiState, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    let provider = state.thread.current_provider;
+    state.history.push(MessageRow {
+        id: 0,
+        thread_id: state.thread.id.clone(),
+        turn: 0,
+        role: "user".to_string(),
+        provider: Some(provider.as_str().to_string()),
+        model: state.thread.current_model.clone(),
+        text: text.to_string(),
+        created_at: String::new(),
+    });
+    state.scroll_offset = 0;
+}
+
+/// Replaces the pending row with the engine's own record so the send is not
+/// shown twice. Returns false when nothing is waiting for that text.
+fn adopt_pending_user_message(
+    state: &mut TuiState,
+    text: &str,
+    turn: i64,
+    provider: ProviderId,
+    model: Option<String>,
+) -> bool {
+    let Some(row) = state
+        .history
+        .iter_mut()
+        .rev()
+        .find(|row| row.id == 0 && row.role == "user" && row.text == text)
+    else {
+        return false;
+    };
+    row.id = -turn;
+    row.turn = turn;
+    row.provider = Some(provider.as_str().to_string());
+    row.model = model;
+    true
 }
 
 fn record_orchestration_message(state: &mut TuiState, text: String) {
@@ -11632,6 +11679,7 @@ fn dispatch_message_with_drain(
             // dropped. A running orchestration is not a single turn; its
             // messages are queued below.
             remember_prompt(state, store, &text);
+            push_pending_user_message(state, &text);
             let _ = engine_command_sender.send(EngineCommand::Steer {
                 thread_id: state.thread.id.clone(),
                 text,
@@ -11672,6 +11720,7 @@ fn dispatch_message_with_drain(
         request_orchestration(state, text, 4, None);
     } else if state.running {
         remember_prompt(state, store, &text);
+        push_pending_user_message(state, &text);
         let _ = engine_command_sender.send(EngineCommand::Steer {
             thread_id: state.thread.id.clone(),
             text,
@@ -12745,6 +12794,7 @@ fn dispatch_submit(
     let permission_mode = state.permission_mode;
     state.persist_thread_state(store);
     state.clear_plans_for(&state.thread.id.clone());
+    push_pending_user_message(state, &text);
     let _ = engine_command_sender.send(EngineCommand::Submit {
         thread_id,
         text,
@@ -13243,6 +13293,7 @@ fn handle_command(
             let valid_providers = parsed.providers;
             let prompt = parsed.prompt;
             state.clear_plans_for(&state.thread.id.clone());
+            record_user_message(state, prompt.clone());
             state.notice = Some(format!(
                 "sending to {} providers in parallel: {}",
                 valid_providers.len(),
@@ -30152,6 +30203,88 @@ mod tests {
         );
         assert!(matches!(state.overlay, Overlay::None));
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn a_sent_message_appears_before_the_engine_answers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Single;
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("show this at once".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(state.input.is_empty(), "the composer clears on send");
+        let last = state.history.last().expect("pending user row");
+        assert_eq!(last.role, "user");
+        assert_eq!(last.text, "show this at once");
+        assert_eq!(last.id, 0, "the row waits for the engine turn number");
+        let rendered = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(rendered.contains("show this at once"), "{rendered}");
+        match receiver.try_recv() {
+            Ok(EngineCommand::Submit { text, .. }) => assert_eq!(text, "show this at once"),
+            _ => panic!("expected a submit command"),
+        }
+    }
+
+    #[test]
+    fn the_engine_echo_takes_over_the_pending_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        push_pending_user_message(&mut state, "hello");
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::UserEcho {
+                thread_id,
+                turn: 3,
+                text: "hello".into(),
+                provider: ProviderId::Codex,
+                model: Some("gpt-6.2-sol".into()),
+            },
+            &engine_command_sender,
+        );
+        let user_rows: Vec<&MessageRow> = state
+            .history
+            .iter()
+            .filter(|row| row.role == "user")
+            .collect();
+        assert_eq!(user_rows.len(), 1, "the echo must not add a second row");
+        assert_eq!(user_rows[0].turn, 3);
+        assert_eq!(user_rows[0].id, -3);
+        assert_eq!(user_rows[0].model.as_deref(), Some("gpt-6.2-sol"));
+    }
+
+    #[test]
+    fn multi_records_the_prompt_in_its_own_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        git_repo(repo.path());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(repo.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/multi claude codex split the work",
+        );
+        let row = state
+            .history
+            .iter()
+            .find(|row| row.role == "user" && row.text == "split the work")
+            .expect("the multi prompt is shown in the transcript");
+        assert!(row.id > 0, "the row is stored, not provisional");
+        let rendered = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(rendered.contains("split the work"), "{rendered}");
     }
 
     #[test]

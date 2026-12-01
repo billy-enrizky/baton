@@ -747,7 +747,7 @@ async fn codex_adapter_maps_plan_updates() {
                 turn_id,
                 entries,
                 explanation,
-            } if *provider == ProviderId::Codex
+            } if *provider == baton::types::ProviderKey::from(ProviderId::Codex)
                     && plan_id.is_none()
                     && turn_id.as_deref() == Some("turn-plan")
                     && explanation.as_deref() == Some("Two checks")

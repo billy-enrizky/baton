@@ -1914,7 +1914,7 @@ mod tests {
                 exit_code: Some(1),
             },
             TurnEvent::PlanUpdated {
-                provider: ProviderId::Codex,
+                provider: ProviderId::Codex.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {

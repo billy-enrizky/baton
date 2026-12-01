@@ -251,14 +251,14 @@ pub enum TurnEvent {
         respond: oneshot::Sender<Vec<QuestionAnswer>>,
     },
     PlanUpdated {
-        provider: crate::types::ProviderId,
+        provider: crate::types::ProviderKey,
         plan_id: Option<String>,
         turn_id: Option<String>,
         entries: Vec<PlanEntry>,
         explanation: Option<String>,
     },
     PlanRemoved {
-        provider: crate::types::ProviderId,
+        provider: crate::types::ProviderKey,
         plan_id: String,
     },
     Usage {

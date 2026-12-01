@@ -5230,7 +5230,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/effort" => {
-            if state.thread.current_provider.supports_effort() {
+            if state.thread.provider_key.supports_effort() {
                 for effort in EFFORT_VALUES {
                     push_suggestion(
                         &mut suggestions,
@@ -14292,6 +14292,13 @@ fn handle_command(
         },
         "/effort" => match args.first().map(String::as_str) {
             None => {
+                if !state.thread.provider_key.supports_effort() {
+                    state.notice = Some(format!(
+                        "{} has no reasoning effort; switch to codex or claude",
+                        state.thread.provider_key
+                    ));
+                    return;
+                }
                 let levels = ["default", "low", "medium", "high", "xhigh", "max"];
                 let selected = state
                     .thread
@@ -14317,6 +14324,13 @@ fn handle_command(
                 }
             }
             Some(value) if !EFFORT_VALUES.contains(&value.to_ascii_lowercase().as_str()) => {
+                if !state.thread.provider_key.supports_effort() {
+                    state.notice = Some(format!(
+                        "{} has no reasoning effort; switch to codex or claude",
+                        state.thread.provider_key
+                    ));
+                    return;
+                }
                 let selected = state
                     .thread
                     .reasoning_effort
@@ -14329,7 +14343,7 @@ fn handle_command(
                 ));
             }
             Some(value) => match normalize_reasoning_effort(value) {
-                Some(effort) if state.thread.current_provider.supports_effort() => {
+                Some(effort) if state.thread.provider_key.supports_effort() => {
                     let result = {
                         let guard = store.lock().unwrap();
                         ensure_persisted(&guard, &mut state.thread)
@@ -14346,8 +14360,8 @@ fn handle_command(
                 }
                 Some(_) => {
                     state.notice = Some(format!(
-                        "{} does not support reasoning effort; use codex or claude",
-                        state.thread.current_provider
+                        "{} has no reasoning effort; switch to codex or claude",
+                        state.thread.provider_key
                     ));
                 }
                 None => {
@@ -19008,9 +19022,9 @@ fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} {marker} {level}"), style));
     }
-    if !state.thread.current_provider.supports_effort() {
+    if !state.thread.provider_key.supports_effort() {
         lines.push(Line::styled(
-            format!("{} uses the harness default", state.thread.current_provider),
+            format!("{} uses the harness default", state.thread.provider_key),
             Style::default().fg(COLORS.warning),
         ));
     }
@@ -23590,10 +23604,10 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             .error
             .as_ref()
             .map(|error| format!("file index unavailable: {error}"))
-    } else if command == "/effort" && !state.thread.current_provider.supports_effort() {
+    } else if command == "/effort" && !state.thread.provider_key.supports_effort() {
         Some(format!(
             "{} has no reasoning effort; switch to codex or claude",
-            state.thread.current_provider
+            state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
         Some("/rewind [turn] | native rewind is Codex/OpenCode only | enter runs it".to_string())
@@ -29387,6 +29401,37 @@ mod tests {
 
         handle_command(&mut state, &store, &engine_command_sender, "/effort MAX");
         assert_eq!(state.thread.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn effort_command_refuses_a_configured_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/effort high");
+        assert_eq!(state.thread.reasoning_effort, None);
+        assert!(matches!(state.overlay, Overlay::None));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("my-agent has no reasoning effort"),
+            "{notice}"
+        );
+
+        handle_command(&mut state, &store, &engine_command_sender, "/effort");
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "a bare /effort must not open the picker for an agent"
+        );
+        let persisted = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.reasoning_effort, None);
     }
 
     #[test]
@@ -42699,23 +42744,27 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
 
         state.thread.current_provider = ProviderId::Cursor;
+        state.thread.provider_key = ProviderId::Cursor.into();
         state.input = "/effort ".to_string();
         assert!(suggestions_for(&state).is_empty());
         let hint = composer_hint(&state).unwrap();
         assert!(hint.contains("no reasoning effort"), "{hint}");
 
         state.thread.current_provider = ProviderId::Claude;
+        state.thread.provider_key = ProviderId::Claude.into();
         state.input = "/rewind ".to_string();
         assert!(suggestions_for(&state).is_empty());
         let hint = composer_hint(&state).unwrap();
         assert!(hint.contains("Codex/OpenCode"), "{hint}");
 
         state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.provider_key = ProviderId::OpenCode.into();
         assert!(suggestions_for(&state)
             .iter()
             .any(|suggestion| suggestion.insert.contains("--native")));
 
         state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
         state.input = "/effort ".to_string();
         assert_eq!(suggestions_for(&state).len(), 6);
         assert!(composer_hint(&state).unwrap().contains("tab completes"));

@@ -186,8 +186,9 @@ pub async fn fork_native_session(
         ProviderId::OpenCode => Ok(fork_opencode_session(store, home, source, through_turn, recorder)
             .await?
             .map(|(id, model)| (ProviderId::OpenCode, id, model))),
-        provider => anyhow::bail!(
-            "native fork is not implemented for {provider}; omit --native to fork this transcript"
+        _ => anyhow::bail!(
+            "{} has no native fork; omit --native to fork this transcript",
+            source.provider_key
         ),
     }
 }
@@ -248,7 +249,10 @@ pub async fn rewind_to_turn(
         source.current_provider,
         ProviderId::Codex | ProviderId::OpenCode
     ) {
-        anyhow::bail!("native rewind is implemented for codex and opencode");
+        anyhow::bail!(
+            "{} has no native rewind; it is implemented for codex and opencode",
+            source.provider_key
+        );
     }
     if let Some(pending) = store.native_rewind_pending(&source.id)? {
         if pending.turn != turn {
@@ -499,7 +503,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.to_string().contains("not implemented for cursor"));
+        assert!(
+            error.to_string().contains("cursor has no native fork"),
+            "{error}"
+        );
 
         let opencode = store
             .create_thread(NewThread {
@@ -647,5 +654,57 @@ mod tests {
         let messages = store.list_messages(&thread.id).unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].text, "keep");
+    }
+
+    #[test]
+    fn native_paths_name_a_configured_agent() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "agent".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: Some(crate::types::ProviderKey::from_stored("my-agent")),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fork_error = runtime
+            .block_on(fork_native_session(
+                &store,
+                Path::new("/tmp"),
+                &thread,
+                None,
+                ProcessRecorder::disabled(),
+            ))
+            .unwrap_err();
+        assert!(
+            fork_error
+                .to_string()
+                .contains("my-agent has no native fork"),
+            "{fork_error}"
+        );
+        let rewind_error = runtime
+            .block_on(rewind_to_turn(
+                &store,
+                Path::new("/tmp"),
+                &thread,
+                1,
+                ProcessRecorder::disabled(),
+            ))
+            .unwrap_err();
+        assert!(
+            rewind_error
+                .to_string()
+                .contains("my-agent has no native rewind"),
+            "{rewind_error}"
+        );
+        assert!(
+            rewind_error.to_string().contains("codex and opencode"),
+            "{rewind_error}"
+        );
     }
 }

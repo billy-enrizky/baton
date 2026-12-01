@@ -21,6 +21,7 @@ fn message(role: &str, text: &str) -> HandoffMessage {
     }
 }
 
+// Measurement branch: timing only, no behavior change.
 #[test]
 fn draft_thread_persists_its_session_mode() {
     let store = BatonStore::memory().unwrap();

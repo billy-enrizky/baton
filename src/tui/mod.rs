@@ -851,6 +851,7 @@ enum Overlay {
         selected: usize,
         chosen: Vec<ProviderId>,
         worktrees: bool,
+        prompt: String,
     },
     ModelPicker {
         provider: ProviderId,
@@ -8351,6 +8352,7 @@ fn handle_key(
             mut selected,
             mut chosen,
             mut worktrees,
+            prompt,
         } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -8359,6 +8361,7 @@ fn handle_key(
                     selected,
                     chosen,
                     worktrees,
+                    prompt: prompt.clone(),
                 };
             }
             KeyCode::Down => {
@@ -8367,6 +8370,7 @@ fn handle_key(
                     selected,
                     chosen,
                     worktrees,
+                    prompt: prompt.clone(),
                 };
             }
             KeyCode::Char(' ') => {
@@ -8382,6 +8386,7 @@ fn handle_key(
                     selected,
                     chosen,
                     worktrees,
+                    prompt: prompt.clone(),
                 };
             }
             KeyCode::Char('w') | KeyCode::Char('W') => {
@@ -8390,6 +8395,7 @@ fn handle_key(
                     selected,
                     chosen,
                     worktrees,
+                    prompt: prompt.clone(),
                 };
             }
             KeyCode::Enter => {
@@ -8399,6 +8405,7 @@ fn handle_key(
                         selected,
                         chosen,
                         worktrees,
+                        prompt: prompt.clone(),
                     };
                 } else {
                     let mut parts: Vec<String> = vec!["/multi".to_string()];
@@ -8408,10 +8415,17 @@ fn handle_key(
                     for provider in &chosen {
                         parts.push(provider.as_str().to_string());
                     }
+                    let trimmed = prompt.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
                     state.overlay = Overlay::None;
                     state.set_input(format!("{} ", parts.join(" ")));
-                    state.notice =
-                        Some("type the prompt, then enter runs it on each harness".into());
+                    state.notice = Some(if trimmed.is_empty() {
+                        "type the prompt, then enter runs it on each harness".to_string()
+                    } else {
+                        "enter runs it on each harness".to_string()
+                    });
                 }
             }
             _ => {
@@ -8419,6 +8433,7 @@ fn handle_key(
                     selected,
                     chosen,
                     worktrees,
+                    prompt: prompt.clone(),
                 };
             }
         },
@@ -12575,7 +12590,7 @@ struct MultiArgs {
     prompt: String,
 }
 
-fn parse_multi_args(args: &[String]) -> std::result::Result<MultiArgs, String> {
+fn split_multi_args(args: &[String]) -> MultiArgs {
     let mut start = 0usize;
     let worktrees = matches!(
         args.first().map(String::as_str),
@@ -12596,15 +12611,19 @@ fn parse_multi_args(args: &[String]) -> std::result::Result<MultiArgs, String> {
             _ => prompt_parts.push(arg.clone()),
         }
     }
-    let prompt = prompt_parts.join(" ");
-    if providers.is_empty() || prompt.trim().is_empty() {
-        return Err(MULTI_USAGE.to_string());
-    }
-    Ok(MultiArgs {
+    MultiArgs {
         worktrees,
         providers,
-        prompt,
-    })
+        prompt: prompt_parts.join(" "),
+    }
+}
+
+fn parse_multi_args(args: &[String]) -> std::result::Result<MultiArgs, String> {
+    let parsed = split_multi_args(args);
+    if parsed.providers.is_empty() || parsed.prompt.trim().is_empty() {
+        return Err(MULTI_USAGE.to_string());
+    }
+    Ok(parsed)
 }
 
 fn multi_worktree_plan(providers: &[ProviderId], prompt: &str) -> orchestrate::Plan {
@@ -13174,6 +13193,7 @@ fn handle_command(
                     selected: 0,
                     chosen: Vec::new(),
                     worktrees: false,
+                    prompt: String::new(),
                 };
                 state.notice = None;
                 return;
@@ -13181,6 +13201,17 @@ fn handle_command(
             let parsed = match parse_multi_args(&args) {
                 Ok(parsed) => parsed,
                 Err(message) => {
+                    let split = split_multi_args(&args);
+                    if split.providers.is_empty() && !split.prompt.trim().is_empty() {
+                        state.overlay = Overlay::MultiPicker {
+                            selected: 0,
+                            chosen: Vec::new(),
+                            worktrees: split.worktrees,
+                            prompt: split.prompt,
+                        };
+                        state.notice = None;
+                        return;
+                    }
                     state.notice = Some(message);
                     return;
                 }
@@ -16214,7 +16245,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => PROVIDERS.len() + 4,
-            Overlay::MultiPicker { .. } => PROVIDERS.len() + 5,
+            Overlay::MultiPicker { prompt, .. } => {
+                PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
+            }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
             Overlay::ModelPicker { models, filter, .. } => {
                 model_filter_indices(models, filter).len().min(8) + 4
@@ -16403,7 +16436,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 selected,
                 chosen,
                 worktrees,
-            } => draw_multi_picker(frame, chunks[2], state, *selected, chosen, *worktrees),
+                prompt,
+            } => draw_multi_picker(
+                frame, chunks[2], state, *selected, chosen, *worktrees, prompt,
+            ),
             Overlay::ModelPicker {
                 provider,
                 models,
@@ -17254,6 +17290,7 @@ fn draw_multi_picker(
     selected: usize,
     chosen: &[ProviderId],
     worktrees: bool,
+    prompt: &str,
 ) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -17299,6 +17336,13 @@ fn draw_multi_picker(
         ),
         Style::default().fg(COLORS.muted),
     ));
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        lines.push(Line::styled(
+            format!("prompt | {trimmed}"),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29971,7 +30015,8 @@ mod tests {
             Overlay::MultiPicker {
                 selected: 0,
                 ref chosen,
-                worktrees: false
+                worktrees: false,
+                ..
             } if chosen.is_empty()
         ));
         let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
@@ -29982,6 +30027,53 @@ mod tests {
             let label = provider_label(provider);
             assert!(text.contains(label.as_str()), "{text}");
         }
+    }
+
+    #[test]
+    fn multi_picker_keeps_a_typed_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/multi fix the flaky test",
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::MultiPicker {
+                ref prompt,
+                ref chosen,
+                ..
+            } if prompt == "fix the flaky test" && chosen.is_empty()
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(text.contains("prompt | fix the flaky test"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('w')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.input, "/multi --worktrees claude fix the flaky test ");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("enter runs it on each harness")
+        );
     }
 
     #[test]

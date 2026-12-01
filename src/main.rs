@@ -308,7 +308,10 @@ fn main_result(started: Instant) -> Result<()> {
                 .enable_all()
                 .build()?;
             let adapters = baton::runtime::build_adapters(&store, &home, &cwd);
-            let interrupt_handles: Vec<(ProviderId, Arc<dyn Fn() + Send + Sync>)> =
+            let interrupt_handles: Vec<(
+                baton::types::ProviderKey,
+                Arc<dyn Fn() + Send + Sync>,
+            )> =
                 tokio_runtime.block_on(async {
                     let mut handles = Vec::new();
                     for adapter in &adapters {
@@ -4658,8 +4661,10 @@ fn run_chat(
             if let Some(handle) = adapter.steer_handle() {
                 steer_handles.push((adapter.id(), handle));
             }
-            if let Some(lifecycle) = adapter.lifecycle() {
-                lifecycles.insert(adapter.id(), lifecycle);
+            // The TUI still keys lifecycle rows by the built-in harness. A
+            // configured agent joins this map when the TUI learns its name.
+            if let (Some(provider), Some(lifecycle)) = (adapter.builtin(), adapter.lifecycle()) {
+                lifecycles.insert(provider, lifecycle);
             }
         }
         (handles, steer_handles, lifecycles)

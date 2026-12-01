@@ -648,14 +648,14 @@ pub async fn run_engine(
     store: SharedStore,
     home: std::path::PathBuf,
     adapters: Vec<SharedAdapter>,
-    interrupt_handles: Vec<(ProviderId, Arc<dyn Fn() + Send + Sync>)>,
-    steer_handles: Vec<(ProviderId, SteerHandle)>,
+    interrupt_handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)>,
+    steer_handles: Vec<(crate::types::ProviderKey, SteerHandle)>,
     mut command_receiver: tokio::sync::mpsc::UnboundedReceiver<EngineCommand>,
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: ThreadTurnEventSender,
 ) -> Result<()> {
     let active_threads: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let adapter_indices: Arc<HashMap<ProviderId, usize>> = Arc::new({
+    let adapter_indices: Arc<HashMap<crate::types::ProviderKey, usize>> = Arc::new({
         let mut indices = HashMap::new();
         for (index, adapter) in adapters.iter().enumerate() {
             if let Ok(adapter) = adapter.try_lock() {
@@ -684,10 +684,9 @@ pub async fn run_engine(
                 }
                 let claims = provider_claims.lock().unwrap().clone();
                 for provider in claims.keys().copied() {
-                    if let Some((_, handle)) = interrupt_handles
-                        .iter()
-                        .find(|(candidate, _)| *candidate == provider)
-                    {
+                    if let Some((_, handle)) = interrupt_handles.iter().find(|(candidate, _)| {
+                        *candidate == crate::types::ProviderKey::from(provider)
+                    }) {
                         handle();
                     }
                 }
@@ -716,7 +715,9 @@ pub async fn run_engine(
                 let handle = resolved.as_ref().and_then(|(provider, _, _)| {
                     steer_handles
                         .iter()
-                        .find(|(candidate, _)| candidate == provider)
+                        .find(|(candidate, _)| {
+                            candidate == &crate::types::ProviderKey::from(*provider)
+                        })
                         .map(|(_, handle)| handle.clone())
                 });
                 let Some((provider, model, thread_cwd)) = resolved else {
@@ -903,9 +904,10 @@ pub async fn run_engine(
                         let _ = cancel.send(true);
                     }
                     if owner.as_deref() == Some(thread_id.as_str()) {
-                        if let Some((_, handle)) = interrupt_handles
-                            .iter()
-                            .find(|(candidate, _)| *candidate == provider)
+                        if let Some((_, handle)) =
+                            interrupt_handles.iter().find(|(candidate, _)| {
+                                *candidate == crate::types::ProviderKey::from(provider)
+                            })
                         {
                             handle();
                         }
@@ -1003,11 +1005,24 @@ pub async fn run_engine(
     Ok(())
 }
 
+/// The adapter that serves a stored provider name. A name with no adapter is
+/// refused by name, so a configured agent that is not installed reads as that
+/// agent instead of becoming a fallback to a built-in harness.
+fn adapter_index_for(
+    indices: &HashMap<crate::types::ProviderKey, usize>,
+    key: &crate::types::ProviderKey,
+) -> Result<usize> {
+    indices
+        .get(key)
+        .copied()
+        .ok_or_else(|| anyhow::anyhow!("no adapter for {key}"))
+}
+
 async fn run_turn(
     store: SharedStore,
     home: std::path::PathBuf,
     adapters: Vec<SharedAdapter>,
-    adapter_indices: Arc<HashMap<ProviderId, usize>>,
+    adapter_indices: Arc<HashMap<crate::types::ProviderKey, usize>>,
     provider_claims: ProviderClaims,
     turn_cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     cancel_receiver: tokio::sync::watch::Receiver<bool>,
@@ -1145,7 +1160,7 @@ async fn load_provider_models(
     };
     for adapter in adapters {
         if let Ok(mut adapter) = adapter.try_lock() {
-            if adapter.id() == provider {
+            if adapter.id() == crate::types::ProviderKey::from(provider) {
                 let models = tokio::time::timeout(
                     std::time::Duration::from_secs(20),
                     adapter.list_models(input),
@@ -1185,7 +1200,7 @@ async fn load_provider_models(
 async fn load_provider_rate_limits(
     home: &std::path::Path,
     adapters: &[SharedAdapter],
-    adapter_indices: &HashMap<ProviderId, usize>,
+    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
     cwd: &str,
     provider: ProviderId,
     profile: Option<&str>,
@@ -1201,7 +1216,7 @@ async fn load_provider_rate_limits(
     );
     let auth_env = provider_auth_env(&config);
     let index = adapter_indices
-        .get(&provider)
+        .get(&crate::types::ProviderKey::from(provider))
         .copied()
         .ok_or_else(|| anyhow::anyhow!("{provider} is not available"))?;
     let mut adapter = adapters[index]
@@ -1268,7 +1283,7 @@ async fn execute_turn(
     store: &SharedStore,
     home: &std::path::PathBuf,
     adapters: &[SharedAdapter],
-    adapter_indices: &HashMap<ProviderId, usize>,
+    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
     provider_claims: &ProviderClaims,
     mut cancel_receiver: tokio::sync::watch::Receiver<bool>,
     thread_id: &str,
@@ -1312,10 +1327,8 @@ async fn execute_turn(
             project_root = Some(refreshed);
         }
     }
-    let adapter_index = adapter_indices
-        .get(&provider)
-        .copied()
-        .ok_or_else(|| anyhow::anyhow!("no adapter for {provider}"))?;
+    let adapter_index =
+        adapter_index_for(&adapter_indices, &crate::types::ProviderKey::from(provider))?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
     let (stored_pin, session_profile) = {
@@ -1801,6 +1814,29 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_non_builtin_provider_key_keeps_its_name_and_has_no_builtin() {
+        let key = crate::types::ProviderKey::parse("my-agent").expect("valid name");
+        assert_eq!(key.to_string(), "my-agent");
+        assert!(
+            key.builtin().is_none(),
+            "a configured agent must not resolve to a built-in harness"
+        );
+        let builtin = crate::types::ProviderKey::from(ProviderId::Codex);
+        assert_eq!(builtin.builtin(), Some(ProviderId::Codex));
+    }
+
+    #[test]
+    fn an_unknown_provider_in_the_adapter_map_is_refused_by_name() {
+        let codex = crate::types::ProviderKey::from(ProviderId::Codex);
+        let indices = HashMap::from([(codex.clone(), 0usize)]);
+        assert_eq!(adapter_index_for(&indices, &codex).unwrap(), 0);
+
+        let agent = crate::types::ProviderKey::parse("my-agent").expect("valid name");
+        let error = adapter_index_for(&indices, &agent).unwrap_err().to_string();
+        assert_eq!(error, "no adapter for my-agent", "{error}");
+    }
+
     #[tokio::test]
     async fn a_turn_that_never_starts_reports_its_error() {
         use super::*;
@@ -2062,8 +2098,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BatonAdapter for ScriptAdapter {
-        fn id(&self) -> ProviderId {
-            ProviderId::Codex
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -2163,7 +2199,8 @@ mod tests {
         let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
             Box::new(ScriptAdapter { mode }) as Box<dyn BatonAdapter>
         ))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2196,8 +2233,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BatonAdapter for CapturingAdapter {
-        fn id(&self) -> ProviderId {
-            self.provider
+        fn id(&self) -> crate::types::ProviderKey {
+            self.provider.into()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -2233,7 +2270,7 @@ mod tests {
         store: &Arc<Mutex<BatonStore>>,
         home: &std::path::Path,
         adapters: &[SharedAdapter],
-        adapter_indices: &HashMap<ProviderId, usize>,
+        adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
         thread_id: &str,
         text: &str,
     ) -> Result<()> {
@@ -2296,7 +2333,8 @@ mod tests {
             },
         )
             as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2372,7 +2410,8 @@ mod tests {
             },
         )
             as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Claude, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Claude), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2448,7 +2487,8 @@ mod tests {
                 session_id: Some("s1".into()),
             },
         ) as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2559,7 +2599,8 @@ mod tests {
             },
         )
             as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2640,7 +2681,8 @@ mod tests {
             },
         )
             as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         run_capture_turn(
             &store,
             home.path(),
@@ -2805,7 +2847,8 @@ mod tests {
             },
         )
             as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2898,7 +2941,8 @@ mod tests {
                 session_id: Some("s1".into()),
             },
         ) as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -2971,7 +3015,8 @@ mod tests {
                 session_id: None,
             }) as Box<dyn BatonAdapter>,
         ))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -3044,7 +3089,8 @@ mod tests {
                 session_id: Some("s1".into()),
             },
         ) as Box<dyn BatonAdapter>))];
-        let adapter_indices = HashMap::from([(ProviderId::Codex, 0)]);
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
         let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
         let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
         let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
@@ -3076,8 +3122,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BatonAdapter for IdleAdapter {
-        fn id(&self) -> ProviderId {
-            ProviderId::Codex
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -3128,8 +3174,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BatonAdapter for GateAdapter {
-        fn id(&self) -> ProviderId {
-            self.provider
+        fn id(&self) -> crate::types::ProviderKey {
+            self.provider.into()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -3224,7 +3270,7 @@ mod tests {
             std::path::PathBuf::from("/tmp"),
             adapters,
             Vec::new(),
-            vec![(ProviderId::Codex, steer)],
+            vec![(crate::types::ProviderKey::from(ProviderId::Codex), steer)],
             command_receiver,
             event_sender,
             turn_sender,
@@ -3383,13 +3429,13 @@ mod tests {
         let codex_interrupted = Arc::new(AtomicBool::new(false));
         let (claude_tx, mut claude_rx) = tokio::sync::mpsc::unbounded_channel();
         let codex_flag = codex_interrupted.clone();
-        let handles: Vec<(ProviderId, Arc<dyn Fn() + Send + Sync>)> = vec![
+        let handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)> = vec![
             (
-                ProviderId::Codex,
+                crate::types::ProviderKey::from(ProviderId::Codex),
                 Arc::new(move || codex_flag.store(true, Ordering::SeqCst)),
             ),
             (
-                ProviderId::Claude,
+                crate::types::ProviderKey::from(ProviderId::Claude),
                 Arc::new(move || {
                     let _ = claude_tx.send(());
                 }),
@@ -3598,8 +3644,8 @@ mod tests {
         let adapters = vec![gate_shared(ProviderId::Codex, &started_sender, &release)];
         let interrupts = Arc::new(AtomicUsize::new(0));
         let interrupt_flag = interrupts.clone();
-        let handles: Vec<(ProviderId, Arc<dyn Fn() + Send + Sync>)> = vec![(
-            ProviderId::Codex,
+        let handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)> = vec![(
+            crate::types::ProviderKey::from(ProviderId::Codex),
             Arc::new(move || {
                 interrupt_flag.fetch_add(1, Ordering::SeqCst);
             }),
@@ -3766,8 +3812,8 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BatonAdapter for TaggedAdapter {
-        fn id(&self) -> ProviderId {
-            self.provider
+        fn id(&self) -> crate::types::ProviderKey {
+            self.provider.into()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {

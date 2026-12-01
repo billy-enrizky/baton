@@ -317,7 +317,7 @@ In orchestrate mode the planner runs first and the run report shows the task spl
 - `/help` shows the common paths.
 - `/help all` opens a scrollable list of every command and its description; type a command and a space for its syntax.
 - `baton doctor` checks what is installed and what to do next.
-- `/status` shows the current thread, effective permissions with the selected mode and provider default, host memory, disk, and load, phase, goal, queue, adapter state, and the cached rate-limit plan with window percentages. The status bar adds a compact memory or disk badge after its first sample when either is short (`!` elevated, `!!` severe).
+- `/status` shows the current thread, effective permissions with the selected mode and provider default, host memory, disk, and load, phase, goal, queue, adapter state, and the cached rate-limit plan with window percentages. The status bar adds a compact memory or disk badge after its first sample when either is short (`!` elevated, `!!` severe), and a ten percent dead band keeps a value hovering at a threshold from making the badge flicker between samples.
 
 ## 5. Core concepts
 

@@ -117,6 +117,50 @@ pub fn grade_disk(free: Option<u64>, total: Option<u64>) -> Level {
     }
 }
 
+/// A ten percent dead band, so a value hovering at a threshold does not make
+/// the status badge flicker between samples.
+const DEAD_BAND: f64 = 1.1;
+
+/// Keeps the previous memory level until the available share clears its
+/// threshold by the dead band. An upgrade always applies immediately.
+pub fn grade_memory_with_previous(
+    previous: Level,
+    available: Option<u64>,
+    total: Option<u64>,
+) -> Level {
+    let Some(share) = share(available, total) else {
+        return Level::None;
+    };
+    match previous {
+        Level::Severe if share < 0.05 * DEAD_BAND => Level::Severe,
+        Level::Severe | Level::Elevated if share < 0.12 * DEAD_BAND => Level::Elevated,
+        _ => grade_memory(available, total),
+    }
+}
+
+/// The disk equivalent of `grade_memory_with_previous`, with the same dead
+/// band applied to both the byte and the share limit.
+pub fn grade_disk_with_previous(previous: Level, free: Option<u64>, total: Option<u64>) -> Level {
+    let (Some(free), Some(total)) = (free, total) else {
+        return Level::None;
+    };
+    if total == 0 {
+        return Level::None;
+    }
+    let limit = |short: u64, share_percent: u128| {
+        let shared = (total as u128 * share_percent / 100).min(u64::MAX as u128) as u64;
+        short.min(shared)
+    };
+    let banded = |short: u64, share_percent: u128| {
+        ((limit(short, share_percent) as f64) * DEAD_BAND).min(u64::MAX as f64) as u64
+    };
+    match previous {
+        Level::Severe if free < banded(5 * GIB, 5) => Level::Severe,
+        Level::Severe | Level::Elevated if free < banded(20 * GIB, 15) => Level::Elevated,
+        _ => grade_disk(Some(free), Some(total)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Badge {
     pub text: String,
@@ -144,8 +188,13 @@ fn format_bytes_compact(bytes: u64) -> String {
 /// A compact status-bar badge for the kinds under pressure. `None` while both
 /// are calm, so a healthy host leaves the status bar unchanged.
 pub fn badge(resources: &HostResources) -> Option<Badge> {
+    badge_with_levels(resources, resources.memory_level(), resources.disk_level())
+}
+
+/// Builds the badge from levels the caller already decided, so the TUI can
+/// keep a level across samples instead of re-grading every time.
+pub fn badge_with_levels(resources: &HostResources, memory: Level, disk: Level) -> Option<Badge> {
     let mut parts = Vec::new();
-    let memory = resources.memory_level();
     if memory != Level::None {
         if let Some(share) = resources.memory_share() {
             parts.push(format!(
@@ -155,7 +204,6 @@ pub fn badge(resources: &HostResources) -> Option<Badge> {
             ));
         }
     }
-    let disk = resources.disk_level();
     if disk != Level::None {
         if let Some(free) = resources.disk_free_bytes {
             parts.push(format!(
@@ -168,9 +216,14 @@ pub fn badge(resources: &HostResources) -> Option<Badge> {
     if parts.is_empty() {
         return None;
     }
+    let level = match (memory, disk) {
+        (Level::Severe, _) | (_, Level::Severe) => Level::Severe,
+        (Level::Elevated, _) | (_, Level::Elevated) => Level::Elevated,
+        _ => Level::None,
+    };
     Some(Badge {
         text: parts.join(" | "),
-        level: resources.worst_level(),
+        level,
     })
 }
 
@@ -505,6 +558,67 @@ mod tests {
         assert_eq!(
             line,
             "memory unavailable | disk unavailable | load unavailable"
+        );
+    }
+
+    #[test]
+    fn a_hovering_value_keeps_its_level_until_it_clears_the_dead_band() {
+        let total = 100 * GIB;
+        // Memory: severe below 5%, elevated below 12%, dead band 10%.
+        let severe_hold = 5 * GIB + (GIB / 2);
+        assert_eq!(
+            grade_memory_with_previous(Level::Severe, Some(severe_hold), Some(total)),
+            Level::Severe,
+            "5.5 percent stays severe"
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::Severe, Some(6 * GIB), Some(total)),
+            Level::Elevated,
+            "6 percent drops one level"
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::Elevated, Some(13 * GIB), Some(total)),
+            Level::Elevated,
+            "13 percent stays elevated under the 13.2 percent band"
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::Elevated, Some(14 * GIB), Some(total)),
+            Level::None
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::None, Some(4 * GIB), Some(total)),
+            Level::Severe,
+            "an upgrade applies immediately"
+        );
+        assert_eq!(
+            grade_memory_with_previous(Level::Elevated, None, Some(total)),
+            Level::None
+        );
+    }
+
+    #[test]
+    fn disk_hysteresis_uses_the_same_band() {
+        let total = 100 * GIB;
+        // Elevated below 15 GiB, severe below 5 GiB.
+        assert_eq!(
+            grade_disk_with_previous(Level::Severe, Some(5 * GIB), Some(total)),
+            Level::Severe
+        );
+        assert_eq!(
+            grade_disk_with_previous(Level::Severe, Some(6 * GIB), Some(total)),
+            Level::Elevated
+        );
+        assert_eq!(
+            grade_disk_with_previous(Level::Elevated, Some(16 * GIB), Some(total)),
+            Level::Elevated
+        );
+        assert_eq!(
+            grade_disk_with_previous(Level::Elevated, Some(17 * GIB), Some(total)),
+            Level::None
+        );
+        assert_eq!(
+            grade_disk_with_previous(Level::None, Some(4 * GIB), Some(total)),
+            Level::Severe
         );
     }
 

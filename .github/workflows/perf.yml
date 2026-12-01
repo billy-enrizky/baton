@@ -70,8 +70,12 @@ jobs:
       - name: Startup
         run: |
           set -euo pipefail
+          # A fresh runner instance moves the spawn ratio by tens of percent
+          # (9.57 recorded, 11.09 on the next run), so this gate is set to catch
+          # order-of-magnitude regressions rather than instance noise.
           python3 scripts/bench.py \
             --binary target/debug/baton \
+            --tolerance 0.50 \
             $(cat "$RUNNER_TEMP/bench.flag") scripts/bench-linux.json \
             --json > "$RUNNER_TEMP/perf-startup.json"
           cat "$RUNNER_TEMP/perf-startup.json"

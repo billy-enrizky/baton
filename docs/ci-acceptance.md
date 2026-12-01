@@ -1,5 +1,14 @@
 # Baton CI acceptance record
 
+## 2026-12-01 v0.4.22 acceptance
+
+Release run [46741878390](https://github.com/billy-enrizky/baton/actions/runs/46741878390) published five archives plus `SHA256SUMS`, and the release reports `isImmutable=true` with `v0.4.22` as the latest tag. Tap commit `7913de5` installs 0.4.22 through Homebrew, `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh` places 0.4.22, and both binaries print `baton 0.4.22`.
+
+The installed binary was driven on a fake ACP agent home. `baton doctor --json` reported schema 1 with six providers, `/switch my-agent` showed `switched to agent my-agent` and stored `my-agent`, a prompt rendered `fake agent says hi` with the status bar reading `my-agent | <cwd> | hello` and the composer reading `my-agent | m-1 | configured agent`, `baton status` printed `provider: my-agent/m-1`, `baton fork --json` printed `"provider": "my-agent"`, and `baton resume`, `baton fork --native`, and `baton rewind --native` each refused by the agent name.
+
+The Test job stayed the critical path in this window: 59 s and 1m4s on the two #590 iterations, and 1m13s to 1m47s across #584 to #589. The eight-run sample is 59, 64, 73, 74, 75, 75, 83, and 107 seconds, a 74.5-second median, so the one-minute p50 is still missed. The two levers stay recorded rather than adopted: a second Test shard duplicates the test build and adds one runner-minute per PR, and a larger runner costs money.
+
+
 ## 2026-12-01 linker probe and 0.4.21 window
 
 The Test job is the critical path. A `workflow_dispatch` on `main` ([46608666559](https://github.com/billy-enrizky/baton/actions/runs/46608666559)) measured 58 seconds, split into 2 s set up, 4 s checkout, 2 s toolchain restore, 9 s Cargo cache restore, and a 35 s `cargo test` (21.32 s to build every test unit and 11.96 s to run the 1,326 unit tests). `Changes` added 5 s before the jobs start and `Verify` added 3 s after them, so a PR lands near 66 to 70 seconds of job time plus queue.

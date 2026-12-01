@@ -681,7 +681,7 @@ impl McpServer {
         Ok(ThreadStatus {
             thread_id: thread.id.clone(),
             title: thread.title.clone(),
-            provider: thread.current_provider,
+            provider: thread.provider_key.clone(),
             model,
             reasoning_effort: thread.reasoning_effort.clone(),
             permission_mode: thread.permission_mode,

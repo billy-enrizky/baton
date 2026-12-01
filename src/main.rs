@@ -4683,10 +4683,8 @@ fn run_chat(
             if let Some(handle) = adapter.steer_handle() {
                 steer_handles.push((adapter.id(), handle));
             }
-            // The TUI still keys lifecycle rows by the built-in harness. A
-            // configured agent joins this map when the TUI learns its name.
-            if let (Some(provider), Some(lifecycle)) = (adapter.builtin(), adapter.lifecycle()) {
-                lifecycles.insert(provider, lifecycle);
+            if let Some(lifecycle) = adapter.lifecycle() {
+                lifecycles.insert(adapter.id(), lifecycle);
             }
         }
         (handles, steer_handles, lifecycles)

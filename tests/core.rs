@@ -1347,6 +1347,10 @@ fn threads_json_reports_pinned() {
     let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(rows[0]["thread_id"], thread.id);
     assert_eq!(rows[0]["pinned"], true);
+    assert_eq!(
+        rows[0]["provider_key"], "claude",
+        "the JSON carries the stored provider name"
+    );
     assert_eq!(rows[0]["profile"], "work");
     assert_eq!(
         rows[0]["model"], "profile-model",

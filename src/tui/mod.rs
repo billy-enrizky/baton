@@ -1310,6 +1310,7 @@ pub struct TuiState {
     keymap_error: Option<String>,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
     host_pressure: Option<crate::resources::Badge>,
+    host_pressure_levels: (crate::resources::Level, crate::resources::Level),
     last_pressure_sample: Option<Instant>,
     bell: crate::notify::BellLimiter,
     store: Arc<Mutex<BatonStore>>,
@@ -1522,6 +1523,7 @@ pub fn run_tui(
         keymap,
         keymap_error,
         host_pressure: None,
+        host_pressure_levels: (crate::resources::Level::None, crate::resources::Level::None),
         last_pressure_sample: None,
         bell: crate::notify::BellLimiter::new(),
         store: store.clone(),
@@ -23993,8 +23995,20 @@ impl TuiState {
             return;
         }
         self.last_pressure_sample = Some(now);
-        self.host_pressure =
-            crate::resources::badge(&crate::resources::HostResources::sample(&self.home));
+        let resources = crate::resources::HostResources::sample(&self.home);
+        let (previous_memory, previous_disk) = self.host_pressure_levels;
+        let memory = crate::resources::grade_memory_with_previous(
+            previous_memory,
+            resources.memory_available_bytes,
+            resources.memory_total_bytes,
+        );
+        let disk = crate::resources::grade_disk_with_previous(
+            previous_disk,
+            resources.disk_free_bytes,
+            resources.disk_total_bytes,
+        );
+        self.host_pressure_levels = (memory, disk);
+        self.host_pressure = crate::resources::badge_with_levels(&resources, memory, disk);
     }
 
     /// Removes the in-memory and persisted plans for one thread.
@@ -24734,6 +24748,7 @@ mod tests {
             keymap: Default::default(),
             keymap_error: None,
             host_pressure: None,
+            host_pressure_levels: (crate::resources::Level::None, crate::resources::Level::None),
             last_pressure_sample: None,
             bell: crate::notify::BellLimiter::new(),
             store: store.clone(),

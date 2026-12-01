@@ -543,8 +543,8 @@ fn handle_event(
 
 #[async_trait]
 impl BatonAdapter for OpenCodeAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId::OpenCode
+    fn id(&self) -> crate::types::ProviderKey {
+        ProviderId::OpenCode.into()
     }
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {

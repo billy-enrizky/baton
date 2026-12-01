@@ -157,7 +157,29 @@ fn main_result(started: Instant) -> Result<()> {
             claim::ensure_installation_id(&home)?;
             let store = Arc::new(Mutex::new(open_store(cli.host_id.as_deref())?));
             let resolved = resolve_config(&home, &cwd);
-            let requested_provider = cli.provider.as_deref().and_then(ProviderId::parse);
+            // A name Baton cannot resolve must never fall back to the default
+            // harness: that would run the turn somewhere the user did not ask.
+            let requested_provider = match cli.provider.as_deref() {
+                Some(value) => {
+                    let key = crate::types::ProviderKey::parse(value)
+                        .ok_or_else(|| anyhow::anyhow!("unknown provider {value}"))?;
+                    match key.builtin() {
+                        Some(provider) => Some(provider),
+                        None => {
+                            let configured = crate::config::configured_agents(&home)
+                                .unwrap_or_default()
+                                .contains_key(&key);
+                            if configured {
+                                anyhow::bail!(
+                                    "agent {key} is configured but cannot be selected yet; `baton doctor` reports its readiness"
+                                );
+                            }
+                            anyhow::bail!("unknown provider {key}");
+                        }
+                    }
+                }
+                None => None,
+            };
             if let Some(provider) = requested_provider {
                 if let Some(hint) = doctor::missing_provider_hint(provider) {
                     anyhow::bail!(hint);

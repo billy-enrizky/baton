@@ -218,7 +218,13 @@ mod tests {
         let store = BatonStore::memory().unwrap();
 
         let older = thread(&store, "older", repo.path());
+        // Thread rows stamp whole milliseconds. Two projects created inside the
+        // same millisecond tie on last activity, and the list then orders them
+        // by name, so give each project a strictly later stamp than the one
+        // before it and keep this test about recency.
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let other_thread = thread(&store, "other", other.path());
+        std::thread::sleep(std::time::Duration::from_millis(5));
         let newer = thread(&store, "newer", &worktree);
 
         let rows = list(&store, 10).unwrap();

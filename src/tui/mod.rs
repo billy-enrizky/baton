@@ -3267,6 +3267,39 @@ fn recent_thread_notice(
     (count > 0).then(|| format!("{count} recent thread(s) in this folder | /threads to open one"))
 }
 
+/// Writes a new transcript export and never replaces an earlier one, so an
+/// export cannot destroy a file the user already opened. A same-second retry
+/// takes the next free suffix.
+fn write_export(thread_id: &str, contents: &str) -> std::io::Result<std::path::PathBuf> {
+    let short = &thread_id[..8.min(thread_id.len())];
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let directory = std::env::temp_dir();
+    for attempt in 0..100u32 {
+        let name = if attempt == 0 {
+            format!("baton-export-{short}-{stamp}.md")
+        } else {
+            format!("baton-export-{short}-{stamp}-{attempt}.md")
+        };
+        let path = directory.join(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(contents.as_bytes())?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free export file name",
+    ))
+}
+
 fn record_user_message(state: &mut TuiState, text: String) {
     let provider = state.thread.current_provider;
     let model = state.thread.current_model.clone();
@@ -13905,12 +13938,10 @@ fn handle_command(
             if lines.is_empty() {
                 state.notice = Some("nothing to export".into());
             } else {
-                let export_path = std::env::temp_dir().join(format!(
-                    "baton-export-{}.md",
-                    state.thread.id[..8].to_string()
-                ));
-                match std::fs::write(&export_path, lines.join("\n\n---\n\n")) {
-                    Ok(()) => state.notice = Some(format!("exported to {}", export_path.display())),
+                match write_export(&state.thread.id, &lines.join("\n\n---\n\n")) {
+                    Ok(export_path) => {
+                        state.notice = Some(format!("exported to {}", export_path.display()))
+                    }
                     Err(error) => state.notice = Some(format!("export failed: {error}")),
                 }
             }
@@ -30203,6 +30234,43 @@ mod tests {
         );
         assert!(matches!(state.overlay, Overlay::None));
         assert!(state.input.is_empty());
+    }
+
+    #[test]
+    fn an_export_never_replaces_an_earlier_one() {
+        let thread = "8cbe116c-a8df-4188-98fa-6a11f9743d11";
+        let first = write_export(thread, "first export").unwrap();
+        let second = write_export(thread, "second export").unwrap();
+        assert_ne!(first, second, "each export takes its own file");
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "first export");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "second export");
+        std::fs::remove_file(&first).ok();
+        std::fs::remove_file(&second).ok();
+    }
+
+    #[test]
+    fn the_export_command_names_a_file_that_holds_the_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "user".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: "export this line".into(),
+            created_at: String::new(),
+        }];
+        handle_command(&mut state, &store, &engine_command_sender, "/export");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("exported to "), "{notice}");
+        let path = std::path::Path::new(notice.trim_start_matches("exported to "));
+        let contents = std::fs::read_to_string(path).unwrap();
+        assert!(contents.contains("export this line"), "{contents}");
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

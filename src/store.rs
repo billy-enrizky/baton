@@ -2662,7 +2662,13 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn set_thread_provider(&self, id: &str, provider: ProviderId, model: Option<String>) -> Result<()> {
+    pub fn set_thread_provider(
+        &self,
+        id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        model: Option<String>,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
         self.write_execute(
             "UPDATE threads SET current_provider = ?, current_model = ?, updated_at = ? WHERE id = ?",
             params![provider.as_str(), model, now_iso(), id],

@@ -1721,6 +1721,52 @@ fn store_fork_keeps_the_stored_provider_name() {
 }
 
 #[test]
+fn exec_refuses_effort_on_a_configured_agent_thread() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+    )
+    .unwrap();
+    let thread = {
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        store
+            .create_thread(NewThread {
+                title: "agent thread".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: Some(baton::types::ProviderKey::from_stored("my-agent")),
+                current_provider: ProviderId::Claude,
+                current_model: Some("m-1".into()),
+            })
+            .unwrap()
+    };
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "-t", &thread.id, "--effort", "high", "hi"])
+        .env("BATON_HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "an agent thread must refuse --effort: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("my-agent does not support --effort"),
+        "the refusal names the agent: {stderr}"
+    );
+
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let stored = store.get_thread(&thread.id).unwrap().unwrap();
+    assert_eq!(
+        stored.reasoning_effort, None,
+        "a refused --effort must not be stored on the thread"
+    );
+}
+
+#[test]
 fn store_fork_copies_conversation_and_config_but_not_sessions() {
     let store = BatonStore::memory().unwrap();
     let source = store

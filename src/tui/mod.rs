@@ -1356,7 +1356,7 @@ pub struct TuiState {
     secondary_diff_scroll_max: std::cell::Cell<usize>,
     diff_pane_visible: std::cell::Cell<bool>,
     side_chat_of: Option<String>,
-    adapter_lifecycles: std::collections::HashMap<ProviderId, AdapterLifecycle>,
+    adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
     history: Vec<MessageRow>,
     input: String,
     thread_drafts: std::collections::HashMap<String, String>,
@@ -1468,7 +1468,7 @@ pub fn run_tui(
     store: Arc<Mutex<BatonStore>>,
     home: std::path::PathBuf,
     thread: ThreadRow,
-    adapter_lifecycles: std::collections::HashMap<ProviderId, AdapterLifecycle>,
+    adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
     engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     engine_event_receiver: std::sync::mpsc::Receiver<EngineEvent>,
     turn_event_receiver: std::sync::mpsc::Receiver<(String, TurnEvent)>,
@@ -32493,9 +32493,10 @@ mod tests {
         let lifecycle = AdapterLifecycle::new();
         lifecycle.starting("thread-1");
         lifecycle.turn_running("thread-1");
-        state
-            .adapter_lifecycles
-            .insert(ProviderId::Codex, lifecycle);
+        state.adapter_lifecycles.insert(
+            crate::types::ProviderKey::from(ProviderId::Codex),
+            lifecycle,
+        );
         {
             let guard = store.lock().unwrap();
             guard
@@ -32522,6 +32523,18 @@ mod tests {
         assert!(
             notice.contains("adapters: codex=turn-running(thread-1)"),
             "adapter lifecycle missing from status: {notice}"
+        );
+        // A configured agent has no built-in enum value, so it reaches the
+        // status line only when the map is keyed by the stored name.
+        state.adapter_lifecycles.insert(
+            crate::types::ProviderKey::parse("my-agent").unwrap(),
+            AdapterLifecycle::new(),
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/status");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("my-agent=unloaded"),
+            "a configured agent is missing from status: {notice}"
         );
         assert!(
             notice.contains("resources: "),

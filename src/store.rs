@@ -355,7 +355,7 @@ impl std::error::Error for SubmitRefused {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPlan {
-    pub provider: ProviderId,
+    pub provider: crate::types::ProviderKey,
     pub plan_id: Option<String>,
     pub turn_id: Option<String>,
     pub entries: Vec<crate::types::PlanEntry>,
@@ -3290,7 +3290,7 @@ impl BatonStore {
         Ok(())
     }
 
-    pub fn remove_plan(&self, thread_id: &str, provider: ProviderId) -> Result<()> {
+    pub fn remove_plan(&self, thread_id: &str, provider: &crate::types::ProviderKey) -> Result<()> {
         self.write_execute(
             "DELETE FROM plans WHERE thread_id = ? AND provider = ?",
             params![thread_id, provider.as_str()],
@@ -3318,9 +3318,7 @@ impl BatonStore {
         let mut plans = Vec::new();
         for row in rows {
             let (provider, plan_id, turn_id, entries, explanation) = row?;
-            let Some(provider) = ProviderId::parse(&provider) else {
-                continue;
-            };
+            let provider = crate::types::ProviderKey::from_stored(&provider);
             let entries = serde_json::from_str(&entries).unwrap_or_default();
             plans.push(StoredPlan {
                 provider,
@@ -7904,6 +7902,7 @@ CREATE TABLE audit_events (
     }
 
     fn stored_plan(provider: ProviderId, content: &str) -> StoredPlan {
+        let provider = crate::types::ProviderKey::from(provider);
         StoredPlan {
             provider,
             plan_id: Some("plan-1".into()),
@@ -8087,8 +8086,14 @@ CREATE TABLE audit_events (
             .unwrap();
         let plans = store.list_plans("thread-1").unwrap();
         assert_eq!(plans.len(), 2);
-        assert_eq!(plans[0].provider, ProviderId::Claude);
-        assert_eq!(plans[1].provider, ProviderId::Codex);
+        assert_eq!(
+            plans[0].provider,
+            crate::types::ProviderKey::from(ProviderId::Claude)
+        );
+        assert_eq!(
+            plans[1].provider,
+            crate::types::ProviderKey::from(ProviderId::Codex)
+        );
         assert_eq!(plans[1].entries[0].content, "inspect");
         assert_eq!(plans[1].entries[0].priority.as_deref(), Some("high"));
         assert_eq!(plans[1].explanation.as_deref(), Some("two steps"));
@@ -8100,7 +8105,7 @@ CREATE TABLE audit_events (
     fn plan_documents_round_trip_through_the_store() {
         let store = BatonStore::memory().unwrap();
         let markdown = StoredPlan {
-            provider: ProviderId::Antigravity,
+            provider: crate::types::ProviderKey::from(ProviderId::Antigravity),
             plan_id: Some("plan-markdown".into()),
             turn_id: None,
             entries: vec![crate::types::PlanEntry::markdown("# Ship it")],
@@ -8112,7 +8117,7 @@ CREATE TABLE audit_events (
         assert_eq!(stored.entries[0].content, "# Ship it");
 
         let file = StoredPlan {
-            provider: ProviderId::Antigravity,
+            provider: crate::types::ProviderKey::from(ProviderId::Antigravity),
             plan_id: Some("plan-file".into()),
             turn_id: None,
             entries: vec![crate::types::PlanEntry::file("file:///workspace/PLAN.md")],
@@ -8150,7 +8155,12 @@ CREATE TABLE audit_events (
         store
             .save_plan("thread-2", &stored_plan(ProviderId::Codex, "two"))
             .unwrap();
-        store.remove_plan("thread-1", ProviderId::Codex).unwrap();
+        store
+            .remove_plan(
+                "thread-1",
+                &crate::types::ProviderKey::from(ProviderId::Codex),
+            )
+            .unwrap();
         assert!(store.list_plans("thread-1").unwrap().is_empty());
         assert_eq!(store.list_plans("thread-2").unwrap().len(), 1);
         store.remove_plans_for_thread("thread-2").unwrap();
@@ -8158,7 +8168,7 @@ CREATE TABLE audit_events (
     }
 
     #[test]
-    fn unknown_stored_providers_are_skipped() {
+    fn an_unknown_stored_plan_provider_keeps_its_name() {
         let store = BatonStore::memory().unwrap();
         store
             .save_plan("thread-1", &stored_plan(ProviderId::Codex, "known"))
@@ -8171,8 +8181,16 @@ CREATE TABLE audit_events (
             )
             .unwrap();
         let plans = store.list_plans("thread-1").unwrap();
-        assert_eq!(plans.len(), 1);
-        assert_eq!(plans[0].provider, ProviderId::Codex);
+        assert_eq!(plans.len(), 2, "a stored name is never dropped");
+        let mystery = plans
+            .iter()
+            .find(|plan| plan.provider.as_str() == "mystery")
+            .expect("the unknown provider row");
+        assert_eq!(
+            mystery.provider,
+            crate::types::ProviderKey::from_stored("mystery"),
+            "the stored name is kept verbatim"
+        );
     }
 
     #[test]

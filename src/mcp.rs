@@ -613,7 +613,7 @@ impl McpServer {
                     "thread_id": forked.id,
                     "title": forked.title,
                     "cwd": forked.cwd,
-                    "provider": forked.current_provider.as_str(),
+                    "provider": forked.provider_key.as_str(),
                     "model": forked.current_model,
                     "through_turn": turn,
                     "native": native,

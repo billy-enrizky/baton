@@ -1774,7 +1774,7 @@ impl BatonStore {
                 id,
                 title,
                 source.cwd,
-                source.current_provider.as_str(),
+                source.provider_key.as_str(),
                 source.current_model,
                 source.reasoning_effort,
                 source.permission_mode.as_str(),

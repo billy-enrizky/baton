@@ -1284,7 +1284,7 @@ fn main_result(started: Instant) -> Result<()> {
                         "thread_id": forked.id,
                         "title": forked.title,
                         "cwd": forked.cwd,
-                        "provider": forked.current_provider.as_str(),
+                        "provider": forked.provider_key.as_str(),
                         "model": forked.current_model,
                         "native": native,
                         "native_session_provider": native_session
@@ -1300,7 +1300,7 @@ fn main_result(started: Instant) -> Result<()> {
                     &forked.id[..8.min(forked.id.len())],
                     turn.map(|turn| format!(" through turn {turn}"))
                         .unwrap_or_default(),
-                    forked.current_provider,
+                    forked.provider_key,
                     forked.current_model.as_deref().unwrap_or("default"),
                     if native_session.is_some() { " native" } else { "" },
                 );

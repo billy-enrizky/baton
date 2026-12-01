@@ -356,6 +356,7 @@ fn a_temp_home_child_writes_freely_without_a_claim() {
         .create_thread(baton::store::NewThread {
             title: "temp home".to_string(),
             cwd: home.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: baton::types::ProviderId::Codex,
             current_model: None,
         })

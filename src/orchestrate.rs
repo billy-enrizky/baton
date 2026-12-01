@@ -5492,6 +5492,7 @@ printf worker > worker.txt"#,
             .create_thread(crate::store::NewThread {
                 title: "worker".to_string(),
                 cwd: worktree.path.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("model".to_string()),
             })
@@ -5576,6 +5577,7 @@ printf worker > worker.txt"#,
             .create_thread(crate::store::NewThread {
                 title: "plain".to_string(),
                 cwd: "/tmp".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

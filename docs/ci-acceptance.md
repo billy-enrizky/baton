@@ -1,5 +1,20 @@
 # Baton CI acceptance record
 
+## 2026-12-01 linker probe and 0.4.21 window
+
+The Test job is the critical path. A `workflow_dispatch` on `main` ([46608666559](https://github.com/billy-enrizky/baton/actions/runs/46608666559)) measured 58 seconds, split into 2 s set up, 4 s checkout, 2 s toolchain restore, 9 s Cargo cache restore, and a 35 s `cargo test` (21.32 s to build every test unit and 11.96 s to run the 1,326 unit tests). `Changes` added 5 s before the jobs start and `Verify` added 3 s after them, so a PR lands near 66 to 70 seconds of job time plus queue.
+
+A faster linker was measured and rejected. The ubuntu-24.04 image ships neither `lld` nor `mold`; the probe run [46610036662](https://github.com/billy-enrizky/baton/actions/runs/46610036662) shows `sudo apt-get install lld` taking 27 seconds, which is larger than any plausible link saving on a 21-second build. The probe job was removed from the workflow after the measurement.
+
+PR runs in this window: 1m18s (#567), 1m29s (#566), 1m24s (#565), and 1m14s (#568) for the Test job at 62, 71, 70, and 74 seconds. The p50 is still above one minute. Two levers remain, both recorded rather than taken: a second Test shard, which duplicates the 21-second build and adds one runner-minute per PR, and a larger runner, which costs money. Both are listed as spend items instead of being adopted silently.
+
+## 2026-12-01 v0.4.21 acceptance
+
+Release run [46611351009](https://github.com/billy-enrizky/baton/actions/runs/46611351009) published five archives plus `SHA256SUMS`, and the release reports `isImmutable=true`. Tap commit `7b4a929` reinstalls through Homebrew, the installer placed 0.4.21, and `baton --version` prints `baton 0.4.21` for both.
+
+The installed binary was driven in a real TUI with an isolated home. `/model` opened a picker listing 12 live Codex models with the current one marked. A prompt in orchestrate mode drew the sent row and the spinner at 0.235 s, the worker row at 3.8 s, and the first relayed worker tool row at 8.0 s, with the worker on the pinned `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017` model.
+
+
 Status on 2026-11-26: the first 100 successful PR runs record p50 62.0 seconds, p95 97.0 seconds, and max 150 seconds. The latest merged code PR and main push both took 71 seconds, with Test at 54 and 52 seconds, so the current code path still misses the one-minute target. The last 50 record p50 59.0 seconds, p95 69.0 seconds, and max 83 seconds. The 100-run window spans earlier CI designs, so the next 100 runs after `ba82720` are the current-design acceptance window. The latest 2026-11-25 eight-run sample is 56, 58, 59, 63, 64, 64, 75, and 76 seconds with a 64-second median, so the current design is close to the one-minute target but has not met it at p50. A free ARM runner was rejected as a replacement because it would remove x64 runtime tests from the pre-merge gate; the x64 Test job stays in place.
 
 ## 2026-11-28 test profile without debuginfo

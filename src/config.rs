@@ -1894,6 +1894,87 @@ mod tests {
     }
 
     #[test]
+    fn configuration_reference_lists_every_top_level_key() {
+        use serde_json::json;
+        use std::collections::BTreeSet;
+
+        // A fully named literal: a new field breaks this test at compile time,
+        // so the doc cannot fall behind the struct without a visible failure.
+        let sample = BatonConfigFile {
+            notifications: NotificationsConfig {
+                bell: true,
+                extra: BTreeMap::new(),
+            },
+            terminal: TerminalConfig {
+                shell: Some("sh".into()),
+                args: Vec::new(),
+                cwd: None,
+                env: BTreeMap::new(),
+                agents: Vec::new(),
+                extra: BTreeMap::new(),
+            },
+            schedule: ScheduleConfig {
+                missed_run: Some(json!("coalesce")),
+                extra: BTreeMap::new(),
+            },
+            keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
+            profiles: BTreeMap::from([(
+                "codex".to_string(),
+                BTreeMap::from([("work".to_string(), ProviderAuthFile::default())]),
+            )]),
+            active_profiles: BTreeMap::from([("codex".to_string(), "work".to_string())]),
+            providers: BTreeMap::from([("claude".to_string(), ProviderAuthFile::default())]),
+            agents: BTreeMap::from([(
+                "my-agent".to_string(),
+                ConfiguredAgentFile {
+                    command: "true".into(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    model: None,
+                },
+            )]),
+            default_models: Some(BTreeMap::new()),
+            default_provider: Some("claude".into()),
+            default_mode: Some("single".into()),
+            context_windows: BTreeMap::from([(
+                "opencode".to_string(),
+                BTreeMap::from([("qwen".to_string(), json!(131_072))]),
+            )]),
+        };
+        let value = serde_json::to_value(&sample).unwrap();
+        let mut registered: BTreeSet<String> = value.as_object().unwrap().keys().cloned().collect();
+        // The flattened provider map contributes one key per provider, and the
+        // doc spells those rows <provider>.<field> instead of naming one.
+        registered.remove("claude");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/reference/configuration.mdx");
+        let doc = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let section = doc
+            .split("## config.json")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("the configuration reference has a config.json section");
+        let mut documented = BTreeSet::new();
+        for line in section.lines() {
+            let Some(cell) = line.strip_prefix("| `") else {
+                continue;
+            };
+            let key = cell.split('`').next().unwrap_or(cell);
+            let top = key.split('.').next().unwrap_or(key).trim();
+            if top == "<provider>" {
+                continue;
+            }
+            documented.insert(top.to_string());
+        }
+        assert_eq!(
+            registered, documented,
+            "docs-site/reference/configuration.mdx must list every top-level config key and nothing else"
+        );
+    }
+
+    #[test]
     fn configured_agents_parse_and_validate() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(

@@ -527,7 +527,7 @@ impl CodexAdapter {
                 .and_then(Value::as_str)
                 .map(str::to_string);
             let _ = emit.send(TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderId::Codex,
+                provider: crate::types::ProviderId::Codex.into(),
                 plan_id: None,
                 turn_id: params
                     .get("turnId")

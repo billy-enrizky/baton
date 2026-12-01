@@ -304,6 +304,7 @@ mod tests {
                 NewThread {
                     title: "handoff".into(),
                     cwd: home.path().to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Claude,
                     current_model: None,
                 },

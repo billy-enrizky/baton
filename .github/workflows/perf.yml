@@ -49,72 +49,84 @@ jobs:
           cargo build --locked
           echo "build seconds: $(( $(date +%s) - start ))"
       - name: Choose the mode
-        id: mode
         run: |
           set -euo pipefail
-          if [ '${{ inputs.record }}' = 'true' ]; then
-            echo "flag=--baseline" >> "$GITHUB_OUTPUT"
-          else
-            echo "flag=--check" >> "$GITHUB_OUTPUT"
-          fi
+          # A missing Linux baseline is recorded on first sight, and the record
+          # input re-seeds every file deliberately. A present file is a gate.
+          {
+            echo 'mode() {'
+            echo '  if [ "${{ inputs.record }}" = "true" ] || [ ! -f "$1" ]; then'
+            echo '    echo --baseline'
+            echo '  else'
+            echo '    echo --check'
+            echo '  fi'
+            echo '}'
+            echo 'bench_flag() { mode scripts/bench-linux.json; }'
+            echo 'idle_cpu_flag() { mode scripts/idle-cpu-linux.json; }'
+            echo 'idle_cpu_terminal_flag() { mode scripts/idle-cpu-terminal-linux.json; }'
+            echo 'typing_flag() { mode scripts/typing-linux.json; }'
+            echo 'slash_flag() { mode scripts/slash-linux.json; }'
+            echo 'rss_flag() { mode scripts/rss-linux.json; }'
+            echo 'turn_latency_flag() { mode scripts/turn-latency-linux.json; }'
+          } >> "$GITHUB_ENV"
       - name: Startup
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/bench.py \
+          python3 scripts/bench.py \
             --binary target/debug/baton \
-            ${{ steps.mode.outputs.flag }} scripts/bench-linux.json \
+            $(bench_flag) scripts/bench-linux.json \
             --json > "$RUNNER_TEMP/perf-startup.json"
           cat "$RUNNER_TEMP/perf-startup.json"
       - name: Idle CPU
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/idle_cpu_probe.py \
+          python3 scripts/idle_cpu_probe.py \
             --binary target/debug/baton \
-            ${{ steps.mode.outputs.flag }} scripts/idle-cpu-linux.json \
+            $(idle_cpu_flag) scripts/idle-cpu-linux.json \
             --json > "$RUNNER_TEMP/perf-idle.json"
           cat "$RUNNER_TEMP/perf-idle.json"
       - name: Idle CPU with a quiet terminal pane
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/idle_cpu_probe.py \
+          python3 scripts/idle_cpu_probe.py \
             --binary target/debug/baton \
             --terminal-command 'sleep 30' \
-            ${{ steps.mode.outputs.flag }} scripts/idle-cpu-terminal-linux.json \
+            $(idle_cpu_terminal_flag) scripts/idle-cpu-terminal-linux.json \
             --json > "$RUNNER_TEMP/perf-idle-terminal.json"
           cat "$RUNNER_TEMP/perf-idle-terminal.json"
       - name: Typing latency
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/typing_probe.py \
+          python3 scripts/typing_probe.py \
             --binary target/debug/baton \
-            ${{ steps.mode.outputs.flag }} scripts/typing-linux.json \
+            $(typing_flag) scripts/typing-linux.json \
             --repeat 3 \
             --json > "$RUNNER_TEMP/perf-typing.json"
           cat "$RUNNER_TEMP/perf-typing.json"
       - name: Slash latency
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/typing_probe.py \
+          python3 scripts/typing_probe.py \
             --binary target/debug/baton \
             --slash \
-            ${{ steps.mode.outputs.flag }} scripts/slash-linux.json \
+            $(slash_flag) scripts/slash-linux.json \
             --repeat 3 \
             --json > "$RUNNER_TEMP/perf-slash.json"
           cat "$RUNNER_TEMP/perf-slash.json"
       - name: Memory bounds
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/rss_probe.py \
+          python3 scripts/rss_probe.py \
             --binary target/debug/baton \
-            ${{ steps.mode.outputs.flag }} scripts/rss-linux.json \
+            $(rss_flag) scripts/rss-linux.json \
             --json > "$RUNNER_TEMP/perf-rss.json"
           cat "$RUNNER_TEMP/perf-rss.json"
       - name: Provider turn latency
         run: |
           set -euo pipefail
-          uv run --no-project python scripts/turn_latency_probe.py \
+          python3 scripts/turn_latency_probe.py \
             --binary target/debug/baton \
-            ${{ steps.mode.outputs.flag }} scripts/turn-latency-linux.json \
+            $(turn_latency_flag) scripts/turn-latency-linux.json \
             --json > "$RUNNER_TEMP/perf-turn.json"
           cat "$RUNNER_TEMP/perf-turn.json"
       - name: Collect the baselines

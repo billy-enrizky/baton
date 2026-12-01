@@ -5134,6 +5134,17 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     );
                 }
             }
+            if let Ok(agents) = crate::config::configured_agents(&state.home) {
+                for (key, agent) in agents {
+                    let model = agent.model.unwrap_or_else(|| "default".to_string());
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        key.as_str(),
+                        format!("configured agent: {key} | {model}"),
+                    );
+                }
+            }
         }
         "/schedule" => {
             push_suggestion(&mut suggestions, command, "list", "open the schedule view");
@@ -8454,48 +8465,59 @@ fn handle_key(
                 }
             }
         }
-        Overlay::SwitchPicker { mut selected } => match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Up => {
-                selected = (selected + PROVIDERS.len() - 1) % PROVIDERS.len();
-                state.overlay = Overlay::SwitchPicker { selected };
-            }
-            KeyCode::Down => {
-                selected = (selected + 1) % PROVIDERS.len();
-                state.overlay = Overlay::SwitchPicker { selected };
-            }
-            KeyCode::Enter => {
-                if let Some(provider) = PROVIDERS.get(selected).copied() {
-                    let resolved =
-                        resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-                    let default_model = resolved.for_provider(provider).model.clone();
-                    let mut models: Vec<String> = crate::models::catalog(provider)
-                        .iter()
-                        .map(|model| model.to_string())
-                        .collect();
-                    if !models.contains(&default_model) {
-                        models.insert(0, default_model);
+        Overlay::SwitchPicker { mut selected } => {
+            let targets = switch_targets(state);
+            let count = targets.len().max(1);
+            selected = selected.min(count - 1);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::SwitchPicker { selected };
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::SwitchPicker { selected };
+                }
+                KeyCode::Enter => {
+                    let target = targets.get(selected).cloned();
+                    if let Some(target) = target.as_ref().filter(|target| target.builtin().is_none())
+                    {
+                        apply_switch_agent(state, store, target);
+                    } else if let Some(provider) =
+                        targets.get(selected).and_then(|target| target.builtin())
+                    {
+                        let resolved =
+                            resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+                        let default_model = resolved.for_provider(provider).model.clone();
+                        let mut models: Vec<String> = crate::models::catalog(provider)
+                            .iter()
+                            .map(|model| model.to_string())
+                            .collect();
+                        if !models.contains(&default_model) {
+                            models.insert(0, default_model);
+                        }
+                        let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
+                        state.model_request_id = state.model_request_id.wrapping_add(1);
+                        let _ = engine_command_sender.send(EngineCommand::ListModels {
+                            thread_id: state.thread.id.clone(),
+                            provider,
+                            request_id: state.model_request_id,
+                        });
+                        state.overlay = Overlay::ModelPicker {
+                            provider,
+                            models,
+                            selected: 0,
+                            filter: String::new(),
+                            switch_mode: true,
+                        };
                     }
-                    let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
-                    state.model_request_id = state.model_request_id.wrapping_add(1);
-                    let _ = engine_command_sender.send(EngineCommand::ListModels {
-                        thread_id: state.thread.id.clone(),
-                        provider,
-                        request_id: state.model_request_id,
-                    });
-                    state.overlay = Overlay::ModelPicker {
-                        provider,
-                        models,
-                        selected: 0,
-                        filter: String::new(),
-                        switch_mode: true,
-                    };
+                }
+                _ => {
+                    state.overlay = Overlay::SwitchPicker { selected };
                 }
             }
-            _ => {
-                state.overlay = Overlay::SwitchPicker { selected };
-            }
-        },
+        }
         Overlay::MultiPicker {
             mut selected,
             mut chosen,
@@ -16401,7 +16423,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
-            Overlay::SwitchPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::SwitchPicker { .. } => switch_targets(state).len() + 4,
             Overlay::MultiPicker { prompt, .. } => {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
@@ -17326,6 +17348,57 @@ fn open_run_report(state: &mut TuiState, report: orchestrate::RunReport) {
     state.notice = Some(format!("opened run {}", &id[..8.min(id.len())]));
 }
 
+/// Points the current thread at a configured agent. An agent carries its own
+/// command and model, so there is no handoff and no model picker; a thread
+/// that already ran a turn keeps its harness.
+fn apply_switch_agent(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    key: &crate::types::ProviderKey,
+) {
+    let turns = store
+        .lock()
+        .unwrap()
+        .list_turn_records(&state.thread.id)
+        .map(|rows| rows.len())
+        .unwrap_or(0);
+    if turns > 0 {
+        state.notice = Some(format!(
+            "{key} can start a new thread; this thread already ran on {}",
+            state.thread.provider_key
+        ));
+        state.overlay = Overlay::None;
+        return;
+    }
+    let model = crate::config::configured_agents(&state.home)
+        .ok()
+        .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()));
+    let result = {
+        let guard = store.lock().unwrap();
+        ensure_persisted(&guard, &mut state.thread)
+            .and_then(|()| guard.set_thread_provider(&state.thread.id, key, model.clone()))
+    };
+    match result {
+        Ok(()) => {
+            state.thread.provider_key = key.clone();
+            state.thread.current_provider = key.builtin().unwrap_or(ProviderId::Claude);
+            state.thread.current_model = model;
+            state.thread.reasoning_effort = None;
+            state.context_windows.remove(&state.thread.id);
+            state.context_used.remove(&state.thread.id);
+            state.banner_cache.borrow_mut().take();
+            state.set_session_mode(store, SessionMode::Single);
+            state.permission_mode = PermissionMode::Default;
+            state.notice = Some(format!("switched to agent {key}"));
+            state.overlay = Overlay::None;
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot switch to {key}: {error}"));
+            state.overlay = Overlay::None;
+        }
+    }
+}
+
 fn perform_switch(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -17351,6 +17424,7 @@ fn perform_switch(
     };
     match result {
         Ok(()) => {
+            state.thread.provider_key = provider.into();
             state.thread.current_provider = provider;
             state.thread.current_model = model.clone();
             state.context_windows.remove(&state.thread.id);
@@ -17398,19 +17472,28 @@ fn provider_label(provider: ProviderId) -> String {
     )
 }
 
+/// Every harness `/switch` can target: the built-in order first, then each
+/// configured agent by name.
+fn switch_targets(state: &TuiState) -> Vec<crate::types::ProviderKey> {
+    let mut targets: Vec<crate::types::ProviderKey> = PROVIDERS
+        .iter()
+        .map(|provider| (*provider).into())
+        .collect();
+    if let Ok(agents) = crate::config::configured_agents(&state.home) {
+        targets.extend(agents.into_keys());
+    }
+    targets
+}
+
 fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
+    let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
     let mut lines: Vec<Line> = vec![Line::styled(
         "switch harness | enter select | esc cancel",
         Style::default().fg(COLORS.muted),
     )];
-    for (index, provider) in PROVIDERS.iter().enumerate() {
-        let provider_config = if *provider == state.thread.current_provider {
-            &current_config
-        } else {
-            resolved.for_provider(*provider)
-        };
+    for (index, target) in switch_targets(state).into_iter().enumerate() {
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -17418,19 +17501,36 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         } else {
             Style::default().fg(COLORS.muted)
         };
-        let marker = if *provider == state.thread.current_provider {
+        let marker = if target == state.thread.provider_key {
             "●"
         } else {
             " "
         };
         let cursor = if index == selected { "❯" } else { " " };
+        let description = match target.builtin() {
+            Some(provider) => {
+                let provider_config = if provider == state.thread.current_provider {
+                    &current_config
+                } else {
+                    resolved.for_provider(provider)
+                };
+                format!(
+                    "{} | {} | {}",
+                    provider_label(provider),
+                    provider_config.model,
+                    describe_auth_with_profile(provider_config)
+                )
+            }
+            None => {
+                let model = agents
+                    .get(&target)
+                    .and_then(|agent| agent.model.clone())
+                    .unwrap_or_else(|| "default".to_string());
+                format!("{} | {model} | configured agent", target)
+            }
+        };
         lines.push(Line::styled(
-            format!(
-                "{cursor} {marker} {} | {} | {}",
-                provider_label(*provider),
-                provider_config.model,
-                describe_auth_with_profile(provider_config)
-            ),
+            format!("{cursor} {marker} {description}"),
             style,
         ));
     }
@@ -23630,7 +23730,7 @@ fn draw_composer(
         .unwrap_or_else(|| provider_config.model.clone());
     rows.push(Line::from(vec![
         Span::styled(
-            state.thread.current_provider.to_string(),
+            state.thread.provider_key.to_string(),
             Style::default().fg(COLORS.secondary),
         ),
         Span::styled(
@@ -24204,11 +24304,15 @@ impl TuiState {
 
     fn banner_lines(&self) -> Vec<Line<'static>> {
         let provider = self.thread.current_provider;
+        // The header names the stored provider, so an agent-pinned thread is
+        // not shown as the built-in fallback its enum field still holds.
+        let provider_name = self.thread.provider_key.to_string();
+        let builtin = self.thread.provider_key.builtin();
         let key = format!(
             "{}|{:?}|{}|{}|{}|{:?}",
             self.thread.cwd,
             self.thread.session_mode,
-            provider,
+            provider_name,
             self.thread.current_model.as_deref().unwrap_or(""),
             self.thread.reasoning_effort.as_deref().unwrap_or(""),
             self.permission_mode,
@@ -24289,7 +24393,7 @@ impl TuiState {
                 ),
                 Span::styled(
                     format!(
-                        "{provider}/{model}{}",
+                        "{provider_name}/{model}{}",
                         self.thread
                             .reasoning_effort
                             .as_deref()
@@ -24302,11 +24406,25 @@ impl TuiState {
             Line::from(vec![
                 Span::raw("   "),
                 Span::styled(
-                    format!("permissions: {permission}"),
+                    format!(
+                        "permissions: {}",
+                        if builtin.is_some() {
+                            permission.to_string()
+                        } else {
+                            "default".to_string()
+                        }
+                    ),
                     Style::default().fg(permission_color),
                 ),
                 Span::styled(
-                    format!(" | billing: {auth}{profile_suffix}"),
+                    format!(
+                        " | billing: {}",
+                        if builtin.is_some() {
+                            format!("{auth}{profile_suffix}")
+                        } else {
+                            "configured agent".to_string()
+                        }
+                    ),
                     Style::default().fg(auth_color),
                 ),
             ]),
@@ -24317,11 +24435,13 @@ impl TuiState {
                 Style::default().fg(COLORS.secondary),
             ));
         }
-        if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
-            lines.push(Line::styled(
-                format!("   {hint}"),
-                Style::default().fg(COLORS.warning),
-            ));
+        if builtin.is_some() {
+            if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
+                lines.push(Line::styled(
+                    format!("   {hint}"),
+                    Style::default().fg(COLORS.warning),
+                ));
+            }
         }
         if provider == ProviderId::Claude
             && provider_config.mode == crate::config::AuthMode::Subscription
@@ -32501,6 +32621,45 @@ mod tests {
         assert_eq!(
             permission_status_summary(PermissionMode::Plan, PermissionMode::BypassPermissions),
             "plan | selected plan | provider default bypassPermissions"
+        );
+    }
+
+    #[test]
+    fn switch_offers_and_applies_a_configured_agent() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let targets = switch_targets(&state);
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        assert!(
+            targets.contains(&agent),
+            "the picker lists the configured agent: {targets:?}"
+        );
+        assert_eq!(
+            targets.len(),
+            PROVIDERS.len() + 1,
+            "one row per built-in harness plus the agent"
+        );
+
+        apply_switch_agent(&mut state, &store, &agent);
+        assert_eq!(state.thread.provider_key, agent);
+        assert_eq!(state.thread.current_model.as_deref(), Some("m-1"));
+        assert_eq!(state.notice.as_deref(), Some("switched to agent my-agent"));
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .expect("persisted");
+        assert_eq!(
+            stored.provider_key.as_str(),
+            "my-agent",
+            "the store keeps the configured name"
         );
     }
 

@@ -328,8 +328,8 @@ fn question_response(tool_input: &Value, answers: &[QuestionAnswer]) -> Value {
 
 #[async_trait]
 impl BatonAdapter for ClaudeAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId::Claude
+    fn id(&self) -> crate::types::ProviderKey {
+        ProviderId::Claude.into()
     }
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {

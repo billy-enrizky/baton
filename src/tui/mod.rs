@@ -41707,6 +41707,7 @@ exit 1
         );
     }
 
+    #[test]
     fn git_completion_lists_status_and_commit_actions() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

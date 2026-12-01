@@ -58,6 +58,15 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |
 | `profiles.<provider>.<name>` | A named alternate auth entry for that harness |
 | `activeProfiles.<provider>` | The named profile that harness uses; omit it for the provider entry |
+| `terminal.shell` | Program a bare `/term` opens; defaults to `$SHELL` |
+| `terminal.args` | Arguments for that program |
+| `terminal.cwd` | Working directory for that program; a relative path resolves against the project |
+| `terminal.env` | Extra environment for that program |
+| `terminal.agents` | Launchable programs for `/term <id>`; each entry has `id` and `command`, with optional `args`, `cwd`, and `env` |
+| `agents.<name>.command` | An ACP agent program under a name you choose |
+| `agents.<name>.args` | Optional arguments for that agent |
+| `agents.<name>.env` | Optional environment for that agent |
+| `agents.<name>.model` | Optional model the agent session starts with |
 
 Unknown provider and notification fields survive a write.
 
@@ -82,6 +91,24 @@ A profile is a complete provider entry. It does not inherit a missing field from
 The banner and `/status` name the active profile. `/auth` reads that profile and writes the billing mode back to it. A switch applies to the next turn and is refused while a turn or orchestration runs; a persistent harness connection restarts when the effective key or endpoint changes. Profile names use ASCII letters, digits, `_`, and `-`, and start with a letter or digit; `default` is reserved for the provider entry. An unsafe or missing active name falls back to the provider entry instead of blocking every turn.
 
 Each thread pins the profile it first used for a provider. The pin wins over `activeProfiles`, so changing the global profile affects new threads while an existing thread keeps its account. A `defaultModels` entry keyed `<provider>/<profile>` overrides the provider default for that profile; a blank value falls back to the provider default. `/profile` rewrites the current thread's pin and the global choice. A pin to a deleted profile falls back to the provider entry. A native session records the profile that opened it; switching profiles clears that thread's native session and starts a new one with a handoff, and `baton resume`, a native fork, and a native rewind refuse a session from another profile. The model cache is stored per provider and profile. `defaultModels` is still one model per harness, not per profile.
+
+## Configured agents
+
+```json
+{
+  "agents": {
+    "my-agent": {
+      "command": "/usr/local/bin/my-agent",
+      "args": ["--acp"],
+      "model": "fast-1"
+    }
+  }
+}
+```
+
+An entry starts an ACP server under a name you choose. The name may not shadow a built-in harness and uses letters, digits, `-`, `_`, `.`, or `/`. Baton spawns `command` directly, never through a shell, so shell metacharacters are refused; `args` is capped at 32 entries, each at most 512 bytes. `env` values are passed to the agent, and `model` is the model its sessions start with.
+
+`/switch` lists every configured agent with its model and pins a thread to it, `/model` names the agent's configured model, and `baton exec -p <name>` runs the agent non-interactively. `baton doctor` reports each configured agent, and a bad entry fails the read with a named error instead of being skipped silently.
 
 ## Key lookup
 

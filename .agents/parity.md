@@ -64,6 +64,8 @@ The 2026-11-28 refresh moved T3 from `e380d41` to `f875d2`, Orca from `e6f066` t
 
 The slash-completion contract landed in PR #86. Rows that depend on it cite the tests, not the PR.
 
+The 2026-11-30 Codex window (`3496c2f99c`) makes `/export` refuse to replace an earlier export. Baton now writes `baton-export-<thread>-<timestamp>.md` with `create_new`, so a second export never replaces the file a user already opened. Evidence: `src/tui/mod.rs` `write_export`, `an_export_never_replaces_an_earlier_one`, `the_export_command_names_a_file_that_holds_the_transcript`.
+
 ## Status rubric
 
 | Status | Required evidence |

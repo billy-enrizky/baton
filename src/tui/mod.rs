@@ -1415,6 +1415,9 @@ pub struct TuiState {
     orchestration_cancel: Arc<AtomicBool>,
     orchestration_cancelling: bool,
     orchestration_workers: Vec<OrchestrationWorkerView>,
+    /// The last issue list the picker loaded, as number and title, so that
+    /// `/task` completions cost no network call on a keystroke.
+    known_issues: Vec<(u64, String)>,
     orchestration_report: Option<RunReport>,
     orchestration_scroll: usize,
     orchestration_selected: usize,
@@ -1612,6 +1615,7 @@ pub fn run_tui(
         orchestration_cancel: Arc::new(AtomicBool::new(false)),
         orchestration_cancelling: false,
         orchestration_workers: Vec::new(),
+        known_issues: Vec::new(),
         orchestration_report: None,
         orchestration_scroll: 0,
         orchestration_selected: 0,
@@ -5412,6 +5416,18 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ),
             ] {
                 push_suggestion(&mut suggestions, command, action, description);
+            }
+        }
+        "/task" => {
+            for (number, title) in state.known_issues.iter().take(20) {
+                let title = crate::sanitize::sanitize_single_line(title);
+                let title: String = title.chars().take(60).collect();
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    &number.to_string(),
+                    format!("task {number} | {title}"),
+                );
             }
         }
         "/queue" => {
@@ -11385,6 +11401,10 @@ fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
     state.overlay = match result {
         Ok(list) => {
             let issues = list.issues;
+            state.known_issues = issues
+                .iter()
+                .map(|issue| (issue.number, issue.title.clone()))
+                .collect();
             if issues.is_empty() {
                 state.overlay = Overlay::None;
                 state.notice = Some(format!(
@@ -24869,6 +24889,7 @@ mod tests {
             orchestration_cancel: Arc::new(AtomicBool::new(false)),
             orchestration_cancelling: false,
             orchestration_workers: Vec::new(),
+            known_issues: Vec::new(),
             orchestration_report: None,
             orchestration_scroll: 0,
             orchestration_selected: 0,
@@ -41650,6 +41671,42 @@ exit 1
     }
 
     #[test]
+    fn task_completion_lists_the_issues_the_picker_loaded() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.known_issues = vec![
+            (12, "ship the relay".to_string()),
+            (7, "fix the wrap".to_string()),
+        ];
+        state.input = "/task ".to_string();
+        let suggestions = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(
+            suggestions.contains(&"/task 12".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            suggestions.contains(&"/task 7".to_string()),
+            "{suggestions:?}"
+        );
+
+        // A title with a control character must not reach the picker row.
+        state.known_issues = vec![(3, "bad\u{1b}[31m title".to_string())];
+        let rows = argument_suggestions(&state, "/task");
+        let description = rows
+            .iter()
+            .find(|row| row.insert == "/task 3")
+            .map(|row| row.description.clone())
+            .expect("issue row");
+        assert!(
+            !description.contains('\u{1b}'),
+            "escape reached the row: {description:?}"
+        );
+    }
+
     fn git_completion_lists_status_and_commit_actions() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

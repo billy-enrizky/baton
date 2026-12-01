@@ -260,6 +260,7 @@ mod tests {
             id: "thread-1".into(),
             title: "activity".into(),
             cwd: "/project".into(),
+            provider_key: ProviderId::Codex.into(),
             current_provider: ProviderId::Codex,
             current_model: Some("model".into()),
             reasoning_effort: None,
@@ -295,6 +296,7 @@ mod tests {
         TurnRow {
             thread_id: "thread-1".into(),
             turn,
+            provider_key: ProviderId::Codex.into(),
             provider: ProviderId::Codex,
             model: Some("model".into()),
             phase,

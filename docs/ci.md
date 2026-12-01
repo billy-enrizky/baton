@@ -264,10 +264,12 @@ Triggers: `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review
 | Changed path class | check | build | test | debt_needed | docs_only | has_tests | full_suite_reason |
 |---|---|---|---|---|---|---|---|
 | Any `*.rs`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `build.rs` | true | true | true | true | false | true | `code` |
-| `.github/workflows/**`, `ci/**`, `docs/ci.md`, `.agents/parity.md` | true | true | true | true | false | true | `meta` |
+| `.github/workflows/**`, `ci/**`, `docs/ci.md` | true | true | true | true | false | true | `meta` |
 | `docs/**`, `*.md`, `LICENSE`, `NOTICE` only | false | false | false | false | true | false | `docs` |
 | `.gitignore` or any other unknown path | true | true | true | true | false | true | `unknown` |
 | Empty diff | true | true | true | true | false | true | `empty` |
+
+The parity ledger (`.agents/parity.md`) is prose that no gate reads, so a ledger-only diff now classifies as `docs`. PR #543 changed only that file and still ran `Check` for 52 seconds and `Test` for 67 seconds against an 82-second run; the fixture `ci/fixtures/paths/ledger-only.txt` pins the new selection. A diff that also touches `ci/` or `*.rs` still takes the stronger class.
 
 `debt_needed` is still emitted for compatibility, but no job gates on it: the ratchets run inside `check` whenever `check_needed` is true, and the selection guard reads their baselines from the trusted copy.
 

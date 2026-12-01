@@ -1081,8 +1081,8 @@ impl AcpAdapter {
 
 #[async_trait]
 impl BatonAdapter for AcpAdapter {
-    fn id(&self) -> ProviderId {
-        self.provider
+    fn id(&self) -> crate::types::ProviderKey {
+        self.provider.into()
     }
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {

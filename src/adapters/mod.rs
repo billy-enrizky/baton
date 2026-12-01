@@ -505,7 +505,14 @@ pub fn duplex_halves(buffer_size: usize) -> (TransportHalves, tokio::io::DuplexS
 
 #[async_trait]
 pub trait BatonAdapter: Send {
-    fn id(&self) -> crate::types::ProviderId;
+    /// The stored name of this harness. A built-in adapter returns its own
+    /// name; a configured agent keeps the name a user gave it.
+    fn id(&self) -> crate::types::ProviderKey;
+    /// The built-in harness this adapter implements, when it is one. Capability
+    /// checks read this instead of the stored name.
+    fn builtin(&self) -> Option<crate::types::ProviderId> {
+        self.id().builtin()
+    }
     /// Optional live lifecycle handle. Real adapters return a handle; test
     /// adapters that do not track a session leave the default.
     fn lifecycle(&self) -> Option<AdapterLifecycle> {

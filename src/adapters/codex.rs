@@ -688,8 +688,8 @@ impl CodexAdapter {
 
 #[async_trait]
 impl BatonAdapter for CodexAdapter {
-    fn id(&self) -> ProviderId {
-        ProviderId::Codex
+    fn id(&self) -> crate::types::ProviderKey {
+        ProviderId::Codex.into()
     }
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {

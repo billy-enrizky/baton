@@ -44,6 +44,12 @@ impl ProviderKey {
     pub fn builtin(&self) -> Option<ProviderId> {
         ProviderId::parse(&self.0)
     }
+
+    /// Reasoning effort is a built-in harness setting. A configured agent has
+    /// none, whatever built-in fallback its thread row carries.
+    pub fn supports_effort(&self) -> bool {
+        self.builtin().is_some_and(ProviderId::supports_effort)
+    }
 }
 
 impl From<&ProviderKey> for ProviderKey {
@@ -639,6 +645,14 @@ mod tests {
         assert!(ProviderId::Claude.supports_effort());
         assert!(!ProviderId::OpenCode.supports_effort());
         assert!(!ProviderId::Cursor.supports_effort());
+    }
+
+    #[test]
+    fn a_configured_agent_has_no_reasoning_effort() {
+        assert!(ProviderKey::parse("codex").unwrap().supports_effort());
+        assert!(ProviderKey::parse("claude").unwrap().supports_effort());
+        assert!(!ProviderKey::parse("opencode").unwrap().supports_effort());
+        assert!(!ProviderKey::parse("my-agent").unwrap().supports_effort());
     }
 
     #[test]

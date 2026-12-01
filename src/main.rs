@@ -13,8 +13,8 @@ use config::{load_config_file, resolve_config, save_config_file};
 use runtime::{run_engine, EngineCommand, EngineEvent};
 use store::{BatonStore, ImportedMessage, NewThread};
 use types::{
-    is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, SessionMode,
-    TurnPhase,
+    is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, ProviderKey,
+    SessionMode, TurnPhase,
 };
 use adapters::TurnEvent;
 use usage::{cache_hit_rate, format_usage_line, group_usage, sum_usage, UsageGroup};
@@ -217,6 +217,14 @@ fn main_result(started: Instant) -> Result<()> {
                 thread.reasoning_effort = requested_effort.clone();
                 thread
             };
+            if requested_effort.is_some() {
+                let target = requested_provider
+                    .map(ProviderKey::from)
+                    .unwrap_or_else(|| thread.provider_key.clone());
+                if !target.supports_effort() {
+                    anyhow::bail!("{target} does not support --effort; use codex or claude");
+                }
+            }
             let mut skip_handoff = no_handoff;
             if preview_handoff && is_new {
                 eprintln!("no handoff needed for a new thread");
@@ -287,7 +295,12 @@ fn main_result(started: Instant) -> Result<()> {
                             .or_else(|| thread.current_model.clone());
                         guard.set_thread_provider(&thread.id, provider, model.clone())?;
                         thread.current_provider = provider;
+                        thread.provider_key = provider.into();
                         thread.current_model = model;
+                        if !provider.supports_effort() {
+                            guard.set_thread_effort(&thread.id, None)?;
+                            thread.reasoning_effort = None;
+                        }
                     } else if let Some(model) = cli.model.clone() {
                         guard.set_thread_model(&thread.id, &model)?;
                         thread.current_model = Some(model);
@@ -296,23 +309,16 @@ fn main_result(started: Instant) -> Result<()> {
                     guard.set_thread_model(&thread.id, &model)?;
                     thread.current_model = Some(model);
                 }
-                if cli.effort.is_some() {
-                    guard.set_thread_effort(&thread.id, requested_effort.as_deref())?;
-                    thread.reasoning_effort = requested_effort.clone();
-                }
                 if permission_override.is_some() {
                     guard.set_thread_permission_mode(&thread.id, permission_mode)?;
                 }
             }
             let provider = thread.current_provider;
             // A configured agent is not a built-in harness: it has no install
-            // hint, no effort levels, and no provider config to read a mode from.
+            // hint and no effort levels.
             if requested_agent.is_none() {
                 if let Some(hint) = doctor::missing_provider_hint(provider) {
                     anyhow::bail!(hint);
-                }
-                if requested_effort.is_some() && !provider.supports_effort() {
-                    anyhow::bail!("{provider} does not support --effort; use codex or claude");
                 }
             }
             let permission_mode = permission_override.unwrap_or_else(|| {
@@ -340,12 +346,13 @@ fn main_result(started: Instant) -> Result<()> {
                     .lock()
                     .unwrap()
                     .set_thread_permission_mode(&thread.id, permission_mode)?;
-                if let Some(effort) = requested_effort.as_deref() {
-                    store
-                        .lock()
-                        .unwrap()
-                        .set_thread_effort(&thread.id, Some(effort))?;
-                }
+            }
+            if cli.effort.is_some() {
+                store
+                    .lock()
+                    .unwrap()
+                    .set_thread_effort(&thread.id, requested_effort.as_deref())?;
+                thread.reasoning_effort = requested_effort.clone();
             }
 
             let tokio_runtime = tokio::runtime::Builder::new_current_thread()
@@ -4663,10 +4670,10 @@ fn run_chat(
         thread.permission_mode = mode;
     }
     if let Some(effort) = requested_effort.as_deref() {
-        if !thread.current_provider.supports_effort() {
+        if !thread.provider_key.supports_effort() {
             anyhow::bail!(
                 "{} does not support --effort; use codex or claude",
-                thread.current_provider
+                thread.provider_key
             );
         }
         thread.reasoning_effort = Some(effort.to_string());

@@ -956,6 +956,8 @@ SELECT
     provider_sessions.profile,
     provider_processes.process_start,
     turns.owner_grant_id,
+    turns.owner_pid,
+    turns.owner_start,
     recent_files.seq,
     projects.root,
     project_trust.root,
@@ -1004,6 +1006,8 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_sessions", "profile", "TEXT")?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "turns", "owner_grant_id", "TEXT")?;
+    ensure_column(db, "turns", "owner_pid", "INTEGER")?;
+    ensure_column(db, "turns", "owner_start", "TEXT")?;
     ensure_column(db, "recent_files", "seq", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(db, "orchestration_tasks", "commit_sha", "TEXT")?;
     ensure_column(db, "orchestration_tasks", "merged_at", "TEXT")?;
@@ -5976,6 +5980,61 @@ mod tests {
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
         );
+    }
+
+    #[test]
+    fn a_store_with_an_old_turns_table_gains_the_owner_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            // The shape a store had before the owner columns existed. The
+            // version matches the current one, so only the completeness probe
+            // can catch it.
+            db.execute_batch(
+                "CREATE TABLE turns (
+                   thread_id TEXT NOT NULL,
+                   turn INTEGER NOT NULL,
+                   provider TEXT NOT NULL,
+                   model TEXT,
+                   phase TEXT NOT NULL,
+                   error TEXT,
+                   provider_turn_id TEXT,
+                   started_at TEXT NOT NULL,
+                   ended_at TEXT,
+                   PRIMARY KEY (thread_id, turn)
+                 );",
+            )
+            .unwrap();
+            db.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .unwrap();
+        }
+
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "old turns".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let turn = store.submit_turn(&thread.id, ProviderId::Codex, Some("m"), "hi", false);
+        assert!(
+            turn.is_ok(),
+            "a submit must work after the migration: {turn:?}"
+        );
+        let db = Connection::open(&path).unwrap();
+        for column in ["owner_pid", "owner_start"] {
+            let found: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name = ?",
+                    [column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "the migration adds turns.{column}");
+        }
     }
 
     #[test]

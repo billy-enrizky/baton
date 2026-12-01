@@ -23787,6 +23787,11 @@ fn draw_composer(
         .current_model
         .clone()
         .unwrap_or_else(|| provider_config.model.clone());
+    let billing = if state.thread.provider_key.builtin().is_some() {
+        describe_auth(provider_config)
+    } else {
+        "configured agent".to_string()
+    };
     rows.push(Line::from(vec![
         Span::styled(
             state.thread.provider_key.to_string(),
@@ -23794,8 +23799,7 @@ fn draw_composer(
         ),
         Span::styled(
             format!(
-                " | {effective_model} | {} | mode {}{}",
-                describe_auth(provider_config),
+                " | {effective_model} | {billing} | mode {}{}",
                 effective_permission_mode(state.permission_mode, provider_config.permission_mode),
                 state
                     .thread
@@ -24084,7 +24088,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         };
         let (mode_label, mode_color) = match state.thread.session_mode {
             SessionMode::Orchestrate => ("orchestrate".to_string(), COLORS.secondary),
-            SessionMode::Single => (state.thread.current_provider.to_string(), COLORS.muted),
+            SessionMode::Single => (state.thread.provider_key.to_string(), COLORS.muted),
         };
         let mut spans = vec![Span::styled(
             mode_label,
@@ -46435,6 +46439,30 @@ exit 1
         assert!(text.contains("single"), "{text}");
         assert!(text.contains("codex") || text.contains("claude"), "{text}");
         assert!(text.contains("billing:"), "{text}");
+    }
+
+    #[test]
+    fn composer_and_status_name_a_configured_agent() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.provider_key = crate::types::ProviderKey::from_stored("my-agent");
+        state.thread.current_model = Some("m-1".into());
+        state.thread.session_mode = SessionMode::Single;
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("my-agent | m-1 | configured agent"),
+            "the composer names the agent and its billing: {text}"
+        );
+        assert!(
+            text.contains("my-agent | /"),
+            "the status bar names the agent: {text}"
+        );
     }
 
     #[test]

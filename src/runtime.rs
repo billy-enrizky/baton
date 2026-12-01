@@ -1074,7 +1074,20 @@ async fn run_turn(
         None
     };
     let Some(record) = record.filter(record_is_owned_here) else {
+        // The turn never produced a record, so nothing else will ever report
+        // it. Name the failure and keep the text in the queue.
+        let reason = result
+            .as_ref()
+            .err()
+            .map(ToString::to_string)
+            .unwrap_or_else(|| "the turn did not start".to_string());
         guard.abandon();
+        let _ = engine_event_sender.send(EngineEvent::TurnRejected {
+            thread_id,
+            text,
+            reason,
+            retry,
+        });
         return;
     };
     let phase = record.phase;
@@ -1788,6 +1801,68 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_turn_that_never_starts_reports_its_error() {
+        use super::*;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "never starts".into(),
+                cwd: "/tmp".into(),
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (engine_sender, engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            home.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            command_receiver,
+            engine_sender,
+            turn_sender,
+        ));
+        command_sender
+            .send(EngineCommand::Submit {
+                thread_id: thread.id.clone(),
+                text: "hi".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: false,
+            })
+            .unwrap();
+        let receiver = engine_receiver;
+        let event = tokio::task::spawn_blocking(move || {
+            receiver.recv_timeout(std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap()
+        .expect("a turn that cannot start must report an event");
+        match event {
+            EngineEvent::TurnRejected {
+                reason, ref text, ..
+            } => {
+                assert!(
+                    reason.contains("no adapter"),
+                    "the reason names the failure: {reason}"
+                );
+                assert_eq!(text, "hi", "the text is kept for the retry");
+            }
+            _ => panic!("expected a rejection event"),
+        }
+        let _ = command_sender.send(EngineCommand::Quit);
+        let _ = engine.await;
+    }
+
     #[test]
     fn provider_text_is_redacted_before_it_leaves_the_turn() {
         use super::*;

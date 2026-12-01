@@ -1,5 +1,16 @@
 # Baton CI acceptance record
 
+## 2026-12-01 recorded-time shards
+
+The recorded timings put the lib target at 14.46 s of the 21 s test run, and every integration target below 2 s. The Test job now runs as two standard-runner shards, `Test (lib)` and `Test (integration)`, which build in parallel. Each shard keeps its own inventory floor (1340 lib, 185 integration), its own cargo cache key, and its own timing artifact. Verify still gates on the matrix aggregate, and the branch-protection check is unchanged.
+
+The first sharded main push was cold: the explicit rust-cache key produced a different hash between runs, both shards restored nothing, and the run took 195 s with the lib shard at 178 s. Dropping the duplicate key input and letting rust-cache hash the lockfile fixed the restore. On the next main push the lib shard took 63 s and the integration shard 40 s; the run's critical path moved to Check at 83 s, which includes the 27 s Windows cross-check that only runs outside pull requests.
+
+A timing-only pull request (closed without merging) measured the pull-request path: `Test (lib)` 64 s, `Test (integration)` 36 s, Check 65 s, Verify 6 s, 87 s end to end. The single Test job before the split ran 59 s on its best observed run and 73 s to 107 s across the eight-run sample, so the split cut about ten seconds from Test and moved the critical path to Check.
+
+Remaining levers, recorded rather than taken: run the format-debt gate in parallel with the cargo check and Clippy gates inside Check, and shard Check the same way if its setup cost can be shared. Both are follow-ups with their own measurements.
+
+
 ## 2026-12-01 v0.4.22 acceptance
 
 Release run [46741878390](https://github.com/billy-enrizky/baton/actions/runs/46741878390) published five archives plus `SHA256SUMS`, and the release reports `isImmutable=true` with `v0.4.22` as the latest tag. Tap commit `7913de5` installs 0.4.22 through Homebrew, `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh` places 0.4.22, and both binaries print `baton 0.4.22`.

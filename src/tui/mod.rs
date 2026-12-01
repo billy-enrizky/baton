@@ -42740,6 +42740,34 @@ exit 1
     }
 
     #[test]
+    fn slash_command_reference_lists_exactly_the_registered_commands() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs-site/reference/slash-commands.mdx");
+        let doc = std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+        let mut documented = std::collections::BTreeSet::new();
+        for line in doc.lines().filter(|line| line.starts_with("| ")) {
+            let first = line.split('|').nth(1).unwrap_or_default();
+            for token in first.split('`').skip(1).step_by(2) {
+                let plain = token.strip_prefix('/').is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-')
+                });
+                if plain {
+                    documented.insert(token.to_string());
+                }
+            }
+        }
+        let registered: std::collections::BTreeSet<String> = SLASH_COMMANDS
+            .iter()
+            .map(|(command, _)| command.to_string())
+            .collect();
+        assert_eq!(
+            registered, documented,
+            "docs-site/reference/slash-commands.mdx must list every slash command and nothing else"
+        );
+    }
+
+    #[test]
     fn every_slash_command_has_choices_or_a_usage_hint() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

@@ -1,0 +1,30 @@
+{
+  "machine": "Linux-x86_64",
+  "binary": "target/debug/baton",
+  "runs": 9,
+  "repeats": 3,
+  "process_start_ms": 4.283923000002687,
+  "process_start_min_ms": 4.100680999982842,
+  "process_start_p95_ms": 4.865727000009201,
+  "control_command": "/usr/bin/true",
+  "control_start_ms": 0.47280399999749534,
+  "control_start_min_ms": 0.42870100000413913,
+  "spawn_overhead_ratio": 9.060674190627367,
+  "spawn_overhead_min_ratio": 9.565363738230724,
+  "startup_ms": {
+    "config": 0.0029100000000000003,
+    "store": 0.9713919999999999,
+    "reap": 0.034706999999999995,
+    "hydrate": 0.050464999999999996,
+    "total": 1.085136,
+    "process": 6.226649
+  },
+  "startup_min_ms": {
+    "config": 0.00257,
+    "store": 0.938728,
+    "reap": 0.032753000000000004,
+    "hydrate": 0.048282000000000005,
+    "total": 1.042692,
+    "process": 6.007208
+  }
+}

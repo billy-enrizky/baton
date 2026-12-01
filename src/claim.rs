@@ -447,6 +447,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "old host".into(),
                 cwd: "/old".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -457,6 +458,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "new host".into(),
                 cwd: "/new".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -486,6 +488,7 @@ mod tests {
         seed.create_thread(NewThread {
             title: "host".into(),
             cwd: "/host".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -505,6 +508,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "refused".into(),
                 cwd: "/client".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -517,6 +521,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "after release".into(),
                 cwd: "/client".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -623,6 +628,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "local work".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

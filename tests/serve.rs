@@ -361,6 +361,7 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .create_thread(NewThread {
                 title: "child work".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -415,6 +416,7 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .create_thread(NewThread {
                 title: "host work".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -568,6 +570,7 @@ fn serve_fires_a_due_schedule_and_audits_it() {
             .create_thread(baton::store::NewThread {
                 title: "scheduled turn".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: baton::types::ProviderId::Codex,
                 current_model: None,
             })
@@ -657,6 +660,7 @@ fn serve_stdin_schedule_commands_manage_the_live_host() {
             .create_thread(baton::store::NewThread {
                 title: "host schedule".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: baton::types::ProviderId::Codex,
                 current_model: None,
             })
@@ -833,6 +837,7 @@ fn serve_socket_submit_runs_a_turn_through_the_host_engine() {
             .create_thread(baton::store::NewThread {
                 title: "remote submit".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: baton::types::ProviderId::Codex,
                 current_model: None,
             })
@@ -841,6 +846,7 @@ fn serve_socket_submit_runs_a_turn_through_the_host_engine() {
             .create_thread(baton::store::NewThread {
                 title: "remote submit other project".into(),
                 cwd: other_root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: baton::types::ProviderId::Codex,
                 current_model: None,
             })
@@ -1539,6 +1545,7 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
             .create_thread(baton::store::NewThread {
                 title: "attach stream".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: baton::types::ProviderId::Codex,
                 current_model: None,
             })

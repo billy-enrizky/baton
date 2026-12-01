@@ -1640,6 +1640,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "mcp thread".into(),
                 cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("model-1".into()),
             })
@@ -2448,6 +2449,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "older".into(),
                 cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -2456,6 +2458,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "newer".into(),
                 cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -2497,6 +2500,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: server.cwd.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

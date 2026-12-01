@@ -46,6 +46,12 @@ impl ProviderKey {
     }
 }
 
+impl From<&ProviderKey> for ProviderKey {
+    fn from(key: &ProviderKey) -> Self {
+        key.clone()
+    }
+}
+
 impl From<ProviderId> for ProviderKey {
     fn from(provider: ProviderId) -> Self {
         ProviderKey(provider.as_str().to_string())

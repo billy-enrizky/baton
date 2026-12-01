@@ -5,6 +5,8 @@ name: Performance
 # PR feedback stays on the one-minute path while the measured budgets still
 # fail a job every night.
 on:
+  push:
+    branches: [ci/perf-workflow]
   schedule:
     - cron: "17 8 * * *"
   workflow_dispatch:

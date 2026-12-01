@@ -1,0 +1,110 @@
+name: Performance
+
+# The recorded baselines were taken on an arm64 Mac with a debug build, so the
+# gate runs on the same machine class. This job is separate from CI on purpose:
+# PR feedback stays on the one-minute path while the measured budgets still
+# fail a job every night.
+on:
+  schedule:
+    - cron: "17 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  budgets:
+    name: Performance budgets
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.100.0
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: baton-perf-${{ runner.os }}-${{ runner.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build the debug binary
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          cargo build --locked
+          echo "build seconds: $(( $(date +%s) - start ))"
+      - name: Startup
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/bench.py \
+            --binary target/debug/baton \
+            --check scripts/bench-baseline.json \
+            --json > "$RUNNER_TEMP/perf-startup.json"
+          cat "$RUNNER_TEMP/perf-startup.json"
+      - name: Idle CPU
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/idle_cpu_probe.py \
+            --binary target/debug/baton \
+            --check scripts/idle-cpu-baseline.json \
+            --json > "$RUNNER_TEMP/perf-idle.json"
+          cat "$RUNNER_TEMP/perf-idle.json"
+      - name: Idle CPU with a quiet terminal pane
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/idle_cpu_probe.py \
+            --binary target/debug/baton \
+            --terminal-command 'sleep 30' \
+            --check scripts/idle-cpu-terminal-baseline.json \
+            --json > "$RUNNER_TEMP/perf-idle-terminal.json"
+          cat "$RUNNER_TEMP/perf-idle-terminal.json"
+      - name: Typing latency
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/typing_probe.py \
+            --binary target/debug/baton \
+            --check scripts/typing-baseline.json \
+            --repeat 3 \
+            --json > "$RUNNER_TEMP/perf-typing.json"
+          cat "$RUNNER_TEMP/perf-typing.json"
+      - name: Slash latency
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/typing_probe.py \
+            --binary target/debug/baton \
+            --slash \
+            --check scripts/slash-baseline.json \
+            --repeat 3 \
+            --json > "$RUNNER_TEMP/perf-slash.json"
+          cat "$RUNNER_TEMP/perf-slash.json"
+      - name: Memory bounds
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/rss_probe.py \
+            --binary target/debug/baton \
+            --check scripts/rss-baseline.json \
+            --json > "$RUNNER_TEMP/perf-rss.json"
+          cat "$RUNNER_TEMP/perf-rss.json"
+      - name: Provider turn latency
+        run: |
+          set -euo pipefail
+          uv run --no-project python scripts/turn_latency_probe.py \
+            --binary target/debug/baton \
+            --check scripts/turn-latency-baseline.json \
+            --json > "$RUNNER_TEMP/perf-turn.json"
+          cat "$RUNNER_TEMP/perf-turn.json"
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: perf-reports-${{ github.run_id }}
+          path: ${{ runner.temp }}/perf-*.json
+          retention-days: 30

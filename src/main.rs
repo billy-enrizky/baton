@@ -2946,6 +2946,13 @@ fn main_result(started: Instant) -> Result<()> {
             let session = match store.get_provider_session(&thread.id, provider)? {
                 Some(session) => session,
                 None => {
+                    let short = &thread.id[..8.min(thread.id.len())];
+                    if cli.provider.is_none() && thread.provider_key.builtin().is_none() {
+                        anyhow::bail!(
+                            "thread {short} runs {}; baton resume opens a built-in harness session. Open this thread with baton chat -t {short}",
+                            thread.provider_key
+                        );
+                    }
                     let available = store
                         .list_provider_sessions(&thread.id)?
                         .into_iter()

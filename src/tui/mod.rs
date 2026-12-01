@@ -5770,6 +5770,26 @@ fn rate_limit_outline(state: &TuiState) -> String {
     )
 }
 
+/// A snapshot's age, so a stale report is obvious without reading a raw
+/// timestamp. A value that is not RFC 3339 is shown as the provider sent it.
+fn age_label(reported_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(reported) = chrono::DateTime::parse_from_rfc3339(reported_at) else {
+        return reported_at.to_string();
+    };
+    let seconds = now
+        .signed_duration_since(reported.with_timezone(&chrono::Utc))
+        .num_seconds();
+    if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
 fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let now = chrono::Utc::now();
     let mut ordered = vec![state.thread.current_provider];
@@ -5793,7 +5813,7 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
             "{} | {} | reported {}",
             provider.as_str(),
             info.plan_type.as_deref().unwrap_or("unknown plan"),
-            info.reported_at
+            age_label(&info.reported_at, now)
         ));
         for (label, window) in [
             ("primary", info.primary.as_ref()),
@@ -34267,6 +34287,25 @@ mod tests {
     }
 
     #[test]
+    fn limits_show_how_old_a_snapshot_is() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-30T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let cases = [
+            ("2026-11-30T12:00:00Z", "just now"),
+            ("2026-11-30T11:59:01Z", "just now"),
+            ("2026-11-30T11:59:00Z", "1m ago"),
+            ("2026-11-30T10:30:00Z", "1h ago"),
+            ("2026-11-29T11:00:00Z", "1d ago"),
+            ("2026-11-20T12:00:00Z", "10d ago"),
+        ];
+        for (reported, expected) in cases {
+            assert_eq!(age_label(reported, now), expected, "{reported}");
+        }
+        assert_eq!(age_label("not a timestamp", now), "not a timestamp");
+    }
+
+    #[test]
     fn limits_reports_a_codex_snapshot() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -34280,7 +34319,10 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(text.contains("limits"), "{text}");
         assert!(
-            text.contains("codex | plus | reported 2026-11-26T03:00:00Z"),
+            text.contains(&format!(
+                "codex | plus | reported {}",
+                age_label("2026-11-26T03:00:00Z", chrono::Utc::now())
+            )),
             "{text}"
         );
         assert!(text.contains("primary | 5h window | 12% used"), "{text}");
@@ -34351,7 +34393,10 @@ mod tests {
         assert!(state.limits_error.is_none());
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(
-            text.contains("codex | plus | reported 2026-11-26T03:00:00Z"),
+            text.contains(&format!(
+                "codex | plus | reported {}",
+                age_label("2026-11-26T03:00:00Z", chrono::Utc::now())
+            )),
             "{text}"
         );
         assert!(text.contains("primary | 5h window | 12% used"), "{text}");

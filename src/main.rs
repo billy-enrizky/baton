@@ -1043,7 +1043,7 @@ fn main_result(started: Instant) -> Result<()> {
                         "schema_version": status::SCHEMA_VERSION,
                         "thread_id": thread.id,
                         "title": thread.title,
-                        "provider": thread.current_provider.as_str(),
+                        "provider": thread.provider_key.as_str(),
                         "provider_key": thread.provider_key.as_str(),
                         "profile": provider_config.profile,
                         "model": model,
@@ -1102,7 +1102,7 @@ fn main_result(started: Instant) -> Result<()> {
                     "{}{}  {}/{}{}{}  session:{}  {}  turns:{}  queue:{}  {}{}",
                     if thread.pinned { "* " } else { "" },
                     &thread.id[..8],
-                    thread.current_provider,
+                    thread.provider_key,
                     model,
                     thread
                         .reasoning_effort
@@ -2118,7 +2118,7 @@ fn main_result(started: Instant) -> Result<()> {
                     entries.push(serde_json::json!({
                         "thread_id": thread.id,
                         "title": thread.title,
-                        "provider": thread.current_provider.as_str(),
+                        "provider": thread.provider_key.as_str(),
                         "model": model,
                         "turns": totals.turns,
                         "input_tokens": totals.input_tokens,
@@ -2137,7 +2137,7 @@ fn main_result(started: Instant) -> Result<()> {
                 println!(
                     "{}  {}/{}  {}  {}  hit {}",
                     &thread.id[..8],
-                    thread.current_provider,
+                    thread.provider_key,
                     model,
                     thread.title,
                     format_usage_line(&totals),
@@ -2896,7 +2896,7 @@ fn main_result(started: Instant) -> Result<()> {
             let report = status::ThreadStatus {
                 thread_id: thread.id.clone(),
                 title: thread.title.clone(),
-                provider: thread.current_provider,
+                provider: thread.provider_key.clone(),
                 model,
                 reasoning_effort: thread.reasoning_effort.clone(),
                 permission_mode: thread.permission_mode,

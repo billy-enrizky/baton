@@ -1373,7 +1373,10 @@ pub struct TuiState {
     approvals: Vec<ApprovalState>,
     questions: Vec<QuestionState>,
     review: Option<ReviewState>,
-    plans: std::collections::HashMap<String, std::collections::HashMap<ProviderId, PlanSnapshot>>,
+    plans: std::collections::HashMap<
+        String,
+        std::collections::HashMap<crate::types::ProviderKey, PlanSnapshot>,
+    >,
     plan_scroll_max: std::cell::Cell<usize>,
     rate_limits: std::collections::HashMap<ProviderId, crate::types::RateLimitInfo>,
     limits_request_id: u64,
@@ -2959,7 +2962,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 explanation,
             } => {
                 state.plans.entry(thread_id.clone()).or_default().insert(
-                    provider,
+                    provider.into(),
                     PlanSnapshot {
                         plan_id,
                         turn_id,
@@ -2967,7 +2970,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                         explanation,
                     },
                 );
-                persist_plan(state, &thread_id, provider);
+                persist_plan(state, &thread_id, &provider.into());
             }
         },
         OrchestrationEvent::Integrated(report) => {
@@ -3933,7 +3936,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 .entry(state.thread.id.clone())
                 .or_default()
                 .insert(
-                    provider,
+                    provider.clone(),
                     PlanSnapshot {
                         plan_id,
                         turn_id,
@@ -3941,7 +3944,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                         explanation,
                     },
                 );
-            persist_plan(state, &state.thread.id.clone(), provider);
+            persist_plan(state, &state.thread.id.clone(), &provider);
         }
         TurnEvent::PlanRemoved { provider, plan_id } => {
             let remove = state
@@ -3957,7 +3960,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                     .store
                     .lock()
                     .unwrap()
-                    .remove_plan(&state.thread.id, provider);
+                    .remove_plan(&state.thread.id, &provider);
             }
         }
         TurnEvent::TextDelta { text } => push_text_delta(&mut state.streaming_text, &text),
@@ -4179,7 +4182,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
             explanation,
         } => {
             state.plans.entry(thread_id.clone()).or_default().insert(
-                provider,
+                provider.clone(),
                 PlanSnapshot {
                     plan_id,
                     turn_id,
@@ -4187,7 +4190,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                     explanation,
                 },
             );
-            persist_plan(state, &thread_id, provider);
+            persist_plan(state, &thread_id, &provider);
         }
         TurnEvent::PlanRemoved { provider, plan_id } => {
             let remove = state
@@ -4203,7 +4206,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                     .store
                     .lock()
                     .unwrap()
-                    .remove_plan(&thread_id, provider);
+                    .remove_plan(&thread_id, &provider);
             }
         }
         TurnEvent::ApprovalRequest {
@@ -21016,16 +21019,16 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn persist_plan(state: &TuiState, thread_id: &str, provider: ProviderId) {
+fn persist_plan(state: &TuiState, thread_id: &str, provider: &crate::types::ProviderKey) {
     let Some(plan) = state
         .plans
         .get(thread_id)
-        .and_then(|plans| plans.get(&provider))
+        .and_then(|plans| plans.get(provider))
     else {
         return;
     };
     let stored = crate::store::StoredPlan {
-        provider,
+        provider: provider.clone(),
         plan_id: plan.plan_id.clone(),
         turn_id: plan.turn_id.clone(),
         entries: plan.entries.clone(),
@@ -21059,10 +21062,11 @@ fn hydrate_plans(state: &mut TuiState, thread_id: &str) {
 }
 
 fn current_plan(state: &TuiState) -> Option<&PlanSnapshot> {
+    let provider = crate::types::ProviderKey::from(state.thread.current_provider);
     state
         .plans
         .get(&state.thread.id)
-        .and_then(|plans| plans.get(&state.thread.current_provider))
+        .and_then(|plans| plans.get(&provider))
 }
 
 fn draw_changes_view(
@@ -43887,7 +43891,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![
@@ -43949,7 +43953,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: Some("plan-markdown".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry::markdown(
@@ -43968,7 +43972,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: Some("plan-file".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry::file("file:///workspace/PLAN.md")],
@@ -44012,7 +44016,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44049,7 +44053,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderId::Claude,
+                provider: crate::types::ProviderKey::from(crate::types::ProviderId::Claude),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44088,7 +44092,7 @@ exit 1
             &mut state,
             worker_id.clone(),
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44122,7 +44126,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44139,7 +44143,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::PlanRemoved {
-                provider,
+                provider: provider.into(),
                 plan_id: "plan-2".into(),
             },
         );
@@ -44151,7 +44155,7 @@ exit 1
             &mut state,
             thread_id,
             TurnEvent::PlanRemoved {
-                provider,
+                provider: provider.into(),
                 plan_id: "plan-1".into(),
             },
         );
@@ -44170,7 +44174,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44206,7 +44210,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44241,7 +44245,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44273,7 +44277,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44314,7 +44318,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: Some("turn-plan".into()),
                 entries: vec![crate::types::PlanEntry {
@@ -44335,7 +44339,7 @@ exit 1
 
     fn sample_plan_event(provider: crate::types::ProviderId) -> TurnEvent {
         TurnEvent::PlanUpdated {
-            provider,
+            provider: provider.into(),
             plan_id: None,
             turn_id: None,
             entries: vec![crate::types::PlanEntry {
@@ -44411,7 +44415,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -44427,7 +44431,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanRemoved {
-                provider,
+                provider: provider.into(),
                 plan_id: "plan-1".into(),
             },
         );
@@ -44466,7 +44470,7 @@ exit 1
         let plan = state
             .plans
             .get(&worker_id)
-            .and_then(|plans| plans.get(&ProviderId::Codex))
+            .and_then(|plans| plans.get(&crate::types::ProviderKey::from(ProviderId::Codex)))
             .expect("the worker plan snapshot");
         assert_eq!(plan.entries[0].content, "worker step");
         assert_eq!(plan.plan_id.as_deref(), Some("plan-1"));
@@ -44501,7 +44505,7 @@ exit 1
             .save_plan(
                 &other.id,
                 &crate::store::StoredPlan {
-                    provider,
+                    provider: provider.into(),
                     plan_id: None,
                     turn_id: None,
                     entries: vec![crate::types::PlanEntry {
@@ -45576,7 +45580,7 @@ exit 1
         apply_turn_event(
             &mut state,
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: None,
                 turn_id: None,
                 entries: (0..30)
@@ -45618,7 +45622,7 @@ exit 1
             &mut state,
             thread_id.clone(),
             TurnEvent::PlanUpdated {
-                provider,
+                provider: provider.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
@@ -45637,7 +45641,7 @@ exit 1
             &mut state,
             thread_id,
             TurnEvent::PlanRemoved {
-                provider,
+                provider: provider.into(),
                 plan_id: "plan-1".into(),
             },
         );

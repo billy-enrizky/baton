@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StreamPlan {
-    pub provider: Option<crate::types::ProviderId>,
+    pub provider: Option<crate::types::ProviderKey>,
     pub plan_id: Option<String>,
     pub turn_id: Option<String>,
     pub entries: Vec<crate::types::PlanEntry>,
@@ -45,7 +45,7 @@ pub fn apply_turn_event(state: &mut TurnStreamState, event: &TurnEvent) {
             explanation,
         } => {
             state.plan = Some(StreamPlan {
-                provider: Some(*provider),
+                provider: Some(provider.clone()),
                 plan_id: plan_id.clone(),
                 turn_id: turn_id.clone(),
                 entries: entries.clone(),
@@ -54,7 +54,7 @@ pub fn apply_turn_event(state: &mut TurnStreamState, event: &TurnEvent) {
         }
         TurnEvent::PlanRemoved { provider, plan_id }
             if state.plan.as_ref().is_some_and(|plan| {
-                plan.provider == Some(*provider)
+                plan.provider.as_ref() == Some(provider)
                     && plan.plan_id.as_deref() == Some(plan_id.as_str())
             }) =>
         {
@@ -242,7 +242,7 @@ pub fn result_json(result: &ExecResult<'_>) -> Value {
             "text": review.text,
         })),
         "plan": result.plan.map(|plan| json!({
-            "provider": plan.provider.map(|provider| provider.as_str()),
+            "provider": plan.provider.as_ref().map(|provider| provider.as_str()),
             "plan_id": plan.plan_id,
             "turn_id": plan.turn_id,
             "explanation": plan.explanation,
@@ -450,7 +450,7 @@ mod tests {
         apply_turn_event(
             &mut state,
             &TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderId::Codex,
+                provider: crate::types::ProviderId::Codex.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: Some("turn-1".into()),
                 entries: vec![crate::types::PlanEntry {
@@ -464,7 +464,7 @@ mod tests {
             },
         );
         let plan = state.plan.as_ref().expect("the last plan");
-        assert_eq!(plan.provider, Some(crate::types::ProviderId::Codex));
+        assert_eq!(plan.provider, Some(crate::types::ProviderId::Codex.into()));
         assert_eq!(plan.turn_id.as_deref(), Some("turn-1"));
         assert_eq!(plan.entries[0].content, "step one");
         assert_eq!(plan.explanation.as_deref(), Some("check"));
@@ -472,7 +472,7 @@ mod tests {
         apply_turn_event(
             &mut state,
             &TurnEvent::PlanRemoved {
-                provider: crate::types::ProviderId::Codex,
+                provider: crate::types::ProviderId::Codex.into(),
                 plan_id: "other-plan".into(),
             },
         );
@@ -480,7 +480,7 @@ mod tests {
         apply_turn_event(
             &mut state,
             &TurnEvent::PlanRemoved {
-                provider: crate::types::ProviderId::Codex,
+                provider: crate::types::ProviderId::Codex.into(),
                 plan_id: "plan-1".into(),
             },
         );
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn result_json_carries_the_plan() {
         let plan = StreamPlan {
-            provider: Some(crate::types::ProviderId::Codex),
+            provider: Some(crate::types::ProviderId::Codex.into()),
             plan_id: None,
             turn_id: Some("turn-1".into()),
             entries: vec![crate::types::PlanEntry {
@@ -526,7 +526,7 @@ mod tests {
         let value = turn_event_json(
             "thread-1",
             &TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderId::Codex,
+                provider: crate::types::ProviderId::Codex.into(),
                 plan_id: Some("plan-1".into()),
                 turn_id: Some("turn-plan".into()),
                 entries: vec![PlanEntry {
@@ -554,7 +554,7 @@ mod tests {
         let value = turn_event_json(
             "thread-1",
             &TurnEvent::PlanUpdated {
-                provider: crate::types::ProviderId::Antigravity,
+                provider: crate::types::ProviderId::Antigravity.into(),
                 plan_id: Some("plan-doc".into()),
                 turn_id: None,
                 entries: vec![
@@ -576,7 +576,7 @@ mod tests {
         let value = turn_event_json(
             "thread-1",
             &TurnEvent::PlanRemoved {
-                provider: crate::types::ProviderId::Antigravity,
+                provider: crate::types::ProviderId::Antigravity.into(),
                 plan_id: "plan-1".into(),
             },
         );

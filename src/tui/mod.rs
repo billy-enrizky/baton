@@ -12882,6 +12882,9 @@ fn handoff_preview(
     store: &Arc<Mutex<BatonStore>>,
     text: &str,
 ) -> Option<HandoffPrompt> {
+    // A configured agent is a single harness with its own history: there is no
+    // other provider to hand off to, and the enum fallback would target one.
+    state.thread.provider_key.builtin()?;
     let preview = {
         let guard = store.lock().unwrap();
         crate::handoff::preview_from_store(
@@ -32644,6 +32647,34 @@ mod tests {
         assert_eq!(
             permission_status_summary(PermissionMode::Plan, PermissionMode::BypassPermissions),
             "plan | selected plan | provider default bypassPermissions"
+        );
+    }
+
+    #[test]
+    fn an_agent_thread_builds_no_handoff_preview() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        apply_switch_agent(&mut state, &store, &agent);
+        let thread_id = state.thread.id.clone();
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .add_message(&thread_id, 1, "user", Some("my-agent"), None, "first")
+                .unwrap();
+            guard
+                .add_message(&thread_id, 1, "assistant", Some("my-agent"), None, "one")
+                .unwrap();
+        }
+        assert!(
+            handoff_preview(&state, &store, "second").is_none(),
+            "an agent thread must not offer a handoff to the enum fallback"
         );
     }
 

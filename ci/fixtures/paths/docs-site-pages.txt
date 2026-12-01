@@ -1,0 +1,3 @@
+docs-site/reference/slash-commands.mdx
+docs-site/docs.json
+README.md

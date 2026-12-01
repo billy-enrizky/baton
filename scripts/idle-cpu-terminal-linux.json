@@ -1,0 +1,18 @@
+{
+  "machine": "Linux-x86_64",
+  "binary": "target/debug/baton",
+  "windows": 5,
+  "window_seconds": 2.0,
+  "terminal_command": "sleep 30",
+  "budget_percent": 1.0,
+  "idle_cpu_p50_percent": 0.0,
+  "idle_cpu_max_percent": 0.0,
+  "samples_percent": [
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "exit_code": 0
+}

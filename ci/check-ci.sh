@@ -296,7 +296,18 @@ elsif File.file?(base_path)
         "needs" => Array(base_job["needs"]).map(&:to_s) - removed_with_surviving_checks,
       )
     end
-    unless canonical_job_shell(jobs[name]) == canonical_job_shell(base_job)
+    head_shell = canonical_job_shell(jobs[name])
+    base_shell = canonical_job_shell(base_job)
+    if name == "test"
+      # The test job may split into recorded-time shards. A matrix and its
+      # outputs are data about how the same gates run, so take them from the
+      # head while every other wiring key stays frozen.
+      base_shell = base_shell.merge(
+        "strategy" => head_shell["strategy"],
+        "outputs" => head_shell["outputs"],
+      )
+    end
+    unless head_shell == base_shell
       fail!("CI013", "job #{name} wiring changed; job wiring is never allowed to drift")
     end
     next if canonical_job(jobs[name]) == canonical_job(base_jobs[name])

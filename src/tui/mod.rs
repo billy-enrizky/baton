@@ -1208,10 +1208,10 @@ struct HandoffPrompt {
     drain_queued: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct SubmitOptions {
     skip_handoff: bool,
-    expected_provider: Option<ProviderId>,
+    expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
 }
@@ -1297,7 +1297,7 @@ impl OpenThreadTab {
 #[derive(Default)]
 struct ThreadRunState {
     running: bool,
-    queued_provider: Option<ProviderId>,
+    queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
@@ -1365,7 +1365,7 @@ pub struct TuiState {
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
     git_pr_scroll_max: std::cell::Cell<usize>,
     running: bool,
-    queued_provider: Option<ProviderId>,
+    queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
@@ -2398,7 +2398,7 @@ fn apply_engine_event(
             model,
         } => {
             if thread_id == state.thread.id {
-                if !adopt_pending_user_message(state, &text, turn, provider, model.clone()) {
+                if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone()) {
                     state.history.push(MessageRow {
                         id: -(turn as i64),
                         thread_id,
@@ -2430,19 +2430,19 @@ fn apply_engine_event(
                 if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
-                    run.queued_provider = Some(provider);
+                    run.queued_provider = Some(provider.clone());
                     run.streaming_text.clear();
                     run.tool_lines.clear();
                 }
                 return;
             }
             state.running = true;
-            state.queued_provider = Some(provider);
-            state.streaming_text.clear();
-            state.tool_lines.clear();
             state.notice = Some(format!(
                 "queued for {provider}; waiting for that provider's active turn to finish"
             ));
+            state.queued_provider = Some(provider);
+            state.streaming_text.clear();
+            state.tool_lines.clear();
         }
         EngineEvent::TurnStarted { thread_id } => {
             // A provider can emit a question alongside the start of a turn.
@@ -3387,7 +3387,7 @@ fn adopt_pending_user_message(
     state: &mut TuiState,
     text: &str,
     turn: i64,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     model: Option<String>,
 ) -> bool {
     let Some(row) = state
@@ -11487,6 +11487,7 @@ fn begin_issue_task(
         guard.draft_thread(NewThread {
             title,
             cwd: worktree.path.to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: state.thread.current_provider,
             current_model: None,
         })
@@ -13096,7 +13097,7 @@ fn retry_turn(
         prompt,
         SubmitOptions {
             skip_handoff: true,
-            expected_provider: Some(choice.current_provider_id),
+            expected_provider: Some(crate::types::ProviderKey::from(choice.current_provider_id)),
             retry: true,
             ..Default::default()
         },
@@ -13418,6 +13419,7 @@ fn handle_command(
                     let mut thread = guard.draft_thread(crate::store::NewThread {
                         title: format!("[multi] {prompt}"),
                         cwd: state.thread.cwd.clone(),
+                        provider_key: None,
                         current_provider: provider,
                         current_model: Some(model),
                     });
@@ -14411,6 +14413,7 @@ fn handle_command(
                 guard.draft_thread(NewThread {
                     title,
                     cwd: state.thread.cwd.clone(),
+                    provider_key: None,
                     current_provider: state.thread.current_provider,
                     current_model: None,
                 })
@@ -22313,7 +22316,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // transcript itself rather than a separate panel above the composer.
     let mut live: Vec<Line<'static>> = Vec::new();
     if state.running && state.tool_lines.is_empty() && state.streaming_text.is_empty() {
-        if let Some(provider) = state.queued_provider {
+        if let Some(provider) = state.queued_provider.clone() {
             live.push(Line::from(vec![
                 Span::styled("○", Style::default().fg(COLORS.muted)),
                 Span::raw(" "),
@@ -23828,7 +23831,7 @@ fn draw_secondary_pane(
     if let Some(run) = run {
         let spinner = SPINNER_FRAMES[spinner_frame];
         if run.running && run.tool_lines.is_empty() && run.streaming_text.is_empty() {
-            if let Some(provider) = run.queued_provider {
+            if let Some(provider) = run.queued_provider.clone() {
                 lines.push(Line::styled(
                     format!("○ Queued for {provider}"),
                     Style::default().fg(COLORS.muted),
@@ -24394,7 +24397,7 @@ impl TuiState {
     fn save_run_state(&mut self) {
         let run = ThreadRunState {
             running: self.running,
-            queued_provider: self.queued_provider,
+            queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
@@ -24781,6 +24784,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -25524,7 +25528,10 @@ mod tests {
                 assert_eq!(text, "unverified prompt");
                 assert_eq!(permission_mode, PermissionMode::AcceptEdits);
                 assert!(skip_handoff, "a retry on the same harness skips handoff");
-                assert_eq!(expected_provider, Some(ProviderId::Claude));
+                assert_eq!(
+                    expected_provider,
+                    Some(crate::types::ProviderKey::from(ProviderId::Claude))
+                );
                 assert!(retry);
             }
             _ => panic!("expected a submit"),
@@ -25625,7 +25632,10 @@ mod tests {
                 assert_eq!(text, "failed prompt");
                 assert_eq!(permission_mode, PermissionMode::Default);
                 assert!(skip_handoff);
-                assert_eq!(expected_provider, Some(ProviderId::Claude));
+                assert_eq!(
+                    expected_provider,
+                    Some(crate::types::ProviderKey::from(ProviderId::Claude))
+                );
                 assert!(retry);
             }
             _ => panic!("expected a submit"),
@@ -28545,6 +28555,7 @@ mod tests {
         state.thread = store.lock().unwrap().draft_thread(NewThread {
             title: "draft".into(),
             cwd: home.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         });
@@ -28831,6 +28842,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -28877,6 +28889,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -29055,6 +29068,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -29367,6 +29381,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -29553,11 +29568,14 @@ mod tests {
             &store,
             EngineEvent::TurnQueued {
                 thread_id: thread_id.clone(),
-                provider: ProviderId::Codex,
+                provider: crate::types::ProviderKey::from(ProviderId::Codex),
             },
             &command_sender,
         );
-        assert_eq!(state.queued_provider, Some(ProviderId::Codex));
+        assert_eq!(
+            state.queued_provider,
+            Some(crate::types::ProviderKey::from(ProviderId::Codex))
+        );
         assert!(state.running);
         assert!(state
             .notice
@@ -29648,6 +29666,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -29745,6 +29764,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "test".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -29886,6 +29906,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "worker with commit".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -29992,6 +30013,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "worker".to_string(),
                 cwd: worktree.path.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("model".to_string()),
             })
@@ -30409,7 +30431,7 @@ mod tests {
                 thread_id,
                 turn: 3,
                 text: "hello".into(),
-                provider: ProviderId::Codex,
+                provider: crate::types::ProviderKey::from(ProviderId::Codex),
                 model: Some("gpt-6.2-sol".into()),
             },
             &engine_command_sender,
@@ -31274,6 +31296,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "parallel child".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -32769,6 +32792,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -33115,6 +33139,7 @@ mod tests {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: "/work".to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -33504,6 +33529,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -34254,6 +34280,7 @@ mod tests {
         let draft = store.lock().unwrap().draft_thread(NewThread {
             title: "draft".to_string(),
             cwd: state.thread.cwd.clone(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         });
@@ -34283,6 +34310,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "later".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -34313,6 +34341,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "later".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -34824,6 +34853,7 @@ mod tests {
         state.thread = store.lock().unwrap().draft_thread(NewThread {
             title: "draft".into(),
             cwd: state.thread.cwd.clone(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         });
@@ -34846,6 +34876,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "shelved".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -34885,6 +34916,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "shelved".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -34913,6 +34945,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "shelved".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -34940,6 +34973,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "pin me".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37100,6 +37134,7 @@ mod tests {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: state.thread.cwd.clone(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -37195,6 +37230,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "foreign".to_string(),
                 cwd: format!("{}-other", state.thread.cwd),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37240,6 +37276,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "unpinned".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37271,6 +37308,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "pinned".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37286,6 +37324,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "unpinned".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37296,6 +37335,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "foreign".to_string(),
                 cwd: "/tmp/foreign-pin-choices".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37342,6 +37382,7 @@ mod tests {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: state.thread.cwd.clone(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -37457,6 +37498,7 @@ mod tests {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: state.thread.cwd.clone(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -37474,6 +37516,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "unpinned".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37557,6 +37600,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "foreign".to_string(),
                 cwd: "/tmp/foreign-pin".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37567,6 +37611,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "first".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -37577,6 +37622,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "second".to_string(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -40909,6 +40955,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "sibling".to_string(),
                 cwd: sibling.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -42501,6 +42548,7 @@ exit 1
             .create_thread(NewThread {
                 title: "rewind".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -43280,6 +43328,7 @@ exit 1
                 .create_thread(NewThread {
                     title: "failed task".to_string(),
                     cwd: home.path().to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -43386,6 +43435,7 @@ exit 1
             .create_thread(NewThread {
                 title: "project thread".to_string(),
                 cwd: root.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -43511,6 +43561,7 @@ exit 1
             .create_thread(NewThread {
                 title: "project thread".to_string(),
                 cwd: root.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -43565,6 +43616,7 @@ exit 1
             .create_thread(NewThread {
                 title: "project thread".to_string(),
                 cwd: root.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -43674,6 +43726,7 @@ exit 1
                 .create_thread(NewThread {
                     title: "first project".to_string(),
                     cwd: first.path().to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -43682,6 +43735,7 @@ exit 1
                 .create_thread(NewThread {
                     title: "second project".to_string(),
                     cwd: second.path().to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -43728,6 +43782,7 @@ exit 1
                 .create_thread(NewThread {
                     title: "waiting worker".to_string(),
                     cwd: home.path().to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -44508,6 +44563,7 @@ exit 1
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: provider,
                 current_model: None,
             })
@@ -44744,6 +44800,7 @@ exit 1
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: first.cwd.clone(),
+                provider_key: None,
                 current_provider: first.current_provider,
                 current_model: None,
             })
@@ -44796,6 +44853,7 @@ exit 1
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: state.thread.current_provider,
                 current_model: None,
             })
@@ -44847,6 +44905,7 @@ exit 1
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: other_dir.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: state.thread.current_provider,
                 current_model: None,
             })
@@ -45175,6 +45234,7 @@ exit 1
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: state.thread.current_provider,
                 current_model: None,
             })
@@ -45570,6 +45630,7 @@ exit 1
             .create_thread(NewThread {
                 title: "worker".into(),
                 cwd: state.thread.cwd.clone(),
+                provider_key: None,
                 current_provider: state.thread.current_provider,
                 current_model: None,
             })
@@ -45709,6 +45770,7 @@ exit 1
             .create_thread(NewThread {
                 title: "palette target".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -46596,6 +46658,7 @@ exit 1
             .create_thread(NewThread {
                 title: "worker one".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("gpt-test".to_string()),
             })

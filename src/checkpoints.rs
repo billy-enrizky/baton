@@ -357,6 +357,7 @@ mod tests {
         let new_thread = |title: &str| NewThread {
             title: title.to_string(),
             cwd: root.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         };

@@ -569,6 +569,10 @@ pub struct NewThread {
     pub title: String,
     pub cwd: String,
     pub current_provider: ProviderId,
+    /// The exact stored name. A configured agent sets this and leaves
+    /// `current_provider` at the built-in fallback until the enum leaves the
+    /// store.
+    pub provider_key: Option<crate::types::ProviderKey>,
     pub current_model: Option<String>,
 }
 
@@ -1630,18 +1634,22 @@ impl BatonStore {
         session_mode: SessionMode,
     ) -> Result<ThreadRow> {
         let now = now_iso();
+        let provider_key = input
+            .provider_key
+            .clone()
+            .unwrap_or_else(|| input.current_provider.into());
         let project_root = crate::worktree::project_identity_root(Path::new(&input.cwd))
             .map(|path| path.to_string_lossy().to_string())
             .or_else(|| Path::new(&input.cwd).is_dir().then(|| input.cwd.clone()));
         self.write_execute(
             "INSERT INTO threads (id, title, cwd, current_provider, current_model, permission_mode, goal, goal_paused, session_mode, created_at, updated_at, project_root) VALUES (?, ?, ?, ?, ?, 'default', NULL, 0, ?, ?, ?, ?)",
-            params![id, input.title, input.cwd, input.current_provider.as_str(), input.current_model, session_mode.as_str(), now, now, project_root],
+            params![id, input.title, input.cwd, provider_key.as_str(), input.current_model, session_mode.as_str(), now, now, project_root],
         )?;
         Ok(ThreadRow {
             id,
             title: input.title,
             cwd: input.cwd,
-            provider_key: input.current_provider.into(),
+            provider_key,
             current_provider: input.current_provider,
             current_model: input.current_model,
             reasoning_effort: None,
@@ -2241,11 +2249,14 @@ impl BatonStore {
 
     pub fn draft_thread(&self, input: NewThread) -> ThreadRow {
         let now = now_iso();
+        let provider_key = input
+            .provider_key
+            .unwrap_or_else(|| input.current_provider.into());
         ThreadRow {
             id: Uuid::new_v4().to_string(),
             title: input.title,
             cwd: input.cwd,
-            provider_key: input.current_provider.into(),
+            provider_key,
             current_provider: input.current_provider,
             current_model: input.current_model,
             reasoning_effort: None,
@@ -3430,9 +3441,10 @@ impl BatonStore {
         &self,
         thread_id: &str,
         turn: i64,
-        provider: ProviderId,
+        provider: impl Into<crate::types::ProviderKey>,
         model: Option<&str>,
     ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
         let owner_pid = i64::from(std::process::id());
         let owner_start = crate::process::current_process_start();
         self.write_execute(
@@ -3448,7 +3460,15 @@ impl BatonStore {
                  ended_at = NULL,
                  owner_pid = excluded.owner_pid,
                  owner_start = excluded.owner_start"#,
-            params![thread_id, turn, provider.as_str(), model, now_iso(), owner_pid, owner_start],
+            params![
+                thread_id,
+                turn,
+                provider.as_str(),
+                model,
+                now_iso(),
+                owner_pid,
+                owner_start
+            ],
         )?;
         Ok(())
     }
@@ -3459,15 +3479,16 @@ impl BatonStore {
     pub fn submit_turn_with_audit(
         &self,
         thread_id: &str,
-        provider: ProviderId,
+        provider: impl Into<crate::types::ProviderKey>,
         model: Option<&str>,
         text: &str,
         drain_queued: bool,
         event: &NewAuditEvent,
     ) -> Result<(i64, AuditEventRow)> {
         let created_at = now_iso();
+        let provider: crate::types::ProviderKey = provider.into();
         let tx = self.write()?;
-        let turn = Self::insert_turn_on(&tx, thread_id, provider, model, text, drain_queued)?;
+        let turn = Self::insert_turn_on(&tx, thread_id, provider.clone(), model, text, drain_queued)?;
         let id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((turn, Self::audit_event_row(id, created_at, event)))
@@ -3496,11 +3517,12 @@ impl BatonStore {
     fn insert_turn_on(
         tx: &Connection,
         thread_id: &str,
-        provider: ProviderId,
+        provider: impl Into<crate::types::ProviderKey>,
         model: Option<&str>,
         text: &str,
         drain_queued: bool,
     ) -> Result<i64> {
+        let provider: crate::types::ProviderKey = provider.into();
         if let Some(work) = Self::thread_open_work_on(tx, thread_id, drain_queued)? {
             return Err(SubmitRefused(work).into());
         }
@@ -4686,7 +4708,15 @@ impl BatonStore {
             .map_err(Into::into)
     }
 
-    pub fn add_usage(&self, thread_id: &str, turn: i64, provider: ProviderId, model: Option<&str>, usage: &TurnUsage) -> Result<()> {
+    pub fn add_usage(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        provider: impl Into<crate::types::ProviderKey>,
+        model: Option<&str>,
+        usage: &TurnUsage,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
         self.write_execute(
             "INSERT INTO usage (thread_id, turn, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_creation_tokens, cost_usd, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -5587,6 +5617,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "context".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: Some("claude-opus-5-5".into()),
             })
@@ -5627,6 +5658,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5677,6 +5709,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "queued".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5741,6 +5774,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "queued".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5774,6 +5808,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5812,6 +5847,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5866,6 +5902,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -5909,6 +5946,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6072,6 +6110,7 @@ mod tests {
                 .create_thread(NewThread {
                     title: "custom agent".into(),
                     cwd: "/tmp".into(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -6172,6 +6211,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "old turns".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6226,6 +6266,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "notified".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6234,6 +6275,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6403,6 +6445,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "local".into(),
                 cwd: "/local".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6411,6 +6454,7 @@ mod tests {
         host.create_thread(NewThread {
             title: "host".into(),
             cwd: "/host".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -6420,6 +6464,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "local after release".into(),
                 cwd: "/local".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6439,6 +6484,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "before claim".into(),
                 cwd: "/host".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6456,6 +6502,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "after release".into(),
                 cwd: "/host".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6594,6 +6641,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "kept".to_string(),
                 cwd: root.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -6636,6 +6684,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "project root".to_string(),
                 cwd: work.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -6723,6 +6772,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "after release".into(),
                 cwd: "/client".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6748,6 +6798,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "taken over".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -6955,6 +7006,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "worker".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7012,6 +7064,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "worker".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7071,6 +7124,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "host".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7082,6 +7136,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7302,6 +7357,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "grant".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7582,6 +7638,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "stream".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7599,6 +7656,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "other".into(),
                 cwd: "/other".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7634,6 +7692,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "audited".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7706,6 +7765,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "queue".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7741,6 +7801,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "source".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7826,6 +7887,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "migrated".into(),
                 cwd: "/client".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7855,6 +7917,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "write".into(),
                 cwd: "/tmp/read-only".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -7923,6 +7986,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: title.to_string(),
                 cwd: "/tmp/archive-test".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8291,6 +8355,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "retry".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -8447,6 +8512,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "submit".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8479,6 +8545,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "atomic".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8506,6 +8573,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "owner".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8533,6 +8601,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "queue".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8572,6 +8641,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "rewind".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8597,6 +8667,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "live owner".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8629,6 +8700,7 @@ CREATE TABLE audit_events (
                 .create_thread(NewThread {
                     title: title.into(),
                     cwd: "/work".into(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -8681,6 +8753,7 @@ CREATE TABLE audit_events (
                 .create_thread(NewThread {
                     title: title.into(),
                     cwd: cwd.into(),
+                    provider_key: None,
                     current_provider: ProviderId::Codex,
                     current_model: None,
                 })
@@ -8701,6 +8774,7 @@ CREATE TABLE audit_events (
             .create_thread(NewThread {
                 title: "live".into(),
                 cwd: "/live".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -8732,6 +8806,7 @@ CREATE TABLE audit_events (
         let thread = store.draft_thread(NewThread {
             title: "subagents".into(),
             cwd: "/repo".into(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         });

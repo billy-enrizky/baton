@@ -159,26 +159,25 @@ fn main_result(started: Instant) -> Result<()> {
             let resolved = resolve_config(&home, &cwd);
             // A name Baton cannot resolve must never fall back to the default
             // harness: that would run the turn somewhere the user did not ask.
-            let requested_provider = match cli.provider.as_deref() {
+            let (requested_provider, requested_agent) = match cli.provider.as_deref() {
                 Some(value) => {
                     let key = crate::types::ProviderKey::parse(value)
                         .ok_or_else(|| anyhow::anyhow!("unknown provider {value}"))?;
                     match key.builtin() {
-                        Some(provider) => Some(provider),
+                        Some(provider) => (Some(provider), None),
                         None => {
                             let configured = crate::config::configured_agents(&home)
                                 .unwrap_or_default()
                                 .contains_key(&key);
                             if configured {
-                                anyhow::bail!(
-                                    "agent {key} is configured but cannot be selected yet; `baton doctor` reports its readiness"
-                                );
+                                (None, Some(key))
+                            } else {
+                                anyhow::bail!("unknown provider {key}");
                             }
-                            anyhow::bail!("unknown provider {key}");
                         }
                     }
                 }
-                None => None,
+                None => (None, None),
             };
             if let Some(provider) = requested_provider {
                 if let Some(hint) = doctor::missing_provider_hint(provider) {
@@ -186,20 +185,33 @@ fn main_result(started: Instant) -> Result<()> {
                 }
             }
             let is_new = cli.thread.is_none();
+            if !is_new {
+                if let Some(agent) = requested_agent.as_ref() {
+                    anyhow::bail!(
+                        "agent {agent} cannot switch an existing thread yet; start a new thread with -p {agent}"
+                    );
+                }
+            }
             let mut thread = if let Some(thread_id) = cli.thread.as_deref() {
                 let guard = store.lock().unwrap();
                 resolve_thread(&guard, thread_id)?
             } else {
                 let provider = requested_provider
                     .unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
-                let model = cli
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| resolved.for_provider(provider).model.clone());
+                let agent_model = requested_agent.as_ref().and_then(|key| {
+                    crate::config::configured_agents(&home)
+                        .ok()
+                        .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()))
+                });
+                let model = cli.model.clone().unwrap_or_else(|| {
+                    agent_model.unwrap_or_else(|| resolved.for_provider(provider).model.clone())
+                });
+                let provider_key = requested_agent.clone();
                 let mut thread = store.lock().unwrap().draft_thread(crate::store::NewThread {
                     title: baton::handoff::derive_title(&prompt),
                     cwd: cwd.to_string_lossy().to_string(),
                     current_provider: provider,
+                    provider_key,
                     current_model: Some(model),
                 });
                 thread.reasoning_effort = requested_effort.clone();
@@ -293,20 +305,30 @@ fn main_result(started: Instant) -> Result<()> {
                 }
             }
             let provider = thread.current_provider;
-            if let Some(hint) = doctor::missing_provider_hint(provider) {
-                anyhow::bail!(hint);
+            // A configured agent is not a built-in harness: it has no install
+            // hint, no effort levels, and no provider config to read a mode from.
+            if requested_agent.is_none() {
+                if let Some(hint) = doctor::missing_provider_hint(provider) {
+                    anyhow::bail!(hint);
+                }
+                if requested_effort.is_some() && !provider.supports_effort() {
+                    anyhow::bail!("{provider} does not support --effort; use codex or claude");
+                }
             }
-            if requested_effort.is_some() && !provider.supports_effort() {
-                anyhow::bail!("{provider} does not support --effort; use codex or claude");
-            }
-            let permission_mode = permission_override
-                .unwrap_or_else(|| resolved.for_provider(provider).permission_mode);
+            let permission_mode = permission_override.unwrap_or_else(|| {
+                if requested_agent.is_some() {
+                    PermissionMode::Default
+                } else {
+                    resolved.for_provider(provider).permission_mode
+                }
+            });
             if is_new {
                 let guard = store.lock().unwrap();
                 let persisted = guard.create_thread_with_id(
                     crate::store::NewThread {
                         title: thread.title.clone(),
                         cwd: thread.cwd.clone(),
+                        provider_key: Some(thread.provider_key.clone()),
                         current_provider: thread.current_provider,
                         current_model: thread.current_model.clone(),
                     },
@@ -330,10 +352,7 @@ fn main_result(started: Instant) -> Result<()> {
                 .enable_all()
                 .build()?;
             let adapters = baton::runtime::build_adapters(&store, &home, &cwd);
-            let interrupt_handles: Vec<(
-                baton::types::ProviderKey,
-                Arc<dyn Fn() + Send + Sync>,
-            )> =
+            let interrupt_handles: Vec<(baton::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)> =
                 tokio_runtime.block_on(async {
                     let mut handles = Vec::new();
                     for adapter in &adapters {
@@ -371,7 +390,7 @@ fn main_result(started: Instant) -> Result<()> {
                 text: prompt,
                 permission_mode,
                 skip_handoff,
-                expected_provider: None,
+                expected_provider: requested_agent.clone(),
                 retry: false,
                 drain_queued: false,
             });
@@ -1173,6 +1192,7 @@ fn main_result(started: Instant) -> Result<()> {
                 NewThread {
                     title: thread_title,
                     cwd: cwd.to_string_lossy().to_string(),
+                    provider_key: None,
                     current_provider: provider,
                     current_model: cli.model.clone(),
                 },
@@ -1937,6 +1957,7 @@ fn main_result(started: Instant) -> Result<()> {
                             .cwd
                             .clone()
                             .unwrap_or_else(|| cwd.to_string_lossy().to_string()),
+                        provider_key: None,
                         current_provider: session.provider,
                         current_model: model,
                     },
@@ -4740,6 +4761,7 @@ fn guard_draft_thread(
     Ok(guard.draft_thread(NewThread {
         title: "New thread".to_string(),
         cwd: cwd.to_string_lossy().to_string(),
+        provider_key: None,
         current_provider: provider,
         current_model: model,
     }))

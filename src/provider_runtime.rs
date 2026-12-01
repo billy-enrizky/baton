@@ -485,6 +485,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "cursor".to_string(),
                 cwd: "/tmp/project".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Cursor,
                 current_model: None,
             })
@@ -504,6 +505,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "opencode".to_string(),
                 cwd: "/tmp/project".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::OpenCode,
                 current_model: None,
             })
@@ -529,6 +531,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "opencode".to_string(),
                 cwd: "/tmp/project".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::OpenCode,
                 current_model: None,
             })
@@ -569,6 +572,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "rewind".to_string(),
                 cwd: "/tmp/project".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::OpenCode,
                 current_model: None,
             })
@@ -609,6 +613,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "rewind".to_string(),
                 cwd: "/tmp/project".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

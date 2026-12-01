@@ -17,6 +17,7 @@ fn schedule_add_list_remove_and_audit() {
         .create_thread(NewThread {
             title: "scheduled".into(),
             cwd: project_arg.clone(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -95,6 +96,7 @@ fn schedule_pause_and_resume_skip_due_runs() {
         .create_thread(NewThread {
             title: "scheduled".into(),
             cwd: project_arg.clone(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -186,6 +188,7 @@ fn schedule_add_refuses_an_invalid_expression() {
         .create_thread(NewThread {
             title: "scheduled".into(),
             cwd: project_arg.clone(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })

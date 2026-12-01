@@ -78,7 +78,7 @@ while IFS= read -r file; do
     .github/workflows/*|ci/*|docs/ci.md)
       meta=true
       ;;
-    docs/*|*.md|LICENSE|NOTICE)
+    docs/*|*.md|LICENSE|NOTICE|.agents/*)
       ;;
     *)
       unknown=true

@@ -161,6 +161,13 @@ jobs:
           head_floor=$(number ci/test-inventory-floor.txt)
           base_floor=$(number base/ci/test-inventory-floor.txt)
           [ "$head_floor" -ge "$base_floor" ] || fail "test inventory floor fell from $base_floor to $head_floor"
+          for floor_file in test-inventory-floor-lib.txt test-inventory-floor-integration.txt; do
+            if [ -f "base/ci/$floor_file" ]; then
+              head_shard_floor=$(number "ci/$floor_file")
+              base_shard_floor=$(number "base/ci/$floor_file")
+              [ "$head_shard_floor" -ge "$base_shard_floor" ] || fail "$floor_file fell from $base_shard_floor to $head_shard_floor"
+            fi
+          done
       - name: Recompute gates and guard commands
         run: |
           set -euo pipefail
@@ -418,8 +425,16 @@ jobs:
     if: needs.changes.outputs.test_needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    outputs:
-      test_count: ${{ steps.inventory.outputs.test_count }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: lib
+            args: --lib
+            floor: test-inventory-floor-lib.txt
+          - shard: integration
+            args: ""
+            floor: test-inventory-floor-integration.txt
     steps:
       - name: Checkout head
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -471,7 +486,7 @@ jobs:
         with:
           toolchain: 1.100.0
       - name: Save Rust toolchain cache
-        if: github.job == 'test' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.rustup-cache.outputs.cache-hit != 'true'
+        if: github.job == 'test' && matrix.shard == 'lib' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.rustup-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
@@ -481,14 +496,21 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           key: ${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml') }}-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/test-output.log"
-          if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked >"$log" 2>&1; then
+          args=(${{ matrix.args }})
+          if [ -z "${args[*]:-}" ]; then
+            for file in tests/*.rs; do
+              target=${file#tests/}
+              args+=(--test "${target%.rs}")
+            done
+          fi
+          if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "${args[@]}" >"$log" 2>&1; then
             status=0
           else
             status=$?
@@ -503,7 +525,7 @@ jobs:
         id: inventory
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 120 "$RUNNER_TEMP/trusted-ci/test-inventory.sh" . "$RUNNER_TEMP/trusted-ci/test-inventory-floor.txt" "$RUNNER_TEMP/test-output.log" | tee -a "$GITHUB_OUTPUT"
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 120 "$RUNNER_TEMP/trusted-ci/test-inventory.sh" . "$RUNNER_TEMP/trusted-ci/${{ matrix.floor }}" "$RUNNER_TEMP/test-output.log"
       - name: Record test timings
         run: |
           set -euo pipefail
@@ -512,7 +534,7 @@ jobs:
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: test-timings-${{ github.sha }}
+          name: test-timings-${{ github.sha }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-timings.tsv
           retention-days: 30
 
@@ -549,11 +571,6 @@ jobs:
           check_gate test '${{ needs.changes.outputs.test_needed }}' '${{ needs.test.result }}'
           if [ '${{ needs.changes.outputs.test_needed }}' = "true" ]; then
             [ '${{ needs.changes.outputs.has_tests }}' = "true" ] || fail "test was selected but the classifier reported no tests"
-            count='${{ needs.test.outputs.test_count }}'
-            case "$count" in
-              ''|*[!0-9]*) fail "test inventory output is missing or not a number: $count" ;;
-            esac
-            [ "$count" -ge 1 ] || fail "test inventory discovered $count tests"
           fi
           if [ '${{ github.event_name }}' != "pull_request" ]; then
             for value in \

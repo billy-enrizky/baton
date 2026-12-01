@@ -89,14 +89,23 @@ def main() -> int:
         samples: list[dict] = []
         frames: list[dict] = []
         last_text = ""
+        confirmed = False
         deadline = sent_at + args.observe
         while time.monotonic() < deadline:
             chunk = read_ready(master, args.interval)
             if chunk:
                 buffer.extend(chunk)
+            if not confirmed and b"message not sent" in bytes(buffer[base:]):
+                # A dirty source holds the first Enter on purpose. A real user
+                # confirms with Enter, which keeps the orchestrate mode.
+                os.write(master, b"\r")
+                confirmed = True
+                buffer.extend(read_ready(master, 0.1))
             elapsed = time.monotonic() - sent_at
             screen = Screen(args.width, args.height)
-            screen.feed(bytes(buffer[base:]).decode("utf-8", "replace"))
+            # Feed the whole stream, not just the post-Enter slice: the parser
+            # needs the cursor position and modes the startup sequence set.
+            screen.feed(bytes(buffer).decode("utf-8", "replace"))
             text = "\n".join(screen.lines())
             samples.append({"t": round(elapsed, 3), "bytes": len(buffer) - base})
             if text != last_text:

@@ -636,6 +636,66 @@ async fn acp_adapter_lists_session_model_options() {
     adapter.dispose().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_configured_agent_runs_a_full_turn_under_its_own_name() {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let key = baton::types::ProviderKey::parse("my-agent").expect("valid name");
+    let mut adapter = AcpAdapter::configured(key, spawner);
+    assert_eq!(adapter.id().as_str(), "my-agent");
+    assert!(
+        adapter.builtin().is_none(),
+        "a configured agent follows the generic path"
+    );
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "bt".into(),
+                cwd: "/work".into(),
+                model: "my-model".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes within 10s")
+    .expect("turn should complete");
+
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let deltas: String = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::TextDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas, "hello acp", "the fake agent streamed its answer");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::TurnCompleted {
+                native_session_id: Some(session),
+                ..
+            } if session == "acp-session-1"
+        )),
+        "the configured agent's session completed under its own adapter"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_adapter_runs_a_full_turn_with_streaming() {
     let spawner = Arc::new(move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {

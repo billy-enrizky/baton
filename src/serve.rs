@@ -2577,6 +2577,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "scheduled".into(),
                 cwd: work.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -2948,6 +2949,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "protocol".into(),
                 cwd: dir.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3156,6 +3158,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "inside".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3164,6 +3167,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "outside".into(),
                 cwd: "/elsewhere".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3304,6 +3308,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "bypass".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3349,6 +3354,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "accept edits".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3360,6 +3366,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "default".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3862,6 +3869,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "allowed".into(),
                 cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

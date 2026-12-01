@@ -20,7 +20,7 @@ pub enum EngineCommand {
         text: String,
         permission_mode: PermissionMode,
         skip_handoff: bool,
-        expected_provider: Option<ProviderId>,
+        expected_provider: Option<crate::types::ProviderKey>,
         retry: bool,
         drain_queued: bool,
     },
@@ -46,8 +46,8 @@ pub enum EngineCommand {
 }
 
 pub enum EngineEvent {
-    UserEcho { thread_id: String, turn: i64, text: String, provider: ProviderId, model: Option<String> },
-    TurnQueued { thread_id: String, provider: ProviderId },
+    UserEcho { thread_id: String, turn: i64, text: String, provider: crate::types::ProviderKey, model: Option<String> },
+    TurnQueued { thread_id: String, provider: crate::types::ProviderKey },
     TurnStarted { thread_id: String },
     Turn(TurnEvent),
     SteerRejected { thread_id: String, text: String, reason: String },
@@ -253,23 +253,31 @@ struct ProviderClaim {
     turn: i64,
 }
 
-type ProviderClaims = Arc<Mutex<HashMap<ProviderId, ProviderClaim>>>;
+type ProviderClaims = Arc<Mutex<HashMap<crate::types::ProviderKey, ProviderClaim>>>;
 
 /// Marks the turn that currently owns a provider adapter. This keeps steering
 /// and interrupts from reaching another thread's live turn.
 struct ProviderOwnerGuard {
     claims: ProviderClaims,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     claim: ProviderClaim,
 }
 
 impl ProviderOwnerGuard {
-    fn claim(claims: ProviderClaims, provider: ProviderId, thread_id: &str, turn: i64) -> Self {
+    fn claim(
+        claims: ProviderClaims,
+        provider: crate::types::ProviderKey,
+        thread_id: &str,
+        turn: i64,
+    ) -> Self {
         let claim = ProviderClaim {
             thread_id: thread_id.to_string(),
             turn,
         };
-        claims.lock().unwrap().insert(provider, claim.clone());
+        claims
+            .lock()
+            .unwrap()
+            .insert(provider.clone(), claim.clone());
         Self {
             claims,
             provider,
@@ -422,7 +430,7 @@ fn persist_subagent_records(
     store: &BatonStore,
     thread_id: &str,
     turn: i64,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     records: &[SubagentRecord],
 ) -> Result<()> {
     for record in records {
@@ -452,7 +460,7 @@ fn persist_tool_records(
     store: &BatonStore,
     thread_id: &str,
     turn: i64,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     records: &[ToolRecord],
 ) -> Result<()> {
     for record in records {
@@ -719,10 +727,11 @@ pub async fn run_engine(
                     let _ = cancel.send(true);
                 }
                 let claims = provider_claims.lock().unwrap().clone();
-                for provider in claims.keys().copied() {
-                    if let Some((_, handle)) = interrupt_handles.iter().find(|(candidate, _)| {
-                        *candidate == crate::types::ProviderKey::from(provider)
-                    }) {
+                for provider in claims.keys() {
+                    if let Some((_, handle)) = interrupt_handles
+                        .iter()
+                        .find(|(candidate, _)| candidate == provider)
+                    {
                         handle();
                     }
                 }
@@ -746,7 +755,11 @@ pub async fn run_engine(
                     })
                 };
                 let claim = resolved.as_ref().and_then(|(provider, _, _)| {
-                    provider_claims.lock().unwrap().get(provider).cloned()
+                    provider_claims
+                        .lock()
+                        .unwrap()
+                        .get(&crate::types::ProviderKey::from(*provider))
+                        .cloned()
                 });
                 let handle = resolved.as_ref().and_then(|(provider, _, _)| {
                     steer_handles
@@ -827,7 +840,7 @@ pub async fn run_engine(
                             thread_id,
                             turn,
                             text,
-                            provider,
+                            provider: provider.into(),
                             model: Some(model),
                         });
                     } else {
@@ -929,7 +942,7 @@ pub async fn run_engine(
                     let owner = provider_claims
                         .lock()
                         .unwrap()
-                        .get(&provider)
+                        .get(&crate::types::ProviderKey::from(provider))
                         .map(|claim| claim.thread_id.clone());
                     let cancel = turn_cancellations
                         .lock()
@@ -959,20 +972,20 @@ pub async fn run_engine(
                 retry,
                 drain_queued,
             } => {
-                if let Some(expected_provider) = expected_provider {
+                if let Some(expected_provider) = expected_provider.clone() {
                     let current = store
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .get_thread(&thread_id);
                     match current {
-                        Ok(Some(thread)) if thread.current_provider == expected_provider => {}
+                        Ok(Some(thread)) if thread.provider_key == expected_provider => {}
                         Ok(Some(thread)) => {
                             let _ = engine_event_sender.send(EngineEvent::TurnRejected {
                                 thread_id,
                                 text,
                                 reason: format!(
                                     "the thread harness changed to {} while retry was confirming",
-                                    thread.current_provider
+                                    thread.provider_key
                                 ),
                                 retry,
                             });
@@ -1066,7 +1079,7 @@ async fn run_turn(
     text: String,
     permission_mode: PermissionMode,
     skip_handoff: bool,
-    expected_provider: Option<ProviderId>,
+    expected_provider: Option<crate::types::ProviderKey>,
     retry: bool,
     drain_queued: bool,
     engine_event_sender: std::sync::mpsc::Sender<EngineEvent>,
@@ -1326,21 +1339,24 @@ async fn execute_turn(
     text: &str,
     permission_mode: PermissionMode,
     skip_handoff: bool,
-    expected_provider: Option<ProviderId>,
+    expected_provider: Option<crate::types::ProviderKey>,
     drain_queued: bool,
     engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
-    let (provider, cwd, thread_title, thread_model, reasoning_effort, project_root) = {
+    let (key, cwd, thread_title, thread_model, reasoning_effort, project_root) = {
         let store = store.lock().unwrap();
         let thread = store
             .get_thread(thread_id)?
             .ok_or_else(|| anyhow::anyhow!("thread not found: {thread_id}"))?;
-        if expected_provider.is_some_and(|expected| thread.current_provider != expected) {
+        if expected_provider
+            .as_ref()
+            .is_some_and(|expected| &thread.provider_key != expected)
+        {
             anyhow::bail!("the thread harness changed before the turn started");
         }
         (
-            thread.current_provider,
+            thread.provider_key,
             thread.cwd,
             thread.title,
             thread.current_model,
@@ -1348,6 +1364,10 @@ async fn execute_turn(
             thread.project_root,
         )
     };
+    // A built-in harness has config, profiles, and skill dispatch. A configured
+    // agent supplies its own command, environment, and model, so those steps
+    // are skipped rather than guessed.
+    let builtin = key.builtin();
     let mut project_root = project_root;
     if crate::worktree::project_root_needs_refresh(
         std::path::Path::new(&cwd),
@@ -1363,41 +1383,64 @@ async fn execute_turn(
             project_root = Some(refreshed);
         }
     }
-    let adapter_index =
-        adapter_index_for(&adapter_indices, &crate::types::ProviderKey::from(provider))?;
+    let adapter_index = adapter_index_for(&adapter_indices, &key)?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
-    let (stored_pin, session_profile) = {
-        let store = store.lock().unwrap();
-        let pinned = store.get_thread_profile(thread_id, provider)?;
-        let session = if pinned.is_none() {
-            store
-                .get_provider_session(thread_id, provider)?
-                .and_then(|session| session.profile)
-        } else {
-            None
-        };
-        (pinned, session)
+    let (turn_profile, model, auth_env, agent_api_key) = match builtin {
+        Some(provider) => {
+            let (stored_pin, session_profile) = {
+                let store = store.lock().unwrap();
+                let pinned = store.get_thread_profile(thread_id, provider)?;
+                let session = if pinned.is_none() {
+                    store
+                        .get_provider_session(thread_id, provider)?
+                        .and_then(|session| session.profile)
+                } else {
+                    None
+                };
+                (pinned, session)
+            };
+            let requested_pin = stored_pin.as_deref().or(session_profile.as_deref());
+            let provider_config = crate::config::resolve_provider_config_pinned(
+                provider,
+                home,
+                std::path::Path::new(&cwd),
+                None,
+                None,
+                None,
+                requested_pin,
+            );
+            let effective_pin = provider_config.profile.as_deref().unwrap_or("");
+            if stored_pin.as_deref() != Some(effective_pin) {
+                store
+                    .lock()
+                    .unwrap()
+                    .set_thread_profile(thread_id, provider, effective_pin)?;
+            }
+            let model = thread_model
+                .clone()
+                .unwrap_or_else(|| provider_config.model.clone());
+            let api_key = provider_config.api_key.clone();
+            (
+                provider_config.profile.clone(),
+                model,
+                provider_auth_env(&provider_config),
+                api_key,
+            )
+        }
+        None => {
+            // A configured agent already carries its environment and model.
+            let model = thread_model
+                .clone()
+                .or_else(|| {
+                    crate::config::configured_agents(home)
+                        .ok()
+                        .and_then(|agents| agents.get(&key).and_then(|agent| agent.model.clone()))
+                })
+                .unwrap_or_else(|| "default".to_string());
+            (None, model, Vec::new(), None)
+        }
     };
-    let requested_pin = stored_pin.as_deref().or(session_profile.as_deref());
-    let provider_config = crate::config::resolve_provider_config_pinned(
-        provider,
-        home,
-        std::path::Path::new(&cwd),
-        None,
-        None,
-        None,
-        requested_pin,
-    );
-    let effective_pin = provider_config.profile.as_deref().unwrap_or("");
-    if stored_pin.as_deref() != Some(effective_pin) {
-        store
-            .lock()
-            .unwrap()
-            .set_thread_profile(thread_id, provider, effective_pin)?;
-    }
-    let turn_profile = provider_config.profile.clone();
-    let model = thread_model.clone().unwrap_or_else(|| provider_config.model.clone());
     let memories = store
         .lock()
         .unwrap()
@@ -1406,24 +1449,25 @@ async fn execute_turn(
             project_root.as_deref(),
         ))?;
     let prompt_text = crate::memory::expand_memories(&memories, text);
-    let auth_env = provider_auth_env(&provider_config);
 
     let (prior_messages, turn, session) = {
         let store = store.lock().unwrap();
         let current = store
             .get_thread(thread_id)?
             .ok_or_else(|| anyhow::anyhow!("thread not found: {thread_id}"))?;
-        if expected_provider.is_some_and(|expected| current.current_provider != expected) {
+        if expected_provider
+            .as_ref()
+            .is_some_and(|expected| &current.provider_key != expected)
+        {
             anyhow::bail!("the thread harness changed before the turn started");
         }
-        let provider = current.current_provider;
         let prior = store.list_messages(thread_id)?;
-        let mut session = store.get_provider_session(thread_id, provider)?;
+        let mut session = store.get_provider_session(thread_id, &key)?;
         if session
             .as_ref()
             .is_some_and(|row| row.profile.as_deref() != turn_profile.as_deref())
         {
-            store.clear_provider_session(thread_id, provider)?;
+            store.clear_provider_session(thread_id, &key)?;
             session = None;
         }
         let audit = crate::audit::event(
@@ -1434,20 +1478,13 @@ async fn execute_turn(
             crate::audit::AuditAction::TurnSubmit,
             &serde_json::json!({
                 "thread_id": thread_id,
-                "provider": provider.as_str(),
+                "provider": key.as_str(),
                 "model": model,
                 "drain_queued": drain_queued,
             }),
         )?;
         let turn = store
-            .submit_turn_with_audit(
-                thread_id,
-                provider,
-                Some(&model),
-                text,
-                drain_queued,
-                &audit,
-            )?
+            .submit_turn_with_audit(thread_id, &key, Some(&model), text, drain_queued, &audit)?
             .0;
         (prior, turn, session)
     };
@@ -1458,7 +1495,7 @@ async fn execute_turn(
         thread_id: thread_id.to_string(),
         turn,
         text: text.to_string(),
-        provider,
+        provider: key.clone(),
         model: Some(model.clone()),
     });
     let _ = Instant::now();
@@ -1473,7 +1510,7 @@ async fn execute_turn(
         .values()
         .filter_map(|provider| provider.api_key.as_deref())
         .collect();
-    if let Some(key) = provider_config.api_key.as_deref() {
+    if let Some(key) = agent_api_key.as_deref() {
         secret_values.push(key);
     }
     let secrets = crate::redact::collect(secret_values);
@@ -1512,12 +1549,14 @@ async fn execute_turn(
         );
     }
     if skill_dispatch_enabled() {
-        prompt = crate::skill_dispatch::prompt_for_provider_from_in(
-            provider,
-            &prompt,
-            Some(crate::skill_dispatch::current_message(&prompt_text)),
-            std::path::Path::new(&cwd),
-        );
+        if let Some(provider) = builtin {
+            prompt = crate::skill_dispatch::prompt_for_provider_from_in(
+                provider,
+                &prompt,
+                Some(crate::skill_dispatch::current_message(&prompt_text)),
+                std::path::Path::new(&cwd),
+            );
+        }
     }
 
     let cwd_for_checkpoint = cwd.clone();
@@ -1539,7 +1578,7 @@ async fn execute_turn(
             turn_ledger.set_phase(TurnPhase::Queued);
             let _ = engine_event_sender.send(EngineEvent::TurnQueued {
                 thread_id: thread_id.to_string(),
-                provider,
+                provider: key.clone(),
             });
             let guard = tokio::select! {
                 guard = adapter.lock() => guard,
@@ -1552,7 +1591,8 @@ async fn execute_turn(
             guard
         }
     };
-    let _provider_owner = ProviderOwnerGuard::claim(provider_claims.clone(), provider, thread_id, turn);
+    let _provider_owner =
+        ProviderOwnerGuard::claim(provider_claims.clone(), key.clone(), thread_id, turn);
     if *cancel_receiver.borrow() {
         let message = "interrupted while queued".to_string();
         turn_ledger.settle(TurnPhase::Interrupted, Some(&message));
@@ -1601,6 +1641,7 @@ async fn execute_turn(
     let tools_slot: Arc<Mutex<Vec<ToolRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let subagents_slot: Arc<Mutex<Vec<SubagentRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let profile_for_forwarder = turn_profile.clone();
+    let key_for_forwarder = key.clone();
     let outcome_for_thread = outcome_slot.clone();
     let failure_for_thread = failure_slot.clone();
     let interrupted_for_thread = interrupted_slot.clone();
@@ -1630,7 +1671,7 @@ async fn execute_turn(
                     if let Ok(store) = store_for_forwarder.lock() {
                         let _ = store.upsert_provider_session_with_profile(
                             &event_thread_id,
-                            provider,
+                            key_for_forwarder.clone(),
                             native_session_id,
                             Some(model_for_forwarder.clone()),
                             rollout_path.clone(),
@@ -1683,7 +1724,7 @@ async fn execute_turn(
     if !tool_records.is_empty() {
         let result = {
             let store = store.lock().unwrap();
-            persist_tool_records(&store, thread_id, turn, provider, &tool_records)
+            persist_tool_records(&store, thread_id, turn, key.clone(), &tool_records)
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
@@ -1695,7 +1736,7 @@ async fn execute_turn(
     if !subagent_records.is_empty() {
         let result = {
             let store = store.lock().unwrap();
-            persist_subagent_records(&store, thread_id, turn, provider, &subagent_records)
+            persist_subagent_records(&store, thread_id, turn, key.clone(), &subagent_records)
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
@@ -1737,20 +1778,27 @@ async fn execute_turn(
     {
         {
             let store = store.lock().unwrap();
-            store.add_message(thread_id, turn, "assistant", Some(provider.as_str()), Some(&model), &outcome.final_text)?;
+            store.add_message(
+                thread_id,
+                turn,
+                "assistant",
+                Some(key.as_str()),
+                Some(&model),
+                &outcome.final_text,
+            )?;
             if let Some(usage) = outcome.usage {
-                store.add_usage(thread_id, turn, provider, Some(&model), &usage)?;
+                store.add_usage(thread_id, turn, &key, Some(&model), &usage)?;
             }
             if let Some(native_session_id) = outcome.native_session_id.as_ref() {
                 store.upsert_provider_session_with_profile(
                     thread_id,
-                    provider,
+                    &key,
                     native_session_id,
                     Some(model.clone()),
                     outcome.rollout_path.clone(),
                     turn_profile.as_deref(),
                 )?;
-                store.mark_provider_session_covered(thread_id, provider, turn)?;
+                store.mark_provider_session_covered(thread_id, &key, turn)?;
             }
         }
         let cwd_path = std::path::PathBuf::from(&cwd_for_checkpoint);
@@ -1829,6 +1877,7 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
             NewThread {
                 title: thread.title.clone(),
                 cwd: thread.cwd.clone(),
+                provider_key: None,
                 current_provider: thread.current_provider,
                 current_model: thread.current_model.clone(),
             },
@@ -1912,6 +1961,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "never starts".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -2056,6 +2106,7 @@ mod tests {
         let mut thread = store.draft_thread(NewThread {
             title: "permissions".to_string(),
             cwd: "/tmp/project".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         });
@@ -2256,6 +2307,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2373,6 +2425,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "memories".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2461,6 +2514,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "skills".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: Some("m".into()),
             })
@@ -2519,6 +2573,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "handoff".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2610,6 +2665,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "profile handoff".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2732,6 +2788,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "thread a".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2796,6 +2853,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "thread b".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2864,6 +2922,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "legacy profile".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -2973,6 +3032,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "handoff".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3050,6 +3110,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "redact".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3123,6 +3184,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "handoff".into(),
                 cwd: cwd.clone(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3319,6 +3381,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3483,6 +3546,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "claude".into(),
                 cwd: "/tmp/claude".into(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -3551,6 +3615,110 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
     }
 
+    /// A minimal adapter that answers to any stored name, so a test can run a
+    /// thread whose provider is not a built-in harness.
+    struct NamedAdapter {
+        key: crate::types::ProviderKey,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for NamedAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            self.key.clone()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            emit: TurnEventSender,
+        ) -> Result<()> {
+            let _ = emit.send(TurnEvent::TurnCompleted {
+                final_text: "agent done".into(),
+                usage: None,
+                native_session_id: Some("agent-session".into()),
+                rollout_path: None,
+            });
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_pinned_to_a_configured_agent_runs_its_turn() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let key = crate::types::ProviderKey::parse("my-agent").expect("valid name");
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "agent".into(),
+                cwd: "/tmp".into(),
+                provider_key: Some(key.clone()),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        assert_eq!(
+            thread.provider_key, key,
+            "the thread keeps the configured name"
+        );
+
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(
+            Box::new(NamedAdapter { key: key.clone() }) as Box<dyn BatonAdapter>,
+        ))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            std::path::PathBuf::from("/tmp"),
+            adapters,
+            Vec::new(),
+            Vec::new(),
+            command_receiver,
+            event_sender,
+            turn_sender,
+        ));
+
+        command_sender
+            .send(EngineCommand::Submit {
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                expected_provider: Some(key.clone()),
+                retry: false,
+                drain_queued: false,
+            })
+            .unwrap();
+        wait_engine_event(&event_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { thread_id, ok: true, .. } if thread_id == &thread.id)
+        })
+        .await;
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+
+        let messages = store.lock().unwrap().list_messages(&thread.id).unwrap();
+        let answer = messages
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("the agent answered");
+        assert_eq!(answer.text, "agent done");
+        assert_eq!(
+            answer.provider.as_deref(),
+            Some("my-agent"),
+            "the transcript records the configured name"
+        );
+    }
+
     #[tokio::test]
     async fn queues_a_second_thread_on_the_same_provider() {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -3560,6 +3728,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "first".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3570,6 +3739,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3617,7 +3787,8 @@ mod tests {
             .unwrap();
         wait_engine_event(&event_receiver, |event| {
             matches!(event, EngineEvent::TurnQueued { thread_id, provider }
-                if thread_id == &second.id && *provider == ProviderId::Codex)
+                if thread_id == &second.id
+                    && provider == &crate::types::ProviderKey::from(ProviderId::Codex))
         })
         .await;
         assert_eq!(
@@ -3689,6 +3860,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "first".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3699,6 +3871,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "second".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3795,6 +3968,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3827,6 +4001,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -3916,6 +4091,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "codex".into(),
                 cwd: "/tmp/codex".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -3926,6 +4102,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "claude".into(),
                 cwd: "/tmp/claude".into(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -3997,6 +4174,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "models".into(),
                 cwd: "/tmp/models".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4078,6 +4256,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "limits".into(),
                 cwd: "/tmp/limits".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4147,6 +4326,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4212,6 +4392,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "retry".into(),
                 cwd: "/tmp".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4238,7 +4419,7 @@ mod tests {
                 text: "retry seed".into(),
                 permission_mode: PermissionMode::Default,
                 skip_handoff: true,
-                expected_provider: Some(ProviderId::Claude),
+                expected_provider: Some(crate::types::ProviderKey::from(ProviderId::Claude)),
                 retry: true,
                 drain_queued: false,
             })
@@ -4307,6 +4488,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "panic".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4370,6 +4552,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "owned".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4445,6 +4628,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "drain".into(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("m".into()),
             })
@@ -4796,6 +4980,7 @@ mod tests {
             .create_thread(NewThread {
                 title: "t".into(),
                 cwd: "/work".into(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })
@@ -4804,7 +4989,14 @@ mod tests {
             ToolRecord { id: None, label: "shell cargo test".into(), ok: Some(false) },
             ToolRecord { id: None, label: "edit src/lib.rs".into(), ok: Some(true) },
         ];
-        persist_tool_records(&store, &thread.id, 1, ProviderId::Codex, &records).unwrap();
+        persist_tool_records(
+            &store,
+            &thread.id,
+            1,
+            crate::types::ProviderKey::from(ProviderId::Codex),
+            &records,
+        )
+        .unwrap();
         store.add_message(&thread.id, 1, "assistant", Some("codex"), None, "done").unwrap();
 
         let messages = store.list_messages(&thread.id).unwrap();

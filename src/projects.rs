@@ -190,6 +190,7 @@ mod tests {
             .create_thread(NewThread {
                 title: title.to_string(),
                 cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })

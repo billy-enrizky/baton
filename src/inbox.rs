@@ -152,6 +152,7 @@ mod tests {
             .create_thread(NewThread {
                 title: title.to_string(),
                 cwd: "/tmp/inbox-test".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: None,
             })

@@ -27,6 +27,7 @@ fn draft_thread_persists_its_session_mode() {
     let mut thread = store.draft_thread(NewThread {
         title: "orchestrate".to_string(),
         cwd: "/tmp/project".to_string(),
+        provider_key: None,
         current_provider: ProviderId::Codex,
         current_model: None,
     });
@@ -401,6 +402,7 @@ fn pending_native_rewind_blocks_other_turns_and_clears_on_retry() {
         .create_thread(NewThread {
             title: "rewind".to_string(),
             cwd: "/tmp/project".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -443,6 +445,7 @@ fn store_crud_and_thread_lifecycle() {
         .create_thread(NewThread {
             title: "New thread".to_string(),
             cwd: "/tmp/project".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -479,6 +482,7 @@ fn thread_pins_persist_and_sort_before_recent_threads() {
         .create_thread(NewThread {
             title: "older".to_string(),
             cwd: "/tmp/pins".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -487,6 +491,7 @@ fn thread_pins_persist_and_sort_before_recent_threads() {
         .create_thread(NewThread {
             title: "newer".to_string(),
             cwd: "/tmp/pins".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -520,6 +525,7 @@ fn pin_order_keys_sort_and_can_be_swapped() {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: "/tmp/pin-order".to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Claude,
                     current_model: None,
                 })
@@ -579,6 +585,7 @@ fn pin_order_key_backfills_on_open() {
             .create_thread(NewThread {
                 title: "first".to_string(),
                 cwd: "/tmp/pin-backfill".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -587,6 +594,7 @@ fn pin_order_key_backfills_on_open() {
             .create_thread(NewThread {
                 title: "second".to_string(),
                 cwd: "/tmp/pin-backfill".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -595,6 +603,7 @@ fn pin_order_key_backfills_on_open() {
             .create_thread(NewThread {
                 title: "third".to_string(),
                 cwd: "/tmp/pin-backfill".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -774,6 +783,7 @@ fn project_remove_unregisters_a_project_and_keeps_threads() {
         .create_thread(NewThread {
             title: "kept thread".to_string(),
             cwd: canonical.to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1242,6 +1252,7 @@ fn projects_json_lists_recent_projects_and_limit() {
         .create_thread(NewThread {
             title: "first".to_string(),
             cwd: first.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1250,6 +1261,7 @@ fn projects_json_lists_recent_projects_and_limit() {
         .create_thread(NewThread {
             title: "second".to_string(),
             cwd: second.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1312,6 +1324,7 @@ fn threads_json_reports_pinned() {
         .create_thread(NewThread {
             title: "pinned".to_string(),
             cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1320,6 +1333,7 @@ fn threads_json_reports_pinned() {
         .create_thread(NewThread {
             title: "newer".to_string(),
             cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1391,6 +1405,7 @@ fn threads_json_hides_archived_until_all() {
         .create_thread(NewThread {
             title: "older".to_string(),
             cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1399,6 +1414,7 @@ fn threads_json_hides_archived_until_all() {
         .create_thread(NewThread {
             title: "shelved".to_string(),
             cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1470,6 +1486,7 @@ fn agents_json_reports_subagent_rows_for_a_thread() {
         .create_thread(NewThread {
             title: "agents".to_string(),
             cwd: work.path().to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1531,6 +1548,7 @@ fn thread_pin_survives_store_reopen() {
                 .create_thread(NewThread {
                     title: title.to_string(),
                     cwd: "/tmp/durable-pins".to_string(),
+                    provider_key: None,
                     current_provider: ProviderId::Claude,
                     current_model: None,
                 })
@@ -1578,6 +1596,7 @@ fn concurrent_pin_moves_serialize_without_duplicate_keys() {
             .create_thread(NewThread {
                 title: title.to_string(),
                 cwd: "/tmp/concurrent-pins".to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             })
@@ -1653,6 +1672,7 @@ fn thread_reasoning_effort_persists_and_forks() {
         .create_thread(NewThread {
             title: "effort".to_string(),
             cwd: "/tmp/project".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -1682,6 +1702,7 @@ fn store_fork_copies_conversation_and_config_but_not_sessions() {
         .create_thread(NewThread {
             title: "source".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: Some("model-1".into()),
         })
@@ -1758,6 +1779,7 @@ fn store_fork_can_stop_at_a_completed_turn() {
         .create_thread(NewThread {
             title: "source".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: Some("model-1".into()),
         })
@@ -1844,6 +1866,7 @@ fn store_provider_sessions_per_provider() {
         .create_thread(NewThread {
             title: "t".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -1878,6 +1901,7 @@ fn store_provider_sessions_record_and_clear_the_profile() {
         .create_thread(NewThread {
             title: "profiles".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -1938,6 +1962,7 @@ fn store_pins_a_thread_profile_per_provider() {
         .create_thread(NewThread {
             title: "thread profiles".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2006,6 +2031,7 @@ fn deleting_a_profile_clears_only_its_pins_and_sessions() {
         .create_thread(NewThread {
             title: "work".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2014,6 +2040,7 @@ fn deleting_a_profile_clears_only_its_pins_and_sessions() {
         .create_thread(NewThread {
             title: "personal".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2120,6 +2147,7 @@ fn renaming_a_profile_moves_only_its_pins_and_sessions() {
         .create_thread(NewThread {
             title: "work".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2128,6 +2156,7 @@ fn renaming_a_profile_moves_only_its_pins_and_sessions() {
         .create_thread(NewThread {
             title: "personal".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2240,6 +2269,7 @@ fn store_rewind_truncates_and_clears_sessions() {
         .create_thread(NewThread {
             title: "t".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -2277,6 +2307,7 @@ fn rewind_can_keep_a_provider_session_for_native_rollback() {
         .create_thread(NewThread {
             title: "native rewind".into(),
             cwd: "/tmp/x".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: Some("m".into()),
         })
@@ -2310,6 +2341,7 @@ fn store_turn_records_and_reconcile() {
         .create_thread(NewThread {
             title: "t".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: Some("m".into()),
         })
@@ -2361,6 +2393,7 @@ fn store_thread_lookup_accepts_symlinked_project_paths() {
         .create_thread(NewThread {
             title: "linked".into(),
             cwd: real.to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2369,6 +2402,7 @@ fn store_thread_lookup_accepts_symlinked_project_paths() {
         .create_thread(NewThread {
             title: "stored through link".into(),
             cwd: link.to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2394,6 +2428,7 @@ fn store_thread_lookup_canonicalizes_the_stored_path() {
         .create_thread(NewThread {
             title: "stored through link".into(),
             cwd: link.to_string_lossy().to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2410,6 +2445,7 @@ fn store_search_is_project_scoped_and_matches_titles_or_text() {
         .create_thread(NewThread {
             title: "authentication refactor".into(),
             cwd: "/tmp/one".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2418,6 +2454,7 @@ fn store_search_is_project_scoped_and_matches_titles_or_text() {
         .create_thread(NewThread {
             title: "other project".into(),
             cwd: "/tmp/two".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2454,6 +2491,7 @@ fn store_review_notes_track_sent_state_and_rewind() {
         .create_thread(NewThread {
             title: "review".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2531,6 +2569,7 @@ fn store_queue_is_fifo_and_cleared_on_rewind() {
         .create_thread(NewThread {
             title: "t".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2558,6 +2597,7 @@ fn store_thread_mode_and_goal_persist() {
         .create_thread(NewThread {
             title: "t".into(),
             cwd: "/tmp/project".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -2631,6 +2671,7 @@ fn store_import_thread() {
             NewThread {
                 title: "imported".into(),
                 cwd: "/tmp/repo".into(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: Some("claude-opus-5-5".into()),
             },
@@ -2693,6 +2734,7 @@ fn an_unknown_provider_session_key_round_trips_without_becoming_claude() {
         .create_thread(NewThread {
             title: "custom".into(),
             cwd: "/tmp/custom".into(),
+            provider_key: None,
             current_provider: ProviderId::Claude,
             current_model: None,
         })
@@ -2726,6 +2768,7 @@ fn provider_session_covered_turn_defaults_to_zero_and_only_moves_forward() {
         .create_thread(NewThread {
             title: "covered".into(),
             cwd: "/tmp/covered".into(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: Some("m".into()),
         })
@@ -2792,6 +2835,7 @@ fn seed_handoff_thread() -> (tempfile::TempDir, tempfile::TempDir) {
             NewThread {
                 title: "handoff".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Claude,
                 current_model: None,
             },
@@ -3567,6 +3611,7 @@ fn usage_by_model_reads_recorded_history() {
             .create_thread(NewThread {
                 title: "usage thread".to_string(),
                 cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
                 current_provider: ProviderId::Codex,
                 current_model: Some("gpt-6.1-sol".to_string()),
             })
@@ -3664,6 +3709,7 @@ fn side_chat_marks_the_source_and_leaves_it_unchanged() {
         .create_thread(NewThread {
             title: "source".to_string(),
             cwd: "/tmp/side-chat".to_string(),
+            provider_key: None,
             current_provider: ProviderId::Codex,
             current_model: None,
         })
@@ -3761,6 +3807,75 @@ fn exec_usage_errors_exit_two() {
     assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_runs_a_configured_agent_end_to_end() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = cwd.path().join("fake-acp.py");
+    std::fs::write(
+        &server,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    ident = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": 2, "authMethods": []}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"sessionId": "fake-session"}})
+    elif method == "session/set_model":
+        send({"jsonrpc": "2.0", "id": ident, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "fake-session",
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "fake agent says hi"}}}})
+        send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&server).unwrap().permissions();
+    use std::os::unix::fs::PermissionsExt;
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&server, perms).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        format!(
+            r#"{{"agents":{{"my-agent":{{"command":"{}","model":"fake-1"}}}}}}"#,
+            server.display()
+        ),
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "-p", "my-agent", "say hi", "--json"])
+        .env("BATON_HOME", home.path())
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("exec should exit");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("json result");
+    assert_eq!(value["ok"], true, "{stdout}");
+    assert_eq!(value["phase"], "completed", "{stdout}");
+    assert_eq!(value["text"], "fake agent says hi", "{stdout}");
+}
+
 #[test]
 fn exec_refuses_a_provider_name_it_cannot_resolve() {
     let home = tempfile::tempdir().unwrap();
@@ -3781,26 +3896,6 @@ fn exec_refuses_a_provider_name_it_cannot_resolve() {
         "the refusal names the provider: {stderr}"
     );
 
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"agents":{"my-agent":{"command":"/bin/cat"}}}"#,
-    )
-    .unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
-        .args(["exec", "-p", "my-agent", "hi"])
-        .env("BATON_HOME", home.path())
-        .current_dir(cwd.path())
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .expect("exec should exit");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("agent my-agent is configured but cannot be selected yet"),
-        "a configured agent says so instead of falling back: {stderr}"
-    );
 }
 
 #[cfg(unix)]

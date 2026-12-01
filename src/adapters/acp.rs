@@ -56,7 +56,11 @@ impl Drop for EmitScope {
 }
 
 pub struct AcpAdapter {
-    provider: ProviderId,
+    /// The stored name this adapter answers to.
+    key: crate::types::ProviderKey,
+    /// The built-in harness whose protocol quirks apply, when this adapter is
+    /// one. A configured agent keeps `None` and follows the generic ACP path.
+    builtin: Option<ProviderId>,
     spawner: HalvesSpawner,
     runtime: Arc<AsyncMutex<Option<Arc<AcpRuntime>>>>,
     notification_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<(String, Value)>>,
@@ -811,7 +815,7 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
 
 fn handle_session_update(
     update: &Value,
-    provider: crate::types::ProviderId,
+    provider: &crate::types::ProviderKey,
     emit: &TurnEventSender,
     final_text: &mut String,
 ) {
@@ -859,7 +863,7 @@ fn handle_session_update(
         }
         "plan" => {
             let _ = emit.send(TurnEvent::PlanUpdated {
-                provider: provider.into(),
+                provider: provider.clone(),
                 plan_id: None,
                 turn_id: None,
                 entries: plan_entries(update.get("entries")),
@@ -893,7 +897,7 @@ fn handle_session_update(
                 None => return,
             };
             let _ = emit.send(TurnEvent::PlanUpdated {
-                provider: provider.into(),
+                provider: provider.clone(),
                 plan_id: plan
                     .get("planId")
                     .and_then(Value::as_str)
@@ -906,7 +910,7 @@ fn handle_session_update(
         "plan_removed" => {
             if let Some(plan_id) = update.get("planId").and_then(Value::as_str) {
                 let _ = emit.send(TurnEvent::PlanRemoved {
-                    provider: provider.into(),
+                    provider: provider.clone(),
                     plan_id: plan_id.to_string(),
                 });
             }
@@ -944,7 +948,24 @@ fn handle_session_update(
 impl AcpAdapter {
     pub fn new(provider: ProviderId, spawner: HalvesSpawner) -> Self {
         AcpAdapter {
-            provider,
+            key: provider.into(),
+            builtin: Some(provider),
+            spawner,
+            runtime: Arc::new(AsyncMutex::new(None)),
+            notification_receiver: None,
+            next_id: Arc::new(AtomicU32::new(1)),
+            auth_signature: Arc::new(Mutex::new(None)),
+            lifecycle: AdapterLifecycle::new(),
+        }
+    }
+
+    /// An adapter for an agent the user configured by name. It speaks the
+    /// generic ACP path: no provider-specific authentication or model quirks.
+    pub fn configured(key: crate::types::ProviderKey, spawner: HalvesSpawner) -> Self {
+        let builtin = key.builtin();
+        AcpAdapter {
+            key,
+            builtin,
             spawner,
             runtime: Arc::new(AsyncMutex::new(None)),
             notification_receiver: None,
@@ -1034,7 +1055,7 @@ impl AcpAdapter {
         // Antigravity's ACP server keeps credentials per profile. An API-key
         // run must select the gemini-api-key method explicitly; a stored OAuth
         // login (no auth env) needs no call.
-        if self.provider == ProviderId::Antigravity
+        if self.builtin == Some(ProviderId::Antigravity)
             && auth_env.iter().any(|(key, _)| key == "GEMINI_API_KEY")
         {
             self.request(
@@ -1046,7 +1067,7 @@ impl AcpAdapter {
         }
         // Cursor's ACP server uses the stored `cursor-agent login` session.
         // API-key runs authenticate through the environment and skip this.
-        if self.provider == ProviderId::Cursor && auth_env.is_empty() {
+        if self.builtin == Some(ProviderId::Cursor) && auth_env.is_empty() {
             self.request(
                 runtime,
                 "authenticate",
@@ -1058,7 +1079,7 @@ impl AcpAdapter {
     }
 
     async fn select_model(&self, runtime: &Arc<AcpRuntime>, session_id: &str, model: &str) -> Result<()> {
-        if self.provider == ProviderId::Antigravity {
+        if self.builtin == Some(ProviderId::Antigravity) {
             // Antigravity models are config families (`gemini-3.7-flash`), and
             // `session/set_model` silently ignores the `-high`/`-low` ids that
             // the print-mode catalog advertises.
@@ -1082,7 +1103,7 @@ impl AcpAdapter {
 #[async_trait]
 impl BatonAdapter for AcpAdapter {
     fn id(&self) -> crate::types::ProviderKey {
-        self.provider.into()
+        self.key.clone()
     }
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {
@@ -1149,7 +1170,10 @@ impl BatonAdapter for AcpAdapter {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
         if input.effort.is_some() {
-            anyhow::bail!("{} does not support reasoning effort; use codex or claude", self.provider);
+            anyhow::bail!(
+                "{} does not support reasoning effort; use codex or claude",
+                self.key
+            );
         }
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
@@ -1227,7 +1251,9 @@ impl BatonAdapter for AcpAdapter {
                                 break Ok(());
                             }
                         }
-                        _ => handle_session_update(&update, self.provider, &emit, &mut final_text),
+                        _ => {
+                            handle_session_update(&update, &self.key, &emit, &mut final_text)
+                        }
                     }
                 }
                 // The prompt RPC reply is the authoritative turn end. Every
@@ -1260,7 +1286,7 @@ impl BatonAdapter for AcpAdapter {
                                 } else {
                                     handle_session_update(
                                         &update,
-                                        self.provider,
+                                        &self.key,
                                         &emit,
                                         &mut final_text,
                                     );
@@ -1364,8 +1390,8 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut text = String::new();
         handle_session_update(
-            &json!({ "sessionUpdate": "usage_update", "used": 42000, "size": 1000000 }),
-            crate::types::ProviderId::Antigravity,
+            &json!({ "sessionUpdate": "usage_update", "used": 42000, "size": 1000000  }),
+            &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
             &mut text,
         );
@@ -1384,8 +1410,8 @@ mod tests {
         );
 
         handle_session_update(
-            &json!({ "sessionUpdate": "usage_update", "used": 5, "size": 0 }),
-            crate::types::ProviderId::Antigravity,
+            &json!({ "sessionUpdate": "usage_update", "used": 5, "size": 0  }),
+            &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
             &mut text,
         );

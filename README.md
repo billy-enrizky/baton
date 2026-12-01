@@ -479,7 +479,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 |---|---|
 | `/orchestrate on`, `/orchestrate off` | Switch this thread between orchestrate and single mode |
 | `/orchestrate --plan-only <goal>` | Preview the plan before workers start |
-| `/multi` | Opens a harness picker, then fans one prompt across the chosen providers, or across isolated worktrees that each run a trusted repository setup |
+| `/multi` | Opens a harness picker, then fans one prompt across the chosen providers, or across isolated worktrees that each run a trusted repository setup. A prompt typed after `/multi` is kept while you choose |
 | `/questions` | List open worker questions and open the worker thread to answer |
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
 | `/agents` | Inspect subagent calls, live and persisted |

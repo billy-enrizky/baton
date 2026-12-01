@@ -49,12 +49,12 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `9677111b7495cffa3673599e6ff871eabd994fcc` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `24a04dd0ddbb753c67e3cbd5e40b8a71ac4665be` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `065e18b04021008e2e7d504db8dc50275f589f73` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `85dae1d413b01f1329d44cfc4e62c3e36a9dc7b8` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `cb97e2dc08590018172acff419aaf1b1b6e68258` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `60074315197ac62935b2265b19fc6b250d6814a6` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `8c04e2529c7793ab55d4d29457f2aef3fbdb4125` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `38055479aaa40e7d3253681e816dea106d0175e5` |
 
-The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-11-28. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
+The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-11-30. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 
 The 2026-11-24 refresh covered 66 T3 commits, 74 Orca commits, and 17 Codex commits from the prior pins. Most new work is web, mobile, browser, bot, i18n, and release cleanup with no honest terminal form. The terminal-relevant additions are the degraded model listing row below, T3's provider startup step (Baton already reports adapter lifecycle and turn phase), Orca's batched open questions (now covered by `/questions` and the worker-thread answer path), and Orca's Kitty Ctrl+Space fix (Baton is not a terminal emulator). No other new terminal-relevant capability was found in this window.
 
@@ -62,9 +62,25 @@ The 2026-11-27 refresh moved T3 from `27c2d01` to `e380d41` while Orca and Codex
 
 The 2026-11-28 refresh moved T3 from `e380d41` to `f875d2`, Orca from `e6f066` to `55ba27`, and Codex from `f64f00` to `8cae46`. The indefinite snooze slice implements T3 `f875d2` (`feat: snooze a thread indefinitely`). The ACP runtime exit slice implements the pending-request cancellation part of T3 `f11aadfac`; Baton has no post-settle reply hold, so the fail-open reply part is not applicable. A filtered review of the larger T3, Orca, and Codex windows also found terminal-relevant work for row review: Orca MCP checks before the first message, per-chat MCP server listing, native chat questions in the prompt band, and terminal-host chat ownership groundwork; Codex `/diff` sidebar tabs, inline local Markdown images, custom status lines, mouse sidebar controls, MCP elicitation fields, terminal capability policy, and Ctrl+R reconnect. The ACP bridge now implements T3 Antigravity relative file reads; the MCP session expiry, status quota plan, confirmed status permissions, file line ranges, and side chats in scrollback are also implemented. The status summary now includes the cached quota plan and effective permissions; the rest are recorded, not claimed complete.
 
-The slash-completion contract landed in PR #86. Rows that depend on it cite the tests, not the PR.
+The 2026-11-30 refresh moved T3 from `9677111` to `cb97e2d`, Orca from `24a04dd` to `6007431`, and Codex from `065e18b` to `8c04e25`: 421 T3 commits, 413 Orca commits, and 68 Codex commits. Every cited upstream path still resolves at the new pins, so no row needed a path repair.
 
-The 2026-11-30 Codex window (`3496c2f99c`) makes `/export` refuse to replace an earlier export. Baton now writes `baton-export-<thread>-<timestamp>.md` with `create_new`, so a second export never replaces the file a user already opened. Evidence: `src/tui/mod.rs` `write_export`, `an_export_never_replaces_an_earlier_one`, `the_export_command_names_a_file_that_holds_the_transcript`.
+Terminal-relevant items and their disposition:
+
+| Upstream change | Disposition |
+|---|---|
+| T3 `c8b4d9039`, `e13aaa103`: a symlink loop in an Antigravity or Cursor skills folder no longer fails discovery | Already safe. `src/sync.rs` `scan_skill_root` and `collect_skill_dirs` bound recursion at one level below the root, and `Path::is_dir` returns false when resolution fails with ELOOP, so a loop neither hangs nor fails discovery. No change. |
+| T3 `479c0424b`: resume Antigravity 404s that follow a mid-turn steer | Not reachable today. `src/runtime.rs` builds Cursor, Grok, and Antigravity on `AcpAdapter`, and ACP providers expose no `steer_handle`, so a message during an ACP turn is queued instead of written mid-turn. Revisit when ACP steering exists. |
+| T3 `257693645`: replace the Grok ACP adapter with the Grok Build SDK | No terminal-visible capability entered or left the window. Baton drives Grok over ACP through the CLI; revisit if the Grok CLI stops serving ACP. |
+| T3 `d7a0bf632`: agents can open a PR for a branch in another worktree | No TUI form while one thread maps to one checkout. `/git` opens a PR for the thread's own branch. Recorded, not planned. |
+| T3 `70d55ba15`: clean up submodule checkpoint refs after a `.gitmodules` removal | Not applicable. Baton's checkpoint refs are `refs/baton/checkpoints/<thread>/<turn>` and `<turn>.start`, one pair per turn; a removed submodule creates no ref of its own. |
+| Orca `6edc0a90a`: split ACP reopen history catch-up into bounded batches | Not applicable. Baton resumes an ACP session with `session/resume` and falls back to `session/load`; it does not import a native journal, so there is no catch-up batch to split. |
+| Orca `0d1258f24`: exclude authenticate failures from session reopen takeover | No takeover path exists in Baton's ACP reopen. Recorded. |
+| Orca `970470647`: classify Devin rate limits for usage-limit auto-resume | Strengthens the existing "Subscription limits and reset-aware resume" row. Baton reads Codex limits and shows them in `/limits`; per-harness reads and automatic resume remain the row's open work. |
+| Orca `255fa872c`: worktree retention floor and settlement-order eviction in an idempotency ledger | Different model. `src/worktree.rs` `clean_managed` removes a managed worktree only on an explicit clean, skips a dirty one unless forced, and has no time-based retention window or submission ledger. Recorded. |
+| Codex `3496c2f99c`: prompt before replacing an existing transcript export | Adopted. `/export` now writes `baton-export-<thread>-<timestamp>.md` with `create_new`, so a second export never replaces the file a user already opened; no confirmation is needed because nothing is overwritten. `src/tui/mod.rs` `write_export`, `an_export_never_replaces_an_earlier_one`, `the_export_command_names_a_file_that_holds_the_transcript`. |
+| Orca `20ea066fa`: a tool whose saved login is missing asks to sign in or enter its key again | Partly covered. `/login` runs the harness login and `/auth` sets the mode; a missing credential surfaces as the provider turn error. No new row. |
+
+The slash-completion contract landed in PR #86. Rows that depend on it cite the tests, not the PR.
 
 ## Status rubric
 

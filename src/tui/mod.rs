@@ -5804,10 +5804,12 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let mut seen = false;
     for provider in ordered {
         let Some(info) = state.rate_limits.get(&provider) else {
-            lines.push(format!(
-                "{} | no rate-limit data from this harness",
-                provider.as_str()
-            ));
+            let reason = if provider == ProviderId::Codex {
+                "no rate-limit data yet | run /limits again or start a turn"
+            } else {
+                "no rate-limit data from this harness | only Codex reports limits through its protocol"
+            };
+            lines.push(format!("{} | {reason}", provider.as_str()));
             continue;
         };
         seen = true;
@@ -34352,6 +34354,26 @@ mod tests {
         );
         handle_command(&mut state, &store, &engine_command_sender, "/limits extra");
         assert_eq!(state.notice.as_deref(), Some("use /limits"));
+    }
+
+    #[test]
+    fn limits_name_why_a_harness_has_no_data() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/limits");
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            text.contains("codex | no rate-limit data yet | run /limits again or start a turn"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "claude | no rate-limit data from this harness | only Codex reports limits"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

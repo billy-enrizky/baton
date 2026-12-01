@@ -3761,6 +3761,48 @@ fn exec_usage_errors_exit_two() {
     assert_eq!(output.status.code(), Some(2), "{:?}", output.status);
 }
 
+#[test]
+fn exec_refuses_a_provider_name_it_cannot_resolve() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "-p", "nonsense", "hi"])
+        .env("BATON_HOME", home.path())
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("exec should exit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("unknown provider nonsense"),
+        "the refusal names the provider: {stderr}"
+    );
+
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"agents":{"my-agent":{"command":"/bin/cat"}}}"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "-p", "my-agent", "hi"])
+        .env("BATON_HOME", home.path())
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("exec should exit");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("agent my-agent is configured but cannot be selected yet"),
+        "a configured agent says so instead of falling back: {stderr}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_sigint_terminates_the_process_by_signal() {

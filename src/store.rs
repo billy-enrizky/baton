@@ -6178,6 +6178,27 @@ mod tests {
     }
 
     #[test]
+    fn a_store_without_slash_history_gets_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            store.record_slash_use("/help").unwrap();
+        }
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("DROP TABLE slash_history;").unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        store.record_slash_use("/model").unwrap();
+        assert_eq!(
+            store.recent_slash_commands().unwrap(),
+            vec!["/model".to_string()],
+            "reopening a current-schema store recreates the missing table"
+        );
+    }
+
+    #[test]
     fn an_unknown_stored_provider_keeps_its_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");

@@ -75,7 +75,7 @@ while IFS= read -r file; do
     *.rs|Cargo.toml|Cargo.lock|rust-toolchain.toml|build.rs)
       code=true
       ;;
-    .github/workflows/*|ci/*|docs/ci.md|.agents/parity.md)
+    .github/workflows/*|ci/*|docs/ci.md)
       meta=true
       ;;
     docs/*|*.md|LICENSE|NOTICE)

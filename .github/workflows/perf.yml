@@ -54,8 +54,12 @@ jobs:
           # A missing Linux baseline is recorded on first sight, and the record
           # input re-seeds every file deliberately. A present file is a gate.
           for name in bench idle-cpu idle-cpu-terminal typing slash rss turn-latency; do
+            case "$name" in
+              bench) record=--write-baseline ;;
+              *) record=--baseline ;;
+            esac
             if [ '${{ inputs.record }}' = 'true' ] || [ ! -f "scripts/$name-linux.json" ]; then
-              echo --baseline > "$RUNNER_TEMP/$name.flag"
+              echo "$record" > "$RUNNER_TEMP/$name.flag"
             else
               echo --check > "$RUNNER_TEMP/$name.flag"
             fi

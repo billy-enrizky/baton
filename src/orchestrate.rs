@@ -1,11 +1,11 @@
-//! Minimal Orca-style orchestration: a coordinator plans independent tasks,
+//! Multi-harness orchestration: a coordinator plans independent tasks,
 //! each worker runs in its own git worktree through the normal `baton exec`
 //! path, and results are recorded durably.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,6 +99,94 @@ fn run_command_cancellable(
         stdout,
         stderr,
         cancelled,
+    })
+}
+
+/// The same supervision as `run_command_cancellable`, plus one callback per
+/// stdout line as it arrives. A worker runs `baton exec --stream-json`, so the
+/// callback receives one turn event per line while the turn is still running.
+fn run_command_cancellable_streaming(
+    mut command: Command,
+    cancel: Option<&AtomicBool>,
+    on_line: &(dyn Fn(&str) + Sync),
+) -> std::io::Result<CommandResult> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let pgid = child.id();
+    let stdout_stream = child.stdout.take();
+    let stderr_stream = child.stderr.take();
+    std::thread::scope(|scope| {
+        let stdout = stdout_stream.map(|stream| {
+            scope.spawn(|| {
+                let mut buffer = Vec::new();
+                let mut reader = std::io::BufReader::new(stream);
+                loop {
+                    let mut line = Vec::new();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            buffer.extend_from_slice(&line);
+                            if let Ok(text) = std::str::from_utf8(&line) {
+                                let text = text.trim_end_matches(['\r', '\n']);
+                                if !text.is_empty() {
+                                    on_line(text);
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                buffer
+            })
+        });
+        let stderr = stderr_stream.map(|mut stream| {
+            scope.spawn(move || {
+                let mut buffer = Vec::new();
+                let _ = stream.read_to_end(&mut buffer);
+                buffer
+            })
+        });
+        let mut cancelled = false;
+        loop {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if is_cancelled(cancel) {
+                cancelled = true;
+                #[cfg(unix)]
+                {
+                    if !crate::process::terminate_group(pgid) {
+                        let _ = child.kill();
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let status = child.wait()?;
+        let stdout = stdout
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = stderr
+            .map(|handle| handle.join().unwrap_or_default())
+            .unwrap_or_default();
+        Ok(CommandResult {
+            status,
+            stdout,
+            stderr,
+            cancelled,
+        })
     })
 }
 
@@ -217,6 +305,20 @@ pub enum OrchestrationProgress {
         entries: Vec<crate::types::PlanEntry>,
         explanation: Option<String>,
     },
+    /// One line of a running worker's own progress: a tool call it started or
+    /// finished, or a whole assistant message. Text deltas are not relayed.
+    WorkerActivity {
+        index: usize,
+        title: String,
+        kind: WorkerActivityKind,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerActivityKind {
+    Tool,
+    Text,
 }
 
 pub type ProgressFn<'a> = dyn Fn(OrchestrationProgress) + Send + Sync + 'a;
@@ -225,6 +327,78 @@ fn emit(progress: Option<&ProgressFn<'_>>, event: OrchestrationProgress) {
     if let Some(progress) = progress {
         progress(event);
     }
+}
+
+/// A worker runs `baton exec --stream-json`, so each stdout line is one turn
+/// event. Only tool rows and whole assistant messages are relayed: text deltas
+/// arrive per token and would flood the transcript.
+fn worker_activity_row(line: &str) -> Option<(WorkerActivityKind, String)> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let kind = value.get("type").and_then(serde_json::Value::as_str)?;
+    let (kind, text) = match kind {
+        "tool_started" => {
+            let tool = value.get("tool").and_then(serde_json::Value::as_str)?;
+            let text = match value.get("detail").and_then(serde_json::Value::as_str) {
+                Some(detail) if !detail.trim().is_empty() => format!("{tool} {detail}"),
+                _ => tool.to_string(),
+            };
+            (WorkerActivityKind::Tool, text)
+        }
+        "tool_completed" => {
+            let tool = value.get("tool").and_then(serde_json::Value::as_str)?;
+            let exit = value
+                .get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            let mark = if exit == 0 { "done" } else { "failed" };
+            (WorkerActivityKind::Tool, format!("{mark} {tool}"))
+        }
+        "assistant_text" => {
+            let text = value.get("text").and_then(serde_json::Value::as_str)?;
+            (WorkerActivityKind::Text, text.to_string())
+        }
+        _ => return None,
+    };
+    Some((kind, bounded_activity_text(&text)))
+}
+
+/// Drop a terminal escape sequence, including its CSI body, so a provider's
+/// color codes never reach the transcript as stray punctuation.
+fn strip_escape_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            chars.next();
+        }
+    }
+    out
+}
+
+/// A provider can emit a very long line. Cap it so one row cannot own the
+/// transcript, and drop control characters that would break the layout.
+fn bounded_activity_text(text: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    let stripped = strip_escape_sequences(text);
+    let cleaned = crate::sanitize::sanitize_terminal_text(&stripped);
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned;
+    }
+    let mut capped = cleaned.chars().take(MAX_CHARS).collect::<String>();
+    capped.push_str("...");
+    capped
 }
 
 pub fn render_progress(event: &OrchestrationProgress) -> String {
@@ -273,6 +447,18 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             entries.len(),
             &thread_id[..8.min(thread_id.len())]
         ),
+        OrchestrationProgress::WorkerActivity {
+            index,
+            title,
+            kind,
+            text,
+        } => format!(
+            "[{index}] {title} | {}: {text}",
+            match kind {
+                WorkerActivityKind::Tool => "tool",
+                WorkerActivityKind::Text => "says",
+            }
+        ),
     }
 }
 
@@ -317,6 +503,21 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "status": status,
             "commit": commit,
             "error": error,
+        }),
+        OrchestrationProgress::WorkerActivity {
+            index,
+            title,
+            kind,
+            text,
+        } => serde_json::json!({
+            "type": "worker_activity",
+            "index": index,
+            "title": title,
+            "kind": match kind {
+                WorkerActivityKind::Tool => "tool",
+                WorkerActivityKind::Text => "text",
+            },
+            "text": text,
         }),
         OrchestrationProgress::WorkerPlanReported {
             thread_id,
@@ -428,13 +629,29 @@ Return ONLY a JSON object, with no markdown fences or commentary:
     )
 }
 
-fn normalize_plan_for_role(plan: &mut Plan, role: &RoleSpec) {
+/// The model a role should run on. A role the user configured keeps its own
+/// model. Otherwise a model the user pinned for the role's provider wins, so a
+/// harness pointed at a gateway that serves its own list never receives a
+/// shipped role model it cannot serve. With neither, the shipped role model
+/// applies.
+fn role_model(role: &RoleSpec, home: &Path) -> String {
+    if role.config_source == crate::roles::RoleSource::User {
+        return role.model.clone();
+    }
+    if let Some(model) = crate::config::user_default_model(home, role.provider) {
+        return model;
+    }
+    role.model.clone()
+}
+
+fn normalize_plan_for_role(plan: &mut Plan, role: &RoleSpec, home: &Path) {
+    let model = role_model(role, home);
     for task in &mut plan.tasks {
         if task.provider.trim() != role.provider.as_str() {
             continue;
         }
         if task.model.is_none() {
-            task.model = Some(role.model.clone());
+            task.model = Some(model.clone());
         }
         if task.effort.is_none() {
             task.effort = role.effort.clone();
@@ -442,11 +659,12 @@ fn normalize_plan_for_role(plan: &mut Plan, role: &RoleSpec) {
     }
 }
 
-fn fallback_plan_from_role(goal: &str, role: &RoleSpec) -> Plan {
+fn fallback_plan_from_role(goal: &str, role: &RoleSpec, home: &Path) -> Plan {
+    let model = role_model(role, home);
     fallback_plan_with_values(
         goal,
         role.provider,
-        Some(role.model.as_str()),
+        Some(model.as_str()),
         role.effort.as_deref(),
     )
 }
@@ -466,12 +684,17 @@ fn fallback_plan_with_values(
     plan
 }
 
-fn planner_failure_plan(goal: &str, available: &[ProviderId], roles: &RoleRegistry) -> Plan {
+fn planner_failure_plan(
+    goal: &str,
+    available: &[ProviderId],
+    roles: &RoleRegistry,
+    home: &Path,
+) -> Plan {
     let implementor = roles.get(RoleId::Implementor);
     if available.contains(&implementor.provider) {
-        fallback_plan_from_role(goal, implementor)
+        fallback_plan_from_role(goal, implementor, home)
     } else {
-        fallback_plan_from_role(goal, roles.get(RoleId::Planner))
+        fallback_plan_from_role(goal, roles.get(RoleId::Planner), home)
     }
 }
 
@@ -952,6 +1175,7 @@ pub fn coordinator_role_for(goal: &str, plan_path: Option<&Path>) -> RoleId {
 fn run_planner(
     goal: &str,
     cwd: &Path,
+    home: &Path,
     provider: ProviderId,
     model: &str,
     max_tasks: usize,
@@ -964,7 +1188,7 @@ fn run_planner(
 ) -> Result<Plan> {
     crate::roles::run_hooks_from(roles, "before_plan", cwd)?;
     let base_prompt = planner_prompt(goal, cwd, max_tasks, available, roles, default_worker);
-    let fallback = planner_failure_plan(goal, available, roles);
+    let fallback = planner_failure_plan(goal, available, roles, home);
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
         let prompt = if attempt == 0 {
@@ -1607,7 +1831,7 @@ fn run_worker_inner(
         .arg(provider.as_str())
         .arg("-m")
         .arg(&model)
-        .arg("--json");
+        .arg("--stream-json");
     if let Some(effort) = effort.as_deref() {
         command.arg("--effort").arg(effort);
     }
@@ -1616,7 +1840,23 @@ fn run_worker_inner(
         .arg(&effective_prompt)
         .env("BATON_HOME", home)
         .env("BATON_DISABLE_SKILL_DISPATCH", "1");
-    let output = run_command_cancellable(command, cancel);
+    // A worker turn is the longest silent stretch in the TUI. Relaying its own
+    // tool and message rows keeps the transcript honest while it runs.
+    let relay = |line: &str| {
+        let Some((kind, text)) = worker_activity_row(line) else {
+            return;
+        };
+        emit(
+            progress,
+            OrchestrationProgress::WorkerActivity {
+                index: index + 1,
+                title: task.title.clone(),
+                kind,
+                text,
+            },
+        );
+    };
+    let output = run_command_cancellable_streaming(command, cancel, &relay);
     let (thread_id, text, error, _phase, cancelled, plan) = match output {
         Ok(result) => {
             let parsed = parse_exec_output(&result.stdout, &result.stderr);
@@ -2911,10 +3151,11 @@ pub fn plan(
     let greeting = coordinator_role_for(goal, plan_path) == RoleId::Orchestrator;
     let mut plan = match plan_path {
         Some(path) => load_plan(path, max_tasks)?,
-        None if greeting => fallback_plan_from_role(goal, orchestrator),
+        None if greeting => fallback_plan_from_role(goal, orchestrator, home),
         None => run_planner(
             goal,
             cwd,
+            home,
             coordinator_provider,
             coordinator_model,
             max_tasks,
@@ -2933,7 +3174,7 @@ pub fn plan(
     }
     if !plan.role_defaults_applied {
         if !greeting {
-            normalize_plan_for_role(&mut plan, normalization_role);
+            normalize_plan_for_role(&mut plan, normalization_role, home);
         }
         plan.role_defaults_applied = true;
     }
@@ -4196,6 +4437,7 @@ printf worker > worker.txt"#,
         let error = run_planner(
             "ship it",
             home.path(),
+            home.path(),
             ProviderId::Codex,
             "model",
             4,
@@ -4374,6 +4616,57 @@ printf worker > worker.txt"#,
     }
 
     #[test]
+    fn worker_activity_row_relays_tools_and_messages_only() {
+        let started = r#"{"type":"tool_started","id":"t1","tool":"shell","detail":"cargo test"}"#;
+        assert_eq!(
+            worker_activity_row(started),
+            Some((WorkerActivityKind::Tool, "shell cargo test".to_string()))
+        );
+        let started_bare = r#"{"type":"tool_started","tool":"edit"}"#;
+        assert_eq!(
+            worker_activity_row(started_bare),
+            Some((WorkerActivityKind::Tool, "edit".to_string()))
+        );
+        let completed = r#"{"type":"tool_completed","tool":"shell","exit_code":0}"#;
+        assert_eq!(
+            worker_activity_row(completed),
+            Some((WorkerActivityKind::Tool, "done shell".to_string()))
+        );
+        let failed = r#"{"type":"tool_completed","tool":"shell","exit_code":2}"#;
+        assert_eq!(
+            worker_activity_row(failed),
+            Some((WorkerActivityKind::Tool, "failed shell".to_string()))
+        );
+        let text = r#"{"type":"assistant_text","text":"the answer"}"#;
+        assert_eq!(
+            worker_activity_row(text),
+            Some((WorkerActivityKind::Text, "the answer".to_string()))
+        );
+        for ignored in [
+            r#"{"type":"text_delta","text":"a"}"#,
+            r#"{"type":"provider_turn_id","id":"x"}"#,
+            r#"{"type":"result","phase":"completed"}"#,
+            "not json",
+            "",
+        ] {
+            assert_eq!(worker_activity_row(ignored), None, "{ignored}");
+        }
+    }
+
+    #[test]
+    fn worker_activity_text_is_capped_and_clean() {
+        let long = format!(
+            r#"{{"type":"assistant_text","text":"{}"}}"#,
+            "x".repeat(400)
+        );
+        let (_, text) = worker_activity_row(&long).expect("row");
+        assert_eq!(text.chars().count(), 163, "160 chars plus three dots");
+        let messy = r#"{"type":"assistant_text","text":"a\u001b[31m   b   c"}"#;
+        let (_, text) = worker_activity_row(messy).expect("row");
+        assert_eq!(text, "a b c", "control codes and extra spacing are gone");
+    }
+
+    #[test]
     fn parse_exec_output_reads_a_stream_json_result_and_plan() {
         let stdout = br#"{"type":"plan_updated","provider":"codex","turn_id":"turn-1","explanation":"check","entries":[{"content":"step one","status":"inProgress","priority":"high"}]}
 {"type":"result","thread_id":"thread-1","ok":true,"phase":"completed","error":null,"text":"done"}"#;
@@ -4505,6 +4798,25 @@ printf worker > worker.txt"#,
         assert_eq!(plan["entries"][0]["content"], "step one");
         assert_eq!(plan["entries"][0]["status"], "in_progress");
         assert_eq!(plan["entries"][0]["priority"], "high");
+
+        let activity = progress_json(&OrchestrationProgress::WorkerActivity {
+            index: 1,
+            title: "one".into(),
+            kind: WorkerActivityKind::Tool,
+            text: "shell cargo test".into(),
+        });
+        assert_eq!(activity["type"], "worker_activity");
+        assert_eq!(activity["kind"], "tool");
+        assert_eq!(activity["text"], "shell cargo test");
+        assert_eq!(
+            render_progress(&OrchestrationProgress::WorkerActivity {
+                index: 2,
+                title: "two".into(),
+                kind: WorkerActivityKind::Text,
+                text: "done".into(),
+            }),
+            "[2] two | says: done"
+        );
     }
 
     #[test]
@@ -4539,7 +4851,7 @@ printf worker > worker.txt"#,
         let home = tempfile::tempdir().unwrap();
         let registry = crate::roles::load(home.path()).unwrap();
         let implementor = registry.get(RoleId::Implementor);
-        let fallback = fallback_plan_from_role("fix the test", implementor);
+        let fallback = fallback_plan_from_role("fix the test", implementor, home.path());
         let plan =
             plan_after_planner_failure(&fallback, &anyhow::anyhow!("planner returned no tasks"))
                 .unwrap();
@@ -4625,7 +4937,8 @@ printf worker > worker.txt"#,
 
         let home = tempfile::tempdir().unwrap();
         let registry = crate::roles::load(home.path()).unwrap();
-        let coordinator_only = planner_failure_plan("fix it", &[ProviderId::Claude], &registry);
+        let coordinator_only =
+            planner_failure_plan("fix it", &[ProviderId::Claude], &registry, home.path());
         assert_eq!(coordinator_only.tasks[0].provider, "claude");
         assert_eq!(
             coordinator_only.tasks[0].model.as_deref(),
@@ -4635,11 +4948,13 @@ printf worker > worker.txt"#,
             "fix it",
             &[ProviderId::Claude, ProviderId::Codex],
             &registry,
+            home.path(),
         );
         assert_eq!(with_implementor.tasks[0].provider, "codex");
         assert_eq!(
             with_implementor.tasks[0].model.as_deref(),
-            Some("gpt-6.2-sol")
+            Some("gpt-6.2-sol"),
+            "a role on another harness keeps the shipped default"
         );
     }
 
@@ -4893,6 +5208,46 @@ printf worker > worker.txt"#,
         assert_eq!(plan.tasks[1].effort.as_deref(), Some("low"));
         assert!(plan.tasks[2].model.is_none());
         assert!(plan.tasks[2].effort.is_none());
+    }
+
+    #[test]
+    fn a_pinned_provider_model_wins_over_a_shipped_role_default() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"codex":"gateway/model"}}"#,
+        )
+        .unwrap();
+        let path = home.path().join("plan.json");
+        std::fs::write(
+            &path,
+            r#"{"summary":"roles","tasks":[
+                {"title":"inherits","provider":"codex","prompt":"one"},
+                {"title":"other","provider":"claude","prompt":"two"}
+            ]}"#,
+        )
+        .unwrap();
+        let plan = plan(
+            "goal",
+            home.path(),
+            home.path(),
+            ProviderId::Codex,
+            "coordinator-model",
+            4,
+            Some(&path),
+            PermissionMode::Default,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.tasks[0].model.as_deref(),
+            Some("gateway/model"),
+            "a pinned provider model must reach the role on that provider"
+        );
+        assert!(
+            plan.tasks[1].model.is_none(),
+            "a task on another harness keeps its own default"
+        );
     }
 
     #[test]

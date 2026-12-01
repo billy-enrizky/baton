@@ -5,8 +5,6 @@ name: Performance
 # checked nightly; the job is separate from CI so pull-request feedback keeps its
 # one-minute path while the budgets still fail a job.
 on:
-  push:
-    branches: [ci/perf-workflow]
   schedule:
     - cron: "17 8 * * *"
   workflow_dispatch:

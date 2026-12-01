@@ -277,6 +277,24 @@ Precedence is first-match over the classes in the order `unknown`, `code`, `meta
 
 A missing base commit, a failed `git diff`, or an unknown event selects every gate and reports reason `unknown`. Selection fails closed.
 
+## Performance budgets
+
+The recorded budgets run in a separate nightly workflow, `.github/workflows/perf.yml`, so pull-request feedback keeps its one-minute path while a regression still fails a job. The workflow builds the debug binary on `ubuntu-24.04` and runs seven gates with the probes in `scripts/`:
+
+| Gate | Command | Budget |
+|---|---|---|
+| Startup | `bench.py --check scripts/bench-linux.json` | 50 percent ratio tolerance for runner-instance noise |
+| Idle CPU | `idle_cpu_probe.py --check scripts/idle-cpu-linux.json` | 1.0 percent worst window |
+| Idle CPU with a quiet pane | `idle_cpu_probe.py --terminal-command 'sleep 30' --check scripts/idle-cpu-terminal-linux.json` | 1.0 percent worst window |
+| Typing latency | `typing_probe.py --repeat 3 --check scripts/typing-linux.json` | 10 percent on the minimum percentile |
+| Slash latency | `typing_probe.py --slash --repeat 3 --check scripts/slash-linux.json` | 10 percent on the minimum percentile |
+| Memory bounds | `rss_probe.py --check scripts/rss-linux.json` | recorded idle, load, and provider peaks |
+| Provider turn latency | `turn_latency_probe.py --check scripts/turn-latency-linux.json` | 20 percent relative, 1000 ms absolute first chunk |
+
+A missing `*-linux.json` file is recorded on first sight, and `workflow_dispatch` with `record: true` re-seeds every baseline deliberately. A present file is a gate. The Linux baselines were recorded in run 46713139096: 4.28 ms process start, 0.00 percent idle CPU, 27.8 MB idle RSS, and 123 ms first provider chunk p50.
+
+macOS runners are not available to this repository: a `macos-14` job fails with `The configuration 'macos-14-arm64-us-default' is not supported`. The macOS baselines in `scripts/*-baseline.json` therefore stay a local gate until a macOS runner is enabled.
+
 ## Diff-aware selection (Phase 3)
 
 Selection is not shipped in Phase 1, and the design is fixed now so the fixtures can be written with it.

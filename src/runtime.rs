@@ -615,7 +615,7 @@ pub fn build_adapters(
             )
         },
     );
-    vec![
+    let mut adapters: Vec<SharedAdapter> = vec![
         Arc::new(tokio::sync::Mutex::new(
             Box::new(crate::adapters::claude::ClaudeAdapter::new(
                 crate::adapters::claude::ClaudeAdapter::real_spawner_with_recorder(claude_recorder),
@@ -641,7 +641,43 @@ pub fn build_adapters(
                 antigravity_spawner,
             )) as Box<dyn crate::adapters::BatonAdapter>,
         )),
-    ]
+    ];
+    // One generic ACP adapter per configured agent. The command is spawned
+    // directly, never through a shell, so the config cannot inject one.
+    if let Ok(agents) = crate::config::configured_agents(home) {
+        for agent in agents.into_values() {
+            let command = agent.command.clone();
+            let args = agent.args.clone();
+            let env = agent.env.clone();
+            let cwd_for_agent = cwd.to_path_buf();
+            let spawner = Arc::new(
+                move |auth_env: &[(String, String)]| -> anyhow::Result<
+                    crate::adapters::TransportHalves,
+                > {
+                    let mut child = tokio::process::Command::new(&command);
+                    child.args(&args);
+                    child.current_dir(&cwd_for_agent);
+                    child.stdin(std::process::Stdio::piped());
+                    child.stdout(std::process::Stdio::piped());
+                    child.stderr(std::process::Stdio::null());
+                    for (key, value) in &env {
+                        child.env(key, value);
+                    }
+                    for (key, value) in auth_env {
+                        child.env(key, value);
+                    }
+                    let child = child.spawn()?;
+                    crate::adapters::child_halves(child)
+                },
+            );
+            adapters.push(Arc::new(tokio::sync::Mutex::new(
+                Box::new(crate::adapters::acp::AcpAdapter::configured(
+                    agent.key, spawner,
+                )) as Box<dyn crate::adapters::BatonAdapter>,
+            )));
+        }
+    }
+    adapters
 }
 
 pub async fn run_engine(
@@ -1814,6 +1850,34 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn build_adapters_includes_one_configured_agent_per_name() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store: SharedStore = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::store::BatonStore::memory().unwrap(),
+        ));
+        let adapters = build_adapters(&store, home.path(), home.path());
+        let mut ids = Vec::new();
+        for adapter in &adapters {
+            ids.push(adapter.lock().await.id().to_string());
+        }
+        assert!(ids.contains(&"codex".to_string()), "{ids:?}");
+        assert!(
+            ids.contains(&"my-agent".to_string()),
+            "the configured agent has its own adapter: {ids:?}"
+        );
+        assert_eq!(
+            ids.len(),
+            crate::types::ProviderId::all().len() + 1,
+            "one adapter per built-in harness plus each configured agent"
+        );
+    }
+
     #[test]
     fn a_non_builtin_provider_key_keeps_its_name_and_has_no_builtin() {
         let key = crate::types::ProviderKey::parse("my-agent").expect("valid name");

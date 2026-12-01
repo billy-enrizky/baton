@@ -272,18 +272,27 @@ jobs:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
           key: ${{ hashFiles('Cargo.lock') }}-${{ hashFiles('Cargo.toml') }}-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check
+      - name: Check, format debt, and Clippy debt
         run: |
           set -euo pipefail
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 120 cargo check --locked --all-targets
-      - name: Format debt
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/fmt-debt.sh" . "$RUNNER_TEMP/trusted-ci/fmt-baseline.txt"
-      - name: Clippy debt
-        run: |
-          set -euo pipefail
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "$RUNNER_TEMP/trusted-ci/clippy-baseline.txt"
+          logs="$RUNNER_TEMP/gates"
+          mkdir -p "$logs"
+          (
+            "$RUNNER_TEMP/trusted-ci/budget.sh" 120 cargo check --locked --all-targets &&
+            "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "$RUNNER_TEMP/trusted-ci/clippy-baseline.txt"
+          ) >"$logs/cargo.log" 2>&1 &
+          cargo_pid=$!
+          # rustfmt takes no cargo lock, so the format gate runs beside the
+          # compiler pair instead of adding its own ten seconds.
+          "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/fmt-debt.sh" . "$RUNNER_TEMP/trusted-ci/fmt-baseline.txt" >"$logs/fmt.log" 2>&1 &
+          fmt_pid=$!
+          cargo_status=0
+          fmt_status=0
+          if ! wait "$cargo_pid"; then cargo_status=1; fi
+          if ! wait "$fmt_pid"; then fmt_status=1; fi
+          cat "$logs/fmt.log"
+          cat "$logs/cargo.log"
+          [ "$cargo_status" -eq 0 ] && [ "$fmt_status" -eq 0 ]
       - name: Debt self-test
         run: |
           set -euo pipefail

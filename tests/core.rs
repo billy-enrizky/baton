@@ -54,6 +54,43 @@ fn default_session_mode_is_orchestrate_and_config_can_opt_out() {
 }
 
 #[test]
+fn resume_names_a_configured_agent_instead_of_a_missing_harness() {
+    let home = tempfile::tempdir().unwrap();
+    let thread = {
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        store
+            .create_thread(NewThread {
+                title: "agent thread".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: Some(baton::types::ProviderKey::from_stored("my-agent")),
+                current_provider: ProviderId::Claude,
+                current_model: Some("m-1".into()),
+            })
+            .unwrap()
+    };
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["resume", "-t", &thread.id])
+        .env("BATON_HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "resume must refuse an agent thread"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("runs my-agent") && stderr.contains("baton chat -t"),
+        "the refusal names the agent and the way in: {stderr}"
+    );
+    assert!(
+        !stderr.contains("claude session"),
+        "the refusal must not pretend the thread belongs to claude: {stderr}"
+    );
+}
+
+#[test]
 fn roles_json_reports_overrides_and_hook_declarations() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(

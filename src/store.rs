@@ -985,6 +985,70 @@ fn schema_is_complete(db: &Connection) -> bool {
     db.prepare(SCHEMA_COMPLETENESS_SQL).is_ok()
 }
 
+/// The columns the completeness probe names, so a store that fails the probe
+/// says which columns are missing instead of failing a later statement.
+const REQUIRED_COLUMNS: &[(&str, &str)] = &[
+    ("threads", "permission_mode"),
+    ("threads", "reasoning_effort"),
+    ("threads", "goal"),
+    ("threads", "goal_paused"),
+    ("threads", "session_mode"),
+    ("threads", "pinned"),
+    ("threads", "pin_order_key"),
+    ("threads", "snoozed_at"),
+    ("threads", "snoozed_until"),
+    ("threads", "archived_at"),
+    ("threads", "project_root"),
+    ("threads", "context_window"),
+    ("threads", "context_used"),
+    ("threads", "context_model"),
+    ("provider_sessions", "covered_turn"),
+    ("provider_sessions", "profile"),
+    ("provider_processes", "process_start"),
+    ("turns", "owner_grant_id"),
+    ("turns", "owner_pid"),
+    ("turns", "owner_start"),
+    ("recent_files", "seq"),
+    ("projects", "root"),
+    ("project_trust", "root"),
+    ("orchestration_tasks", "commit_sha"),
+    ("orchestration_tasks", "merged_at"),
+    ("orchestration_tasks", "position"),
+    ("orchestration_tasks", "pr_url"),
+    ("orchestration_tasks", "review_status"),
+    ("orchestration_tasks", "review_text"),
+    ("orchestration_tasks", "reviewed_at"),
+    ("orchestration_tasks", "snapshot_base"),
+    ("orchestration_tasks", "snapshot_tree"),
+    ("orchestration_tasks", "reasoning_effort"),
+    ("orchestration_runs", "dirty_source"),
+    ("orchestration_runs", "archived_at"),
+    ("orchestration_runs", "owner_pid"),
+    ("orchestration_runs", "owner_start"),
+    ("provider_processes", "owner_start"),
+    ("provider_processes", "host_id"),
+    ("audit_events", "target"),
+];
+
+/// Names every required column that is absent. Only called when the fast probe
+/// fails, so a healthy open pays a single query.
+fn schema_gaps(db: &Connection) -> Vec<String> {
+    let mut gaps = Vec::new();
+    for (table, column) in REQUIRED_COLUMNS {
+        let found = db
+            .query_row(
+                "SELECT 1 FROM pragma_table_info(?) WHERE name = ?",
+                params![table, column],
+                |_| Ok(()),
+            )
+            .optional();
+        if !matches!(found, Ok(Some(()))) {
+            gaps.push(format!("{table}.{column}"));
+        }
+    }
+    gaps
+}
+
 fn apply_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == SCHEMA_VERSION && schema_is_complete(db) {
@@ -1026,6 +1090,15 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_processes", "owner_start", "TEXT")?;
     ensure_column(db, "provider_processes", "host_id", "TEXT")?;
     ensure_column(db, "audit_events", "target", "TEXT")?;
+    if !schema_is_complete(db) {
+        let gaps = schema_gaps(db);
+        let named = if gaps.is_empty() {
+            "the probe names a table or column this list does not".to_string()
+        } else {
+            gaps.join(", ")
+        };
+        anyhow::bail!("schema_incomplete: this store still lacks {named} after migration");
+    }
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -5980,6 +6053,30 @@ mod tests {
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
         );
+    }
+
+    #[test]
+    fn schema_gaps_name_every_missing_column() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE turns (thread_id TEXT, turn INTEGER);")
+            .unwrap();
+        let gaps = schema_gaps(&db);
+        assert!(
+            gaps.contains(&"turns.owner_pid".to_string()),
+            "the gap list names the owner column: {gaps:?}"
+        );
+        assert!(
+            gaps.contains(&"turns.owner_start".to_string()),
+            "the gap list names the start column: {gaps:?}"
+        );
+        assert!(!schema_is_complete(&db));
+    }
+
+    #[test]
+    fn a_fresh_store_has_no_schema_gaps() {
+        let store = BatonStore::memory().unwrap();
+        assert!(schema_gaps(&store.db).is_empty());
+        assert!(schema_is_complete(&store.db));
     }
 
     #[test]

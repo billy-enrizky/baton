@@ -38,6 +38,9 @@ pub struct ThreadRow {
     pub title: String,
     pub cwd: String,
     pub current_provider: ProviderId,
+    /// The stored name, kept verbatim so an agent Baton does not know is never
+    /// reported as a built-in one.
+    pub provider_key: crate::types::ProviderKey,
     pub current_model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub permission_mode: PermissionMode,
@@ -84,6 +87,7 @@ pub struct TurnRow {
     pub thread_id: String,
     pub turn: i64,
     pub provider: ProviderId,
+    pub provider_key: crate::types::ProviderKey,
     pub model: Option<String>,
     pub phase: TurnPhase,
     pub error: Option<String>,
@@ -1353,6 +1357,7 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         id: row.get(0)?,
         title: row.get(1)?,
         cwd: row.get(2)?,
+        provider_key: crate::types::ProviderKey::from_stored(&provider),
         current_provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
         current_model: row.get(4)?,
         reasoning_effort: row.get(11)?,
@@ -1636,6 +1641,7 @@ impl BatonStore {
             id,
             title: input.title,
             cwd: input.cwd,
+            provider_key: input.current_provider.into(),
             current_provider: input.current_provider,
             current_model: input.current_model,
             reasoning_effort: None,
@@ -2239,6 +2245,7 @@ impl BatonStore {
             id: Uuid::new_v4().to_string(),
             title: input.title,
             cwd: input.cwd,
+            provider_key: input.current_provider.into(),
             current_provider: input.current_provider,
             current_model: input.current_model,
             reasoning_effort: None,
@@ -3363,6 +3370,7 @@ impl BatonStore {
                         id: row.get(0)?,
                         title: row.get(1)?,
                         cwd: row.get(2)?,
+                        provider_key: crate::types::ProviderKey::from_stored(&provider),
                         current_provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
                         current_model: row.get(4)?,
                         reasoning_effort: row.get(11)?,
@@ -3405,6 +3413,7 @@ impl BatonStore {
         Ok(TurnRow {
             thread_id: row.get(0)?,
             turn: row.get(1)?,
+            provider_key: crate::types::ProviderKey::from_stored(&provider),
             provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
             model: row.get(3)?,
             phase: TurnPhase::parse(&phase).unwrap_or(TurnPhase::Unverified),
@@ -6053,6 +6062,59 @@ mod tests {
             Some(r#"{"accepted":true}"#),
             "a completed claim survives reopening the store"
         );
+    }
+
+    #[test]
+    fn an_unknown_stored_provider_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let (thread_id, turn) = {
+            let store = BatonStore::open(&path).unwrap();
+            let thread = store
+                .create_thread(NewThread {
+                    title: "custom agent".into(),
+                    cwd: "/tmp".into(),
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            let turn = store
+                .submit_turn(&thread.id, ProviderId::Codex, Some("m"), "hi", false)
+                .unwrap();
+            (thread.id, turn)
+        };
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute(
+                "UPDATE threads SET current_provider = 'my-agent' WHERE id = ?1",
+                [&thread_id],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE turns SET provider = 'my-agent' WHERE thread_id = ?1",
+                [&thread_id],
+            )
+            .unwrap();
+        }
+
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store.get_thread(&thread_id).unwrap().unwrap();
+        assert_eq!(
+            thread.provider_key.as_str(),
+            "my-agent",
+            "the stored name is kept verbatim"
+        );
+        assert_eq!(
+            thread.current_provider,
+            ProviderId::Claude,
+            "behavior keeps the built-in fallback until the adapter stage lands"
+        );
+        let turns = store.list_turn_records(&thread_id).unwrap();
+        let row = turns
+            .iter()
+            .find(|row| row.turn == turn)
+            .expect("the turn reads back");
+        assert_eq!(row.provider_key.as_str(), "my-agent");
     }
 
     #[test]

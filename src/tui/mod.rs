@@ -8481,7 +8481,8 @@ fn handle_key(
                 }
                 KeyCode::Enter => {
                     let target = targets.get(selected).cloned();
-                    if let Some(target) = target.as_ref().filter(|target| target.builtin().is_none())
+                    if let Some(target) =
+                        target.as_ref().filter(|target| target.builtin().is_none())
                     {
                         apply_switch_agent(state, store, target);
                     } else if let Some(provider) =
@@ -14243,6 +14244,28 @@ fn handle_command(
             }
         }
         "/model" => match args.first() {
+            // A configured agent has no catalog to browse: its model comes from
+            // the config entry and travels to the agent as its session model.
+            None if state.thread.provider_key.builtin().is_none() => {
+                let configured =
+                    crate::config::configured_agents(&state.home)
+                        .ok()
+                        .and_then(|agents| {
+                            agents
+                                .get(&state.thread.provider_key)
+                                .and_then(|agent| agent.model.clone())
+                        });
+                let model = state
+                    .thread
+                    .current_model
+                    .clone()
+                    .or(configured)
+                    .unwrap_or_else(|| "default".to_string());
+                state.notice = Some(format!(
+                    "{} uses {model}; set another with /model <name> or change it in config.json",
+                    state.thread.provider_key
+                ));
+            }
             None => open_model_picker(
                 state,
                 store,
@@ -32621,6 +32644,32 @@ mod tests {
         assert_eq!(
             permission_status_summary(PermissionMode::Plan, PermissionMode::BypassPermissions),
             "plan | selected plan | provider default bypassPermissions"
+        );
+    }
+
+    #[test]
+    fn model_on_an_agent_thread_names_the_configured_model() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"agents":{"my-agent":{"command":"/bin/cat","model":"m-1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        apply_switch_agent(&mut state, &store, &agent);
+
+        handle_command(&mut state, &store, &engine_command_sender, "/model");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("my-agent uses m-1"),
+            "the notice names the agent and its model: {notice}"
+        );
+        assert!(
+            !matches!(state.overlay, Overlay::ModelPicker { .. }),
+            "an agent thread opens no built-in model picker"
         );
     }
 

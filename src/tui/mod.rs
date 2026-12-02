@@ -1070,6 +1070,11 @@ enum Overlay {
         query: String,
         items: Vec<PaletteItem>,
     },
+    FindPicker {
+        selected: usize,
+        /// Matching message id and its excerpt line.
+        matches: Vec<(i64, String)>,
+    },
     QuestionInboxPicker {
         selected: usize,
         items: Vec<crate::store::WorkerQuestionRow>,
@@ -1185,6 +1190,8 @@ struct TranscriptCache {
     key: Option<TranscriptCacheKey>,
     static_len: usize,
     lines: Vec<Line<'static>>,
+    /// Message id to the first rendered line of that message in `lines`.
+    message_lines: Vec<(i64, usize)>,
     plain: std::rc::Rc<Vec<String>>,
     #[cfg(test)]
     rebuilds: u32,
@@ -1416,6 +1423,7 @@ pub struct TuiState {
     transcript_selection: std::cell::Cell<Option<(TranscriptPoint, TranscriptPoint)>>,
     transcript_anchor: std::cell::Cell<Option<TranscriptPoint>>,
     transcript_total: std::cell::Cell<usize>,
+    transcript_viewport: std::cell::Cell<usize>,
     model_request_id: u64,
     banner_cache: std::cell::RefCell<Option<(String, Vec<Line<'static>>)>>,
     orchestration_pending: bool,
@@ -1622,6 +1630,7 @@ pub fn run_tui(
         transcript_selection: std::cell::Cell::new(None),
         transcript_anchor: std::cell::Cell::new(None),
         transcript_total: std::cell::Cell::new(0),
+        transcript_viewport: std::cell::Cell::new(0),
         model_request_id: 0,
         banner_cache: std::cell::RefCell::new(None),
         orchestration_pending: false,
@@ -8257,6 +8266,30 @@ fn handle_key(
                 };
             }
         }
+        Overlay::FindPicker {
+            mut selected,
+            matches,
+        } => {
+            let count = matches.len().max(1);
+            match key.code {
+                KeyCode::Esc => state.overlay = Overlay::None,
+                KeyCode::Up => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::FindPicker { selected, matches };
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::FindPicker { selected, matches };
+                }
+                KeyCode::Enter => {
+                    if let Some((message_id, _)) = matches.get(selected.min(count - 1)) {
+                        state.scroll_offset = scroll_offset_for_message(state, *message_id);
+                    }
+                    state.overlay = Overlay::None;
+                }
+                _ => state.overlay = Overlay::FindPicker { selected, matches },
+            }
+        }
         Overlay::EffortPicker { mut selected } => {
             let levels = ["default", "low", "medium", "high", "xhigh", "max"];
             let mut keep = true;
@@ -13327,7 +13360,7 @@ fn handle_command(
                 return;
             }
             let query_lower = query.to_lowercase();
-            let matches: Vec<String> = state
+            let matches: Vec<(i64, String)> = state
                 .history
                 .iter()
                 .filter(|message| message.text.to_lowercase().contains(&query_lower))
@@ -13345,14 +13378,21 @@ fn handle_command(
                     let start = context.to_lowercase().find(&query_lower).unwrap_or(0);
                     let begin = start.saturating_sub(30);
                     let end = (start + query_lower.len() + 50).min(context.len());
-                    format!("  [{speaker}] ...{}...", &context[begin..end])
+                    (
+                        message.id,
+                        format!("[{speaker}] ...{}...", &context[begin..end]),
+                    )
                 })
                 .collect();
-            state.notice = Some(if matches.is_empty() {
-                format!("no matches for \"{query}\"")
+            if matches.is_empty() {
+                state.notice = Some(format!("no matches for \"{query}\""));
             } else {
-                format!("found {} matches:\n{}", matches.len(), matches.join("\n"))
-            });
+                state.notice = None;
+                state.overlay = Overlay::FindPicker {
+                    selected: 0,
+                    matches,
+                };
+            }
         }
         "/copy" => {
             if args.is_empty() {
@@ -16634,6 +16674,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     + 4
                     + if *expanded { 4 } else { 0 }
             }
+            Overlay::FindPicker { matches, .. } => matches.len().min(8) + 2,
             Overlay::EffortPicker { .. } => 10,
             Overlay::SnoozePicker { .. } => 9,
             Overlay::SchedulePicker { rows, .. } => rows.len().min(8) + 6,
@@ -17018,6 +17059,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_command_list(frame, chunks[2], state, *selected, *expanded, *turn),
             Overlay::AgentsPicker { selected, entries } => {
                 draw_agents_picker(frame, chunks[2], entries, *selected)
+            }
+            Overlay::FindPicker { selected, matches } => {
+                draw_find_picker(frame, chunks[2], *selected, matches)
             }
             Overlay::EffortPicker { selected } => {
                 draw_effort_picker(frame, chunks[2], state, *selected)
@@ -19050,6 +19094,70 @@ fn draw_mode_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_find_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    selected: usize,
+    matches: &[(i64, String)],
+) {
+    let visible = matches.len().min(8);
+    let start = if selected < visible {
+        0
+    } else {
+        (selected + 1 - visible).min(matches.len().saturating_sub(visible))
+    };
+    let label = if matches.len() == 1 {
+        "match"
+    } else {
+        "matches"
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "find | {} {label} | ↑↓ select | enter jump | esc close",
+            matches.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (offset, (_, excerpt)) in matches[start..start + visible].iter().enumerate() {
+        let index = start + offset;
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(format!("{cursor} {excerpt}"), style));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The scroll offset that puts a message's first line at the top of the
+/// transcript viewport, clamped to the scrollable range.
+fn scroll_offset_for_message(state: &TuiState, message_id: i64) -> usize {
+    let line = {
+        let cache = state.transcript_cache.borrow();
+        cache
+            .message_lines
+            .iter()
+            .find(|(id, _)| *id == message_id)
+            .map(|(_, line)| *line)
+    };
+    let Some(line) = line else {
+        return state.scroll_offset;
+    };
+    let total = state.transcript_total.get();
+    let viewport = state.transcript_viewport.get().max(1);
+    total
+        .saturating_sub(viewport)
+        .saturating_sub(line)
+        .min(total.saturating_sub(1))
 }
 
 fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -22618,7 +22726,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     let (static_plain, static_len, total, visible, content_start, scroll_offset) = {
         let mut cache = state.transcript_cache.borrow_mut();
         if cache.key.as_ref() != Some(&key) {
-            cache.lines = state.transcript_static_lines(&banner, width);
+            let (lines, message_lines) = state.transcript_static_lines(&banner, width);
+            cache.lines = lines;
+            cache.message_lines = message_lines;
             cache.static_len = cache.lines.len();
             cache.plain = std::rc::Rc::new(cache.lines.iter().map(line_plain_text).collect());
             cache.key = Some(key);
@@ -22630,6 +22740,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         let static_len = cache.static_len;
         let total = static_len + live.len();
         let viewport = area.height as usize;
+        state.transcript_viewport.set(viewport);
         let previous_total = state.transcript_total.replace(total);
         if previous_total != total {
             state.transcript_selection.set(None);
@@ -24308,11 +24419,13 @@ impl TuiState {
         &self,
         banner: &[Line<'static>],
         width: usize,
-    ) -> Vec<Line<'static>> {
+    ) -> (Vec<Line<'static>>, Vec<(i64, usize)>) {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
+        let mut message_lines: Vec<(i64, usize)> = Vec::new();
         let expand_label = self.keymap.expand_diffs.label();
         for message in &self.history {
+            message_lines.push((message.id, all_lines.len()));
             if message.role == "tool" {
                 let style = if message.text.starts_with("✗") {
                     COLORS.error
@@ -24396,7 +24509,7 @@ impl TuiState {
             }
             all_lines.push(Line::from(vec![Span::raw(" ")]));
         }
-        all_lines
+        (all_lines, message_lines)
     }
 
     fn banner_lines(&self) -> Vec<Line<'static>> {
@@ -25114,6 +25227,7 @@ mod tests {
             transcript_selection: std::cell::Cell::new(None),
             transcript_anchor: std::cell::Cell::new(None),
             transcript_total: std::cell::Cell::new(0),
+            transcript_viewport: std::cell::Cell::new(0),
             model_request_id: 0,
             banner_cache: std::cell::RefCell::new(None),
             orchestration_pending: false,
@@ -42938,6 +43052,66 @@ exit 1
             "/help",
             "a reopened TUI loads the recorded order"
         );
+    }
+
+    #[test]
+    fn find_opens_a_picker_and_jumps_to_the_matching_message() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let mut messages = (0..20)
+            .map(|index| history_message(&thread_id, index))
+            .collect::<Vec<_>>();
+        messages[2].text = "the early needle lives here".to_string();
+        messages[18].text = "a late needle as well".to_string();
+        state.history = messages;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        // Build the transcript cache so message line offsets exist.
+        let _ = render_state(&state, 100, 20);
+
+        handle_command(&mut state, &store, &engine_command_sender, "/find needle");
+        let Overlay::FindPicker { matches, .. } = &state.overlay else {
+            panic!("expected the find picker");
+        };
+        assert_eq!(matches.len(), 2);
+        assert!(matches[0].1.contains("early needle"), "{matches:?}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(
+            state.scroll_offset > 0,
+            "the early match needs a scroll, got {}",
+            state.scroll_offset
+        );
+
+        handle_command(&mut state, &store, &engine_command_sender, "/find needle");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.scroll_offset, 0, "the late match is already visible");
+
+        handle_command(&mut state, &store, &engine_command_sender, "/find absent");
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("no matches for \"absent\""));
     }
 
     #[test]

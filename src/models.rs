@@ -31,7 +31,19 @@ pub fn catalog(provider: ProviderId) -> &'static [&'static str] {
         ProviderId::Cursor => &["composer-2.5"],
         ProviderId::Grok => &["grok-build", "grok-4.6", "grok-4.5"],
         ProviderId::OpenCode => &["anthropic/claude-sonnet-4-5", "openai/gpt-6.1-sol"],
-        ProviderId::Antigravity => &["gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.1-pro", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-argon"],
+        // The ACP server reports these families for a subscription profile.
+        // An API profile serves the Gemini API names instead, so the live
+        // catalog replaces this list whenever it is reachable.
+        ProviderId::Antigravity => &[
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-argon",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+        ],
     }
 }
 

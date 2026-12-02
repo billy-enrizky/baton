@@ -4,6 +4,8 @@
 - The CLI is `agy`; baton spawns `agy acp --gemini-dir <profile> --app-data-dir antigravity-acp`
 - The ACP server requires an explicit `authenticate` with `gemini-api-key` on a fresh profile
 - The model is a config family selected with `session/set_config_option` (`configId: "model"`), not `session/set_model`
+- The catalog depends on the auth mode. A subscription profile reports `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, the orchestrator families, and `claude-opus-5-5`/`claude-sonnet-5-5`. An API profile reports the Gemini API names, including `gemini-3.7-flash`
+- `session/new` returns the model `currentValue` and the live option list. `/model` reads that list, so it never offers a family the server rejects
 - `apiKeyEnv` names the variable baton reads; the child receives `GEMINI_API_KEY`
 - `apiBaseUrl` maps to `GOOGLE_GEMINI_BASE_URL`; it is the endpoint root, not the OpenAI `/v1` base
 - ACP `usage_update` frames report `used` tokens and a positive `size`; Baton maps them to the context used and window, so `/context` and the 80 percent composer warning work for this harness

@@ -1099,7 +1099,13 @@ fn resolve_provider_config_with_source_and_profile(
         (None, ApiKeySource::Missing)
     };
 
-    let fallback_model = crate::models::default_model(provider).to_string();
+    // agy serves one model catalog per auth mode: a subscription profile
+    // reports the Gemini 4 families, while the Gemini API serves the 3.x
+    // flash names. The fallback follows the catalog that belongs to the mode.
+    let fallback_model = match (provider, mode) {
+        (ProviderId::Antigravity, AuthMode::Api) => "gemini-3.7-flash".to_string(),
+        _ => crate::models::default_model(provider).to_string(),
+    };
 
     let effective = EffectiveProviderConfig {
         provider,
@@ -1567,6 +1573,60 @@ mod tests {
             "a blank profile model falls back to the provider default"
         );
         assert_eq!(resolve(Some("")).model, "provider-model");
+    }
+
+    #[test]
+    fn antigravity_defaults_follow_the_auth_mode_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        for name in ["claude-empty", "codex-empty", "opencode-empty"] {
+            std::fs::create_dir_all(home.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            config_path(home.path()),
+            r#"{
+                "antigravity": {"mode": "subscription"},
+                "profiles": {"antigravity": {
+                    "api": {"mode": "api", "api_key": "gateway-key"}
+                }}
+            }"#,
+        )
+        .unwrap();
+        let resolve = |profile: Option<&str>| {
+            resolve_provider_config_pinned(
+                ProviderId::Antigravity,
+                home.path(),
+                home.path(),
+                Some(&home.path().join("claude-empty")),
+                Some(&home.path().join("codex-empty")),
+                Some(&home.path().join("opencode-empty")),
+                profile,
+            )
+        };
+
+        assert_eq!(
+            resolve(None).model,
+            "gemini-4-neon",
+            "a subscription profile serves the ACP families"
+        );
+        assert_eq!(
+            resolve(Some("api")).model,
+            "gemini-3.7-flash",
+            "an API profile serves the Gemini API names"
+        );
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{
+                "antigravity": {"mode": "subscription"},
+                "defaultModels": {"antigravity": "chosen-family"},
+                "profiles": {"antigravity": {
+                    "api": {"mode": "api", "api_key": "gateway-key"}
+                }}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(resolve(None).model, "chosen-family");
+        assert_eq!(resolve(Some("api")).model, "chosen-family");
     }
 
     #[test]

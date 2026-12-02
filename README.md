@@ -718,7 +718,7 @@ On shutdown, the host does the following:
 4. Settles turns and runs whose owner process stopped.
 5. Releases the claim.
 
-Baton refuses a second host with exit code 3 and names the owning process. While a host is live, CLI and MCP clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
+Baton refuses a second host with exit code 3 and names the owning process. While a host is live, CLI clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. `baton mcp` starts read-only instead and names the live host in its initialize instructions, so a hosted agent keeps its read tools. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
 
 ### 11.5 Stdio protocol
 

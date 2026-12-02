@@ -15433,7 +15433,7 @@ fn handle_command(
                 state.notice = Some("use /role <name> or /role off".into());
                 return;
             }
-            if name == "off" || name == "thread" {
+            if name == "off" {
                 match store
                     .lock()
                     .unwrap()

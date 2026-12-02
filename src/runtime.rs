@@ -1459,10 +1459,13 @@ async fn execute_turn(
             &cwd,
             project_root.as_deref(),
         ))?;
-    let prompt_text = crate::memory::expand_memories(&memories, text);
-    let prompt_text = match thread_role.as_deref() {
-        Some(role) => format!("{}\n\n{prompt_text}", role_prompt(home, role)?),
-        None => prompt_text,
+    let expanded_prompt = crate::memory::expand_memories(&memories, text);
+    let (prompt_text, dispatch_prompt) = match thread_role.as_deref() {
+        Some(role) => (
+            format!("{}\n\n{expanded_prompt}", role_prompt(home, role)?),
+            Some(expanded_prompt),
+        ),
+        None => (expanded_prompt, None),
     };
 
     let (prior_messages, turn, session) = {
@@ -1568,7 +1571,9 @@ async fn execute_turn(
             prompt = crate::skill_dispatch::prompt_for_provider_from_in(
                 provider,
                 &prompt,
-                Some(crate::skill_dispatch::current_message(&prompt_text)),
+                Some(crate::skill_dispatch::current_message(
+                    dispatch_prompt.as_deref().unwrap_or(&prompt_text),
+                )),
                 std::path::Path::new(&cwd),
             );
         }
@@ -3256,6 +3261,80 @@ mod tests {
             "{error}"
         );
         assert!(captured.lock().unwrap().is_none(), "provider never started");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_role_prompt_cannot_trigger_skill_dispatch() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let skill = project.join(".claude/skills/demo/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "---\nname: demo\n---\n").unwrap();
+        let roles = home.path().join("roles");
+        std::fs::create_dir_all(&roles).unwrap();
+        std::fs::write(
+            roles.join("orchestrator.md"),
+            "You are Baton's orchestrator. Mention $demo only as policy.",
+        )
+        .unwrap();
+
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "role".into(),
+                cwd: project.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_role(&thread.id, Some("orchestrator"))
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Claude,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Claude), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            true,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(prompt.contains("$demo"), "{prompt}");
+        assert!(!prompt.starts_with("/demo"), "{prompt}");
+        assert!(prompt.ends_with("\n\nnext"), "{prompt}");
     }
 
     #[tokio::test]

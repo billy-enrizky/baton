@@ -350,7 +350,7 @@ One orchestration attempt. A run has a plan, workers, commits, review verdicts, 
 
 A named provider, model, effort, and markdown prompt. Hooks are declared globally in the same roles file. Baton has four roles: orchestrator, planner, implementor, and reviewer.
 
-On a thread with no turns, `/role <name>` pins that role to the thread. The thread switches to the role's harness, model, and effort, and sends the role prompt before every turn. `/role off` clears the pin. The pin does not start an orchestration run.
+On a thread with no turns, `/role <name>` pins that role to the thread. The thread switches to single mode and to the role's harness, model, and effort, and sends the role prompt before every turn. `/role off` clears the pin. The pin does not start an orchestration run.
 
 ### 5.8 Checkpoint
 
@@ -559,7 +559,7 @@ If a worker ends with `BATON_QUESTION: <question>`, the task and run become `nee
 
 The four roles are orchestrator, planner, implementor, and reviewer. Each has a provider, model, optional effort, and a markdown prompt under `~/.baton/roles/<role>.md`. Override models in `~/.baton/roles.json`.
 
-For a single-harness conversation, `/role <name>` pins one role to an empty thread: its harness, model, effort, and prompt shape each turn. This is separate from an orchestration run, which still splits the goal across planner, implementor, and reviewer turns.
+For a single-harness conversation, `/role <name>` pins one role to an empty thread, switches it to single mode, and applies its harness, model, effort, and prompt to each turn. This is separate from an orchestration run, which still splits the goal across planner, implementor, and reviewer turns.
 
 Declared hooks run with a timeout: `before_plan`, `after_plan`, `before_implement`, `after_implement`, `before_review`, and `after_review`. A failing plan hook aborts the run. A failing implement hook fails the task before the commit. A failing review hook marks the review failed.
 
@@ -979,7 +979,7 @@ Baton passes these modes to Claude and Codex. Cursor, Grok, OpenCode, and Antigr
 
 Roles choose the harness, model, effort, and prompt for planning, implementation, and review. Hooks are global declarations in `roles.json`. `/roles` shows the resolved rows. `baton roles --json` exposes the full registry.
 
-`/role <name>` pins one role to an empty thread for a normal conversation, and `/role off` clears it.
+`/role <name>` pins one role to an empty thread, switches it to single mode, and applies that role to every turn; `/role off` clears it.
 
 ### 13.5 Harness config
 

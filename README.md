@@ -797,7 +797,7 @@ Automatic run completion and abandonment, `baton default` and `baton auth` confi
 
 ### 11.9 Attach from another terminal
 
-`baton attach --url <url> [--json]` sends one read-only `status` request over the socket. It prints the host scope, thread count, and running turn count.
+`baton attach --url <url> [--json]` sends one read-only `status` request over the socket. It prints the host scope, thread count, and running turn count. `--threads` lists the host's threads with their provider, working directory, and running turn count, filtered by the grant's project allowlist.
 
 `--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. The cursor is the last message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle, so a client can watch a turn without the TUI.
 
@@ -864,7 +864,7 @@ baton doctor [--json]
 baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
 # in the host terminal: pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
-baton attach --url <url> [--json]  # read a paired host's status over the socket
+baton attach --url <url> [--json] [--threads]  # read a paired host's status or thread list
 baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
 

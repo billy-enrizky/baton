@@ -216,6 +216,22 @@ pub enum Commands {
         /// JSON object mapping prompt ids to a string or array of strings
         #[arg(long, value_name = "JSON", requires = "answer")]
         answers: Option<String>,
+        /// List the host's threads and exit
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "thread",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "after"
+            ]
+        )]
+        threads: bool,
         /// Reuse a key so a retried submit or respond returns the original result
         #[arg(long, value_name = "KEY", requires = "mutation")]
         idempotency_key: Option<String>,
@@ -1301,6 +1317,7 @@ mod tests {
                 url: Some(url),
                 json: true,
                 thread: None,
+                threads: false,
                 messages: false,
                 after: 0,
                 limit: 50,

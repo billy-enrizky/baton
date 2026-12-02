@@ -4746,6 +4746,7 @@ fn run_chat(
         ));
     });
 
+    let shutdown_owner = client_refusal.is_none().then(|| store.clone());
     let result = tui::run_tui(
         store,
         home.clone(),
@@ -4760,6 +4761,13 @@ fn run_chat(
     );
 
     let _ = engine_task.join();
+    if let Some(store) = shutdown_owner {
+        let guard = store.lock().unwrap();
+        let report = process::terminate_own_children(&guard);
+        if std::env::var_os("BATON_DEBUG_PROCESS").is_some() {
+            eprintln!("baton shutdown process sweep: {report:?}");
+        }
+    }
     result
 }
 

@@ -286,6 +286,54 @@ pub fn describe(resources: &HostResources) -> String {
     parts.join(" | ")
 }
 
+/// One tracked provider process ranked by resident memory.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentUsage {
+    pub provider: String,
+    pub pid: u32,
+    pub rss_bytes: u64,
+    pub cpu_percent: f64,
+}
+
+/// Heaviest tracked provider processes first, capped at five rows.
+pub fn rank_agents(rows: &[(String, u32)]) -> Vec<AgentUsage> {
+    let mut agents: Vec<AgentUsage> = rows
+        .iter()
+        .filter_map(|(provider, pid)| {
+            crate::process::usage(*pid).map(|usage| AgentUsage {
+                provider: provider.clone(),
+                pid: *pid,
+                rss_bytes: usage.rss_bytes,
+                cpu_percent: usage.cpu_percent,
+            })
+        })
+        .collect();
+    agents.sort_by(|left, right| {
+        right
+            .rss_bytes
+            .cmp(&left.rss_bytes)
+            .then(left.pid.cmp(&right.pid))
+    });
+    agents.truncate(5);
+    agents
+}
+
+pub fn describe_agents(agents: &[AgentUsage]) -> String {
+    agents
+        .iter()
+        .map(|agent| {
+            format!(
+                "{} pid {} {} {:.1}% cpu",
+                agent.provider,
+                agent.pid,
+                format_bytes_compact(agent.rss_bytes),
+                agent.cpu_percent
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 pub fn status_line(home: &Path) -> String {
     format!("resources: {}", describe(&HostResources::sample(home)))
 }
@@ -646,6 +694,20 @@ mod tests {
         let combined = badge(&both).unwrap();
         assert_eq!(combined.text, "! mem 6% | !! disk 4.0G");
         assert_eq!(combined.level, Level::Severe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rank_agents_samples_a_live_process_and_describes_it() {
+        let pid = std::process::id();
+        let agents = rank_agents(&[("codex".to_string(), pid)]);
+        assert_eq!(agents.len(), 1, "{agents:?}");
+        assert_eq!(agents[0].provider, "codex");
+        assert_eq!(agents[0].pid, pid);
+        assert!(agents[0].rss_bytes > 0);
+        let text = describe_agents(&agents);
+        assert!(text.contains("codex pid"), "{text}");
+        assert!(text.contains("% cpu"), "{text}");
     }
 
     #[test]

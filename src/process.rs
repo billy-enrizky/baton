@@ -266,6 +266,33 @@ pub fn reap_orphans(store: &BatonStore) -> Result<ReapReport> {
     reap_rows(store, store.list_provider_processes()?, true)
 }
 
+/// Stops every recorded provider child owned by this process. The TUI calls
+/// it after its engine joins, so a quit leaves no child row behind even when
+/// an adapter never reached its cleanup closure.
+#[cfg(unix)]
+pub fn terminate_own_children(store: &BatonStore) -> Result<ReapReport> {
+    let owner_pid = std::process::id();
+    let owner_start = current_process_start();
+    let rows = store
+        .list_provider_processes()?
+        .into_iter()
+        .filter(|row| row.owner_pid == owner_pid)
+        .filter(|row| match owner_start.as_deref() {
+            Some(start) => row
+                .owner_start
+                .as_deref()
+                .is_none_or(|owner| owner == start),
+            None => true,
+        })
+        .collect();
+    reap_rows(store, rows, false)
+}
+
+#[cfg(not(unix))]
+pub fn terminate_own_children(_store: &BatonStore) -> Result<ReapReport> {
+    Ok(ReapReport::default())
+}
+
 /// Stops every recorded provider child that belongs to one host generation.
 /// Each child still has to pass the recorded command and start-time identity
 /// check before any signal is sent.
@@ -704,6 +731,36 @@ mod tests {
         assert_eq!(usage.cpu_percent, 12.5);
         assert!(parse_usage("").is_none());
         assert!(parse_usage("not-a-number").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_own_children_stops_a_recorded_child_and_removes_its_row() {
+        let store = crate::store::BatonStore::memory().unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let guard = ChildGuard(child);
+        let pid = guard.0.id();
+        let start = process_start(pid);
+        store
+            .record_provider_process(
+                pid,
+                crate::types::ProviderId::Codex,
+                None,
+                "sleep 30",
+                start.as_deref(),
+                "/tmp",
+                std::process::id(),
+                current_process_start().as_deref(),
+                None,
+            )
+            .unwrap();
+        let report = terminate_own_children(&store).unwrap();
+        assert_eq!(report.reaped.len(), 1, "{report:?}");
+        assert!(store.list_provider_processes().unwrap().is_empty());
+        assert!(!process_identity_alive(pid, start.as_deref()));
     }
 
     struct ChildGuard(std::process::Child);

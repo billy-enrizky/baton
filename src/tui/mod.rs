@@ -1368,6 +1368,7 @@ impl OpenThreadTab {
 #[derive(Default)]
 struct ThreadRunState {
     running: bool,
+    submit_pending: bool,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
@@ -1443,6 +1444,7 @@ pub struct TuiState {
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
     git_pr_scroll_max: std::cell::Cell<usize>,
     running: bool,
+    submit_pending: bool,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
@@ -1668,6 +1670,7 @@ pub fn run_tui(
         suggestion_cache: std::cell::RefCell::new(None),
         git_pr_scroll_max: std::cell::Cell::new(0),
         running: false,
+        submit_pending: false,
         queued_provider: None,
         streaming_text: String::new(),
         tool_lines: Vec::new(),
@@ -2540,12 +2543,14 @@ fn apply_engine_event(
                 if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
+                    run.submit_pending = false;
                     run.queued_provider = Some(provider.clone());
                     run.streaming_text.clear();
                     run.tool_lines.clear();
                 }
                 return;
             }
+            state.submit_pending = false;
             state.running = true;
             state.notice = Some(format!(
                 "queued for {provider}; waiting for that provider's active turn to finish"
@@ -2570,12 +2575,14 @@ fn apply_engine_event(
                 if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
+                    run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.tool_lines.clear();
                 }
                 return;
             }
+            state.submit_pending = false;
             state.running = true;
             state.queued_provider = None;
             state.streaming_text.clear();
@@ -2637,6 +2644,7 @@ fn apply_engine_event(
                 if let Some(title) = title {
                     let run = state.background_runs.entry(thread_id.clone()).or_default();
                     run.running = false;
+                    run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.tool_lines.clear();
@@ -2665,6 +2673,7 @@ fn apply_engine_event(
             }
             state.suggestion_cache.borrow_mut().take();
             state.ring_attention();
+            state.submit_pending = false;
             state.running = false;
             state.queued_provider = None;
             state.streaming_text.clear();
@@ -2854,6 +2863,14 @@ fn apply_engine_event(
                 child.error = Some(reason.clone());
             }
             if thread_id == state.thread.id {
+                let rejected_pending_submit = state.submit_pending;
+                state.submit_pending = false;
+                if rejected_pending_submit {
+                    state.running = false;
+                    state.queued_provider = None;
+                    state.streaming_text.clear();
+                    state.tool_lines.clear();
+                }
                 if retry {
                     state.notice = Some(format!("{reason}; retry not queued"));
                 } else {
@@ -2866,6 +2883,7 @@ fn apply_engine_event(
             } else {
                 if let Some(run) = state.background_runs.get_mut(&thread_id) {
                     run.running = false;
+                    run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
                     run.tool_lines.clear();
@@ -14190,7 +14208,7 @@ fn dispatch_submit(
     state.persist_thread_state(store);
     state.clear_plans_for(&state.thread.id.clone());
     push_pending_user_message(state, &text);
-    let _ = engine_command_sender.send(EngineCommand::Submit {
+    let sent = engine_command_sender.send(EngineCommand::Submit {
         thread_id,
         text,
         permission_mode,
@@ -14199,6 +14217,17 @@ fn dispatch_submit(
         retry: options.retry,
         drain_queued: options.drain_queued,
     });
+    if sent.is_ok() {
+        state.running = true;
+        state.submit_pending = true;
+        state.queued_provider = None;
+        state.streaming_text.clear();
+        state.tool_lines.clear();
+    } else {
+        state.running = false;
+        state.submit_pending = false;
+        state.notice = Some("cannot reach the engine".into());
+    }
 }
 
 fn retry_blocked_reason(
@@ -26487,12 +26516,14 @@ impl TuiState {
     fn save_run_state(&mut self) {
         let run = ThreadRunState {
             running: self.running,
+            submit_pending: self.submit_pending,
             queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
         };
         if run.running
+            || run.submit_pending
             || run.queued_provider.is_some()
             || !run.streaming_text.is_empty()
             || !run.tool_lines.is_empty()
@@ -26504,6 +26535,7 @@ impl TuiState {
         }
         self.running = false;
         self.queued_provider = None;
+        self.submit_pending = false;
     }
 
     /// Restores the live turn buffers for the thread that just became active.
@@ -26511,6 +26543,7 @@ impl TuiState {
         match self.background_runs.remove(&self.thread.id) {
             Some(run) => {
                 self.running = run.running;
+                self.submit_pending = run.submit_pending;
                 self.queued_provider = run.queued_provider;
                 self.streaming_text = run.streaming_text;
                 self.tool_lines = run.tool_lines;
@@ -26518,6 +26551,7 @@ impl TuiState {
             }
             None => {
                 self.running = false;
+                self.submit_pending = false;
                 self.queued_provider = None;
                 self.streaming_text.clear();
                 self.tool_lines.clear();
@@ -26953,6 +26987,7 @@ mod tests {
             suggestion_cache: std::cell::RefCell::new(None),
             git_pr_scroll_max: std::cell::Cell::new(0),
             running: false,
+            submit_pending: false,
             queued_provider: None,
             streaming_text: String::new(),
             tool_lines: Vec::new(),
@@ -27747,6 +27782,9 @@ mod tests {
             }
             _ => panic!("expected a submit"),
         }
+        // The retry has been accepted; finish it before probing another retry.
+        state.running = false;
+        state.submit_pending = false;
 
         handle_command(&mut state, &store, &engine_command_sender, "/retry 2");
         assert!(engine_command_receiver.try_recv().is_err());
@@ -31628,6 +31666,7 @@ mod tests {
             state.thread.id.clone(),
             ThreadRunState {
                 running: true,
+                submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
                 tool_lines: Vec::new(),
@@ -32547,6 +32586,12 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
+        assert!(
+            state.running,
+            "the spinner starts as soon as the send lands"
+        );
+        assert!(state.submit_pending);
+        assert!(state.needs_animation());
         assert!(state.input.is_empty(), "the composer clears on send");
         let last = state.history.last().expect("pending user row");
         assert_eq!(last.role, "user");
@@ -32554,10 +32599,65 @@ mod tests {
         assert_eq!(last.id, 0, "the row waits for the engine turn number");
         let rendered = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(rendered.contains("show this at once"), "{rendered}");
+        assert!(rendered.contains("Thinking"), "{rendered}");
         match receiver.try_recv() {
             Ok(EngineCommand::Submit { text, .. }) => assert_eq!(text, "show this at once"),
             _ => panic!("expected a submit command"),
         }
+    }
+
+    #[test]
+    fn a_rejected_pending_submit_clears_the_spinner_and_requeues() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Single;
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("retry after rejection".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(state.running);
+        assert!(state.submit_pending);
+        match receiver.try_recv() {
+            Ok(EngineCommand::Submit { text, .. }) => {
+                assert_eq!(text, "retry after rejection")
+            }
+            _ => panic!("expected a submit command"),
+        }
+
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id,
+                text: "retry after rejection".into(),
+                reason: "provider refused the prompt".into(),
+                retry: false,
+            },
+            &engine_command_sender,
+        );
+
+        assert!(!state.running);
+        assert!(!state.submit_pending);
+        assert_eq!(
+            state.queued_messages,
+            vec!["retry after rejection".to_string()]
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&state.thread.id)
+                .unwrap(),
+            vec!["retry after rejection".to_string()]
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("provider refused the prompt"), "{notice}");
     }
 
     #[test]
@@ -48536,6 +48636,63 @@ exit 1
         assert_eq!(state.input, "draft two");
     }
 
+    #[test]
+    fn a_pending_submit_survives_a_tab_switch_until_started() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        assert_eq!(state.thread.id, first);
+        state.running = true;
+        state.submit_pending = true;
+        state.save_run_state();
+        let saved = state.background_runs.get(&first).expect("saved run");
+        assert!(saved.running);
+        assert!(saved.submit_pending);
+
+        state.thread = state
+            .open_tabs
+            .iter()
+            .find(|tab| tab.id() == second)
+            .expect("second tab")
+            .thread
+            .clone();
+        state.restore_run_state();
+        assert!(!state.running);
+        assert!(!state.submit_pending);
+
+        state.thread = state
+            .open_tabs
+            .iter()
+            .find(|tab| tab.id() == first)
+            .expect("first tab")
+            .thread
+            .clone();
+        state.restore_run_state();
+        assert_eq!(state.thread.id, first);
+        assert!(state.running);
+        assert!(state.submit_pending);
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnRejected {
+                thread_id: first.clone(),
+                text: "pending submit".into(),
+                reason: "provider refused the prompt".into(),
+                retry: false,
+            },
+            &sender,
+        );
+        assert!(!state.running);
+        assert!(!state.submit_pending);
+        assert_eq!(state.queued_messages, vec!["pending submit".to_string()]);
+        assert_eq!(
+            store.lock().unwrap().list_queued_messages(&first).unwrap(),
+            vec!["pending submit".to_string()]
+        );
+    }
+
     fn two_thread_state(
         home: &std::path::Path,
         store: &Arc<Mutex<BatonStore>>,
@@ -49545,6 +49702,10 @@ exit 1
             matches!(receiver.try_recv(), Ok(EngineCommand::Submit { .. })),
             "s must run a single harness"
         );
+        // The optimistic submit state belongs to the turn that just started.
+        // Finish it before testing a second orchestration prompt.
+        state.running = false;
+        state.submit_pending = false;
 
         dispatch_message(
             &mut state,

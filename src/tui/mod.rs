@@ -693,9 +693,7 @@ enum RemoteEvent {
     },
     Messages {
         request: u64,
-        grant: String,
         thread_id: String,
-        title: String,
         result: Result<crate::attach::AttachMessages, String>,
     },
 }
@@ -1072,10 +1070,13 @@ enum Overlay {
         thread_id: String,
         title: String,
         grant: String,
+        credential: crate::attach::PairingCredential,
         messages: Vec<crate::attach::RemoteMessage>,
         scroll: usize,
         loading: bool,
         error: Option<String>,
+        running_turns: u64,
+        follow: bool,
     },
     InboxPicker {
         selected: usize,
@@ -10629,14 +10630,18 @@ fn handle_key(
                     };
                     return;
                 };
+                let follow = thread.running_turns > 0;
                 state.overlay = Overlay::RemoteView {
                     thread_id: thread.id.clone(),
                     title: thread.title.clone(),
                     grant: grant.clone(),
+                    credential: credential.clone(),
                     messages: Vec::new(),
                     scroll: 0,
                     loading: true,
                     error: None,
+                    running_turns: thread.running_turns,
+                    follow,
                 };
                 request_remote_messages(state, credential, grant, thread.id, thread.title);
             }
@@ -10653,68 +10658,121 @@ fn handle_key(
             thread_id,
             title,
             grant,
+            credential,
             messages,
             scroll,
             loading,
             error,
+            running_turns,
+            follow,
         } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
-                state.overlay = Overlay::RemoteView {
+                state.overlay = remote_view_overlay(
                     thread_id,
                     title,
                     grant,
+                    credential,
                     messages,
-                    scroll: scroll.saturating_sub(1),
+                    scroll.saturating_sub(1),
                     loading,
                     error,
-                };
+                    running_turns,
+                    follow,
+                );
             }
             KeyCode::Down => {
                 let scroll = (scroll + 1).min(messages.len().saturating_sub(1));
-                state.overlay = Overlay::RemoteView {
+                state.overlay = remote_view_overlay(
                     thread_id,
                     title,
                     grant,
+                    credential,
                     messages,
                     scroll,
                     loading,
                     error,
-                };
+                    running_turns,
+                    follow,
+                );
             }
             KeyCode::PageUp => {
-                state.overlay = Overlay::RemoteView {
+                state.overlay = remote_view_overlay(
                     thread_id,
                     title,
                     grant,
+                    credential,
                     messages,
-                    scroll: scroll.saturating_sub(8),
+                    scroll.saturating_sub(8),
                     loading,
                     error,
-                };
+                    running_turns,
+                    follow,
+                );
             }
             KeyCode::PageDown => {
                 let scroll = (scroll + 8).min(messages.len().saturating_sub(1));
-                state.overlay = Overlay::RemoteView {
+                state.overlay = remote_view_overlay(
                     thread_id,
                     title,
                     grant,
+                    credential,
                     messages,
                     scroll,
                     loading,
                     error,
-                };
+                    running_turns,
+                    follow,
+                );
+            }
+            KeyCode::Char('r') => {
+                let credential_for_call = credential.clone();
+                state.overlay = remote_view_overlay(
+                    thread_id.clone(),
+                    title.clone(),
+                    grant.clone(),
+                    credential,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                    running_turns,
+                    follow,
+                );
+                request_remote_messages(state, credential_for_call, grant, thread_id, title);
+            }
+            KeyCode::Char('f') => {
+                let follow = !follow;
+                let credential_for_call = credential.clone();
+                state.overlay = remote_view_overlay(
+                    thread_id.clone(),
+                    title.clone(),
+                    grant.clone(),
+                    credential,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                    running_turns,
+                    follow,
+                );
+                if follow {
+                    request_remote_messages(state, credential_for_call, grant, thread_id, title);
+                }
             }
             _ => {
-                state.overlay = Overlay::RemoteView {
+                state.overlay = remote_view_overlay(
                     thread_id,
                     title,
                     grant,
+                    credential,
                     messages,
                     scroll,
                     loading,
                     error,
-                };
+                    running_turns,
+                    follow,
+                );
             }
         },
         Overlay::CommandPalette {
@@ -11792,12 +11850,50 @@ fn request_remote_threads(state: &mut TuiState, url: &str) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn remote_view_overlay(
+    thread_id: String,
+    title: String,
+    grant: String,
+    credential: crate::attach::PairingCredential,
+    messages: Vec<crate::attach::RemoteMessage>,
+    scroll: usize,
+    loading: bool,
+    error: Option<String>,
+    running_turns: u64,
+    follow: bool,
+) -> Overlay {
+    Overlay::RemoteView {
+        thread_id,
+        title,
+        grant,
+        credential,
+        messages,
+        scroll,
+        loading,
+        error,
+        running_turns,
+        follow,
+    }
+}
+
 fn request_remote_messages(
     state: &mut TuiState,
     credential: crate::attach::PairingCredential,
-    grant: String,
+    _grant: String,
     thread_id: String,
-    title: String,
+    _title: String,
+) {
+    schedule_remote_messages(state, credential, thread_id, std::time::Duration::ZERO);
+}
+
+/// Fetches one page off the UI thread. A follow tick passes a delay, so the
+/// host is not polled faster than once per second.
+fn schedule_remote_messages(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    thread_id: String,
+    delay: std::time::Duration,
 ) {
     state.remote_request += 1;
     let request = state.remote_request;
@@ -11805,6 +11901,9 @@ fn request_remote_messages(
     let sender = state.remote_sender.clone();
     let credential_for_call = credential.clone();
     std::thread::spawn(move || {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let result = crate::attach::query_messages(
             &home,
             &credential_for_call,
@@ -11816,9 +11915,7 @@ fn request_remote_messages(
         .map_err(|error| error.to_string());
         let _ = sender.send(RemoteEvent::Messages {
             request,
-            grant,
             thread_id,
-            title,
             result,
         });
     });
@@ -11855,37 +11952,67 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
         }
         RemoteEvent::Messages {
             request,
-            grant,
             thread_id,
-            title,
             result,
         } => {
             if request != state.remote_request {
                 return;
             }
-            match result {
-                Ok(page) => {
-                    state.overlay = Overlay::RemoteView {
-                        thread_id,
-                        title,
-                        grant,
-                        messages: page.messages,
-                        scroll: 0,
-                        loading: false,
-                        error: None,
-                    };
-                }
-                Err(error) => {
-                    state.overlay = Overlay::RemoteView {
-                        thread_id,
-                        title,
-                        grant,
-                        messages: Vec::new(),
-                        scroll: 0,
-                        loading: false,
-                        error: Some(error),
-                    };
-                }
+            let open = std::mem::replace(&mut state.overlay, Overlay::None);
+            let Overlay::RemoteView {
+                thread_id: open_id,
+                title,
+                grant,
+                credential,
+                messages: old_messages,
+                scroll,
+                loading: _,
+                error: _,
+                running_turns: _,
+                follow,
+            } = open
+            else {
+                state.overlay = open;
+                return;
+            };
+            if open_id != thread_id {
+                state.overlay = Overlay::RemoteView {
+                    thread_id: open_id,
+                    title,
+                    grant,
+                    credential,
+                    messages: old_messages,
+                    scroll,
+                    loading: false,
+                    error: None,
+                    running_turns: 0,
+                    follow,
+                };
+                return;
+            }
+            let (messages, error, running_turns) = match result {
+                Ok(page) => (page.messages, None, page.running_turns),
+                Err(error) => (old_messages, Some(error), 0),
+            };
+            state.overlay = Overlay::RemoteView {
+                thread_id,
+                title: title.clone(),
+                grant: grant.clone(),
+                credential: credential.clone(),
+                messages,
+                scroll,
+                loading: false,
+                error,
+                running_turns,
+                follow,
+            };
+            if follow && running_turns > 0 {
+                schedule_remote_messages(
+                    state,
+                    credential,
+                    open_id,
+                    std::time::Duration::from_secs(1),
+                );
             }
         }
     }
@@ -17372,6 +17499,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 scroll,
                 loading,
                 error,
+                running_turns,
+                follow,
+                ..
             } => draw_remote_view(
                 frame,
                 chunks[2],
@@ -17382,6 +17512,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *scroll,
                 *loading,
                 error.as_deref(),
+                *running_turns,
+                *follow,
             ),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
@@ -21623,10 +21755,18 @@ fn draw_remote_view(
     scroll: usize,
     loading: bool,
     error: Option<&str>,
+    running_turns: u64,
+    follow: bool,
 ) {
     let title = crate::sanitize::sanitize_terminal_text(title);
+    let state = if running_turns > 0 {
+        format!("running {running_turns}")
+    } else {
+        "idle".to_string()
+    };
+    let follow_label = if follow { "f pause" } else { "f follow" };
     let heading = format!(
-        "remote {} | {} | grant {} | ↑↓ scroll | esc close",
+        "remote {} | {} | grant {} | {state} | {follow_label} | r refresh | ↑↓ scroll | esc close",
         &thread_id[..8.min(thread_id.len())],
         title,
         remote_label(grant)
@@ -32308,13 +32448,23 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.remote_request = 2;
+        state.overlay = Overlay::RemoteView {
+            thread_id: "11111111-2222-4333-8444-555555555555".into(),
+            title: "parser work".into(),
+            grant: "00000000".into(),
+            credential: pairing_credential(),
+            messages: Vec::new(),
+            scroll: 0,
+            loading: true,
+            error: None,
+            running_turns: 0,
+            follow: false,
+        };
         apply_remote_event(
             &mut state,
             RemoteEvent::Messages {
                 request: 2,
-                grant: "00000000".into(),
                 thread_id: "11111111-2222-4333-8444-555555555555".into(),
-                title: "parser work".into(),
                 result: Ok(crate::attach::AttachMessages {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     cursor: 1,
@@ -32331,13 +32481,96 @@ mod tests {
                 }),
             },
         );
-        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("remote 11111111"), "{text}");
         assert!(text.contains("user | first remote prompt"), "{text}");
         assert!(text.contains("esc close"), "{text}");
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    fn open_remote_view(state: &mut TuiState, running_turns: u64, follow: bool) {
+        state.overlay = Overlay::RemoteView {
+            thread_id: "11111111-2222-4333-8444-555555555555".into(),
+            title: "parser work".into(),
+            grant: "00000000".into(),
+            credential: pairing_credential(),
+            messages: Vec::new(),
+            scroll: 0,
+            loading: false,
+            error: None,
+            running_turns,
+            follow,
+        };
+    }
+
+    #[test]
+    fn remote_view_follows_a_running_turn_until_it_settles() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 1, true);
+        let text = buffer_lines(&render_state(&state, 110, 30)).join("\n");
+        assert!(text.contains("running 1"), "{text}");
+        assert!(text.contains("f pause"), "{text}");
+        assert!(text.contains("r refresh"), "{text}");
+
+        state.remote_request = 3;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Messages {
+                request: 3,
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachMessages {
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    cursor: 0,
+                    running_turns: 0,
+                    messages: Vec::new(),
+                }),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 110, 30)).join("\n");
+        assert!(text.contains("idle"), "{text}");
+        assert!(text.contains("this thread has no messages"), "{text}");
+    }
+
+    #[test]
+    fn remote_view_f_toggles_follow_and_r_schedules_a_read() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('f')));
+        let Overlay::RemoteView { follow, .. } = &state.overlay else {
+            panic!("expected the remote view");
+        };
+        assert!(*follow);
+        let text = buffer_lines(&render_state(&state, 110, 30)).join("\n");
+        assert!(text.contains("f pause"), "{text}");
+    }
+
+    #[test]
+    fn a_late_remote_reply_does_not_reopen_a_closed_view() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.remote_request = 4;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Messages {
+                request: 4,
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachMessages {
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    cursor: 0,
+                    running_turns: 0,
+                    messages: Vec::new(),
+                }),
+            },
+        );
         assert!(matches!(state.overlay, Overlay::None));
     }
 

@@ -1527,6 +1527,21 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
         let grant = grant.expect("questions requires a verified grant");
         return questions_request(engine, &grant, id, &value);
     }
+    if command == "status" || command == "messages" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        let result = if command == "status" {
+            status(store, value.get("args"), Some(grant))
+        } else {
+            messages(store, value.get("args"), Some(grant))
+        };
+        return match result {
+            Ok(mut response) => {
+                response["id"] = id;
+                response
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
     handle_line(store, line).unwrap_or_else(|| {
         error_response(
             id,
@@ -2173,7 +2188,11 @@ fn claim_json(claim: &HostClaimRow) -> Value {
     })
 }
 
-fn status(store: &BatonStore, args: Option<&Value>) -> Result<Value> {
+fn status(
+    store: &BatonStore,
+    args: Option<&Value>,
+    grant: Option<&crate::store::GrantSummary>,
+) -> Result<Value> {
     let thread = match args {
         None | Some(Value::Null) => None,
         Some(Value::Object(args)) => match args.get("thread") {
@@ -2185,12 +2204,24 @@ fn status(store: &BatonStore, args: Option<&Value>) -> Result<Value> {
     };
     match thread {
         Some(thread) => {
-            if store.get_thread(thread)?.is_none() {
+            let Some(row) = store.get_thread(thread)? else {
                 return Ok(error_response(
                     Value::Null,
                     "not_found",
                     format!("no thread matches {thread}"),
                 ));
+            };
+            if let Some(grant) = grant {
+                if !crate::grants::allows_project(
+                    &grant.project_allowlist,
+                    std::path::Path::new(&row.cwd),
+                ) {
+                    return Ok(error_response(
+                        Value::Null,
+                        "not_permitted",
+                        format!("thread {thread} is outside the grant's project allowlist"),
+                    ));
+                }
             }
             Ok(response(
                 Value::Null,
@@ -2201,14 +2232,42 @@ fn status(store: &BatonStore, args: Option<&Value>) -> Result<Value> {
                 }),
             ))
         }
-        None => Ok(response(
-            Value::Null,
-            json!({
-                "scope": "host",
-                "threads": store.list_threads(None)?.len(),
-                "running_turns": store.count_open_turns(None)?,
-            }),
-        )),
+        None => {
+            let scoped = grant.is_some_and(|grant| !grant.project_allowlist.is_empty());
+            if !scoped {
+                return Ok(response(
+                    Value::Null,
+                    json!({
+                        "scope": "host",
+                        "threads": store.list_threads(None)?.len(),
+                        "running_turns": store.count_open_turns(None)?,
+                    }),
+                ));
+            }
+            let grant = grant.expect("a scoped status carries its grant");
+            let rows: Vec<_> = store
+                .list_threads(None)?
+                .into_iter()
+                .filter(|row| {
+                    crate::grants::allows_project(
+                        &grant.project_allowlist,
+                        std::path::Path::new(&row.cwd),
+                    )
+                })
+                .collect();
+            let mut running_turns = 0;
+            for row in &rows {
+                running_turns += store.count_open_turns(Some(&row.id))?;
+            }
+            Ok(response(
+                Value::Null,
+                json!({
+                    "scope": "host",
+                    "threads": rows.len(),
+                    "running_turns": running_turns,
+                }),
+            ))
+        }
     }
 }
 
@@ -2224,7 +2283,11 @@ fn message_json(message: &crate::store::MessageRow) -> Value {
     })
 }
 
-fn messages(store: &BatonStore, args: Option<&Value>) -> Result<Value> {
+fn messages(
+    store: &BatonStore,
+    args: Option<&Value>,
+    grant: Option<&crate::store::GrantSummary>,
+) -> Result<Value> {
     let args = match args {
         None | Some(Value::Null) => anyhow::bail!("messages args must name a thread"),
         Some(Value::Object(args)) => args,
@@ -2248,12 +2311,24 @@ fn messages(store: &BatonStore, args: Option<&Value>) -> Result<Value> {
             .map(|limit| (limit as usize).clamp(1, 200))
             .ok_or_else(|| anyhow::anyhow!("messages args.limit must be an integer"))?,
     };
-    if store.get_thread(thread)?.is_none() {
+    let Some(row) = store.get_thread(thread)? else {
         return Ok(error_response(
             Value::Null,
             "not_found",
             format!("no thread matches {thread}"),
         ));
+    };
+    if let Some(grant) = grant {
+        if !crate::grants::allows_project(
+            &grant.project_allowlist,
+            std::path::Path::new(&row.cwd),
+        ) {
+            return Ok(error_response(
+                Value::Null,
+                "not_permitted",
+                format!("thread {thread} is outside the grant's project allowlist"),
+            ));
+        }
     }
     let rows = store.list_messages_after(thread, after, limit)?;
     let cursor = rows.last().map(|message| message.id).unwrap_or(after);
@@ -2322,14 +2397,14 @@ pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
             )),
             Err(error) => Some(error_response(id.clone(), "internal", error.to_string())),
         },
-        "status" => match status(store, object.get("args")) {
+        "status" => match status(store, object.get("args"), None) {
             Ok(mut value) => {
                 value["id"] = id.clone();
                 Some(value)
             }
             Err(error) => Some(error_response(id.clone(), "internal", error.to_string())),
         },
-        "messages" => match messages(store, object.get("args")) {
+        "messages" => match messages(store, object.get("args"), None) {
             Ok(mut value) => {
                 value["id"] = id.clone();
                 Some(value)
@@ -2958,6 +3033,143 @@ mod tests {
             .submit_turn(&thread.id, ProviderId::Codex, None, "open", false)
             .unwrap();
         (dir, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_verbs_follow_the_project_allowlist() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (inside, store) = claimed_store();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_thread = store
+            .create_thread(NewThread {
+                title: "outside".into(),
+                cwd: outside.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(
+                &outside_thread.id,
+                1,
+                "user",
+                Some("codex"),
+                None,
+                "outside secret prompt",
+            )
+            .unwrap();
+        let inside_thread = store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .find(|thread| thread.title == "protocol")
+            .expect("the inside thread");
+        store
+            .add_message(
+                &inside_thread.id,
+                1,
+                "user",
+                Some("codex"),
+                None,
+                "inside prompt",
+            )
+            .unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let mut scoped_request = GrantRequest::new(vec![Scope::Read]);
+        scoped_request.project_allowlist = vec![inside
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()];
+        let scoped = mint(&store, home.path(), &scoped_request).unwrap();
+        let open = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = |grant: &crate::grants::MintedGrant, id: u64, command: &str, args: String| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"{command}","grant_id":"{}","secret":"{}","args":{args}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let denied_status = handle_socket_line(
+            &store,
+            &request(
+                &scoped,
+                1,
+                "status",
+                format!(r#"{{"thread":"{}"}}"#, outside_thread.id),
+            ),
+            None,
+        );
+        assert_eq!(denied_status["error"]["code"], "not_permitted");
+        let denied_messages = handle_socket_line(
+            &store,
+            &request(
+                &scoped,
+                2,
+                "messages",
+                format!(r#"{{"thread":"{}"}}"#, outside_thread.id),
+            ),
+            None,
+        );
+        assert_eq!(denied_messages["error"]["code"], "not_permitted");
+
+        let host_status = handle_socket_line(
+            &store,
+            &request(&scoped, 3, "status", r#"{"thread":null}"#.to_string()),
+            None,
+        );
+        assert_eq!(host_status["result"]["threads"], 1, "{host_status}");
+        assert_eq!(host_status["result"]["running_turns"], 1);
+
+        let allowed_status = handle_socket_line(
+            &store,
+            &request(
+                &scoped,
+                4,
+                "status",
+                format!(r#"{{"thread":"{}"}}"#, inside_thread.id),
+            ),
+            None,
+        );
+        assert_eq!(allowed_status["result"]["scope"], "thread", "{allowed_status}");
+        let allowed_messages = handle_socket_line(
+            &store,
+            &request(
+                &scoped,
+                5,
+                "messages",
+                format!(r#"{{"thread":"{}"}}"#, inside_thread.id),
+            ),
+            None,
+        );
+        assert_eq!(
+            allowed_messages["result"]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["text"],
+            "inside prompt"
+        );
+
+        let open_messages = handle_socket_line(
+            &store,
+            &request(
+                &open,
+                6,
+                "messages",
+                format!(r#"{{"thread":"{}"}}"#, outside_thread.id),
+            ),
+            None,
+        );
+        assert_eq!(
+            open_messages["result"]["messages"][0]["text"],
+            "outside secret prompt"
+        );
     }
 
     #[cfg(unix)]

@@ -59,6 +59,8 @@ pub struct ThreadRow {
     /// The repository identity in effect when the thread was created. Worktree
     /// threads keep it after the worktree directory is removed.
     pub project_root: Option<String>,
+    /// The role whose prompt shapes this thread's turns, when pinned.
+    pub role: Option<String>,
 }
 
 /// Why an archive or unarchive did or did not change a thread. A running turn
@@ -591,7 +593,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -1049,6 +1051,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_processes", "host_id"),
     ("audit_events", "target"),
     ("turn_auto_continuations", "created_at"),
+    ("threads", "role"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -1090,6 +1093,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     )?;
     ensure_column(db, "provider_sessions", "profile", "TEXT")?;
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
+    ensure_column(db, "threads", "role", "TEXT")?;
     ensure_column(db, "turns", "owner_grant_id", "TEXT")?;
     ensure_column(db, "turns", "owner_pid", "INTEGER")?;
     ensure_column(db, "turns", "owner_start", "TEXT")?;
@@ -1390,6 +1394,7 @@ fn map_thread(row: &rusqlite::Row) -> rusqlite::Result<ThreadRow> {
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
         project_root: row.get(17)?,
+        role: row.get(18)?,
     })
 }
 
@@ -1442,11 +1447,11 @@ fn map_orchestration_task(row: &rusqlite::Row) -> rusqlite::Result<Orchestration
     })
 }
 
-const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root";
+const THREAD_COLUMNS: &str = "id, title, cwd, current_provider, current_model, created_at, updated_at, permission_mode, goal, goal_paused, session_mode, reasoning_effort, pinned, pin_order_key, snoozed_at, snoozed_until, archived_at, project_root, role";
 
 /// The same list with table aliases, for queries that join another table.
 /// Keep the order identical to `THREAD_COLUMNS`: `map_thread` reads positions.
-const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root";
+const THREAD_COLUMNS_ALIASED: &str = "t.id, t.title, t.cwd, t.current_provider, t.current_model, t.created_at, t.updated_at, t.permission_mode, t.goal, t.goal_paused, t.session_mode, t.reasoning_effort, t.pinned, t.pin_order_key, t.snoozed_at, t.snoozed_until, t.archived_at, t.project_root, t.role";
 
 /// Per-project prompt history cap, Claude Code style.
 pub const PROMPT_HISTORY_LIMIT: i64 = 100;
@@ -1676,6 +1681,7 @@ impl BatonStore {
             snoozed_until: None,
             archived_at: None,
             project_root,
+            role: None,
             created_at: now.clone(),
             updated_at: now,
         })
@@ -1782,7 +1788,7 @@ impl BatonStore {
         let now = now_iso();
         let tx = self.write()?;
         tx.execute(
-            "INSERT INTO threads (id, title, cwd, current_provider, current_model, reasoning_effort, permission_mode, goal, goal_paused, session_mode, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO threads (id, title, cwd, current_provider, current_model, reasoning_effort, permission_mode, goal, goal_paused, session_mode, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 id,
                 title,
@@ -1794,6 +1800,7 @@ impl BatonStore {
                 source.goal,
                 source.goal_paused as i64,
                 source.session_mode.as_str(),
+                source.role,
                 now,
                 now,
             ],
@@ -2283,6 +2290,7 @@ impl BatonStore {
             snoozed_until: None,
             archived_at: None,
             project_root: None,
+            role: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -2693,6 +2701,30 @@ impl BatonStore {
         self.write_execute(
             "UPDATE threads SET current_model = ?, updated_at = ? WHERE id = ?",
             params![model, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_role_pin(
+        &self,
+        id: &str,
+        provider: impl Into<crate::types::ProviderKey>,
+        model: &str,
+        effort: Option<&str>,
+        role: &str,
+    ) -> Result<()> {
+        let provider: crate::types::ProviderKey = provider.into();
+        self.write_execute(
+            "UPDATE threads SET current_provider = ?, current_model = ?, reasoning_effort = ?, role = ?, updated_at = ? WHERE id = ?",
+            params![provider.as_str(), model, effort, role, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_thread_role(&self, id: &str, role: Option<&str>) -> Result<()> {
+        self.write_execute(
+            "UPDATE threads SET role = ?, updated_at = ? WHERE id = ?",
+            params![role, now_iso(), id],
         )?;
         Ok(())
     }
@@ -3451,6 +3483,7 @@ impl BatonStore {
                         created_at: row.get(5)?,
                         updated_at: row.get(6)?,
                         project_root: row.get(17)?,
+                        role: row.get(18)?,
                     })
                 },
             )

@@ -350,6 +350,8 @@ One orchestration attempt. A run has a plan, workers, commits, review verdicts, 
 
 A named provider, model, effort, and markdown prompt. Hooks are declared globally in the same roles file. Baton has four roles: orchestrator, planner, implementor, and reviewer.
 
+On a thread with no turns, `/role <name>` pins that role to the thread. The thread switches to the role's harness, model, and effort, and sends the role prompt before every turn. `/role off` clears the pin. The pin does not start an orchestration run.
+
 ### 5.8 Checkpoint
 
 A hidden git ref that captures the working tree at a turn boundary. It powers `/rewind`, `/review`, and `/diff`. A turn that changes nothing does not write one.
@@ -437,6 +439,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/settings` | Change the global default session mode and terminal bell, and inspect harness settings |
 | `/keymap` | Rebind the global expand-diffs, command-palette, and terminal-pane keys with a key-capture picker |
 | `/roles` | Inspect the four roles, models, and prompt sources |
+| `/role` | Pin an empty thread to one role's prompt, harness, model, and effort; `/role off` clears the pin |
 
 ### 7.3 Navigation and project
 
@@ -555,6 +558,8 @@ If a worker ends with `BATON_QUESTION: <question>`, the task and run become `nee
 ### 8.7 Roles and hooks
 
 The four roles are orchestrator, planner, implementor, and reviewer. Each has a provider, model, optional effort, and a markdown prompt under `~/.baton/roles/<role>.md`. Override models in `~/.baton/roles.json`.
+
+For a single-harness conversation, `/role <name>` pins one role to an empty thread: its harness, model, effort, and prompt shape each turn. This is separate from an orchestration run, which still splits the goal across planner, implementor, and reviewer turns.
 
 Declared hooks run with a timeout: `before_plan`, `after_plan`, `before_implement`, `after_implement`, `before_review`, and `after_review`. A failing plan hook aborts the run. A failing implement hook fails the task before the commit. A failing review hook marks the review failed.
 
@@ -973,6 +978,8 @@ Baton passes these modes to Claude and Codex. Cursor, Grok, OpenCode, and Antigr
 ### 13.4 Roles
 
 Roles choose the harness, model, effort, and prompt for planning, implementation, and review. Hooks are global declarations in `roles.json`. `/roles` shows the resolved rows. `baton roles --json` exposes the full registry.
+
+`/role <name>` pins one role to an empty thread for a normal conversation, and `/role off` clears it.
 
 ### 13.5 Harness config
 

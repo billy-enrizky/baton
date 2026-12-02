@@ -14854,6 +14854,24 @@ fn handle_command(
                 rate_limit_outline(state)
             );
             text.push_str(&format!("\n{}", crate::resources::status_line(&state.home)));
+            let tracked = state
+                .store
+                .lock()
+                .unwrap()
+                .list_provider_processes()
+                .unwrap_or_default();
+            let tracked = tracked
+                .iter()
+                .filter(|row| crate::process::probe(row).alive)
+                .map(|row| (row.provider.as_str().to_string(), row.pid))
+                .collect::<Vec<_>>();
+            let agent_usage = crate::resources::rank_agents(&tracked);
+            if !agent_usage.is_empty() {
+                text.push_str(&format!(
+                    "\nagents: {}",
+                    crate::resources::describe_agents(&agent_usage)
+                ));
+            }
             match &state.goal {
                 Some(goal) => {
                     let suffix = if state.goal_paused { " (paused)" } else { "" };
@@ -35189,6 +35207,37 @@ mod tests {
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
             notice.contains("no harness or configured agent named nope"),
+            "{notice}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_command_names_tracked_agent_usage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let pid = std::process::id();
+        store
+            .lock()
+            .unwrap()
+            .record_provider_process(
+                pid,
+                ProviderId::Codex,
+                None,
+                "current-process",
+                None,
+                "/tmp",
+                pid,
+                None,
+                None,
+            )
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/status");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains(&format!("agents: codex pid {pid}")),
             "{notice}"
         );
     }

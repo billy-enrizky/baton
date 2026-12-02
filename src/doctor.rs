@@ -76,6 +76,7 @@ pub struct DoctorReport {
     /// Agents the user configured by name, with the command each one runs.
     pub configured_agents: Vec<ConfiguredAgentCheck>,
     pub processes: Vec<ProcessCheck>,
+    pub agent_usage: Vec<crate::resources::AgentUsage>,
     pub resources: crate::resources::HostResources,
     pub warnings: Vec<String>,
 }
@@ -144,6 +145,13 @@ fn build_with_lookup(
             Vec::new()
         }
     };
+    let agent_usage = crate::resources::rank_agents(
+        &processes
+            .iter()
+            .filter(|process| process.process_alive)
+            .map(|process| (process.provider.as_str().to_string(), process.pid))
+            .collect::<Vec<_>>(),
+    );
     let resources = crate::resources::HostResources::sample(home);
     let mut warnings = Vec::new();
     if let Some(warning) = warnings_from_config {
@@ -199,6 +207,7 @@ fn build_with_lookup(
         providers,
         configured_agents,
         processes,
+        agent_usage,
         resources,
         warnings,
     })
@@ -334,6 +343,12 @@ pub fn render(report: &DoctorReport) -> String {
             ));
         }
     }
+    if !report.agent_usage.is_empty() {
+        lines.push(format!(
+            "agents: {}",
+            crate::resources::describe_agents(&report.agent_usage)
+        ));
+    }
     lines.push(format!(
         "resources: {}",
         crate::resources::describe(&report.resources)
@@ -417,6 +432,12 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
         "missing": report.providers.iter().filter(|provider| !provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),
         "egress": crate::egress::json(),
         "processes": processes,
+        "agent_usage": report.agent_usage.iter().map(|agent| serde_json::json!({
+            "provider": agent.provider,
+            "pid": agent.pid,
+            "rss_bytes": agent.rss_bytes,
+            "cpu_percent": agent.cpu_percent,
+        })).collect::<Vec<_>>(),
         "healthy": report.warnings.is_empty(),
         "warnings": report.warnings,
     })
@@ -559,6 +580,7 @@ mod tests {
                 command_matches: true,
                 start_matches: true,
             }],
+            agent_usage: Vec::new(),
             resources: crate::resources::HostResources {
                 cpu_count: Some(8),
                 load1: Some(0.5),

@@ -203,6 +203,37 @@ impl McpServer {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
                 Ok(status::to_json(&self.status_for(&thread)?))
             }
+            "baton_wait" => {
+                let thread = self.resolve_thread(argument_thread(arguments))?;
+                let timeout = arguments
+                    .get("timeout_seconds")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(60.0);
+                if !timeout.is_finite() || timeout <= 0.0 {
+                    anyhow::bail!("timeout_seconds must be a positive number");
+                }
+                let timeout = Duration::from_secs_f64(timeout.min(600.0));
+                let started = Instant::now();
+                loop {
+                    let turns = self.store.list_turn_records(&thread.id)?;
+                    let latest = turns.last();
+                    let settled = latest.map(|turn| turn.phase.is_terminal()).unwrap_or(true);
+                    let remaining = timeout.saturating_sub(started.elapsed());
+                    if settled || remaining.is_zero() {
+                        let status = self.status_for(&thread)?;
+                        return Ok(json!({
+                            "schema_version": status::SCHEMA_VERSION,
+                            "thread_id": thread.id,
+                            "settled": settled,
+                            "timed_out": !settled,
+                            "waited_ms": started.elapsed().as_millis() as u64,
+                            "latest_turn": latest.map(turn_json),
+                            "status": status::to_json(&status),
+                        }));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(200)));
+                }
+            }
             "baton_threads" => {
                 let all = arguments
                     .get("all")
@@ -769,6 +800,19 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
             "name": "baton_status",
             "description": "Read one thread's provider, model, permission mode, goal, latest turn phase, queue, usage, and stale-turn warning.",
             "inputSchema": thread_schema(),
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "baton_wait",
+            "description": "Wait up to a bounded timeout until a thread's latest turn reaches a terminal phase, then return the status and whether it settled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread": { "type": "string", "description": "Thread id or unique prefix." },
+                    "timeout_seconds": { "type": "number", "description": "Maximum wait in seconds, 1 to 600. Defaults to 60." }
+                },
+                "additionalProperties": false
+            },
             "annotations": { "readOnlyHint": true }
         }),
         json!({
@@ -2440,6 +2484,42 @@ mod tests {
     }
 
     #[test]
+    fn wait_returns_at_once_when_the_latest_turn_is_terminal() {
+        let server = server();
+        let waited = tool_json(&server, "baton_wait", json!({ "timeout_seconds": 5 }));
+        assert_eq!(waited["settled"], true);
+        assert_eq!(waited["timed_out"], false);
+        assert!(waited["waited_ms"].as_u64().unwrap() < 1_000, "{waited}");
+        assert_eq!(waited["latest_turn"]["phase"], "completed");
+        assert_eq!(waited["status"]["latest_turn"]["phase"], "completed");
+    }
+
+    #[test]
+    fn wait_times_out_on_a_running_turn_and_refuses_a_zero_timeout() {
+        let server = server();
+        let thread = server.store.list_threads(None).unwrap().remove(0);
+        server
+            .store
+            .start_turn_record(&thread.id, 2, ProviderId::Codex, Some("model-1"))
+            .unwrap();
+
+        let waited = tool_json(&server, "baton_wait", json!({ "timeout_seconds": 0.6 }));
+        assert_eq!(waited["settled"], false);
+        assert_eq!(waited["timed_out"], true);
+        assert!(waited["waited_ms"].as_u64().unwrap() >= 500, "{waited}");
+        assert_eq!(waited["latest_turn"]["phase"], "running");
+
+        let refused = tool_json(&server, "baton_wait", json!({ "timeout_seconds": 0 }));
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("positive number"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn default_status_keeps_newest_thread_when_older_is_pinned() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
@@ -2665,7 +2745,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert_eq!(names, descriptors);
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 17);
         assert!(names.contains(&"baton_fork".to_string()));
         assert!(names.contains(&"baton_send".to_string()));
     }

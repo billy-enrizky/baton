@@ -38,7 +38,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/worktree`, `/task` | Start in a git worktree, or from a GitHub issue. `/task` without a number loads the open issues, and a typed `/task ` then completes each one with its title. A trusted `baton.json` setup runs in the new checkout; an untrusted or changed config is skipped |
 | `/btw` | Open a side chat; the source thread is unchanged |
 | `/merge-back` | Append the side chat's new messages to its source |
-| `/files`, `/grep`, `/find` | Find a file, search the project, or search the conversation |
+| `/files`, `/grep`, `/find` | Find a file, search the project, or search the conversation and jump to a matching message |
 | `/activity`, `/commands`, `/agents` | Inspect turns, tool calls, and subagent calls |
 | `/usage`, `/context`, `/status`, `/turns`, `/limits` | Inspect usage, context (including percent of the model-reported window, or an explicit unknown), status with effective and selected permissions, the provider default, host memory and disk availability, load per CPU, and the cached plan and window percentages, turn history, and live or stored rate-limit windows with the snapshot's age; the composer warns at 80 percent with `/compact`, the window plus the latest usage persist with their model across restarts, with Claude reporting a window from its result frame, Codex reporting `modelContextWindow` in its token-usage event, and ACP harnesses reporting used tokens and size from `usage_update` |
 | `/memory` | Open instruction files and project memory, including parent `CLAUDE.md` and `AGENTS.md` files between the repository root and the working directory and Codex fallback filenames from `config.toml` at the working directory and its parents |

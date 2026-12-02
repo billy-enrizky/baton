@@ -517,8 +517,23 @@ mod tests {
             "timestamp": "2026-12-01T12:00:00.000Z",
             "message": { "role": "user", "content": "newer prompt" }
         });
-        std::fs::write(claude_dir.join("older.jsonl"), format!("{older}\n")).unwrap();
-        std::fs::write(claude_dir.join("newer.jsonl"), format!("{newer}\n")).unwrap();
+        let older_path = claude_dir.join("older.jsonl");
+        let newer_path = claude_dir.join("newer.jsonl");
+        std::fs::write(&older_path, format!("{older}\n")).unwrap();
+        std::fs::write(&newer_path, format!("{newer}\n")).unwrap();
+        let now = std::time::SystemTime::now();
+        std::fs::File::options()
+            .write(true)
+            .open(&older_path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(120))
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&newer_path)
+            .unwrap()
+            .set_modified(now - std::time::Duration::from_secs(60))
+            .unwrap();
 
         let store = BatonStore::memory().unwrap();
         let sessions = recent_sessions(&store, &claude_dir, &codex_dir, None, 10).unwrap();

@@ -14,13 +14,35 @@ use std::time::Duration;
 
 use crate::config::resolve_config;
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
-use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow};
+use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict};
 use crate::types::{PermissionMode, ProviderId, TurnPhase};
 use crate::worktree::{self, WorktreeInfo};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const CANCELLED_ERROR: &str = "orchestration cancelled";
 pub const MAX_TASKS: usize = 16;
+
+fn run_verdict_from_counts(
+    total: usize,
+    completed: usize,
+    cancelled: bool,
+    needs_input: bool,
+    blocked_reviews: bool,
+) -> RunVerdict {
+    if cancelled {
+        RunVerdict::Cancelled
+    } else if needs_input {
+        RunVerdict::NeedsInput
+    } else if blocked_reviews {
+        RunVerdict::NeedsReview
+    } else if completed == total {
+        RunVerdict::Completed
+    } else if completed == 0 {
+        RunVerdict::Failed
+    } else {
+        RunVerdict::Partial
+    }
+}
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel
@@ -634,7 +656,8 @@ Return ONLY a JSON object, with no markdown fences or commentary:
 /// harness pointed at a gateway that serves its own list never receives a
 /// shipped role model it cannot serve. With neither, the shipped role model
 /// applies.
-fn role_model(role: &RoleSpec, home: &Path) -> String {
+#[doc(hidden)]
+pub fn role_model(role: &RoleSpec, home: &Path) -> String {
     if role.config_source == crate::roles::RoleSource::User {
         return role.model.clone();
     }
@@ -3589,22 +3612,16 @@ fn run_with_worker_bin_and_progress(
         tasks.push(task);
     }
     let completed = tasks.iter().filter(|task| task.status == "completed").count();
-    let cancelled = tasks.iter().any(|task| task.status == "cancelled");
+    let cancelled = tasks.iter().any(|task| task.status == "cancelled") || is_cancelled(cancel);
     let needs_input = tasks.iter().any(|task| task.status == "needs_input");
     let blocked_reviews = review_blocked(&tasks);
-    let status = if cancelled {
-        "cancelled"
-    } else if needs_input {
-        "needs_input"
-    } else if !blocked_reviews.is_empty() {
-        "needs_review"
-    } else if completed == tasks.len() {
-        "completed"
-    } else if completed == 0 {
-        "failed"
-    } else {
-        "partial"
-    };
+    let verdict = run_verdict_from_counts(
+        tasks.len(),
+        completed,
+        cancelled,
+        needs_input,
+        !blocked_reviews.is_empty(),
+    );
     let environment =
         crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
     let audit = crate::audit::event(
@@ -3615,7 +3632,7 @@ fn run_with_worker_bin_and_progress(
         crate::audit::AuditAction::OrchestrationSettle,
         &serde_json::json!({
             "run_id": &run_id,
-            "status": status,
+            "status": verdict.as_str(),
             "tasks": tasks.len(),
             "completed": completed,
             "cancelled": cancelled,
@@ -3623,7 +3640,7 @@ fn run_with_worker_bin_and_progress(
             "needs_review": !blocked_reviews.is_empty(),
         }),
     )?;
-    store.finish_orchestration_run_with_audit(&run_id, status, &audit)?;
+    store.finish_orchestration_run_with_audit(&run_id, verdict, &audit)?;
     Ok(RunReport {
         run_id,
         goal: goal.to_string(),
@@ -3633,7 +3650,7 @@ fn run_with_worker_bin_and_progress(
         plan,
         repo_root: Some(repo_root),
         dirty_source,
-        status: status.to_string(),
+        status: verdict.as_str().to_string(),
         archived_at: None,
         tasks,
     })
@@ -4056,6 +4073,14 @@ mod tests {
         assert!(error
             .to_string()
             .contains("orchestration plan exceeds 65536 bytes"));
+    }
+
+    #[test]
+    fn cancellation_wins_over_completed_tasks_and_a_blocked_review() {
+        assert_eq!(
+            run_verdict_from_counts(2, 2, true, false, true),
+            RunVerdict::Cancelled
+        );
     }
 
     #[test]

@@ -4874,6 +4874,57 @@ impl BatonStore {
         self.rewind_thread_inner(thread_id, from_turn, true)
     }
 
+    /// Replaces the transcript with a summary pair for `/compact`. Unlike a
+    /// rewind, the tokens were already spent, so usage rows stay for `/usage`
+    /// and the spend history. Turn records, queued work, review notes, subagent
+    /// rows, and the native session belong to the replaced transcript and are
+    /// cleared. `next_turn_number` reads messages, so the summary keeps the
+    /// turn sequence monotonic and later turns cannot collide with old usage.
+    pub fn compact_thread(&self, thread_id: &str, summary: &str) -> Result<i64> {
+        let next_turn = self.next_turn_number(thread_id)?;
+        let now = now_iso();
+        let tx = self.write()?;
+        tx.execute(
+            "DELETE FROM messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute("DELETE FROM turns WHERE thread_id = ?", params![thread_id])?;
+        tx.execute(
+            "DELETE FROM queued_messages WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM review_notes WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM subagents WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM provider_sessions WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "DELETE FROM native_rewinds WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        tx.execute(
+            "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, 'user', NULL, NULL, 'compact', ?)",
+            params![thread_id, next_turn, now],
+        )?;
+        tx.execute(
+            "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, 'assistant', NULL, NULL, ?, ?)",
+            params![thread_id, next_turn, summary, now],
+        )?;
+        tx.execute(
+            "UPDATE threads SET updated_at = ? WHERE id = ?",
+            params![now, thread_id],
+        )?;
+        tx.commit()?;
+        Ok(next_turn)
+    }
+
     fn rewind_thread_inner(
         &self,
         thread_id: &str,
@@ -6196,6 +6247,100 @@ mod tests {
             vec!["/model".to_string()],
             "reopening a current-schema store recreates the missing table"
         );
+    }
+
+    #[test]
+    fn compaction_keeps_spent_usage_and_clears_the_replaced_transcript() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "compact".into(),
+                cwd: "/tmp/project".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m-1".into()),
+            })
+            .unwrap();
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), Some("m-1"), "one")
+            .unwrap();
+        store
+            .add_message(
+                &thread.id,
+                1,
+                "assistant",
+                Some("codex"),
+                Some("m-1"),
+                "answer",
+            )
+            .unwrap();
+        store
+            .add_message(&thread.id, 2, "user", Some("codex"), Some("m-1"), "two")
+            .unwrap();
+        let usage = TurnUsage {
+            input_tokens: 10,
+            output_tokens: 4,
+            cache_read_tokens: 2,
+            ..TurnUsage::default()
+        };
+        store
+            .add_usage(&thread.id, 1, ProviderId::Codex, Some("m-1"), &usage)
+            .unwrap();
+        store
+            .add_usage(&thread.id, 2, ProviderId::Codex, Some("m-1"), &usage)
+            .unwrap();
+        store.enqueue_message(&thread.id, "later").unwrap();
+        store
+            .upsert_provider_session(
+                &thread.id,
+                ProviderId::Codex,
+                "session-1",
+                Some("m-1".into()),
+                None,
+            )
+            .unwrap();
+        store
+            .add_subagent(
+                &thread.id,
+                1,
+                "codex",
+                Some("call-1"),
+                "explore",
+                None,
+                "completed",
+                "now",
+                Some("now"),
+            )
+            .unwrap();
+
+        let turn = store.compact_thread(&thread.id, "summary text").unwrap();
+        assert_eq!(turn, 3, "the summary continues the turn sequence");
+
+        let messages = store.list_messages(&thread.id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(
+            (messages[0].role.as_str(), messages[0].text.as_str()),
+            ("user", "compact")
+        );
+        assert_eq!(
+            (messages[1].role.as_str(), messages[1].text.as_str()),
+            ("assistant", "summary text")
+        );
+        assert!(messages.iter().all(|message| message.turn == 3));
+
+        assert_eq!(
+            store.list_usage(Some(&thread.id)).unwrap().len(),
+            2,
+            "tokens already spent stay in the spend history"
+        );
+        assert!(store.list_turn_records(&thread.id).unwrap().is_empty());
+        assert!(store.list_queued_messages(&thread.id).unwrap().is_empty());
+        assert!(store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .is_none());
+        assert!(store.list_subagents(&thread.id).unwrap().is_empty());
+        assert_eq!(store.next_turn_number(&thread.id).unwrap(), 4);
     }
 
     #[test]

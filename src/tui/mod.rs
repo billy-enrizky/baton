@@ -704,6 +704,14 @@ enum RemoteEvent {
         request_id: String,
         result: Result<crate::attach::AttachAnswer, String>,
     },
+    Questions {
+        thread_id: String,
+        result: Result<crate::attach::AttachQuestions, String>,
+    },
+    QuestionAnswered {
+        request_id: String,
+        result: Result<crate::attach::AttachQuestionAnswer, String>,
+    },
 }
 
 enum FileRefEvent {
@@ -1087,6 +1095,8 @@ enum Overlay {
         follow: bool,
         approvals: Vec<crate::attach::RemoteApproval>,
         approvals_note: Option<String>,
+        questions: Vec<crate::attach::RemoteQuestion>,
+        questions_note: Option<String>,
     },
     InboxPicker {
         selected: usize,
@@ -10654,6 +10664,8 @@ fn handle_key(
                     follow,
                     approvals: Vec::new(),
                     approvals_note: None,
+                    questions: Vec::new(),
+                    questions_note: None,
                 };
                 request_remote_messages(
                     state,
@@ -10662,7 +10674,13 @@ fn handle_key(
                     thread.id.clone(),
                     thread.title,
                 );
-                schedule_remote_approvals(state, credential, thread.id, std::time::Duration::ZERO);
+                schedule_remote_approvals(
+                    state,
+                    credential.clone(),
+                    thread.id.clone(),
+                    std::time::Duration::ZERO,
+                );
+                schedule_remote_questions(state, credential, thread.id, std::time::Duration::ZERO);
             }
             _ => {
                 state.overlay = Overlay::RemoteThreadsPicker {
@@ -10686,6 +10704,8 @@ fn handle_key(
             follow,
             approvals,
             approvals_note,
+            questions,
+            questions_note,
         } => {
             let pending = approvals.first();
             let allow = pending.and_then(|approval| {
@@ -10711,6 +10731,28 @@ fn handle_key(
                         .collect()
                 })
                 .unwrap_or_default();
+            let question_choices: Vec<(String, String, String)> = questions
+                .first()
+                .filter(|question| question.questions.len() == 1)
+                .map(|question| {
+                    let prompt = &question.questions[0];
+                    if prompt.multi_select || prompt.allow_custom {
+                        Vec::new()
+                    } else {
+                        prompt
+                            .options
+                            .iter()
+                            .map(|option| {
+                                (
+                                    question.request_id.clone(),
+                                    prompt.id.clone(),
+                                    option.label.clone(),
+                                )
+                            })
+                            .collect()
+                    }
+                })
+                .unwrap_or_default();
             match key.code {
                 KeyCode::Esc => {}
                 KeyCode::Up => {
@@ -10727,6 +10769,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                 }
                 KeyCode::Down => {
@@ -10744,6 +10788,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                 }
                 KeyCode::PageUp => {
@@ -10760,6 +10806,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                 }
                 KeyCode::PageDown => {
@@ -10777,6 +10825,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                 }
                 KeyCode::Char('r') => {
@@ -10794,6 +10844,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                     request_remote_messages(
                         state,
@@ -10803,6 +10855,12 @@ fn handle_key(
                         title.clone(),
                     );
                     schedule_remote_approvals(
+                        state,
+                        credential_for_call.clone(),
+                        thread_id.clone(),
+                        std::time::Duration::ZERO,
+                    );
+                    schedule_remote_questions(
                         state,
                         credential_for_call,
                         thread_id,
@@ -10825,6 +10883,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                     if follow {
                         request_remote_messages(
@@ -10835,6 +10895,12 @@ fn handle_key(
                             title.clone(),
                         );
                         schedule_remote_approvals(
+                            state,
+                            credential_for_call.clone(),
+                            thread_id.clone(),
+                            std::time::Duration::ZERO,
+                        );
+                        schedule_remote_questions(
                             state,
                             credential_for_call,
                             thread_id,
@@ -10857,6 +10923,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                     if let Some((request, choice)) = allow {
                         answer_remote_approval(state, credential_for_call, request, choice);
@@ -10877,6 +10945,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                     if let Some((request, choice)) = deny {
                         answer_remote_approval(state, credential_for_call, request, choice);
@@ -10897,10 +10967,16 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                     let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
                     if let Some((request, choice)) = choices.get(index).cloned() {
                         answer_remote_approval(state, credential_for_call, request, choice);
+                    } else if let Some((request, prompt, label)) =
+                        question_choices.get(index).cloned()
+                    {
+                        answer_remote_question(state, credential_for_call, request, prompt, label);
                     }
                 }
                 _ => {
@@ -10917,6 +10993,8 @@ fn handle_key(
                         follow,
                         approvals,
                         approvals_note,
+                        questions,
+                        questions_note,
                     );
                 }
             }
@@ -12010,6 +12088,8 @@ fn remote_view_overlay(
     follow: bool,
     approvals: Vec<crate::attach::RemoteApproval>,
     approvals_note: Option<String>,
+    questions: Vec<crate::attach::RemoteQuestion>,
+    questions_note: Option<String>,
 ) -> Overlay {
     Overlay::RemoteView {
         thread_id,
@@ -12024,6 +12104,8 @@ fn remote_view_overlay(
         follow,
         approvals,
         approvals_note,
+        questions,
+        questions_note,
     }
 }
 
@@ -12117,6 +12199,54 @@ fn answer_remote_approval(
     });
 }
 
+fn schedule_remote_questions(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    thread_id: String,
+    delay: std::time::Duration,
+) {
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    std::thread::spawn(move || {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let result = crate::attach::query_questions(
+            &home,
+            &credential,
+            Some(&thread_id),
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::Questions { thread_id, result });
+    });
+}
+
+fn answer_remote_question(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    request_id: String,
+    prompt_id: String,
+    label: String,
+) {
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    std::thread::spawn(move || {
+        let key = uuid::Uuid::new_v4().to_string();
+        let answers = serde_json::json!({ prompt_id: label });
+        let result = crate::attach::answer_questions(
+            &home,
+            &credential,
+            &request_id,
+            &answers,
+            &key,
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::QuestionAnswered { request_id, result });
+    });
+}
+
 fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
     match event {
         RemoteEvent::Threads {
@@ -12168,6 +12298,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 follow,
                 approvals,
                 approvals_note,
+                questions,
+                questions_note,
             } = open
             else {
                 state.overlay = open;
@@ -12187,6 +12319,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                     follow,
                     approvals,
                     approvals_note,
+                    questions,
+                    questions_note,
                 );
                 return;
             }
@@ -12207,6 +12341,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 follow,
                 approvals,
                 approvals_note,
+                questions,
+                questions_note,
             );
             if follow {
                 if running_turns > 0 {
@@ -12218,6 +12354,12 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                     );
                 }
                 schedule_remote_approvals(
+                    state,
+                    credential.clone(),
+                    thread_id.clone(),
+                    std::time::Duration::from_secs(1),
+                );
+                schedule_remote_questions(
                     state,
                     credential,
                     thread_id,
@@ -12240,6 +12382,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 follow,
                 approvals: old_approvals,
                 approvals_note: old_note,
+                questions: old_questions,
+                questions_note: old_questions_note,
             } = open
             else {
                 state.overlay = open;
@@ -12259,6 +12403,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                     follow,
                     old_approvals,
                     old_note,
+                    old_questions,
+                    old_questions_note,
                 );
                 return;
             }
@@ -12283,6 +12429,8 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 follow,
                 approvals,
                 approvals_note,
+                old_questions,
+                old_questions_note,
             );
         }
         RemoteEvent::ApprovalAnswered { request_id, result } => match result {
@@ -12297,6 +12445,86 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
             }
             Err(error) => {
                 state.notice = Some(format!("approval {request_id} failed: {error}"));
+            }
+        },
+        RemoteEvent::Questions { thread_id, result } => {
+            let open = std::mem::replace(&mut state.overlay, Overlay::None);
+            let Overlay::RemoteView {
+                thread_id: open_id,
+                title,
+                grant,
+                credential,
+                messages,
+                scroll,
+                loading,
+                error,
+                running_turns,
+                follow,
+                approvals,
+                approvals_note,
+                questions: old_questions,
+                questions_note: old_note,
+            } = open
+            else {
+                state.overlay = open;
+                return;
+            };
+            if open_id != thread_id {
+                state.overlay = remote_view_overlay(
+                    open_id,
+                    title,
+                    grant,
+                    credential,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                    running_turns,
+                    follow,
+                    approvals,
+                    approvals_note,
+                    old_questions,
+                    old_note,
+                );
+                return;
+            }
+            let (questions, questions_note) = match result {
+                Ok(listed) => (listed.questions, None),
+                Err(error) if error.contains("not_permitted") => (
+                    Vec::new(),
+                    Some("questions need a grant with the approve scope".to_string()),
+                ),
+                Err(error) => (Vec::new(), Some(format!("questions: {error}"))),
+            };
+            state.overlay = remote_view_overlay(
+                thread_id,
+                title,
+                grant,
+                credential,
+                messages,
+                scroll,
+                loading,
+                error,
+                running_turns,
+                follow,
+                approvals,
+                approvals_note,
+                questions,
+                questions_note,
+            );
+        }
+        RemoteEvent::QuestionAnswered { request_id, result } => match result {
+            Ok(answer) => {
+                state.notice = Some(format!(
+                    "question {} answered ({} prompt(s))",
+                    answer.request_id, answer.prompts
+                ));
+                if let Overlay::RemoteView { questions, .. } = &mut state.overlay {
+                    questions.retain(|question| question.request_id != answer.request_id);
+                }
+            }
+            Err(error) => {
+                state.notice = Some(format!("question {request_id} failed: {error}"));
             }
         },
     }
@@ -17787,6 +18015,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 follow,
                 approvals,
                 approvals_note,
+                questions,
+                questions_note,
                 ..
             } => draw_remote_view(
                 frame,
@@ -17802,6 +18032,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *follow,
                 approvals,
                 approvals_note.as_deref(),
+                questions,
+                questions_note.as_deref(),
             ),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
@@ -22047,6 +22279,8 @@ fn draw_remote_view(
     follow: bool,
     approvals: &[crate::attach::RemoteApproval],
     approvals_note: Option<&str>,
+    questions: &[crate::attach::RemoteQuestion],
+    questions_note: Option<&str>,
 ) {
     let title = crate::sanitize::sanitize_terminal_text(title);
     let state = if running_turns > 0 {
@@ -22093,6 +22327,60 @@ fn draw_remote_view(
             format!("choices: {choices} | a allow | d deny"),
             Style::default().fg(COLORS.muted),
         ));
+    }
+    if let Some(note) = questions_note {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(note),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if let Some(question) = questions.first() {
+        if question.questions.len() == 1 {
+            let prompt = &question.questions[0];
+            lines.push(Line::styled(
+                format!(
+                    "question: {}",
+                    crate::sanitize::sanitize_terminal_text(&prompt.question)
+                ),
+                Style::default().fg(COLORS.warning),
+            ));
+            if prompt.multi_select || prompt.allow_custom {
+                lines.push(Line::styled(
+                    format!(
+                        "question needs several answers or custom text; use baton attach --answer {}",
+                        crate::sanitize::sanitize_single_line(&question.request_id)
+                    ),
+                    Style::default().fg(COLORS.muted),
+                ));
+            } else {
+                let options = prompt
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(index, option)| {
+                        format!(
+                            "{} {}",
+                            index + 1,
+                            crate::sanitize::sanitize_single_line(&option.label)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                lines.push(Line::styled(
+                    format!("options: {options}"),
+                    Style::default().fg(COLORS.muted),
+                ));
+            }
+        } else {
+            lines.push(Line::styled(
+                format!(
+                    "question has {} prompts; use baton attach --answer {}",
+                    question.questions.len(),
+                    crate::sanitize::sanitize_single_line(&question.request_id)
+                ),
+                Style::default().fg(COLORS.warning),
+            ));
+        }
     }
     if loading {
         lines.push(Line::styled(
@@ -32783,6 +33071,8 @@ mod tests {
             follow: false,
             approvals: Vec::new(),
             approvals_note: None,
+            questions: Vec::new(),
+            questions_note: None,
         };
         apply_remote_event(
             &mut state,
@@ -32829,6 +33119,8 @@ mod tests {
             follow,
             approvals: Vec::new(),
             approvals_note: None,
+            questions: Vec::new(),
+            questions_note: None,
         };
     }
 
@@ -32973,6 +33265,119 @@ mod tests {
             panic!("expected the remote view");
         };
         assert!(approvals.is_empty());
+    }
+
+    fn remote_question(
+        prompts: usize,
+        multi_select: bool,
+        allow_custom: bool,
+    ) -> crate::attach::RemoteQuestion {
+        crate::attach::RemoteQuestion {
+            request_id: "q-1".into(),
+            thread_id: "11111111-2222-4333-8444-555555555555".into(),
+            questions: (0..prompts)
+                .map(|index| crate::attach::RemoteQuestionPrompt {
+                    id: format!("prompt-{index}"),
+                    header: "Features".into(),
+                    question: "Which features?".into(),
+                    options: vec![
+                        crate::attach::RemoteQuestionOption {
+                            label: "CI".into(),
+                            description: String::new(),
+                        },
+                        crate::attach::RemoteQuestionOption {
+                            label: "Installer".into(),
+                            description: String::new(),
+                        },
+                    ],
+                    allow_custom,
+                    multi_select,
+                    secret: false,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn remote_questions_event_renders_the_question_and_options() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 1, true);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Questions {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachQuestions {
+                    questions: vec![remote_question(1, false, false)],
+                }),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("question: Which features?"), "{text}");
+        assert!(text.contains("options: 1 CI | 2 Installer"), "{text}");
+    }
+
+    #[test]
+    fn remote_questions_note_names_the_scope_and_the_multi_prompt_path() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Questions {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Err("not_permitted: the grant lacks the approve scope".into()),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("questions need a grant with the approve scope"),
+            "{text}"
+        );
+
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Questions {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachQuestions {
+                    questions: vec![remote_question(2, false, false)],
+                }),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("question has 2 prompts"), "{text}");
+        assert!(text.contains("baton attach --answer q-1"), "{text}");
+    }
+
+    #[test]
+    fn remote_question_answer_removes_the_question() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 1, false);
+        if let Overlay::RemoteView { questions, .. } = &mut state.overlay {
+            questions.push(remote_question(1, false, false));
+        }
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::QuestionAnswered {
+                request_id: "q-1".into(),
+                result: Ok(crate::attach::AttachQuestionAnswer {
+                    request_id: "q-1".into(),
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    prompts: 1,
+                    replayed: false,
+                }),
+            },
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("question q-1 answered"), "{notice}");
+        let Overlay::RemoteView { questions, .. } = &state.overlay else {
+            panic!("expected the remote view");
+        };
+        assert!(questions.is_empty());
     }
 
     #[test]

@@ -4364,11 +4364,16 @@ printf worker > worker.txt"#,
         no_review(home.path());
         let worker = worker_script(home.path(), "cancel-worker", "printf ran > worker-ran.txt");
         let marker = home.path().join("setup-started.txt");
+        let finished = home.path().join("setup-finished.txt");
         let setup = WorkerSetup {
             source_root: repo.path().to_path_buf(),
             project: crate::project_config::ProjectSetup {
                 path: repo.path().join(crate::project_config::CONFIG_FILE),
-                commands: vec![format!("printf started > {}; sleep 5", marker.display())],
+                commands: vec![format!(
+                    "printf started > {}; sleep 5; printf finished > {}",
+                    marker.display(),
+                    finished.display()
+                )],
                 sha256: "a".repeat(64),
             },
         };
@@ -4387,7 +4392,6 @@ printf worker > worker.txt"#,
             false
         });
         let audits = Mutex::new(Vec::new());
-        let started = std::time::Instant::now();
         let (_, result) = run_worker_inner(
             &hooked_task(),
             0,
@@ -4418,9 +4422,8 @@ printf worker > worker.txt"#,
         assert_eq!(audits.len(), 1);
         assert_eq!(audits[0].report.status, "cancelled");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(4),
-            "cancellation waited for the setup command: {:?}",
-            started.elapsed()
+            !finished.exists(),
+            "cancellation waited for the setup command to finish"
         );
     }
 

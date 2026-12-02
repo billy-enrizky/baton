@@ -1646,7 +1646,7 @@ fn main_result(started: Instant) -> Result<()> {
             let coordinator_role = orchestrate::coordinator_role_for(&goal, plan_path.as_deref());
             let planner = roles::load(&home)?.get(coordinator_role).clone();
             let provider = planner.provider;
-            let model = planner.model.clone();
+            let model = orchestrate::role_model(&planner, &home);
             if plan_only {
                 let plan = orchestrate::plan(
                     &goal,

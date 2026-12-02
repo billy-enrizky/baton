@@ -5,7 +5,7 @@
 - `initialize` echoes the requested protocol version and names `baton`
 - `tools/list` exposes 19 tools
 - Read-only tools: status, wait, threads, turns, agents, activity, queue, messages, search, latest diff, doctor, processes, memories, orchestration runs, and orchestration report
-- `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, writes an `orchestration.start_request` row, and returns the settled report or a timeout cancellation
+- `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, applies the MCP server permission mode, writes an `orchestration.start_request` row whose digest includes that mode, and returns the settled report or a timeout cancellation
 - `baton_fork` creates a new thread or attaches a native Codex/OpenCode session
 - `baton_queue` can clear the queue explicitly; `baton_send` queues a follow-up with a `queue.add` audit row, and the follow-up waits until the current turn ends or the next turn starts
 - The mutating tools are fork, send, queue clear, orchestration start, and orchestration settle; every other tool reads state

@@ -971,6 +971,7 @@ SELECT
     threads.snoozed_until,
     threads.archived_at,
     threads.project_root,
+    threads.role,
     threads.context_window,
     threads.context_used,
     threads.context_model,
@@ -2705,6 +2706,8 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Pins a role and switches the thread to single mode in one write. The
+    /// no-turns predicate makes the empty-thread rule atomic with the write.
     pub fn set_thread_role_pin(
         &self,
         id: &str,
@@ -2714,10 +2717,13 @@ impl BatonStore {
         role: &str,
     ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
-        self.write_execute(
-            "UPDATE threads SET current_provider = ?, current_model = ?, reasoning_effort = ?, role = ?, updated_at = ? WHERE id = ?",
-            params![provider.as_str(), model, effort, role, now_iso(), id],
+        let changed = self.write_execute(
+            "UPDATE threads SET current_provider = ?, current_model = ?, reasoning_effort = ?, role = ?, session_mode = 'single', updated_at = ? WHERE id = ? AND NOT EXISTS (SELECT 1 FROM turns WHERE thread_id = ?)",
+            params![provider.as_str(), model, effort, role, now_iso(), id, id],
         )?;
+        if changed != 1 {
+            anyhow::bail!("a role can only be pinned on a thread with no turns");
+        }
         Ok(())
     }
 
@@ -6940,6 +6946,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the full path adds the missing column");
+    }
+
+    #[test]
+    fn a_current_version_store_repairs_a_missing_thread_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE threads DROP COLUMN role;")
+            .unwrap();
+        drop(db);
+        let store = BatonStore::open(&path).unwrap();
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('threads') WHERE name = 'role'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 1, "the completeness probe adds the missing role");
     }
 
     #[test]

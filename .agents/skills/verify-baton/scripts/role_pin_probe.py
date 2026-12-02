@@ -3,10 +3,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import pty
-import subprocess
 import sys
 import tempfile
 import time
@@ -14,8 +14,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, pump, reap, set_size  # noqa: E402
-
-BINARY = Path("target/debug/baton").resolve()
 
 FAKE_CODEX = '''#!/usr/bin/env python3
 import json
@@ -68,6 +66,21 @@ for line in sys.stdin:
 '''
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--binary",
+        default="~/.cargo/bin/baton",
+        help="Baton executable to drive (default: ~/.cargo/bin/baton)",
+    )
+    parser.add_argument(
+        "--evidence-dir",
+        default="local_docs/verification/evidence",
+        help="Directory for the timestamped evidence folder",
+    )
+    return parser.parse_args()
+
+
 def screen_text(transcript: bytearray, width: int, height: int) -> str:
     screen = Screen(width, height)
     screen.feed(bytes(transcript).decode("utf-8", "replace"))
@@ -84,6 +97,9 @@ def wait_for(master, needle, timeout, transcript, width, height):
 
 
 def main() -> int:
+    args = parse_args()
+    binary = Path(args.binary).expanduser().resolve()
+    evidence_dir = Path(args.evidence_dir).expanduser()
     root = Path(tempfile.mkdtemp(prefix="baton-role-pin-"))
     home = root / "home"
     project = root / "project"
@@ -101,14 +117,19 @@ def main() -> int:
         "VISUAL": "/bin/true",
         "EDITOR": "/bin/true",
     }
-    pid, master = pty.fork()
-    if pid == 0:
-        os.chdir(project)
-        os.execvpe(str(BINARY), [str(BINARY), "--yolo", "--mode", "single"], env)
-    set_size(master, 120, 36)
-    transcript = bytearray()
     checks = {}
+    error = None
+    pid = None
+    master = None
+    transcript = bytearray()
     try:
+        if not binary.is_file():
+            raise FileNotFoundError(f"baton binary not found: {binary}")
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(project)
+            os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
+        set_size(master, 120, 36)
         assert wait_for(master, "Ask anything", 20, transcript, 120, 36), "composer"
         for ch in "/role implementor":
             os.write(master, ch.encode())
@@ -131,19 +152,32 @@ def main() -> int:
             os.write(master, ch.encode())
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
-        reap(pid, 10)
+    except Exception as exc:
+        error = str(exc)
     finally:
-        try:
-            os.write(master, b"\x03")
-        except OSError:
-            pass
-    evidence = Path("local_docs/verification/evidence") / f"role-pin-probe-{int(time.time())}"
-    evidence.mkdir(parents=True, exist_ok=True)
-    (evidence / "summary.json").write_text(json.dumps(checks, indent=2))
-    (evidence / "screen.txt").write_text(screen_text(transcript, 120, 36))
-    (Path("local_docs/verification/evidence") / "role-pin-probe-latest.path").write_text(str(evidence))
-    print(json.dumps(checks))
-    return 0 if all(checks.values()) else 1
+        if pid is not None and master is not None:
+            try:
+                os.write(master, b"\x03")
+            except OSError:
+                pass
+            try:
+                reap(pid, 10)
+            except Exception as exc:
+                checks.setdefault("cleanup", False)
+                if error is None:
+                    error = f"cleanup: {exc}"
+        evidence = evidence_dir / f"role-pin-probe-{int(time.time())}"
+        evidence.mkdir(parents=True, exist_ok=True)
+        summary = dict(checks)
+        summary["passed"] = error is None and bool(checks) and all(checks.values())
+        if error is not None:
+            summary["error"] = error
+        (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+        (evidence / "screen.txt").write_text(screen_text(transcript, 120, 36))
+        (evidence / "transcript.raw").write_bytes(bytes(transcript))
+        (evidence_dir / "role-pin-probe-latest.path").write_text(str(evidence))
+        print(json.dumps(summary))
+    return 0 if summary["passed"] else 1
 
 
 if __name__ == "__main__":

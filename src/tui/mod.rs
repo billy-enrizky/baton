@@ -13954,25 +13954,22 @@ fn handle_command(
             } else {
                 let summary = crate::memory::build_compact_summary(&messages, 8000);
                 let thread_id = state.thread.id.clone();
-                let next_turn = store
-                    .lock()
-                    .unwrap()
-                    .next_turn_number(&thread_id)
-                    .unwrap_or(1);
-                {
-                    let guard = store.lock().unwrap();
-                    let _ = guard.rewind_thread(&thread_id, 1);
-                    let _ = guard.add_message(&thread_id, next_turn, "user", None, None, "compact");
-                    let _ =
-                        guard.add_message(&thread_id, next_turn, "assistant", None, None, &summary);
+                let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
+                match result {
+                    Ok(turn) => {
+                        state.history = store
+                            .lock()
+                            .unwrap()
+                            .list_messages(&thread_id)
+                            .unwrap_or_default();
+                        state.scroll_offset = 0;
+                        state.notice = Some(format!(
+                            "compacted {} messages into turn {turn}; usage history is kept",
+                            messages.len()
+                        ));
+                    }
+                    Err(error) => state.notice = Some(format!("cannot compact: {error}")),
                 }
-                state.history = store
-                    .lock()
-                    .unwrap()
-                    .list_messages(&thread_id)
-                    .unwrap_or_default();
-                state.scroll_offset = 0;
-                state.notice = Some(format!("compacted {} messages", messages.len()));
             }
         }
         "/context" => {
@@ -42818,6 +42815,68 @@ exit 1
         drop(first);
         let second = test_state(home.path(), &store, Vec::new());
         drop(second);
+    }
+
+    #[test]
+    fn compact_keeps_usage_and_replaces_the_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        for turn in 1..=2 {
+            store
+                .lock()
+                .unwrap()
+                .add_message(&thread_id, turn, "user", Some("claude"), None, "hello")
+                .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .add_message(
+                    &thread_id,
+                    turn,
+                    "assistant",
+                    Some("claude"),
+                    None,
+                    "hi there",
+                )
+                .unwrap();
+        }
+        store
+            .lock()
+            .unwrap()
+            .add_usage(
+                &thread_id,
+                1,
+                ProviderId::Claude,
+                None,
+                &crate::types::TurnUsage {
+                    input_tokens: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        state.history = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/compact");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("usage history is kept"), "{notice}");
+
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_usage(Some(&thread_id))
+                .unwrap()
+                .len(),
+            1,
+            "compaction keeps the tokens already spent"
+        );
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].text, "compact");
+        assert_eq!(state.history.len(), 2);
     }
 
     #[test]

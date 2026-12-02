@@ -594,6 +594,17 @@ fn store_home(path: &Path) -> Option<PathBuf> {
 }
 
 pub const SCHEMA_VERSION: i64 = 19;
+const SCHEMA_UPGRADE_STEP: &str = concat!(
+    "Upgrade Baton with `brew upgrade billy-enrizky/baton/baton` or the curl installer at ",
+    "https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh",
+);
+
+fn schema_too_new(version: i64) -> anyhow::Error {
+    anyhow::anyhow!(
+        "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}. {SCHEMA_UPGRADE_STEP}"
+    )
+}
+
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -1081,7 +1092,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
         return Ok(());
     }
     if version > SCHEMA_VERSION {
-        anyhow::bail!("schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}");
+        return Err(schema_too_new(version));
     }
     db.execute_batch(MIGRATIONS)?;
     migrate_thread_model_nullable(db)?;
@@ -1516,9 +1527,7 @@ impl BatonStore {
             db.busy_timeout(std::time::Duration::from_secs(5))?;
             let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if version > SCHEMA_VERSION {
-                anyhow::bail!(
-                    "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}"
-                );
+                return Err(schema_too_new(version));
             }
             // Read the claim before any DDL, so a new binary never migrates a
             // store an older host still owns. A schema before host_claim cannot
@@ -1562,9 +1571,7 @@ impl BatonStore {
             );
         }
         if version > SCHEMA_VERSION {
-            anyhow::bail!(
-                "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}"
-            );
+            return Err(schema_too_new(version));
         }
         db.pragma_update(None, "query_only", true)?;
         Ok(BatonStore {
@@ -8416,6 +8423,38 @@ CREATE TABLE audit_events (
             .err()
             .expect("schema refusal");
         assert!(error.to_string().contains("schema_too_new"), "{error}");
+    }
+
+    #[test]
+    fn schema_too_new_message_names_versions_and_upgrade_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store_schema = SCHEMA_VERSION + 1;
+        let db = Connection::open(&path).unwrap();
+        db.pragma_update(None, "user_version", store_schema)
+            .unwrap();
+        drop(db);
+
+        let message = BatonStore::open_read_only(&path)
+            .err()
+            .expect("schema refusal")
+            .to_string();
+
+        assert!(
+            message.starts_with(&format!(
+                "schema_too_new: store schema {store_schema}, binary expects {SCHEMA_VERSION}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains("brew upgrade billy-enrizky/baton/baton"),
+            "{message}"
+        );
+        assert!(
+            message
+                .contains("https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh"),
+            "{message}"
+        );
     }
 
     fn stored_plan(provider: ProviderId, content: &str) -> StoredPlan {

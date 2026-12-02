@@ -138,17 +138,17 @@ fn is_store_busy(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Opens the TUI store. A live host claim makes the TUI a read-only client
-/// and returns the exact owner notice for its startup line.
-pub fn open_tui_store(path: &Path) -> Result<(BatonStore, Option<String>)> {
+/// Opens a client store. A live host claim makes the caller read-only and
+/// returns the refused claim so the caller can name the owner.
+pub fn open_tui_store(path: &Path) -> Result<(BatonStore, Option<crate::store::ClientRefusal>)> {
     match BatonStore::open_client(path, None) {
         Ok(store) => Ok((store, None)),
         Err(error) => {
-            let Some(refusal) = error.downcast_ref::<crate::store::ClientRefusal>() else {
+            let Some(refusal) = error.downcast_ref::<crate::store::ClientRefusal>().cloned() else {
                 return Err(error);
             };
             let store = BatonStore::open_read_only(path)?;
-            Ok((store, Some(refusal.to_string())))
+            Ok((store, Some(refusal)))
         }
     }
 }
@@ -502,7 +502,8 @@ mod tests {
 
         let (client, refusal) = open_tui_store(&path).unwrap();
         let refusal = refusal.expect("the owner notice");
-        assert!(refusal.contains("owns this store"), "{refusal}");
+        assert_eq!(refusal.owner_pid, std::process::id());
+        assert!(refusal.to_string().contains("owns this store"));
         assert_eq!(client.list_threads(None).unwrap().len(), 1);
         assert!(client
             .create_thread(NewThread {

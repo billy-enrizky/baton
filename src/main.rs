@@ -890,8 +890,17 @@ fn main_result(started: Instant) -> Result<()> {
             read_only,
             allow_tool,
         } => {
-            let store = open_store(None)?;
+            // A live serve host owns the store. The MCP server still starts,
+            // read-only, and names the owner so a hosted turn keeps its tools.
+            let (store, client_refusal) = claim::open_tui_store(&paths::baton_db_path())?;
             let mut server = mcp::McpServer::new(store, home.clone(), cwd.clone());
+            if let Some(refusal) = client_refusal {
+                let notice = format!(
+                    "The store is owned by the live host pid {} (started {}), so this server is read-only. Use baton attach against the host for mutations.",
+                    refusal.owner_pid, refusal.owner_start
+                );
+                server = server.read_only().with_client_notice(notice);
+            }
             if read_only {
                 server = server.read_only();
             }
@@ -4643,6 +4652,7 @@ fn run_chat(
 ) -> Result<()> {
     claim::ensure_installation_id(home)?;
     let (store, client_refusal) = claim::open_tui_store(&paths::baton_db_path())?;
+    let client_refusal = client_refusal.map(|refusal| refusal.to_string());
     let store = Arc::new(Mutex::new(store));
     let resolved = resolve_config(home, cwd);
     let requested_mode = match cli.mode.as_deref() {

@@ -2,6 +2,8 @@ use baton::claim::{acquire, ClaimOutcome, SystemProbe};
 use baton::store::BatonStore;
 
 #[cfg(unix)]
+use serde_json::json;
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -211,25 +213,59 @@ fn a_child_without_the_flag_is_refused_while_the_host_is_live() {
 fn a_plain_client_exits_four_and_names_the_owner() {
     let home = tempfile::tempdir().unwrap();
     let (host, _host_id) = start_host(home.path());
-    for args in [["threads"].as_slice(), ["mcp"].as_slice()] {
-        let output = Command::new(env!("CARGO_BIN_EXE_baton"))
-            .args(args)
-            .env("BATON_HOME", home.path())
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(4), "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains(&format!("baton: pid {} started ", host.child.id())),
-            "{stderr}"
-        );
-        assert!(stderr.contains("owns this store"), "{stderr}");
-        assert!(
-            stderr.contains(&format!("baton host takeover --pid {}", host.child.id())),
-            "{stderr}"
-        );
-    }
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("threads")
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("baton: pid {} started ", host.child.id())),
+        "{stderr}"
+    );
+    assert!(stderr.contains("owns this store"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("baton host takeover --pid {}", host.child.id())),
+        "{stderr}"
+    );
+    drop(host);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_starts_read_only_and_names_the_live_host() {
+    let home = tempfile::tempdir().unwrap();
+    let (host, _host_id) = start_host(home.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .arg("mcp")
+        .env("BATON_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().expect("mcp stdin");
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} })
+    )
+    .unwrap();
+    drop(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "The store is owned by the live host pid {}",
+            host.child.id()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("read-only"), "{stdout}");
     drop(host);
 }
 

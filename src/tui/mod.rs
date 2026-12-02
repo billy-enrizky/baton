@@ -696,6 +696,14 @@ enum RemoteEvent {
         thread_id: String,
         result: Result<crate::attach::AttachMessages, String>,
     },
+    Approvals {
+        thread_id: String,
+        result: Result<crate::attach::AttachApprovals, String>,
+    },
+    ApprovalAnswered {
+        request_id: String,
+        result: Result<crate::attach::AttachAnswer, String>,
+    },
 }
 
 enum FileRefEvent {
@@ -1077,6 +1085,8 @@ enum Overlay {
         error: Option<String>,
         running_turns: u64,
         follow: bool,
+        approvals: Vec<crate::attach::RemoteApproval>,
+        approvals_note: Option<String>,
     },
     InboxPicker {
         selected: usize,
@@ -10642,8 +10652,17 @@ fn handle_key(
                     error: None,
                     running_turns: thread.running_turns,
                     follow,
+                    approvals: Vec::new(),
+                    approvals_note: None,
                 };
-                request_remote_messages(state, credential, grant, thread.id, thread.title);
+                request_remote_messages(
+                    state,
+                    credential.clone(),
+                    grant,
+                    thread.id.clone(),
+                    thread.title,
+                );
+                schedule_remote_approvals(state, credential, thread.id, std::time::Duration::ZERO);
             }
             _ => {
                 state.overlay = Overlay::RemoteThreadsPicker {
@@ -10665,116 +10684,243 @@ fn handle_key(
             error,
             running_turns,
             follow,
-        } => match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Up => {
-                state.overlay = remote_view_overlay(
-                    thread_id,
-                    title,
-                    grant,
-                    credential,
-                    messages,
-                    scroll.saturating_sub(1),
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-            }
-            KeyCode::Down => {
-                let scroll = (scroll + 1).min(messages.len().saturating_sub(1));
-                state.overlay = remote_view_overlay(
-                    thread_id,
-                    title,
-                    grant,
-                    credential,
-                    messages,
-                    scroll,
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-            }
-            KeyCode::PageUp => {
-                state.overlay = remote_view_overlay(
-                    thread_id,
-                    title,
-                    grant,
-                    credential,
-                    messages,
-                    scroll.saturating_sub(8),
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-            }
-            KeyCode::PageDown => {
-                let scroll = (scroll + 8).min(messages.len().saturating_sub(1));
-                state.overlay = remote_view_overlay(
-                    thread_id,
-                    title,
-                    grant,
-                    credential,
-                    messages,
-                    scroll,
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-            }
-            KeyCode::Char('r') => {
-                let credential_for_call = credential.clone();
-                state.overlay = remote_view_overlay(
-                    thread_id.clone(),
-                    title.clone(),
-                    grant.clone(),
-                    credential,
-                    messages,
-                    scroll,
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-                request_remote_messages(state, credential_for_call, grant, thread_id, title);
-            }
-            KeyCode::Char('f') => {
-                let follow = !follow;
-                let credential_for_call = credential.clone();
-                state.overlay = remote_view_overlay(
-                    thread_id.clone(),
-                    title.clone(),
-                    grant.clone(),
-                    credential,
-                    messages,
-                    scroll,
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-                if follow {
-                    request_remote_messages(state, credential_for_call, grant, thread_id, title);
+            approvals,
+            approvals_note,
+        } => {
+            let pending = approvals.first();
+            let allow = pending.and_then(|approval| {
+                approval
+                    .choices
+                    .iter()
+                    .find(|choice| choice.kind.contains("allow"))
+                    .map(|choice| (approval.request_id.clone(), choice.id.clone()))
+            });
+            let deny = pending.and_then(|approval| {
+                approval
+                    .choices
+                    .iter()
+                    .find(|choice| choice.kind.contains("reject") || choice.kind.contains("deny"))
+                    .map(|choice| (approval.request_id.clone(), choice.id.clone()))
+            });
+            let choices: Vec<(String, String)> = pending
+                .map(|approval| {
+                    approval
+                        .choices
+                        .iter()
+                        .map(|choice| (approval.request_id.clone(), choice.id.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll.saturating_sub(1),
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                }
+                KeyCode::Down => {
+                    let scroll = (scroll + 1).min(messages.len().saturating_sub(1));
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                }
+                KeyCode::PageUp => {
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll.saturating_sub(8),
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                }
+                KeyCode::PageDown => {
+                    let scroll = (scroll + 8).min(messages.len().saturating_sub(1));
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                }
+                KeyCode::Char('r') => {
+                    let credential_for_call = credential.clone();
+                    state.overlay = remote_view_overlay(
+                        thread_id.clone(),
+                        title.clone(),
+                        grant.clone(),
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                    request_remote_messages(
+                        state,
+                        credential_for_call.clone(),
+                        grant.clone(),
+                        thread_id.clone(),
+                        title.clone(),
+                    );
+                    schedule_remote_approvals(
+                        state,
+                        credential_for_call,
+                        thread_id,
+                        std::time::Duration::ZERO,
+                    );
+                }
+                KeyCode::Char('f') => {
+                    let follow = !follow;
+                    let credential_for_call = credential.clone();
+                    state.overlay = remote_view_overlay(
+                        thread_id.clone(),
+                        title.clone(),
+                        grant.clone(),
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                    if follow {
+                        request_remote_messages(
+                            state,
+                            credential_for_call.clone(),
+                            grant.clone(),
+                            thread_id.clone(),
+                            title.clone(),
+                        );
+                        schedule_remote_approvals(
+                            state,
+                            credential_for_call,
+                            thread_id,
+                            std::time::Duration::ZERO,
+                        );
+                    }
+                }
+                KeyCode::Char('a') => {
+                    let credential_for_call = credential.clone();
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                    if let Some((request, choice)) = allow {
+                        answer_remote_approval(state, credential_for_call, request, choice);
+                    }
+                }
+                KeyCode::Char('d') => {
+                    let credential_for_call = credential.clone();
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                    if let Some((request, choice)) = deny {
+                        answer_remote_approval(state, credential_for_call, request, choice);
+                    }
+                }
+                KeyCode::Char(digit @ '1'..='9') => {
+                    let credential_for_call = credential.clone();
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
+                    let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
+                    if let Some((request, choice)) = choices.get(index).cloned() {
+                        answer_remote_approval(state, credential_for_call, request, choice);
+                    }
+                }
+                _ => {
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                    );
                 }
             }
-            _ => {
-                state.overlay = remote_view_overlay(
-                    thread_id,
-                    title,
-                    grant,
-                    credential,
-                    messages,
-                    scroll,
-                    loading,
-                    error,
-                    running_turns,
-                    follow,
-                );
-            }
-        },
+        }
         Overlay::CommandPalette {
             mut selected,
             mut query,
@@ -11862,6 +12008,8 @@ fn remote_view_overlay(
     error: Option<String>,
     running_turns: u64,
     follow: bool,
+    approvals: Vec<crate::attach::RemoteApproval>,
+    approvals_note: Option<String>,
 ) -> Overlay {
     Overlay::RemoteView {
         thread_id,
@@ -11874,6 +12022,8 @@ fn remote_view_overlay(
         error,
         running_turns,
         follow,
+        approvals,
+        approvals_note,
     }
 }
 
@@ -11918,6 +12068,52 @@ fn schedule_remote_messages(
             thread_id,
             result,
         });
+    });
+}
+
+fn schedule_remote_approvals(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    thread_id: String,
+    delay: std::time::Duration,
+) {
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    std::thread::spawn(move || {
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        let result = crate::attach::query_approvals(
+            &home,
+            &credential,
+            Some(&thread_id),
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::Approvals { thread_id, result });
+    });
+}
+
+fn answer_remote_approval(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    request_id: String,
+    choice: String,
+) {
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    std::thread::spawn(move || {
+        let key = uuid::Uuid::new_v4().to_string();
+        let result = crate::attach::respond(
+            &home,
+            &credential,
+            &request_id,
+            &choice,
+            &key,
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::ApprovalAnswered { request_id, result });
     });
 }
 
@@ -11970,51 +12166,139 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 error: _,
                 running_turns: _,
                 follow,
+                approvals,
+                approvals_note,
             } = open
             else {
                 state.overlay = open;
                 return;
             };
             if open_id != thread_id {
-                state.overlay = Overlay::RemoteView {
-                    thread_id: open_id,
+                state.overlay = remote_view_overlay(
+                    open_id,
                     title,
                     grant,
                     credential,
-                    messages: old_messages,
+                    old_messages,
                     scroll,
-                    loading: false,
-                    error: None,
-                    running_turns: 0,
+                    false,
+                    None,
+                    0,
                     follow,
-                };
+                    approvals,
+                    approvals_note,
+                );
                 return;
             }
             let (messages, error, running_turns) = match result {
                 Ok(page) => (page.messages, None, page.running_turns),
                 Err(error) => (old_messages, Some(error), 0),
             };
-            state.overlay = Overlay::RemoteView {
-                thread_id,
-                title: title.clone(),
-                grant: grant.clone(),
-                credential: credential.clone(),
+            state.overlay = remote_view_overlay(
+                thread_id.clone(),
+                title,
+                grant,
+                credential.clone(),
                 messages,
                 scroll,
-                loading: false,
+                false,
                 error,
                 running_turns,
                 follow,
-            };
-            if follow && running_turns > 0 {
-                schedule_remote_messages(
+                approvals,
+                approvals_note,
+            );
+            if follow {
+                if running_turns > 0 {
+                    schedule_remote_messages(
+                        state,
+                        credential.clone(),
+                        thread_id.clone(),
+                        std::time::Duration::from_secs(1),
+                    );
+                }
+                schedule_remote_approvals(
                     state,
                     credential,
-                    open_id,
+                    thread_id,
                     std::time::Duration::from_secs(1),
                 );
             }
         }
+        RemoteEvent::Approvals { thread_id, result } => {
+            let open = std::mem::replace(&mut state.overlay, Overlay::None);
+            let Overlay::RemoteView {
+                thread_id: open_id,
+                title,
+                grant,
+                credential,
+                messages,
+                scroll,
+                loading,
+                error,
+                running_turns,
+                follow,
+                approvals: old_approvals,
+                approvals_note: old_note,
+            } = open
+            else {
+                state.overlay = open;
+                return;
+            };
+            if open_id != thread_id {
+                state.overlay = remote_view_overlay(
+                    open_id,
+                    title,
+                    grant,
+                    credential,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                    running_turns,
+                    follow,
+                    old_approvals,
+                    old_note,
+                );
+                return;
+            }
+            let (approvals, approvals_note) = match result {
+                Ok(listed) => (listed.approvals, None),
+                Err(error) if error.contains("not_permitted") => (
+                    Vec::new(),
+                    Some("approvals need a grant with the approve scope".to_string()),
+                ),
+                Err(error) => (Vec::new(), Some(format!("approvals: {error}"))),
+            };
+            state.overlay = remote_view_overlay(
+                thread_id,
+                title,
+                grant,
+                credential,
+                messages,
+                scroll,
+                loading,
+                error,
+                running_turns,
+                follow,
+                approvals,
+                approvals_note,
+            );
+        }
+        RemoteEvent::ApprovalAnswered { request_id, result } => match result {
+            Ok(answer) => {
+                state.notice = Some(format!(
+                    "approval {} answered: {}",
+                    answer.request_id, answer.decision
+                ));
+                if let Overlay::RemoteView { approvals, .. } = &mut state.overlay {
+                    approvals.retain(|approval| approval.request_id != answer.request_id);
+                }
+            }
+            Err(error) => {
+                state.notice = Some(format!("approval {request_id} failed: {error}"));
+            }
+        },
     }
 }
 
@@ -17501,6 +17785,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error,
                 running_turns,
                 follow,
+                approvals,
+                approvals_note,
                 ..
             } => draw_remote_view(
                 frame,
@@ -17514,6 +17800,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error.as_deref(),
                 *running_turns,
                 *follow,
+                approvals,
+                approvals_note.as_deref(),
             ),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
@@ -21757,6 +22045,8 @@ fn draw_remote_view(
     error: Option<&str>,
     running_turns: u64,
     follow: bool,
+    approvals: &[crate::attach::RemoteApproval],
+    approvals_note: Option<&str>,
 ) {
     let title = crate::sanitize::sanitize_terminal_text(title);
     let state = if running_turns > 0 {
@@ -21772,6 +22062,38 @@ fn draw_remote_view(
         remote_label(grant)
     );
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
+    if let Some(note) = approvals_note {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(note),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if let Some(approval) = approvals.first() {
+        lines.push(Line::styled(
+            format!(
+                "approval: {}",
+                crate::sanitize::sanitize_terminal_text(&approval.summary)
+            ),
+            Style::default().fg(COLORS.warning),
+        ));
+        let choices = approval
+            .choices
+            .iter()
+            .enumerate()
+            .map(|(index, choice)| {
+                format!(
+                    "{} {}",
+                    index + 1,
+                    crate::sanitize::sanitize_single_line(&choice.label)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        lines.push(Line::styled(
+            format!("choices: {choices} | a allow | d deny"),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     if loading {
         lines.push(Line::styled(
             "loading the thread's messages...".to_string(),
@@ -32459,6 +32781,8 @@ mod tests {
             error: None,
             running_turns: 0,
             follow: false,
+            approvals: Vec::new(),
+            approvals_note: None,
         };
         apply_remote_event(
             &mut state,
@@ -32503,6 +32827,8 @@ mod tests {
             error: None,
             running_turns,
             follow,
+            approvals: Vec::new(),
+            approvals_note: None,
         };
     }
 
@@ -32550,6 +32876,103 @@ mod tests {
         assert!(*follow);
         let text = buffer_lines(&render_state(&state, 110, 30)).join("\n");
         assert!(text.contains("f pause"), "{text}");
+    }
+
+    fn remote_approval() -> crate::attach::RemoteApproval {
+        crate::attach::RemoteApproval {
+            request_id: "req-1".into(),
+            thread_id: "11111111-2222-4333-8444-555555555555".into(),
+            kind: "command".into(),
+            summary: "run the test suite".into(),
+            choices: vec![
+                crate::attach::RemoteApprovalChoice {
+                    id: "accept".into(),
+                    label: "Allow once".into(),
+                    kind: "allow_once".into(),
+                },
+                crate::attach::RemoteApprovalChoice {
+                    id: "deny".into(),
+                    label: "Deny".into(),
+                    kind: "reject_once".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn remote_approvals_event_renders_the_request_and_choices() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 1, true);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Approvals {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachApprovals {
+                    approvals: vec![remote_approval()],
+                }),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("approval: run the test suite"), "{text}");
+        assert!(
+            text.contains("choices: 1 Allow once | 2 Deny | a allow | d deny"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remote_approvals_note_explains_a_read_only_grant() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Approvals {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Err("not_permitted: the grant lacks the approve scope".into()),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("approvals need a grant with the approve scope"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn remote_approval_answer_removes_the_request() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 1, false);
+        if let Overlay::RemoteView { approvals, .. } = &mut state.overlay {
+            approvals.push(remote_approval());
+        }
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::ApprovalAnswered {
+                request_id: "req-1".into(),
+                result: Ok(crate::attach::AttachAnswer {
+                    request_id: "req-1".into(),
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    choice: "accept".into(),
+                    decision: "accept".into(),
+                    replayed: false,
+                }),
+            },
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("approval req-1 answered: accept"),
+            "{notice}"
+        );
+        let Overlay::RemoteView { approvals, .. } = &state.overlay else {
+            panic!("expected the remote view");
+        };
+        assert!(approvals.is_empty());
     }
 
     #[test]

@@ -49,6 +49,7 @@ baton agents -t <thread-id> [--json]
 baton usage [--by day|model|provider] [--json]
 baton search <query> [--all] [--json]
 baton doctor [--json]
+# doctor also reports `agent_usage`: the heaviest tracked provider processes by resident memory
 baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
 # at the host terminal: pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
@@ -285,6 +286,8 @@ baton update
 ```
 
 `baton import` scans the Claude Code and Codex transcript directories for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same directories from a picker, and Enter imports the chosen session as a new thread and opens it.
+
+`baton doctor` reports provider readiness, tracked processes, host memory and disk pressure, the one-minute load per CPU, and the heaviest tracked agents by resident memory. The text names each agent's provider, pid, memory, and CPU percent; the JSON carries the same rows in `agent_usage`.
 
 ## Schedules
 

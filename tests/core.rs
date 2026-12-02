@@ -1853,6 +1853,9 @@ fn store_fork_copies_conversation_and_config_but_not_sessions() {
         .set_thread_goal(&source.id, Some("ship the fork"), true)
         .unwrap();
     store
+        .set_thread_role(&source.id, Some("reviewer"))
+        .unwrap();
+    store
         .add_message(&source.id, 1, "user", Some("codex"), Some("model-1"), "hello")
         .unwrap();
     store
@@ -1887,6 +1890,7 @@ fn store_fork_copies_conversation_and_config_but_not_sessions() {
     assert_eq!(forked.permission_mode, PermissionMode::Plan);
     assert_eq!(forked.goal.as_deref(), Some("ship the fork"));
     assert!(forked.goal_paused);
+    assert_eq!(forked.role.as_deref(), Some("reviewer"));
     let source_messages = store.list_messages(&source.id).unwrap();
     let forked_messages = store.list_messages(&forked.id).unwrap();
     assert_eq!(forked_messages.len(), source_messages.len());
@@ -2027,10 +2031,15 @@ fn store_provider_sessions_per_provider() {
     let codex = store.get_provider_session(&thread.id, ProviderId::Codex).unwrap().unwrap();
     assert_eq!(codex.native_session_id, "native-2");
     assert_eq!(codex.rollout_path.as_deref(), Some("/rollout.jsonl"));
-    assert_eq!(
-        store.find_thread_by_native_session(ProviderId::Codex, "native-2").unwrap().unwrap().id,
-        thread.id
-    );
+    store
+        .set_thread_role(&thread.id, Some("planner"))
+        .unwrap();
+    let found = store
+        .find_thread_by_native_session(ProviderId::Codex, "native-2")
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.id, thread.id);
+    assert_eq!(found.role.as_deref(), Some("planner"));
 }
 
 #[test]

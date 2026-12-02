@@ -350,7 +350,7 @@ One orchestration attempt. A run has a plan, workers, commits, review verdicts, 
 
 A named provider, model, effort, and markdown prompt. Hooks are declared globally in the same roles file. Baton has four roles: orchestrator, planner, implementor, and reviewer.
 
-On a thread with no turns, `/role <name>` pins that role to the thread. The thread switches to single mode and to the role's harness, model, and effort, and sends the role prompt before every turn. `/role off` clears the pin. The pin does not start an orchestration run.
+On a thread with no turns, `/role <name>` pins that role to the thread. The thread switches to single mode and to the role's harness, model, and effort, and sends the role prompt before every turn. If the role config cannot load, the pinned thread's turns fail instead of running without the role. `/role off` clears the pin. The pin does not start an orchestration run.
 
 ### 5.8 Checkpoint
 

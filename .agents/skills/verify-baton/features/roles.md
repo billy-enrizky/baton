@@ -64,7 +64,7 @@ Type `/roles` in the TUI to open the picker. Enter on a row shows the resolved p
 
 The slash probe seeds an all-Codex role override, opens `/roles`, requires all four rows and the override model, and checks detail-only `config:` and `prompt:` fields after Enter.
 
-`.agents/skills/verify-baton/scripts/role_pin_probe.py` drives `/role implementor` in a real TUI, checks the pin notice, sends a turn through a fake Codex app server, and verifies that the role prompt and the user text both reach `turn/start`.
+`.agents/skills/verify-baton/scripts/role_pin_probe.py` drives `/role implementor` in a real TUI, checks the pin notice, sends a turn through a fake Codex app server, and verifies that the role prompt precedes the user text in `turn/start`, and checks the TUI exits cleanly.
 
 ### Unit and CLI
 

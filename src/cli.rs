@@ -216,6 +216,24 @@ pub enum Commands {
         /// JSON object mapping prompt ids to a string or array of strings
         #[arg(long, value_name = "JSON", requires = "answer")]
         answers: Option<String>,
+        /// Retry one failed or unverified turn through the host engine
+        #[arg(
+            long,
+            value_name = "TURN",
+            requires = "thread",
+            conflicts_with_all = [
+                "threads",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "after"
+            ]
+        )]
+        retry: Option<i64>,
         /// List the host's threads and exit
         #[arg(
             long,
@@ -1318,6 +1336,7 @@ mod tests {
                 json: true,
                 thread: None,
                 threads: false,
+                retry: None,
                 messages: false,
                 after: 0,
                 limit: 50,

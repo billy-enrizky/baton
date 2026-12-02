@@ -47044,6 +47044,7 @@ exit 1
                     current_model: None,
                 })
                 .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
             let second_thread = guard
                 .create_thread(NewThread {
                     title: "second project".to_string(),

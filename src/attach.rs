@@ -21,6 +21,7 @@ const APPROVALS_REQUEST_ID: u64 = 4;
 const RESPOND_REQUEST_ID: u64 = 5;
 const QUESTIONS_REQUEST_ID: u64 = 6;
 const ANSWER_REQUEST_ID: u64 = 7;
+const THREADS_REQUEST_ID: u64 = 8;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingCredential {
@@ -80,6 +81,92 @@ impl AttachStatus {
             "threads": self.threads,
             "running_turns": self.running_turns,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteThread {
+    pub id: String,
+    pub title: String,
+    pub cwd: String,
+    pub provider: String,
+    pub running_turns: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachThreads {
+    pub threads: Vec<RemoteThread>,
+}
+
+impl AttachThreads {
+    pub fn from_response(value: &Value) -> Result<AttachThreads> {
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("host response has no result object"))?;
+        let raw = result
+            .get("threads")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("host response has no threads array"))?;
+        let mut threads = Vec::with_capacity(raw.len());
+        for thread in raw {
+            let object = thread
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("host response has a malformed thread"))?;
+            let text = |field: &str| {
+                object
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("host thread has no {field}"))
+            };
+            threads.push(RemoteThread {
+                id: text("id")?.to_string(),
+                title: text("title")?.to_string(),
+                cwd: text("cwd")?.to_string(),
+                provider: text("provider")?.to_string(),
+                running_turns: object
+                    .get("running_turns")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| anyhow::anyhow!("host thread has no running turn count"))?,
+            });
+        }
+        Ok(AttachThreads { threads })
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "schema_version": crate::status::SCHEMA_VERSION,
+            "threads": self.threads.iter().map(|thread| json!({
+                "id": thread.id,
+                "title": thread.title,
+                "cwd": thread.cwd,
+                "provider": thread.provider,
+                "running_turns": thread.running_turns,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn text(&self) -> String {
+        if self.threads.is_empty() {
+            return "no threads\n".to_string();
+        }
+        let mut out = format!("{} thread(s)\n", self.threads.len());
+        for thread in &self.threads {
+            let state = if thread.running_turns > 0 {
+                format!("{} running", thread.running_turns)
+            } else {
+                "idle".to_string()
+            };
+            out.push_str(&format!(
+                "  {}  {}  {}  {}\n    {}\n",
+                crate::sanitize::sanitize_single_line(&thread.id[..8.min(thread.id.len())]),
+                crate::sanitize::sanitize_single_line(&thread.provider),
+                state,
+                crate::sanitize::sanitize_single_line(&thread.cwd),
+                crate::sanitize::sanitize_single_line(&thread.title),
+            ));
+        }
+        out
     }
 }
 
@@ -914,6 +1001,23 @@ pub fn answer_questions(
 }
 
 #[cfg(unix)]
+pub fn query_threads(
+    home: &Path,
+    credential: &PairingCredential,
+    timeout: Duration,
+) -> Result<AttachThreads> {
+    let response = request(
+        home,
+        credential,
+        "threads",
+        Value::Null,
+        THREADS_REQUEST_ID,
+        timeout,
+    )?;
+    AttachThreads::from_response(&response)
+}
+
+#[cfg(unix)]
 pub fn query_messages(
     home: &Path,
     credential: &PairingCredential,
@@ -1009,6 +1113,15 @@ pub fn query_thread_status(
 }
 
 #[cfg(not(unix))]
+pub fn query_threads(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _timeout: Duration,
+) -> Result<AttachThreads> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
 pub fn query_messages(
     _home: &Path,
     _credential: &PairingCredential,
@@ -1053,6 +1166,46 @@ mod tests {
 
     fn url(secret: &str) -> String {
         format!("baton://local#grant=00000000-0000-4000-8000-000000000000&secret={secret}")
+    }
+
+    #[test]
+    fn threads_response_is_typed_and_text_is_sanitized() {
+        let response = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": THREADS_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "threads": [
+                    {
+                        "id": "11111111-2222-4333-8444-555555555555",
+                        "title": "parser\u{1b}[31m work",
+                        "cwd": "/work/parser",
+                        "provider": "codex",
+                        "running_turns": 2
+                    },
+                    {
+                        "id": "66666666-7777-4888-9999-000000000000",
+                        "title": "idle thread",
+                        "cwd": "/work/idle",
+                        "provider": "claude",
+                        "running_turns": 0
+                    }
+                ]
+            }
+        });
+        let listed = AttachThreads::from_response(&response).unwrap();
+        assert_eq!(listed.threads.len(), 2);
+        assert_eq!(listed.threads[0].running_turns, 2);
+        let text = listed.text();
+        assert!(text.contains("11111111"), "{text}");
+        assert!(text.contains("2 running"), "{text}");
+        assert!(text.contains("idle"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert_eq!(listed.json()["threads"][1]["provider"], "claude");
+        let mut refused = response;
+        refused["result"]["threads"][0]["running_turns"] = json!(-1);
+        assert!(AttachThreads::from_response(&refused).is_err());
     }
 
     #[test]

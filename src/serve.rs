@@ -1527,6 +1527,16 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
         let grant = grant.expect("questions requires a verified grant");
         return questions_request(engine, &grant, id, &value);
     }
+    if command == "threads" {
+        let grant = grant.as_ref().expect("a read command verified its grant");
+        return match threads(store, grant) {
+            Ok(mut response) => {
+                response["id"] = id;
+                response
+            }
+            Err(error) => error_response(id, "internal", error.to_string()),
+        };
+    }
     if command == "status" || command == "messages" {
         let grant = grant.as_ref().expect("a read command verified its grant");
         let result = if command == "status" {
@@ -2212,10 +2222,8 @@ fn status(
                 ));
             };
             if let Some(grant) = grant {
-                if !crate::grants::allows_project(
-                    &grant.project_allowlist,
-                    std::path::Path::new(&row.cwd),
-                ) {
+                if !crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
+                {
                     return Ok(error_response(
                         Value::Null,
                         "not_permitted",
@@ -2341,6 +2349,27 @@ fn messages(
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
         }),
     ))
+}
+
+fn threads(store: &BatonStore, grant: &crate::store::GrantSummary) -> Result<Value> {
+    let rows: Vec<_> = store
+        .list_threads(None)?
+        .into_iter()
+        .filter(|row| {
+            crate::grants::allows_project(&grant.project_allowlist, std::path::Path::new(&row.cwd))
+        })
+        .collect();
+    let mut listed = Vec::with_capacity(rows.len());
+    for row in rows {
+        listed.push(json!({
+            "id": row.id,
+            "title": row.title,
+            "cwd": row.cwd,
+            "provider": row.current_provider.to_string(),
+            "running_turns": store.count_open_turns(Some(&row.id))?,
+        }));
+    }
+    Ok(response(Value::Null, json!({ "threads": listed })))
 }
 
 /// Handles one protocol line. `None` means the line produced no response.
@@ -3136,7 +3165,10 @@ mod tests {
             ),
             None,
         );
-        assert_eq!(allowed_status["result"]["scope"], "thread", "{allowed_status}");
+        assert_eq!(
+            allowed_status["result"]["scope"], "thread",
+            "{allowed_status}"
+        );
         let allowed_messages = handle_socket_line(
             &store,
             &request(
@@ -3154,6 +3186,26 @@ mod tests {
                 .last()
                 .unwrap()["text"],
             "inside prompt"
+        );
+
+        let scoped_threads = handle_socket_line(
+            &store,
+            &request(&scoped, 7, "threads", "null".to_string()),
+            None,
+        );
+        let listed = scoped_threads["result"]["threads"].as_array().unwrap();
+        assert_eq!(listed.len(), 1, "{scoped_threads}");
+        assert_eq!(listed[0]["id"], inside_thread.id);
+        assert_eq!(listed[0]["running_turns"], 1);
+        let open_threads = handle_socket_line(
+            &store,
+            &request(&open, 8, "threads", "null".to_string()),
+            None,
+        );
+        assert_eq!(
+            open_threads["result"]["threads"].as_array().unwrap().len(),
+            2,
+            "{open_threads}"
         );
 
         let open_messages = handle_socket_line(

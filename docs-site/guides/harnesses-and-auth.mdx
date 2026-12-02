@@ -74,7 +74,7 @@ Set `apiKeyEnv` to give Baton a provider-neutral variable name. The harness stil
 }
 ```
 
-Antigravity runs `agy acp` and appends `/v1beta`, so its base URL is the endpoint root. Do not add `/v1`. Grok uses the OpenAI-compatible `/v1` base. Cursor rejects a custom endpoint; use `cursor-agent login`. OpenCode keeps its own provider settings in `opencode.json`.
+Antigravity runs `agy acp` and appends `/v1beta`, so its base URL is the endpoint root. Do not add `/v1`. A subscription profile serves the families that `agy` reports, such as `gemini-4-neon`, and `/model` lists the live catalog. The `defaultModels` example applies to a gateway profile. Grok uses the OpenAI-compatible `/v1` base. Cursor rejects a custom endpoint; use `cursor-agent login`. OpenCode keeps its own provider settings in `opencode.json`.
 
 ## Keep more than one account
 

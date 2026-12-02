@@ -1080,7 +1080,7 @@ impl AcpAdapter {
 
     async fn select_model(&self, runtime: &Arc<AcpRuntime>, session_id: &str, model: &str) -> Result<()> {
         if self.builtin == Some(ProviderId::Antigravity) {
-            // Antigravity models are config families (`gemini-3.7-flash`), and
+            // Antigravity models are config families (`gemini-4-neon`), and
             // `session/set_model` silently ignores the `-high`/`-low` ids that
             // the print-mode catalog advertises.
             let set_option = json!({
@@ -1571,6 +1571,7 @@ mod tests {
         assert_eq!(antigravity_model_family("gemini-3.8-flash-high"), "gemini-3.8-flash");
         assert_eq!(antigravity_model_family("gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen");
         assert_eq!(antigravity_model_family("gemini-3.7-flash"), "gemini-3.7-flash");
+        assert_eq!(antigravity_model_family("gemini-4-neon-high"), "gemini-4-neon");
     }
 
     #[test]

@@ -3696,7 +3696,7 @@ fn start_orchestration_preview(
         }
     };
     let provider = planner.provider;
-    let model = planner.model.clone();
+    let model = orchestrate::role_model(&planner, &home);
     let permission_mode = state.permission_mode;
     let dirty_source = crate::worktree::repo_root(std::path::Path::new(&cwd))
         .ok()
@@ -3830,7 +3830,7 @@ fn start_orchestration(
                     return;
                 }
             };
-            (planner.provider, planner.model)
+            (planner.provider, orchestrate::role_model(&planner, &home))
         }
     };
     let result = {

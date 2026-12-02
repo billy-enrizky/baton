@@ -162,6 +162,34 @@ pub fn grade_disk_with_previous(previous: Level, free: Option<u64>, total: Optio
     }
 }
 
+/// Grades CPU pressure from one-minute load per CPU. One runnable thread per
+/// CPU is elevated; two is severe.
+pub fn grade_cpu(load_per_cpu: Option<f64>) -> Level {
+    let Some(load) = load_per_cpu else {
+        return Level::None;
+    };
+    if load >= 2.0 {
+        Level::Severe
+    } else if load >= 1.0 {
+        Level::Elevated
+    } else {
+        Level::None
+    }
+}
+
+/// The CPU dead band mirrors memory: a level holds until load per CPU drops
+/// below its threshold minus ten percent.
+pub fn grade_cpu_with_previous(previous: Level, load_per_cpu: Option<f64>) -> Level {
+    let Some(load) = load_per_cpu else {
+        return Level::None;
+    };
+    match previous {
+        Level::Severe if load >= 1.8 => Level::Severe,
+        Level::Severe | Level::Elevated if load >= 0.9 => Level::Elevated,
+        _ => grade_cpu(Some(load)),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Badge {
     pub text: String,
@@ -189,12 +217,22 @@ fn format_bytes_compact(bytes: u64) -> String {
 /// A compact status-bar badge for the kinds under pressure. `None` while both
 /// are calm, so a healthy host leaves the status bar unchanged.
 pub fn badge(resources: &HostResources) -> Option<Badge> {
-    badge_with_levels(resources, resources.memory_level(), resources.disk_level())
+    badge_with_levels(
+        resources,
+        resources.memory_level(),
+        resources.disk_level(),
+        grade_cpu(resources.load_per_cpu()),
+    )
 }
 
 /// Builds the badge from levels the caller already decided, so the TUI can
 /// keep a level across samples instead of re-grading every time.
-pub fn badge_with_levels(resources: &HostResources, memory: Level, disk: Level) -> Option<Badge> {
+pub fn badge_with_levels(
+    resources: &HostResources,
+    memory: Level,
+    disk: Level,
+    cpu: Level,
+) -> Option<Badge> {
     let mut parts = Vec::new();
     if memory != Level::None {
         if let Some(share) = resources.memory_share() {
@@ -214,12 +252,19 @@ pub fn badge_with_levels(resources: &HostResources, memory: Level, disk: Level) 
             ));
         }
     }
+    if cpu != Level::None {
+        if let Some(load) = resources.load_per_cpu() {
+            parts.push(format!("{} cpu {load:.1}x", level_marker(cpu)));
+        }
+    }
     if parts.is_empty() {
         return None;
     }
-    let level = match (memory, disk) {
-        (Level::Severe, _) | (_, Level::Severe) => Level::Severe,
-        (Level::Elevated, _) | (_, Level::Elevated) => Level::Elevated,
+    let level = match (memory, disk, cpu) {
+        (Level::Severe, _, _) | (_, Level::Severe, _) | (_, _, Level::Severe) => Level::Severe,
+        (Level::Elevated, _, _) | (_, Level::Elevated, _) | (_, _, Level::Elevated) => {
+            Level::Elevated
+        }
         _ => Level::None,
     };
     Some(Badge {
@@ -248,6 +293,8 @@ pub struct PressureState {
     pub memory_since: Option<String>,
     pub disk: Level,
     pub disk_since: Option<String>,
+    pub cpu: Level,
+    pub cpu_since: Option<String>,
 }
 
 const PRESSURE_STATE_MAX_BYTES: u64 = 4096;
@@ -294,6 +341,11 @@ pub fn load_pressure_state(home: &Path) -> PressureState {
             .get("disk_since")
             .and_then(|since| since.as_str())
             .map(str::to_string),
+        cpu: level_from_str(value.get("cpu").and_then(|level| level.as_str())),
+        cpu_since: value
+            .get("cpu_since")
+            .and_then(|since| since.as_str())
+            .map(str::to_string),
     }
 }
 
@@ -306,6 +358,8 @@ pub fn save_pressure_state(home: &Path, state: &PressureState) -> std::io::Resul
         "memory_since": state.memory_since,
         "disk": state.disk.as_str(),
         "disk_since": state.disk_since,
+        "cpu": state.cpu.as_str(),
+        "cpu_since": state.cpu_since,
     });
     let temporary = path.with_extension("json.tmp");
     {
@@ -334,13 +388,21 @@ fn next_since(level: Level, previous: Level, since: Option<String>, now: &str) -
 
 /// Updates the persisted state from levels the caller already decided. The
 /// instant is kept while a level holds and replaced when it changes.
-pub fn observe_levels(home: &Path, memory: Level, disk: Level, now: &str) -> PressureState {
+pub fn observe_levels(
+    home: &Path,
+    memory: Level,
+    disk: Level,
+    cpu: Level,
+    now: &str,
+) -> PressureState {
     let previous = load_pressure_state(home);
     let state = PressureState {
         memory,
         memory_since: next_since(memory, previous.memory, previous.memory_since.clone(), now),
         disk,
         disk_since: next_since(disk, previous.disk, previous.disk_since.clone(), now),
+        cpu,
+        cpu_since: next_since(cpu, previous.cpu, previous.cpu_since.clone(), now),
     };
     if state != previous {
         let _ = save_pressure_state(home, &state);
@@ -362,7 +424,8 @@ pub fn observe_pressure(home: &Path, resources: &HostResources, now: &str) -> Pr
         resources.disk_free_bytes,
         resources.disk_total_bytes,
     );
-    observe_levels(home, memory, disk, now)
+    let cpu = grade_cpu_with_previous(previous.cpu, resources.load_per_cpu());
+    observe_levels(home, memory, disk, cpu, now)
 }
 
 fn elapsed_label(since: &str, now_ms: i64) -> Option<String> {
@@ -396,6 +459,15 @@ pub fn severe_since_text(state: &PressureState, now_ms: i64) -> String {
             .and_then(|since| elapsed_label(since, now_ms))
         {
             parts.push(format!("disk severe for {since}"));
+        }
+    }
+    if state.cpu != Level::None {
+        if let Some(since) = state
+            .cpu_since
+            .as_deref()
+            .and_then(|since| elapsed_label(since, now_ms))
+        {
+            parts.push(format!("cpu {} for {since}", state.cpu.as_str()));
         }
     }
     parts.join(" | ")
@@ -881,11 +953,32 @@ mod tests {
     }
 
     #[test]
+    fn grade_cpu_uses_one_and_two_runnable_threads_per_cpu() {
+        assert_eq!(grade_cpu(None), Level::None);
+        assert_eq!(grade_cpu(Some(0.5)), Level::None);
+        assert_eq!(grade_cpu(Some(1.0)), Level::Elevated);
+        assert_eq!(grade_cpu(Some(2.0)), Level::Severe);
+        assert_eq!(
+            grade_cpu_with_previous(Level::Severe, Some(1.85)),
+            Level::Severe
+        );
+        assert_eq!(
+            grade_cpu_with_previous(Level::Elevated, Some(0.95)),
+            Level::Elevated
+        );
+        assert_eq!(
+            grade_cpu_with_previous(Level::Severe, Some(0.5)),
+            Level::None
+        );
+    }
+
+    #[test]
     fn observe_levels_sets_keeps_and_clears_since() {
         let home = tempfile::tempdir().unwrap();
         let first = observe_levels(
             home.path(),
             Level::Severe,
+            Level::None,
             Level::None,
             "2026-12-02T10:00:00.000Z",
         );
@@ -897,11 +990,13 @@ mod tests {
             home.path(),
             Level::Severe,
             Level::None,
+            Level::None,
             "2026-12-02T10:05:00.000Z",
         );
         assert_eq!(second.memory_since, first.memory_since);
         let cleared = observe_levels(
             home.path(),
+            Level::None,
             Level::None,
             Level::None,
             "2026-12-02T10:10:00.000Z",
@@ -919,6 +1014,8 @@ mod tests {
             memory_since: Some("2026-12-02T10:00:00.000Z".into()),
             disk: Level::Elevated,
             disk_since: Some("2026-12-02T09:00:00.000Z".into()),
+            cpu: Level::None,
+            cpu_since: None,
         };
         save_pressure_state(home.path(), &state).unwrap();
         assert_eq!(load_pressure_state(home.path()), state);
@@ -935,12 +1032,15 @@ mod tests {
             memory_since: Some("2026-12-02T10:00:00.000Z".into()),
             disk: Level::None,
             disk_since: None,
+            cpu: Level::Elevated,
+            cpu_since: Some("2026-12-02T10:07:00.000Z".into()),
         };
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T10:12:00.000Z")
             .unwrap()
             .timestamp_millis();
         let text = describe_with_pressure(&resources, &state, now);
         assert!(text.contains("memory severe for 12m"), "{text}");
+        assert!(text.contains("cpu elevated for 5m"), "{text}");
     }
 
     #[cfg(unix)]
@@ -955,6 +1055,15 @@ mod tests {
         let text = describe_agents(&agents);
         assert!(text.contains("codex pid"), "{text}");
         assert!(text.contains("% cpu"), "{text}");
+    }
+
+    #[test]
+    fn badge_names_cpu_pressure() {
+        let mut value = resources();
+        value.load1 = Some(8.0);
+        let badge = badge_with_levels(&value, Level::None, Level::None, Level::Elevated).unwrap();
+        assert!(badge.text.contains("cpu 1.0x"), "{}", badge.text);
+        assert_eq!(badge.level, Level::Elevated);
     }
 
     #[test]

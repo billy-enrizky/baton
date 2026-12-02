@@ -1334,7 +1334,7 @@ fn role_prompt(home: &std::path::Path, role: &str) -> Result<String> {
     let id = crate::roles::RoleId::parse(role)
         .ok_or_else(|| anyhow::anyhow!("unknown pinned role {role}"))?;
     let registry = crate::roles::load(home)
-        .map_err(|error| anyhow::anyhow!("cannot load pinned role {role}: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("cannot load pinned role {role}: {error:#}"))?;
     Ok(registry.get(id).prompt.clone())
 }
 

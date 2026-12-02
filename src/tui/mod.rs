@@ -713,7 +713,6 @@ enum RemoteEvent {
         result: Result<crate::attach::AttachQuestionAnswer, String>,
     },
     SubmitDone {
-        thread_id: String,
         result: Result<crate::attach::AttachSubmit, String>,
     },
 }
@@ -12357,7 +12356,7 @@ fn submit_remote_prompt(
             crate::attach::ATTACH_TIMEOUT,
         )
         .map_err(|error| error.to_string());
-        let _ = sender.send(RemoteEvent::SubmitDone { thread_id, result });
+        let _ = sender.send(RemoteEvent::SubmitDone { result });
     });
 }
 
@@ -12641,7 +12640,7 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 state.notice = Some(format!("question {request_id} failed: {error}"));
             }
         },
-        RemoteEvent::SubmitDone { thread_id, result } => match result {
+        RemoteEvent::SubmitDone { result } => match result {
             Ok(accepted) => {
                 let verb = if accepted.accepted {
                     "accepted the prompt"
@@ -33594,7 +33593,6 @@ mod tests {
         apply_remote_event(
             &mut state,
             RemoteEvent::SubmitDone {
-                thread_id: "11111111-2222-4333-8444-555555555555".into(),
                 result: Ok(crate::attach::AttachSubmit {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     accepted: true,
@@ -33619,7 +33617,6 @@ mod tests {
         apply_remote_event(
             &mut state,
             RemoteEvent::SubmitDone {
-                thread_id: "11111111-2222-4333-8444-555555555555".into(),
                 result: Err("not_permitted: the grant lacks the operate scope".into()),
             },
         );

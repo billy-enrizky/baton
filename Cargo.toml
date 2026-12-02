@@ -50,3 +50,7 @@ strip = "symbols"
 # when a test needs a readable backtrace.
 [profile.test]
 debug = 0
+# The library test unit is the CI critical path. Four interleaved local
+# recompiles measured 11.27 to 11.39 s at the default 256 codegen units and
+# 10.35 s at 64. CI confirms whether the win survives runner variance.
+codegen-units = 64

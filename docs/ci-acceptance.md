@@ -1,5 +1,12 @@
 # Baton CI acceptance record
 
+## 2026-12-02 test codegen units experiment
+
+The Test (lib) compile is still the critical path, and the previous note called the no-spend levers exhausted. One Cargo profile lever remained unmeasured: the test profile's codegen-unit count. Four interleaved local recompiles, each after `cargo clean -p baton` and a source mtime change, measured 11.39 and 11.27 s at the default 256 units and 17.51 then 10.35 s at 64 units. The first 64-unit sample rebuilt under the changed profile and was discarded. The warm pair is 10.35 against 11.27 s, about an 8 percent reduction on the crate test unit.
+
+The profile now sets `codegen-units = 64`. The full local suite passes 1,601 tests, format debt stays at 487, and Clippy debt stays at 57. A pull request sample will decide whether the local win survives CI cache restore and runner variance; if it does not, this entry records the negative result and the setting is reverted.
+
+
 ## 2026-12-01 Check runs the format gate in parallel
 
 Check ran `cargo check --all-targets`, format debt, and Clippy debt one after another. rustfmt takes no cargo lock, so the format gate now runs in the same job beside the compiler pair, both logs print, and either failure fails the step. The pull-request path measured Check at 55 s, down from 65 s, with Test (lib) 65 s, Test (integration) 38 s, and 84 s end to end.

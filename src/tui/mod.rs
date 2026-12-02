@@ -17768,7 +17768,9 @@ fn draw_settings_picker(
     value_index: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
-        format!("{provider} + global | ↑↓ categories | ←→ values | enter apply | esc"),
+        format!(
+            "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
+        ),
         Style::default().fg(COLORS.muted),
     )];
     let visible = categories.len().min(5);
@@ -26949,7 +26951,11 @@ mod tests {
         handle_command(&mut state, &store, &engine_command_sender, "/settings");
 
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("claude + global"), "{text}");
+        assert!(text.contains("settings | claude + global"), "{text}");
+        assert!(
+            text.contains("esc close"),
+            "the picker names itself and its exit"
+        );
         assert!(text.contains("default session mode: single"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("schedule missed run: coalesce"), "{text}");

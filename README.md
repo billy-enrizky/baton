@@ -696,13 +696,13 @@ The token file must be a regular file with mode 0600 and a value of 32 to 512 ch
 
 Baton reads the token at startup. On Unix, replace the file and send SIGHUP to reload it without dropping the listener. An invalid file keeps the current token. On Windows, restart the server.
 
-Add `--read-only` to hide `baton_fork` and `baton_send` and refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
+Add `--read-only` to hide `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and to refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
 
 ### 11.2 Tools
 
-The server exposes 18 tools: `baton_doctor`, `baton_status`, `baton_wait`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_send`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_orchestration_settle`, `baton_activity`, `baton_memories`, and `baton_fork`. `baton_orchestration_settle` records a verdict for a running run, closes its open tasks and turns unless the verdict is completed, and writes an `orchestration.settle` audit row in the same transaction; `--read-only` hides it.
+The server exposes 19 tools: `baton_doctor`, `baton_status`, `baton_wait`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_send`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_orchestration_start`, `baton_orchestration_settle`, `baton_activity`, `baton_memories`, and `baton_fork`. `baton_orchestration_settle` records a verdict for a running run, closes its open tasks and turns unless the verdict is completed, and writes an `orchestration.settle` audit row in the same transaction; `--read-only` hides it. `baton_orchestration_start` is available only over stdio. It requires `confirm: true`, uses the role registry for the coordinator, implementor, and reviewer, ignores provider, model, and effort arguments, and waits for the settled report or its `timeout_seconds` cancellation. The stdio server handles one request at a time, so this call blocks other tools until it returns. A retry starts a distinct run because there is no idempotency key; inspect `baton_orchestration_runs` first. The plan-file check does not defend against a concurrent local writer that swaps the file after validation.
 
-The server only reads state, except for `baton_send`, which queues a follow-up for an existing thread, `baton_queue` clear, and `baton_fork`, which creates a new thread and leaves the source unchanged. A queued follow-up runs after the current turn through the same durable queue the TUI drains; with no turn running it waits until the next turn. Every send writes a `queue.add` audit row with the actor recorded as `mcp_stdio`.
+The server only reads state, except for `baton_send`, which queues a follow-up for an existing thread, `baton_queue` clear, `baton_fork`, which creates a new thread and leaves the source unchanged, `baton_orchestration_start`, which starts a run only over stdio, and `baton_orchestration_settle`, which records a verdict and closes open tasks and turns unless the verdict is completed. A queued follow-up runs after the current turn through the same durable queue the TUI drains; with no turn running it waits until the next turn. Every send writes a `queue.add` audit row with the actor recorded as `mcp_stdio`, and a start request writes an `orchestration.start_request` row before the engine creates the run.
 
 ### 11.3 JSON streams
 
@@ -783,7 +783,7 @@ A missing grant answers `unauthenticated`. A refused grant answers `not_found`, 
 
 `baton audit list [--limit N] [--json]` shows the append-only audit log. Each event records the actor, environment, target, action, scope, confirmation, payload digest, result, timestamp, and retention.
 
-The target names what changed. A grant uses the grant id. A turn or MCP mutation uses the thread id. An approval or question uses the provider request id. A git action uses the commit sha or pull request number. Orchestration uses the run id. A memory uses the memory id or scope. A setting uses its key.
+The target names what changed. A grant uses the grant id. A turn, MCP fork, or queue clear uses the thread id. An orchestration start request uses its request UUID, and other orchestration rows use the run id. An approval or question uses the provider request id. A git action uses the commit sha or pull request number. A memory uses the memory id or scope. A setting uses its key.
 
 The table rejects updates and deletes. A grant mint or revoke commits with its audit row in one transaction.
 
@@ -795,12 +795,14 @@ The table rejects updates and deletes. A grant mint or revoke commits with its a
 | `question.answer` | `tui` or the grant id. Scope `approve`. Request id, prompt count, and chosen option labels. Baton counts free text but never commits it. If the row fails, the provider receives empty answers. |
 | `git.commit`, `git.push`, `git.pr`, `git.review`, `git.merge` | `tui`. Scope `git`. Thread id and the commit sha, branch, pull request number, or merge method. A failed git command writes no row. If the row fails after the action, the notice says so. |
 | `settings.write` | `tui`. Scope `settings`. Setting key. The digest covers the key and value. The notice reports a failed write after the setting saves. |
-| `orchestration.start`, `orchestration.settle` | `local_cli`. Scopes `orchestrate` and `admin`. Run id. Same transaction as the run change. A refused change writes no row. |
+| `orchestration.start_request` | `mcp_stdio`. Scope `orchestrate`. Request UUID. Result `accepted`. Written after validation and role resolution, before the engine starts. Validation, read-only, and HTTP refusals write no row. |
+| `orchestration.start` | `local_cli`. Scope `orchestrate`. Run id. Same transaction as the run row. |
+| `orchestration.settle` | `local_cli` for normal completion or `baton runs settle`, `mcp_stdio` for MCP settlement, or `tui` for TUI settlement. Scope `admin`. Run id. Normal completion writes the terminal status and this row in one transaction. An operator settlement cannot be overwritten by a later normal completion. |
 | `memory.add`, `memory.remove`, `memory.clear` | `local_cli`. Scope `settings`. Memory id or scope. Same transaction as the memory change. |
 | `grant.renew` | `local_cli`. Scope `admin`. Grant id. A refused renewal writes no row. |
 | `thread.fork`, `queue.clear` | `mcp_stdio`. Scope `admin`. Thread id. The stdio spawner is the confirming authority. |
 
-Automatic run completion and abandonment, `baton default` and `baton auth` config writes, and hand-edited config files remain unaudited.
+Follow-up and TUI `/worktree` run completion, abandonment, `baton default` and `baton auth` config writes, and hand-edited config files remain unaudited.
 
 ### 11.9 Attach from another terminal
 

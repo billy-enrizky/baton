@@ -5207,6 +5207,30 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Normal completion updates the run verdict and records the settle audit in
+    /// one transaction. The operator settlement path closes open tasks and turns
+    /// and keeps its own live-owner guard; this path is for the run owner after
+    /// every task and turn is already terminal.
+    pub fn finish_orchestration_run_with_audit(
+        &self,
+        id: &str,
+        status: &str,
+        event: &NewAuditEvent,
+    ) -> Result<AuditEventRow> {
+        let now = now_iso();
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE orchestration_runs SET status = ?, finished_at = ? WHERE id = ? AND status = 'running'",
+            params![status, now, id],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("orchestration run is not running: {id}");
+        }
+        let event_id = Self::insert_audit_event_in(&tx, event, &now)?;
+        tx.commit()?;
+        Ok(Self::audit_event_row(event_id, now, event))
+    }
+
     /// Converts a run whose orchestrator process is gone into a terminal
     /// verdict while preserving every worker that already completed.
     pub fn abandon_orchestration_run(&self, run_id: &str, error: &str) -> Result<()> {
@@ -7364,6 +7388,105 @@ mod tests {
         assert_eq!(wrote.target.as_deref(), Some("run-audit"));
         assert_eq!(store.find_orchestration_runs("run-audit").unwrap().len(), 1);
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_normal_completion_and_its_settle_audit_commit_together() {
+        let store = BatonStore::memory().unwrap();
+        add_run(&store, "run-finish", None);
+        let thread = store
+            .create_thread(NewThread {
+                title: "worker".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .submit_turn(&thread.id, ProviderId::Codex, Some("model"), "work", false)
+            .unwrap();
+        add_run_task(
+            &store,
+            "run-finish",
+            "task-finish",
+            "queued",
+            Some(&thread.id),
+        );
+        let mut invalid = sample_audit_event("orchestration.settle");
+        invalid.payload_digest = "short".into();
+        assert!(store
+            .finish_orchestration_run_with_audit("run-finish", "completed", &invalid)
+            .is_err());
+        assert_eq!(run_row(&store, "run-finish").status, "running");
+        assert_eq!(
+            store.list_orchestration_tasks("run-finish").unwrap()[0].status,
+            "queued"
+        );
+        assert_eq!(
+            store.get_turn_record(&thread.id, 1).unwrap().unwrap().phase,
+            TurnPhase::Running
+        );
+        assert!(store.list_audit_events(10).unwrap().is_empty());
+
+        let mut event = sample_audit_event("orchestration.settle");
+        event.target = Some("run-finish".into());
+        event.payload_digest = "b".repeat(64);
+        let wrote = store
+            .finish_orchestration_run_with_audit("run-finish", "completed", &event)
+            .unwrap();
+        assert_eq!(wrote.action, "orchestration.settle");
+        assert_eq!(wrote.target.as_deref(), Some("run-finish"));
+        assert_eq!(
+            store.list_orchestration_tasks("run-finish").unwrap()[0].status,
+            "queued"
+        );
+        assert_eq!(
+            store.get_turn_record(&thread.id, 1).unwrap().unwrap().phase,
+            TurnPhase::Running
+        );
+        assert_eq!(run_row(&store, "run-finish").status, "completed");
+        let events = store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "orchestration.settle");
+        assert_eq!(events[0].target.as_deref(), Some("run-finish"));
+        assert_eq!(events[0].payload_digest, event.payload_digest);
+    }
+
+    #[test]
+    fn a_normal_completion_cannot_overwrite_an_operator_settlement() {
+        let store = BatonStore::memory().unwrap();
+        add_run(&store, "run-op", None);
+        add_run_task(&store, "run-op", "task-op", "queued", None);
+        let mut settle = sample_audit_event("orchestration.settle");
+        settle.target = Some("run-op".into());
+        store
+            .settle_orchestration_run_with_audit("run-op", RunVerdict::Cancelled, false, &settle)
+            .unwrap();
+
+        let mut completed = sample_audit_event("orchestration.settle");
+        completed.target = Some("run-op".into());
+        completed.payload_digest = "b".repeat(64);
+        let error = store
+            .finish_orchestration_run_with_audit("run-op", "completed", &completed)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "orchestration run is not running: run-op"
+        );
+        assert_eq!(run_row(&store, "run-op").status, "cancelled");
+        let tasks = store.list_orchestration_tasks("run-op").unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "cancelled");
+        let events = store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.action == "orchestration.settle")
+                .count(),
+            1
+        );
     }
 
     #[test]

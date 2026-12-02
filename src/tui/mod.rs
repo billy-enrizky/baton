@@ -1386,7 +1386,11 @@ pub struct TuiState {
     keymap_error: Option<String>,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
     host_pressure: Option<crate::resources::Badge>,
-    host_pressure_levels: (crate::resources::Level, crate::resources::Level),
+    host_pressure_levels: (
+        crate::resources::Level,
+        crate::resources::Level,
+        crate::resources::Level,
+    ),
     last_pressure_sample: Option<Instant>,
     bell: crate::notify::BellLimiter,
     store: Arc<Mutex<BatonStore>>,
@@ -1620,7 +1624,11 @@ pub fn run_tui(
         keymap,
         keymap_error,
         host_pressure: None,
-        host_pressure_levels: (crate::resources::Level::None, crate::resources::Level::None),
+        host_pressure_levels: (
+            crate::resources::Level::None,
+            crate::resources::Level::None,
+            crate::resources::Level::None,
+        ),
         last_pressure_sample: None,
         bell: crate::notify::BellLimiter::new(),
         store: store.clone(),
@@ -25944,7 +25952,7 @@ impl TuiState {
         }
         self.last_pressure_sample = Some(now);
         let resources = crate::resources::HostResources::sample(&self.home);
-        let (previous_memory, previous_disk) = self.host_pressure_levels;
+        let (previous_memory, previous_disk, previous_cpu) = self.host_pressure_levels;
         let memory = crate::resources::grade_memory_with_previous(
             previous_memory,
             resources.memory_available_bytes,
@@ -25955,9 +25963,10 @@ impl TuiState {
             resources.disk_free_bytes,
             resources.disk_total_bytes,
         );
-        self.host_pressure_levels = (memory, disk);
-        crate::resources::observe_levels(&self.home, memory, disk, &crate::store::now_iso());
-        self.host_pressure = crate::resources::badge_with_levels(&resources, memory, disk);
+        let cpu = crate::resources::grade_cpu_with_previous(previous_cpu, resources.load_per_cpu());
+        self.host_pressure_levels = (memory, disk, cpu);
+        crate::resources::observe_levels(&self.home, memory, disk, cpu, &crate::store::now_iso());
+        self.host_pressure = crate::resources::badge_with_levels(&resources, memory, disk, cpu);
     }
 
     /// Removes the in-memory and persisted plans for one thread.
@@ -26726,7 +26735,11 @@ mod tests {
             keymap: Default::default(),
             keymap_error: None,
             host_pressure: None,
-            host_pressure_levels: (crate::resources::Level::None, crate::resources::Level::None),
+            host_pressure_levels: (
+                crate::resources::Level::None,
+                crate::resources::Level::None,
+                crate::resources::Level::None,
+            ),
             last_pressure_sample: None,
             bell: crate::notify::BellLimiter::new(),
             store: store.clone(),

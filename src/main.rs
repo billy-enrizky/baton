@@ -19,6 +19,111 @@ use types::{
 use adapters::TurnEvent;
 use usage::{cache_hit_rate, format_usage_line, group_usage, sum_usage, UsageGroup};
 
+#[derive(Debug, PartialEq, Eq)]
+enum UpdatePlan {
+    Brew,
+    Cargo { root: PathBuf },
+    Manual(String),
+}
+
+fn is_homebrew_path(path: &Path) -> bool {
+    const PREFIXES: &[&str] = &[
+        "/opt/homebrew/Cellar/",
+        "/opt/homebrew/bin/",
+        "/usr/local/Cellar/",
+        "/home/linuxbrew/.linuxbrew/Cellar/",
+        "/home/linuxbrew/.linuxbrew/bin/",
+    ];
+    let path = path.to_string_lossy();
+    PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
+fn path_under_home(path: &Path, home: &Path) -> bool {
+    if cfg!(windows) {
+        let path = path.to_string_lossy().to_ascii_lowercase();
+        let home = home.to_string_lossy().to_ascii_lowercase();
+        path == home || path.starts_with(&format!("{home}\\"))
+    } else {
+        path == home || path.starts_with(home)
+    }
+}
+
+fn update_plan(exe: &Path, home: &Path) -> UpdatePlan {
+    let exe = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
+    if is_homebrew_path(&exe) {
+        return UpdatePlan::Brew;
+    }
+    let is_binary = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "baton" | "baton.exe"));
+    let bin = exe.parent();
+    let root = bin.and_then(Path::parent);
+    if is_binary
+        && bin
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            == Some("bin")
+        && root.is_some_and(|root| path_under_home(root, home))
+    {
+        return UpdatePlan::Cargo {
+            root: root.expect("checked root").to_path_buf(),
+        };
+    }
+    UpdatePlan::Manual(format!(
+        "cannot identify the install at {}. Upgrade with `brew upgrade billy-enrizky/baton/baton`, `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh`, or `cargo install --git https://github.com/billy-enrizky/baton --locked --force`",
+        exe.display()
+    ))
+}
+
+fn run_update(exe: &Path, home: &Path, cwd: &Path) -> Result<()> {
+    let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    match update_plan(exe, home) {
+        UpdatePlan::Brew => {
+            println!("updating Homebrew install...");
+            let status = std::process::Command::new("brew")
+                .args(["upgrade", "billy-enrizky/baton/baton"])
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("brew upgrade failed");
+            }
+        }
+        UpdatePlan::Cargo { root } => {
+            println!("updating Cargo install at {}...", root.display());
+            let status = std::process::Command::new("cargo")
+                .args([
+                    "install",
+                    "--git",
+                    "https://github.com/billy-enrizky/baton",
+                    "--locked",
+                    "--force",
+                    "--root",
+                ])
+                .arg(&root)
+                .status()?;
+            if !status.success() {
+                anyhow::bail!("cargo install failed");
+            }
+        }
+        UpdatePlan::Manual(message) => {
+            if exe.starts_with(cwd.join("target")) && cwd.join("Cargo.toml").is_file() {
+                println!("updating source checkout...");
+                let status = std::process::Command::new("cargo")
+                    .args(["install", "--path", ".", "--locked", "--force"])
+                    .current_dir(&cwd)
+                    .status()?;
+                if !status.success() {
+                    anyhow::bail!("cargo install failed");
+                }
+            } else {
+                anyhow::bail!("{message}");
+            }
+        }
+    }
+    println!("baton updated");
+    Ok(())
+}
+
 fn main() {
     let started = Instant::now();
     if let Err(error) = main_result(started) {
@@ -815,19 +920,10 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Update => {
             println!("updating baton...");
-            let status = std::process::Command::new("cargo")
-                .args(["install", "--path", "--force"])
-                .current_dir(&cwd)
-                .status();
-            match status {
-                Ok(status) if status.success() => println!("baton updated"),
-                _ => {
-                    println!("cargo install not available in this context.");
-                    println!("to update: cargo install --git https://github.com/billy-enrizky/baton --force");
-                    println!("or from source: cargo install --path /path/to/baton --force");
-                }
-            }
-            return Ok(());
+            let exe = std::env::current_exe()?;
+            let home = dirs::home_dir()
+                .ok_or_else(|| anyhow::anyhow!("cannot find the OS home directory"))?;
+            return run_update(&exe, &home, &cwd);
         }
         cli::Commands::Bench {
             target,
@@ -4839,4 +4935,60 @@ fn guard_draft_thread(
         current_provider: provider,
         current_model: model,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_plan_routes_managed_installs_and_refuses_unknown_paths() {
+        let home = Path::new("/Users/test");
+        assert_eq!(
+            update_plan(
+                Path::new("/opt/homebrew/Cellar/baton/0.4.23/bin/baton"),
+                home
+            ),
+            UpdatePlan::Brew
+        );
+        assert_eq!(
+            update_plan(Path::new("/opt/homebrew/bin/baton"), home),
+            UpdatePlan::Brew
+        );
+        assert_eq!(
+            update_plan(Path::new("/Users/test/.local/bin/baton"), home),
+            UpdatePlan::Cargo {
+                root: PathBuf::from("/Users/test/.local"),
+            }
+        );
+        assert_eq!(
+            update_plan(Path::new("/Users/test/.cargo/bin/baton"), home),
+            UpdatePlan::Cargo {
+                root: PathBuf::from("/Users/test/.cargo"),
+            }
+        );
+        assert_eq!(
+            update_plan(Path::new("/Users/test/bin/baton"), home),
+            UpdatePlan::Cargo {
+                root: PathBuf::from("/Users/test"),
+            }
+        );
+        assert_eq!(
+            update_plan(
+                Path::new("/Users/test/AppData/Local/Baton/bin/baton.exe"),
+                home
+            ),
+            UpdatePlan::Cargo {
+                root: PathBuf::from("/Users/test/AppData/Local/Baton"),
+            }
+        );
+        assert!(matches!(
+            update_plan(Path::new("/tmp/homebrew/baton"), home),
+            UpdatePlan::Manual(_)
+        ));
+        assert!(matches!(
+            update_plan(Path::new("/tmp/baton"), home),
+            UpdatePlan::Manual(_)
+        ));
+    }
 }

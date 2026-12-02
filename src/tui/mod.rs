@@ -25956,6 +25956,7 @@ impl TuiState {
             resources.disk_total_bytes,
         );
         self.host_pressure_levels = (memory, disk);
+        crate::resources::observe_levels(&self.home, memory, disk, &crate::store::now_iso());
         self.host_pressure = crate::resources::badge_with_levels(&resources, memory, disk);
     }
 

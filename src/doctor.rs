@@ -78,6 +78,7 @@ pub struct DoctorReport {
     pub processes: Vec<ProcessCheck>,
     pub agent_usage: Vec<crate::resources::AgentUsage>,
     pub resources: crate::resources::HostResources,
+    pub pressure: crate::resources::PressureState,
     pub warnings: Vec<String>,
 }
 
@@ -153,6 +154,7 @@ fn build_with_lookup(
             .collect::<Vec<_>>(),
     );
     let resources = crate::resources::HostResources::sample(home);
+    let pressure = crate::resources::observe_pressure(home, &resources, &crate::store::now_iso());
     let mut warnings = Vec::new();
     if let Some(warning) = warnings_from_config {
         warnings.push(warning);
@@ -209,6 +211,7 @@ fn build_with_lookup(
         processes,
         agent_usage,
         resources,
+        pressure,
         warnings,
     })
 }
@@ -351,7 +354,11 @@ pub fn render(report: &DoctorReport) -> String {
     }
     lines.push(format!(
         "resources: {}",
-        crate::resources::describe(&report.resources)
+        crate::resources::describe_with_pressure(
+            &report.resources,
+            &report.pressure,
+            chrono::Utc::now().timestamp_millis()
+        )
     ));
     if report.warnings.is_empty() {
         lines.push("warnings: none".to_string());
@@ -427,6 +434,12 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
         },
         "providers": providers,
         "resources": crate::resources::to_json(&report.resources),
+        "pressure": {
+            "memory_level": report.pressure.memory.as_str(),
+            "memory_since": report.pressure.memory_since,
+            "disk_level": report.pressure.disk.as_str(),
+            "disk_since": report.pressure.disk_since,
+        },
         "next_action": next_action(report),
         "ready": report.providers.iter().filter(|provider| provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),
         "missing": report.providers.iter().filter(|provider| !provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),
@@ -581,6 +594,7 @@ mod tests {
                 start_matches: true,
             }],
             agent_usage: Vec::new(),
+            pressure: crate::resources::PressureState::default(),
             resources: crate::resources::HostResources {
                 cpu_count: Some(8),
                 load1: Some(0.5),

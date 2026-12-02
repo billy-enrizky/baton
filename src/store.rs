@@ -591,7 +591,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 /// A claim is replayed for this long. After that, a retry starts a new turn
 /// instead of holding store rows forever.
 const IDEMPOTENCY_RETENTION_DAYS: i64 = 7;
@@ -941,6 +941,12 @@ CREATE TABLE IF NOT EXISTS slash_history (
   seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS slash_history_recent_idx ON slash_history (seq DESC);
+CREATE TABLE IF NOT EXISTS turn_auto_continuations (
+  thread_id TEXT NOT NULL,
+  turn INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (thread_id, turn)
+);
 "#;
 
 /// One schema path for on-disk and in-memory stores. A test store that skips a
@@ -1042,6 +1048,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_processes", "owner_start"),
     ("provider_processes", "host_id"),
     ("audit_events", "target"),
+    ("turn_auto_continuations", "created_at"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -4319,6 +4326,56 @@ impl BatonStore {
         Ok(settled)
     }
 
+    /// Claims the one automatic continuation allowed for a turn. Returns true
+    /// only for the first caller, so a crash loop cannot resubmit forever.
+    pub fn claim_auto_continuation(&self, thread_id: &str, turn: i64) -> Result<bool> {
+        let changed = self.write_execute(
+            "INSERT OR IGNORE INTO turn_auto_continuations (thread_id, turn, created_at) VALUES (?, ?, ?)",
+            params![thread_id, turn, now_iso()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    pub fn auto_continuation_claimed(&self, thread_id: &str, turn: i64) -> Result<bool> {
+        let found = self
+            .db
+            .query_row(
+                "SELECT 1 FROM turn_auto_continuations WHERE thread_id = ? AND turn = ?",
+                params![thread_id, turn],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// The newest thread in one directory whose latest turn was interrupted by
+    /// a dead owner and has not already been auto-continued.
+    pub fn interrupted_thread_for_cwd(&self, cwd: &str) -> Result<Option<ThreadRow>> {
+        for thread in self.list_threads_for_path(std::path::Path::new(cwd))? {
+            let Ok(records) = self.list_turn_records(&thread.id) else {
+                continue;
+            };
+            let Some(latest) = records.last() else {
+                continue;
+            };
+            let interrupted = match latest.phase {
+                TurnPhase::Unverified => {
+                    latest.error.as_deref() == Some("baton exited before the turn settled")
+                }
+                TurnPhase::Queued | TurnPhase::Running | TurnPhase::Settling => {
+                    latest.owner_pid.is_some_and(|pid| {
+                        !crate::process::process_identity_alive(pid, latest.owner_start.as_deref())
+                    })
+                }
+                _ => false,
+            };
+            if interrupted && !self.auto_continuation_claimed(&thread.id, latest.turn)? {
+                return Ok(Some(thread));
+            }
+        }
+        Ok(None)
+    }
+
     /// Records a provider child so a later baton process can identify and reap
     /// it if this process exits without disposing it. The command line is the
     /// identity check: a reused PID with a different command must never be
@@ -7271,6 +7328,53 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "orchestration.settle");
         assert_eq!(events[0].target.as_deref(), Some("run-settle"));
+    }
+
+    #[test]
+    fn interrupted_thread_is_found_by_cwd_and_skips_a_claimed_turn() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "interrupted".into(),
+                cwd: "/work/project".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "prompt")
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+            .unwrap();
+        store
+            .finish_turn_record(
+                &thread.id,
+                1,
+                TurnPhase::Unverified,
+                Some("baton exited before the turn settled"),
+            )
+            .unwrap();
+        let found = store
+            .interrupted_thread_for_cwd("/work/project")
+            .unwrap()
+            .expect("the interrupted thread");
+        assert_eq!(found.id, thread.id);
+        store.claim_auto_continuation(&thread.id, 1).unwrap();
+        assert!(store
+            .interrupted_thread_for_cwd("/work/project")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn auto_continuation_is_claimed_once_per_turn() {
+        let store = BatonStore::memory().unwrap();
+        assert!(store.claim_auto_continuation("thread-1", 2).unwrap());
+        assert!(store.auto_continuation_claimed("thread-1", 2).unwrap());
+        assert!(!store.claim_auto_continuation("thread-1", 2).unwrap());
+        assert!(!store.auto_continuation_claimed("thread-1", 3).unwrap());
     }
 
     #[test]

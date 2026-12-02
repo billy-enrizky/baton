@@ -4716,6 +4716,15 @@ fn run_chat(
             thread
         }
     };
+    if cli.thread.is_none() {
+        if let Ok(Some(interrupted)) = store
+            .lock()
+            .unwrap()
+            .interrupted_thread_for_cwd(&cwd.to_string_lossy())
+        {
+            thread = interrupted;
+        }
+    }
     if let Some(mode) = permission_override {
         thread.permission_mode = mode;
     }

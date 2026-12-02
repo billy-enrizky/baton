@@ -1801,6 +1801,7 @@ pub fn run_tui(
         state.notice = Some(startup_notes.join("\n"));
     }
 
+    let has_initial_prompt = initial_prompt.is_some();
     if let Some(prompt) = initial_prompt {
         if state.client_refusal.is_some() {
             let mut notice = state.notice.take().unwrap_or_default();
@@ -1825,6 +1826,10 @@ pub fn run_tui(
                 dispatch_message(&mut state, &store, &engine_command_sender, prompt, false);
             }
         }
+    }
+
+    if !has_initial_prompt {
+        auto_continue_interrupted_turn(&mut state, &store, &engine_command_sender);
     }
 
     terminal::enable_raw_mode()?;
@@ -14269,6 +14274,75 @@ fn retry_turn_state_notice(store: &Arc<Mutex<BatonStore>>, thread_id: &str, turn
         Ok(None) => format!("turn {turn} does not exist; /retry lists retryable turns"),
         Err(error) => format!("cannot read turn {turn}: {error}"),
     }
+}
+
+/// Continues one turn that an interrupted Baton exit left unverified. The
+/// attempt is recorded before the submit, so a crash loop cannot resubmit the
+/// same turn forever.
+fn auto_continue_interrupted_turn(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) {
+    if state.client_refusal.is_some() {
+        return;
+    }
+    let thread_id = state.thread.id.clone();
+    let candidate = {
+        let guard = store.lock().unwrap();
+        let Ok(turns) = guard.list_retryable_turns(&thread_id) else {
+            return;
+        };
+        let Some(latest) = turns.first() else {
+            return;
+        };
+        let Ok(Some(record)) = guard.get_turn_record(&thread_id, latest.turn) else {
+            return;
+        };
+        if record.phase != TurnPhase::Unverified {
+            return;
+        }
+        if record.error.as_deref() != Some("baton exited before the turn settled") {
+            return;
+        }
+        if guard.thread_open_work(&thread_id).ok().flatten().is_some() {
+            return;
+        }
+        if !guard
+            .list_queued_messages(&thread_id)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            return;
+        }
+        let Ok(Some(prompt)) = guard.retry_prompt(&thread_id, latest.turn, latest.message_id)
+        else {
+            return;
+        };
+        if !guard
+            .claim_auto_continuation(&thread_id, latest.turn)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        (latest.turn, prompt)
+    };
+    let (turn, prompt) = candidate;
+    state.notice = Some(format!(
+        "auto-continuing turn {turn} after an interrupted exit (one attempt)"
+    ));
+    dispatch_submit(
+        state,
+        store,
+        engine_command_sender,
+        prompt,
+        SubmitOptions {
+            skip_handoff: true,
+            expected_provider: Some(state.thread.provider_key.clone()),
+            retry: true,
+            ..Default::default()
+        },
+    );
 }
 
 fn retry_turn(
@@ -35253,6 +35327,85 @@ mod tests {
         assert!(
             notice.contains(&format!("agents: codex pid {pid}")),
             "{notice}"
+        );
+    }
+
+    fn seed_interrupted_turn(
+        state: &TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        phase: TurnPhase,
+        error: &str,
+    ) {
+        let guard = store.lock().unwrap();
+        guard
+            .add_message(
+                &state.thread.id,
+                1,
+                "user",
+                Some("claude"),
+                None,
+                "continue me",
+            )
+            .unwrap();
+        guard
+            .start_turn_record(&state.thread.id, 1, ProviderId::Claude, Some("m"))
+            .unwrap();
+        guard
+            .finish_turn_record(&state.thread.id, 1, phase, Some(error))
+            .unwrap();
+    }
+
+    #[test]
+    fn auto_continuation_submits_once_for_an_interrupted_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(
+            &state,
+            &store,
+            TurnPhase::Unverified,
+            "baton exited before the turn settled",
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        auto_continue_interrupted_turn(&mut state, &store, &sender);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("auto-continuing turn 1"), "{notice}");
+        match receiver.try_recv().expect("one continuation submit") {
+            EngineCommand::Submit {
+                text,
+                retry,
+                expected_provider,
+                skip_handoff,
+                ..
+            } => {
+                assert_eq!(text, "continue me");
+                assert!(retry);
+                assert!(skip_handoff);
+                assert_eq!(
+                    expected_provider,
+                    Some(crate::types::ProviderKey::from(
+                        state.thread.current_provider
+                    ))
+                );
+            }
+            _ => panic!("expected a submit"),
+        }
+        auto_continue_interrupted_turn(&mut state, &store, &sender);
+        assert!(receiver.try_recv().is_err(), "the attempt is claimed once");
+    }
+
+    #[test]
+    fn auto_continuation_ignores_an_ordinary_failure() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "boom");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        auto_continue_interrupted_turn(&mut state, &store, &sender);
+        assert!(receiver.try_recv().is_err());
+        assert_ne!(
+            state.notice.as_deref().unwrap_or_default(),
+            "auto-continuing turn 1 after an interrupted exit (one attempt)"
         );
     }
 

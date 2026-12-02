@@ -136,9 +136,10 @@ Docs: https://baton.openbrowser.me/docs
   - 13.6 [Terminal capabilities](#136-terminal-capabilities)
 - 14\. [Safety and recovery](#14-safety-and-recovery)
   - 14.1 [Approvals and permissions](#141-approvals-and-permissions)
-  - 14.2 [Processes](#142-processes)
-  - 14.3 [Worktrees](#143-worktrees)
-  - 14.4 [Privacy](#144-privacy)
+  - 14.2 [Interrupted turns](#142-interrupted-turns)
+  - 14.3 [Processes](#143-processes)
+  - 14.4 [Worktrees](#144-worktrees)
+  - 14.5 [Privacy](#145-privacy)
 - 15\. [Troubleshooting](#15-troubleshooting)
   - 15.1 [doctor](#151-doctor)
   - 15.2 [Common problems](#152-common-problems)
@@ -991,15 +992,19 @@ Baton sizes the interface from the terminal and redraws when it resizes. It uses
 
 Approval prompts are scoped to the thread that requested them. Answer with `y` to allow once, `a` to allow for the session, or `n` to deny. Provider choices also appear as rows that accept Enter.
 
-### 14.2 Processes
+### 14.2 Interrupted turns
+
+When the TUI restarts in a directory and the newest thread's last turn was interrupted by an owner that no longer exists, Baton reopens that thread and resubmits the stored prompt once. The attempt is recorded in the store, so a crash loop cannot repeat it; a later restart marks the turn unverified and waits for an explicit `/retry`.
+
+### 14.3 Processes
 
 Each provider child has a recorded owner, PID, command line, and start time. Baton reaps a child left by a killed process only when all of those still match. A watchdog terminates the child within about two seconds when Baton disappears.
 
-### 14.3 Worktrees
+### 14.4 Worktrees
 
 `baton worktrees` lists managed worktrees. `baton worktrees --clean` removes clean worktrees whose branch is merged or recorded as shipped with a pull request. Dirty work, or a branch with no merged commit and no recorded pull request, needs `--force`.
 
-### 14.4 Privacy
+### 14.5 Privacy
 
 Baton sends no telemetry and has no hosted service. Prompts go to the harness you chose. Baton reads API keys from `~/.baton/config.json`, the environment, or Claude and Codex settings. In API mode, it passes the key to the harness process. The MCP server reads the same local database and honors `BATON_HOME`.
 

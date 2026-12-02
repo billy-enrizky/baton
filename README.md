@@ -442,6 +442,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | Command | What it does |
 |---|---|
 | `/threads`, `/open`, `/pin`, `/inbox` | List, open, pin, or triage threads; `/threads all` includes archived threads |
+| `/sessions` | Browse recent Claude and Codex CLI sessions that are not in the local store yet; Enter imports the chosen session as a new thread and opens it, `/sessions claude` or `/sessions codex` narrows the scan, and Esc closes |
 | `/projects` | List registered and recent projects across the local store, grouped by repository root; shows trust and setup-command state, `t` opens a confirmation listing the exact commands before trusting, `u` untrusts, `s` runs a trusted config after its own confirmation and shows a live report, Enter opens the latest thread, and a project with no thread yet reports how to start one |
 | `/snooze` | Hide this thread from `/inbox` for an hour, four hours, a day, a week, or until you wake it with `forever`; clear any snooze with `off`; a new failure or question after the snooze wakes it early |
 | `/snippets` | List, add, or remove prompt commands under `.baton/commands` or `--global` under `~/.baton/commands`; a template expands `{{args}}` and `{{cwd}}`, a project command shadows a user command with the same name, a template that starts with `!` runs as a shell command, and a `description` or `label` frontmatter key becomes the label shown in the list |
@@ -925,6 +926,8 @@ baton completions <shell>
 baton update
 ```
 
+`baton import` scans the Claude Code and Codex transcript directories for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same directories from a picker, and Enter imports the chosen session as a new thread and opens it.
+
 ### 12.5 Exit codes
 
 | Code | Meaning |
@@ -932,7 +935,7 @@ baton update
 | `0` | The command finished. A query that finds no threads or no work still succeeds. |
 | `1` | A runtime failure: a provider error, a missing repository, an unreadable store, or a failed turn. |
 | `2` | A usage error: an unknown flag, a missing command argument, or a missing `exec` prompt. |
-| `4` | A live host owns the store and this client does not have its host identity. Start the command after the host stops, or use the printed `baton host takeover --pid <pid>` hint. |
+| `4` | A live host owns the store and this CLI command does not have its host identity. Start the command after the host stops, or use the printed `baton host takeover --pid <pid>` hint. `baton mcp` starts read-only instead. |
 | `130` | Interrupted. A cancelled orchestration exits 130; a process killed by Ctrl+C/SIGINT reports signal 2, which shells show as 130. |
 
 Machine output stays on stdout and progress stays on stderr, so a pipeline can parse `--json` without filtering log lines. The TUI itself does not use exit codes for turns; Ctrl+C interrupts a turn and a second idle Ctrl+C exits. A TUI that finds a live host claim starts read-only and shows the same owner line instead of exiting.

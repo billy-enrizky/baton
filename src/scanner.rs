@@ -457,3 +457,85 @@ pub fn scan_codex_sessions(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredS
     files.truncate(MAX_SCAN_FILES);
     scan_sessions(files).into_iter().take(limit).collect()
 }
+
+/// Sessions that are not in the store yet, newest first and capped at `limit`.
+/// An optional provider narrows the scan to one harness.
+pub fn recent_sessions(
+    store: &crate::store::BatonStore,
+    claude_projects: &Path,
+    codex_sessions: &Path,
+    provider: Option<ProviderId>,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredSession>> {
+    let mut sessions = Vec::new();
+    if provider != Some(ProviderId::Codex) {
+        sessions.extend(scan_claude_sessions(claude_projects, limit));
+    }
+    if provider != Some(ProviderId::Claude) {
+        sessions.extend(scan_codex_sessions(codex_sessions, limit));
+    }
+    let mut unimported = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        if store
+            .find_thread_by_native_session(session.provider, &session.native_session_id)?
+            .is_none()
+        {
+            unimported.push(session);
+        }
+    }
+    unimported.sort_by_key(|session| std::cmp::Reverse(session.last_active_ms));
+    unimported.truncate(limit);
+    Ok(unimported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::BatonStore;
+    use serde_json::json;
+
+    #[test]
+    fn recent_sessions_skips_imported_and_orders_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude_dir = dir.path().join("claude");
+        let codex_dir = dir.path().join("codex");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let older = json!({
+            "type": "user",
+            "sessionId": "older-session",
+            "cwd": project.to_string_lossy(),
+            "timestamp": "2026-12-01T10:00:00.000Z",
+            "message": { "role": "user", "content": "older prompt" }
+        });
+        let newer = json!({
+            "type": "user",
+            "sessionId": "newer-session",
+            "cwd": project.to_string_lossy(),
+            "timestamp": "2026-12-01T12:00:00.000Z",
+            "message": { "role": "user", "content": "newer prompt" }
+        });
+        std::fs::write(claude_dir.join("older.jsonl"), format!("{older}\n")).unwrap();
+        std::fs::write(claude_dir.join("newer.jsonl"), format!("{newer}\n")).unwrap();
+
+        let store = BatonStore::memory().unwrap();
+        let sessions = recent_sessions(&store, &claude_dir, &codex_dir, None, 10).unwrap();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "newer-session");
+        assert_eq!(sessions[1].native_session_id, "older-session");
+
+        let imported = store
+            .import_discovered_session(&sessions[0], "/fallback", "fallback-model")
+            .unwrap();
+        assert_eq!(imported.title, sessions[0].title);
+        let sessions = recent_sessions(&store, &claude_dir, &codex_dir, None, 10).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, "older-session");
+
+        let claude_only =
+            recent_sessions(&store, &claude_dir, &codex_dir, Some(ProviderId::Codex), 10).unwrap();
+        assert!(claude_only.is_empty(), "{claude_only:?}");
+    }
+}

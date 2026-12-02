@@ -5607,6 +5607,52 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Imports a CLI transcript discovered by the scanner as a new thread.
+    /// The session's own cwd and model win; the thread's values are the
+    /// fallbacks when the transcript carried neither.
+    pub fn import_discovered_session(
+        &self,
+        session: &crate::scanner::DiscoveredSession,
+        fallback_cwd: &str,
+        fallback_model: &str,
+    ) -> Result<ThreadRow> {
+        let messages: Vec<ImportedMessage> = session
+            .messages
+            .iter()
+            .map(|message| ImportedMessage {
+                role: if message.role == "user" {
+                    "user"
+                } else {
+                    "assistant"
+                },
+                text: message.text.clone(),
+                created_at: message.created_at.clone(),
+            })
+            .collect();
+        self.import_thread(
+            NewThread {
+                title: session.title.clone(),
+                cwd: session
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| fallback_cwd.to_string()),
+                provider_key: None,
+                current_provider: session.provider,
+                current_model: session
+                    .model
+                    .clone()
+                    .or_else(|| Some(fallback_model.to_string())),
+            },
+            &session.native_session_id,
+            if session.provider == ProviderId::Codex {
+                Some(session.path.to_string_lossy().to_string())
+            } else {
+                None
+            },
+            &messages,
+        )
+    }
+
     pub fn import_thread(
         &self,
         input: NewThread,

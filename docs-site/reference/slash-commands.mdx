@@ -29,6 +29,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | Command | What it does |
 |---|---|
 | `/threads`, `/open`, `/pin` | List, open, or pin a thread; `/threads all` includes archived threads |
+| `/sessions` | Browse recent Claude and Codex CLI sessions that are not in the local store yet; Enter imports the chosen session as a new thread and opens it, `/sessions claude` or `/sessions codex` narrows the scan, and Esc closes |
 | `/projects` | List registered and recent projects across the local store, grouped by repository root; shows trust and setup-command state, `t` opens a confirmation listing the exact commands before trusting, `u` untrusts, `s` runs a trusted config after its own confirmation and shows a live report, Enter opens the latest thread, and a project with no thread yet reports how to start one |
 | `/snooze` | Hide this thread from `/inbox`: `/snooze [1h, 4h, tomorrow, week, forever, off]` |
 | `/schedule` | Open the schedule view: `p` pauses or resumes, `d` removes after a second press, Enter opens the thread; `/schedule add [thread]` starts a thread, cron, and prompt form and resolves a full id or unique prefix up front (a blank thread uses the current one), and `/schedule pause <id>` and the other verbs also work |

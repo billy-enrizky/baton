@@ -190,6 +190,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
+    ("/sessions", "resume a Claude or Codex CLI session in a new thread"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
     (
@@ -1040,6 +1041,10 @@ enum Overlay {
         threads: Vec<ThreadChoice>,
         action: ThreadPickerAction,
     },
+    SessionsPicker {
+        selected: usize,
+        sessions: Vec<crate::scanner::DiscoveredSession>,
+    },
     InboxPicker {
         selected: usize,
         items: Vec<InboxItem>,
@@ -1273,6 +1278,7 @@ const FILE_REF_LIMIT: usize = crate::files::MAX_FILES;
 const FILE_REF_SUGGESTIONS: usize = 8;
 const FILE_REF_DIRECTORY_SUGGESTIONS: usize = 4;
 const GREP_PICKER_LIMIT: usize = 200;
+const SESSIONS_PICKER_LIMIT: usize = 50;
 
 const PROVIDERS: [ProviderId; 6] = [
     ProviderId::Claude,
@@ -5023,6 +5029,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
+        ("/sessions", _) => Some("sessions [claude|codex]"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
         ("/rewind", _) => Some("rewind [--native]"),
@@ -5638,6 +5645,10 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         }
         "/threads" => {
             push_suggestion(&mut suggestions, command, "all", "include archived threads");
+        }
+        "/sessions" => {
+            push_suggestion(&mut suggestions, command, "claude", "Claude Code sessions");
+            push_suggestion(&mut suggestions, command, "codex", "Codex sessions");
         }
         "/archive" => {
             let threads = state
@@ -7380,6 +7391,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         ("Usage", "token and cache totals", "/usage"),
         ("Plan", "show the harness plan", "/plan"),
         ("Threads", "list threads", "/threads"),
+        ("Sessions", "resume a CLI session", "/sessions"),
         ("Help", "keyboard and command help", "/help"),
         ("Quit", "exit baton", "/quit"),
     ];
@@ -10475,6 +10487,60 @@ fn handle_key(
                     action,
                 };
             }
+        },
+        Overlay::SessionsPicker { selected, sessions } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                let selected = if sessions.is_empty() {
+                    0
+                } else {
+                    (selected + sessions.len() - 1) % sessions.len()
+                };
+                state.overlay = Overlay::SessionsPicker { selected, sessions };
+            }
+            KeyCode::Down => {
+                let selected = if sessions.is_empty() {
+                    0
+                } else {
+                    (selected + 1) % sessions.len()
+                };
+                state.overlay = Overlay::SessionsPicker { selected, sessions };
+            }
+            KeyCode::Enter => {
+                let Some(session) = sessions.get(selected).cloned() else {
+                    state.overlay = Overlay::SessionsPicker { selected, sessions };
+                    return;
+                };
+                let fallback_cwd = state.thread.cwd.clone();
+                let fallback_model = state.thread.current_model.clone().unwrap_or_else(|| {
+                    crate::config::resolve_config(&state.home, std::path::Path::new(&fallback_cwd))
+                        .for_provider(session.provider)
+                        .model
+                        .clone()
+                });
+                let imported = store.lock().unwrap().import_discovered_session(
+                    &session,
+                    &fallback_cwd,
+                    &fallback_model,
+                );
+                match imported {
+                    Ok(thread) => {
+                        let notice = format!(
+                            "imported {} {} as {}",
+                            session.provider,
+                            &session.native_session_id[..8.min(session.native_session_id.len())],
+                            &thread.id[..8.min(thread.id.len())]
+                        );
+                        open_thread_by_id(state, store, &thread.id);
+                        state.notice = Some(notice);
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("import failed: {error}"));
+                        state.overlay = Overlay::SessionsPicker { selected, sessions };
+                    }
+                }
+            }
+            _ => state.overlay = Overlay::SessionsPicker { selected, sessions },
         },
         Overlay::CommandPalette {
             mut selected,
@@ -15089,6 +15155,47 @@ fn handle_command(
                 };
             }
         }
+        "/sessions" => {
+            let provider = match (args.first().map(String::as_str), args.len()) {
+                (None, _) => None,
+                (Some("claude"), 1) => Some(ProviderId::Claude),
+                (Some("codex"), 1) => Some(ProviderId::Codex),
+                (Some(other), 1) => {
+                    state.notice = Some(format!(
+                        "use /sessions, /sessions claude, or /sessions codex, not {other}"
+                    ));
+                    return;
+                }
+                _ => {
+                    state.notice = Some("use /sessions [claude|codex]".into());
+                    return;
+                }
+            };
+            let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
+            let codex_sessions = crate::paths::codex_global_home().join("sessions");
+            let scanned = {
+                let guard = store.lock().unwrap();
+                crate::scanner::recent_sessions(
+                    &guard,
+                    &claude_projects,
+                    &codex_sessions,
+                    provider,
+                    SESSIONS_PICKER_LIMIT,
+                )
+            };
+            match scanned {
+                Ok(sessions) if sessions.is_empty() => {
+                    state.notice = Some("no unimported Claude or Codex sessions".into());
+                }
+                Ok(sessions) => {
+                    state.overlay = Overlay::SessionsPicker {
+                        selected: 0,
+                        sessions,
+                    };
+                }
+                Err(error) => state.notice = Some(format!("session scan failed: {error}")),
+            }
+        }
         "/pin" => {
             if args.first().is_some_and(|arg| arg == "move") {
                 if args.len() < 3 {
@@ -16629,6 +16736,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 palette_filter_indices(items, query).len().min(10) + 5
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
+            Overlay::SessionsPicker { sessions, .. } => sessions.len().min(8) + 4,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
             Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
@@ -16930,6 +17038,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 threads,
                 action,
             } => draw_thread_picker(frame, chunks[2], threads, *selected, *action),
+            Overlay::SessionsPicker { selected, sessions } => {
+                draw_sessions_picker(frame, chunks[2], sessions, *selected)
+            }
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
             }
@@ -21089,6 +21200,72 @@ fn wrap_text_rows(text: &str, width: usize) -> Vec<String> {
         rows.push(row);
     }
     rows
+}
+
+fn session_age(last_active_ms: i64) -> String {
+    let now = chrono::Utc::now().timestamp_millis();
+    let seconds = ((now - last_active_ms).max(0)) / 1000;
+    match seconds {
+        0..=59 => "now".to_string(),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86399 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
+}
+
+fn draw_sessions_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    sessions: &[crate::scanner::DiscoveredSession],
+    selected: usize,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "sessions ({}) | ↑↓ select | enter import and open | esc close",
+            sessions.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let visible = 8;
+    let start = if sessions.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible - 1)
+            .min(sessions.len() - visible)
+    };
+    for (offset, session) in sessions.iter().skip(start).take(visible).enumerate() {
+        let index = start + offset;
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let title = crate::sanitize::sanitize_terminal_text(&session.title);
+        let cwd = session
+            .cwd
+            .as_deref()
+            .and_then(|cwd| std::path::Path::new(cwd).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "-".to_string());
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {}  {}  {}  {}",
+                session.provider,
+                title,
+                cwd,
+                session_age(session.last_active_ms)
+            ),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_thread_picker(
@@ -31559,6 +31736,104 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("is a global skill"));
+    }
+
+    fn discovered_session(
+        id: &str,
+        title: &str,
+        provider: ProviderId,
+    ) -> crate::scanner::DiscoveredSession {
+        crate::scanner::DiscoveredSession {
+            provider,
+            native_session_id: id.to_string(),
+            title: title.to_string(),
+            model: Some("model-1".into()),
+            cwd: Some("/tmp/project".into()),
+            path: std::path::PathBuf::from("/tmp/session.jsonl"),
+            last_active_ms: 0,
+            messages: vec![
+                crate::scanner::DiscoveredMessage {
+                    role: "user".into(),
+                    text: "first prompt".into(),
+                    created_at: "2026-12-01T10:00:00.000Z".into(),
+                },
+                crate::scanner::DiscoveredMessage {
+                    role: "assistant".into(),
+                    text: "first reply".into(),
+                    created_at: "2026-12-01T10:00:01.000Z".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn sessions_picker_lists_unimported_sessions_with_one_cursor() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsPicker {
+            selected: 1,
+            sessions: vec![
+                discovered_session("session-a", "yesterday's refactor", ProviderId::Claude),
+                discovered_session("session-b", "parser work", ProviderId::Codex),
+            ],
+        };
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("sessions (2)"), "{text}");
+        assert!(text.contains("enter import and open"), "{text}");
+        assert!(text.contains("esc close"), "{text}");
+        assert!(text.contains("parser work"), "{text}");
+        assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
+    }
+
+    #[test]
+    fn sessions_picker_enter_imports_and_opens_the_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsPicker {
+            selected: 0,
+            sessions: vec![discovered_session(
+                "session-import",
+                "import me",
+                ProviderId::Claude,
+            )],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.title, "import me");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("imported claude"), "{notice}");
+        let guard = store.lock().unwrap();
+        assert_eq!(guard.list_messages(&state.thread.id).unwrap().len(), 2);
+        assert!(guard
+            .find_thread_by_native_session(ProviderId::Claude, "session-import")
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn sessions_picker_escape_closes_without_importing() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsPicker {
+            selected: 0,
+            sessions: vec![discovered_session(
+                "session-escape",
+                "leave me",
+                ProviderId::Codex,
+            )],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        let guard = store.lock().unwrap();
+        assert!(guard
+            .find_thread_by_native_session(ProviderId::Codex, "session-escape")
+            .unwrap()
+            .is_none());
     }
 
     #[test]

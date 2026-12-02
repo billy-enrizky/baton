@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use config::{load_config_file, resolve_config, save_config_file};
 use runtime::{run_engine, EngineCommand, EngineEvent};
-use store::{BatonStore, ImportedMessage, NewThread};
+use store::{BatonStore, NewThread};
 use types::{
     is_effort_clear, normalize_reasoning_effort, PermissionMode, ProviderId, ProviderKey,
     SessionMode, TurnPhase,
@@ -1956,34 +1956,10 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                     continue;
                 }
-                let model = session.model.clone().or(Some(resolved.for_provider(session.provider).model.clone()));
-                let messages: Vec<ImportedMessage> = session
-                    .messages
-                    .iter()
-                    .map(|message| ImportedMessage {
-                        role: if message.role == "user" { "user" } else { "assistant" },
-                        text: message.text.clone(),
-                        created_at: message.created_at.clone(),
-                    })
-                    .collect();
-                let thread = store.import_thread(
-                    NewThread {
-                        title: session.title.clone(),
-                        cwd: session
-                            .cwd
-                            .clone()
-                            .unwrap_or_else(|| cwd.to_string_lossy().to_string()),
-                        provider_key: None,
-                        current_provider: session.provider,
-                        current_model: model,
-                    },
-                    &session.native_session_id,
-                    if session.provider == ProviderId::Codex {
-                        Some(session.path.to_string_lossy().to_string())
-                    } else {
-                        None
-                    },
-                    &messages,
+                let thread = store.import_discovered_session(
+                    &session,
+                    &cwd.to_string_lossy(),
+                    &resolved.for_provider(session.provider).model,
                 )?;
                 imported += 1;
                 println!(

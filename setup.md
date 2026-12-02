@@ -84,7 +84,7 @@ Baton reads a provider-neutral variable when you set `apiKeyEnv`. The child stil
 }
 ```
 
-Antigravity runs as `agy acp`. Its base URL is the endpoint root because `agy` appends `/v1beta`; do not add `/v1`.
+Antigravity runs as `agy acp`. Its base URL is the endpoint root because `agy` appends `/v1beta`; do not add `/v1`. A subscription profile serves the model families that `agy` reports, such as `gemini-4-neon`, and `/model` lists them live. The `defaultModels` example above applies to a gateway profile.
 
 Grok uses the same shape with the OpenAI-compatible `/v1` base. Baton spawns `grok agent stdio` and maps the base URL to `GROK_XAI_API_BASE_URL` and `GROK_MODELS_BASE_URL`:
 

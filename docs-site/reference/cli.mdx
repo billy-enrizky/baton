@@ -130,7 +130,7 @@ The command mints a grant and prints a `baton://local#grant=<id>&secret=<secret>
 | `--scope <s>` | `read` and `operate` | Any `--scope` replaces both defaults. To list and answer approvals or questions, pass `--scope read --scope approve`. |
 | `--expires-days N` | 30 days | Sets the grant lifetime. |
 | `--ceiling <mode>` | `default` | Accepts `plan`, `default`, or `acceptEdits`. `bypass` is never grantable. |
-| `--project <path>` | Every project | Restricts the grant to one absolute project root. Repeat the flag for several roots. A submit or interaction outside the allowlist answers `not_permitted`. |
+| `--project <path>` | Every project | Restricts the grant to one absolute project root. Repeat the flag for several roots. A submit, a status read, a message read, or another interaction outside the allowlist answers `not_permitted`. |
 | `--label <name>` | None | Names the grant. |
 
 `renew <id> [--days N]` extends one live grant from the same terminal. It works while the host holds the store. A host with stdin closed keeps serving without host commands.

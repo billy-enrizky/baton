@@ -1319,6 +1319,48 @@ fn attach_lists_threads_over_the_socket() {
 
 #[cfg(unix)]
 #[test]
+fn attach_retries_one_turn_over_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let url = format!(
+        "baton://local#grant=00000000-0000-4000-8000-000000000000&secret={}",
+        "a".repeat(64)
+    );
+    let response = serde_json::json!({
+        "v": baton::serve::PROTOCOL_VERSION,
+        "kind": "response",
+        "id": 9,
+        "ok": true,
+        "result": {
+            "thread_id": "thread",
+            "turn": 3,
+            "accepted": true,
+            "retried": true,
+            "replayed": false
+        }
+    });
+    let host = fake_attach_host(home.path(), response);
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach", "--url", &url, "--thread", "thread", "--retry", "3", "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let request = host.join().unwrap();
+    assert_eq!(request["command"], "retry");
+    assert_eq!(request["args"]["thread"], "thread");
+    assert_eq!(request["args"]["turn"], 3);
+    assert!(request["args"]["idempotency_key"]
+        .as_str()
+        .is_some_and(|key| !key.is_empty()));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["turn"], 3);
+    assert_eq!(value["retried"], true);
+}
+
+#[cfg(unix)]
+#[test]
 fn attach_answers_an_approval_over_the_socket() {
     let home = tempfile::tempdir().unwrap();
     let url = format!(

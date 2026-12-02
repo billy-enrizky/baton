@@ -848,6 +848,7 @@ fn main_result(started: Instant) -> Result<()> {
             json,
             thread,
             threads,
+            retry,
             messages,
             after,
             limit,
@@ -866,6 +867,7 @@ fn main_result(started: Instant) -> Result<()> {
             json,
             thread,
             threads,
+            retry,
             messages,
             after,
             limit,
@@ -3445,6 +3447,7 @@ fn run_attach(
     json: bool,
     thread: Option<String>,
     threads: bool,
+    retry: Option<i64>,
     messages: bool,
     after: i64,
     limit: usize,
@@ -3472,8 +3475,13 @@ fn run_attach(
     if !(1..=200).contains(&limit) {
         anyhow::bail!("--limit must be between 1 and 200");
     }
-    if idempotency_key.is_some() && submit.is_none() && respond.is_none() && answer.is_none() {
-        anyhow::bail!("--idempotency-key needs --submit, --respond, or --answer");
+    if idempotency_key.is_some()
+        && submit.is_none()
+        && respond.is_none()
+        && answer.is_none()
+        && retry.is_none()
+    {
+        anyhow::bail!("--idempotency-key needs --submit, --retry, --respond, or --answer");
     }
     if threads {
         let listed = attach::query_threads(home, &credential, attach::ATTACH_TIMEOUT)?;
@@ -3481,6 +3489,43 @@ fn run_attach(
             println!("{}", serde_json::to_string_pretty(&listed.json())?);
         } else {
             print!("{}", listed.text());
+        }
+        return Ok(());
+    }
+    if let Some(turn) = retry {
+        if turn < 1 {
+            anyhow::bail!("--retry needs a turn of at least 1");
+        }
+        let thread = thread
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--retry needs --thread"))?;
+        let key = idempotency_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let retried = attach::retry(
+            home,
+            &credential,
+            thread,
+            turn,
+            &key,
+            attach::ATTACH_TIMEOUT,
+        )?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&retried.json())?);
+        } else {
+            println!(
+                "retried turn {} on thread {} | {}{}",
+                retried.turn,
+                sanitize::sanitize_single_line(&retried.thread_id),
+                if retried.accepted {
+                    "accepted"
+                } else {
+                    "refused"
+                },
+                if retried.replayed { " | replayed" } else { "" }
+            );
         }
         return Ok(());
     }

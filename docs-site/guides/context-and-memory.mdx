@@ -20,7 +20,7 @@ Type `@` and part of a path in the composer.
 |---|---|
 | `/files` | Pick a project file, insert its path or `path:line`, or open it in your editor |
 | `/grep` | Search project contents, insert `path:line`, or open the match |
-| `/find` | Search the conversation |
+| `/find` | Search the conversation; the picker jumps to a matching message |
 
 `/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`.
 

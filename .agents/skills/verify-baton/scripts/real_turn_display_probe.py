@@ -38,6 +38,10 @@ def main() -> int:
     parser.add_argument("--prompt", default=PROMPT)
     parser.add_argument("--expect", default="DOGFOOD DONE")
     parser.add_argument("--expect-tool", default=None)
+    parser.add_argument("--first-text", default="Mars")
+    parser.add_argument("--max-echo-ms", type=int, default=250)
+    parser.add_argument("--max-spinner-ms", type=int, default=300)
+    parser.add_argument("--max-first-text-ms", type=int, default=1000)
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
     home = tempfile.mkdtemp(prefix="baton-dogfood-home-")
@@ -78,15 +82,15 @@ def main() -> int:
         marks["sent"] = sent
         echo_needle = " ".join(args.prompt.split()[:3])
         echoed = wait_for(echo_needle, 5, "echoed")
-        time.sleep(1.0)
+        spinner = (
+            wait_for("Thinking", 2, "spinner")
+            or wait_for("working", 1, "spinner")
+            or wait_for("Orchestrating", 1, "spinner")
+        )
+        first_text = wait_for(args.first_text, 30, "first_text")
         pump(master, 0.1, transcript)
         (evidence / "screen-running.txt").write_text(
             screen_text(transcript, args.width, args.height)
-        )
-        spinner = (
-            wait_for("Thinking", 15, "spinner")
-            or wait_for("working", 1, "spinner")
-            or wait_for("Orchestrating", 1, "spinner")
         )
         done = wait_for(args.expect, args.timeout, "done")
         if done:
@@ -106,17 +110,29 @@ def main() -> int:
     metrics = {
         "user_message_visible_ms": int((marks["echoed"] - marks["sent"]) * 1000) if echoed else None,
         "spinner_visible_ms": int((marks["spinner"] - marks["sent"]) * 1000) if spinner else None,
+        "first_reply_visible_ms": int((marks["first_text"] - marks["sent"]) * 1000) if first_text else None,
         "reply_visible_ms": int((marks["done"] - marks["sent"]) * 1000) if done else None,
         "echoed": bool(echoed),
         "spinner": bool(spinner),
         "done": bool(done),
         "tool_visible": tool_visible,
+        "max_echo_ms": args.max_echo_ms,
+        "max_spinner_ms": args.max_spinner_ms,
+        "max_first_text_ms": args.max_first_text_ms,
     }
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
     latest = Path(args.evidence_dir) / "dogfood-turn-probe-latest.path"
     latest.write_text(str(evidence))
     print(json.dumps(metrics))
-    return 0 if metrics["echoed"] and metrics["done"] and tool_visible else 1
+    fast_enough = (
+        metrics["user_message_visible_ms"] is not None
+        and metrics["user_message_visible_ms"] <= args.max_echo_ms
+        and metrics["spinner_visible_ms"] is not None
+        and metrics["spinner_visible_ms"] <= args.max_spinner_ms
+        and metrics["first_reply_visible_ms"] is not None
+        and metrics["first_reply_visible_ms"] <= args.max_first_text_ms
+    )
+    return 0 if metrics["echoed"] and metrics["done"] and metrics["spinner"] and first_text and tool_visible and fast_enough else 1
 
 
 if __name__ == "__main__":

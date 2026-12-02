@@ -67,7 +67,7 @@ cargo install --path . --locked
 baton update
 ```
 
-A Homebrew install upgrades with `brew`. A source checkout upgrades with `baton update` or `cargo install --path . --locked`.
+`baton update` detects a Homebrew copy, a Cargo or install-script copy under your home directory, and a source checkout, then runs the matching upgrade. A copy installed outside your home directory prints the exact upgrade commands. A Homebrew install also upgrades with `brew`.
 
 ## Uninstall
 

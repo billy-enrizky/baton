@@ -113,6 +113,30 @@ def main() -> int:
         checks["view names the grant"] = wait_for(
             tui_master, f"grant {grant_label}", 5, transcript, 120, 36
         )
+        db = sqlite3.connect(host_home / "baton.sqlite")
+        db.execute(
+            "insert into turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id) values (?, 1, 'codex', null, 'running', null, null, '2026-12-01T10:00:00.000Z', null, null, null, null)",
+            (thread_id,),
+        )
+        db.commit()
+        db.close()
+        os.write(tui_master, b"f")
+        checks["view shows the running turn"] = wait_for(
+            tui_master, "running 1", 10, transcript, 120, 36
+        )
+        checks["view offers to pause follow"] = wait_for(
+            tui_master, "f pause", 5, transcript, 120, 36
+        )
+        db = sqlite3.connect(host_home / "baton.sqlite")
+        db.execute(
+            "update turns set phase='completed', ended_at='2026-12-01T10:00:05.000Z' where thread_id=?",
+            (thread_id,),
+        )
+        db.commit()
+        db.close()
+        checks["follow refreshes to idle"] = wait_for(
+            tui_master, "idle", 10, transcript, 120, 36
+        )
         view_screen = screen_text(transcript, 120, 36)
         os.write(tui_master, b"\x1b")
         checks["escape returns to the composer"] = wait_for(

@@ -1244,6 +1244,81 @@ fn attach_lists_pending_approvals_over_the_socket() {
 
 #[cfg(unix)]
 #[test]
+fn attach_lists_threads_over_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let url = format!(
+        "baton://local#grant=00000000-0000-4000-8000-000000000000&secret={}",
+        "a".repeat(64)
+    );
+    let response = serde_json::json!({
+        "v": baton::serve::PROTOCOL_VERSION,
+        "kind": "response",
+        "id": 8,
+        "ok": true,
+        "result": {
+            "threads": [
+                {
+                    "id": "11111111-2222-4333-8444-555555555555",
+                    "title": "parser work",
+                    "cwd": "/work/parser",
+                    "provider": "codex",
+                    "running_turns": 1
+                },
+                {
+                    "id": "66666666-7777-4888-9999-000000000000",
+                    "title": "idle work",
+                    "cwd": "/work/idle",
+                    "provider": "claude",
+                    "running_turns": 0
+                }
+            ]
+        }
+    });
+    let host = fake_attach_host(home.path(), response);
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["attach", "--url", &url, "--threads", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let request = host.join().unwrap();
+    assert_eq!(request["command"], "threads");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["threads"].as_array().unwrap().len(), 2);
+    assert_eq!(value["threads"][0]["provider"], "codex");
+    assert_eq!(value["threads"][0]["running_turns"], 1);
+
+    let text_response = serde_json::json!({
+        "v": baton::serve::PROTOCOL_VERSION,
+        "kind": "response",
+        "id": 8,
+        "ok": true,
+        "result": {
+            "threads": [{
+                "id": "11111111-2222-4333-8444-555555555555",
+                "title": "parser work",
+                "cwd": "/work/parser",
+                "provider": "codex",
+                "running_turns": 0
+            }]
+        }
+    });
+    let text_home = tempfile::tempdir().unwrap();
+    let host = fake_attach_host(text_home.path(), text_response);
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["attach", "--url", &url, "--threads"])
+        .env("BATON_HOME", text_home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    host.join().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("11111111"), "{text}");
+    assert!(text.contains("idle"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
 fn attach_answers_an_approval_over_the_socket() {
     let home = tempfile::tempdir().unwrap();
     let url = format!(

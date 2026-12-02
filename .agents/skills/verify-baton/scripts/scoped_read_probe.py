@@ -59,17 +59,19 @@ def main() -> int:
         if time.time() > deadline:
             raise SystemExit("host did not become ready")
 
-    os.write(master, f"pair --scope read --project {inside}\r".encode())
-    url = None
-    deadline = time.time() + 15
-    while url is None:
-        pump(master, 0.1, transcript)
-        match = re.search(rb"baton://local#[^\s\x1b]+", bytes(transcript))
-        if match:
-            url = match.group(0).decode()
-        if time.time() > deadline:
-            raise SystemExit("pair did not print a URL")
-        time.sleep(0.05)
+    def pair_and_read_url(command: str, start: int) -> tuple[str, int]:
+        os.write(master, (command + "\r").encode())
+        deadline = time.time() + 15
+        while True:
+            pump(master, 0.1, transcript)
+            match = re.search(rb"baton://local#[^\s\x1b]+", bytes(transcript)[start:])
+            if match:
+                return match.group(0).decode(), start + match.end()
+            if time.time() > deadline:
+                raise SystemExit("pair did not print a URL")
+            time.sleep(0.05)
+
+    url, cursor = pair_and_read_url(f"pair --scope read --project {inside}", 0)
 
     def attach(*args: str) -> subprocess.CompletedProcess:
         return subprocess.run(
@@ -97,6 +99,26 @@ def main() -> int:
     )
     allowed_status = attach("--thread", ids["inside"])
     checks["inside status allowed"] = allowed_status.returncode == 0
+    scoped_threads = attach("--threads")
+    checks["scoped threads list only the inside thread"] = (
+        scoped_threads.returncode == 0
+        and ids["inside"][:8] in scoped_threads.stdout
+        and ids["outside"][:8] not in scoped_threads.stdout,
+        scoped_threads.stdout + scoped_threads.stderr,
+    )
+    open_url, cursor = pair_and_read_url("pair --scope read", cursor)
+    open_threads = subprocess.run(
+        [str(BINARY), "attach", "--url", open_url, "--threads"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    checks["open threads list both"] = (
+        open_threads.returncode == 0
+        and ids["inside"][:8] in open_threads.stdout
+        and ids["outside"][:8] in open_threads.stdout,
+        open_threads.stdout + open_threads.stderr,
+    )
 
     try:
         os.write(master, b"\x03")

@@ -439,6 +439,8 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
             "memory_since": report.pressure.memory_since,
             "disk_level": report.pressure.disk.as_str(),
             "disk_since": report.pressure.disk_since,
+            "cpu_level": report.pressure.cpu.as_str(),
+            "cpu_since": report.pressure.cpu_since,
         },
         "next_action": next_action(report),
         "ready": report.providers.iter().filter(|provider| provider.installed()).map(|provider| provider.provider.as_str()).collect::<Vec<_>>(),

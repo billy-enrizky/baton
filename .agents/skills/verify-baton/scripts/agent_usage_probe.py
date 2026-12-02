@@ -61,6 +61,8 @@ def main() -> int:
             "agent_usage includes resident memory": len(usage) == 1
             and usage[0]["rss_bytes"] > 0,
             "doctor text ranks the agent": f"agents: codex pid {child.pid}" in text,
+            "pressure json carries the cpu level": report.get("pressure", {}).get("cpu_level")
+            in {"none", "elevated", "severe"},
         }
     finally:
         child.terminate()

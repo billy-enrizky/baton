@@ -147,7 +147,7 @@ Baton passes these modes to Claude and Codex. Cursor, Grok, OpenCode, and Antigr
 ```
 
 A role can also set `effort` and a prompt path. Prompts live in `~/.baton/roles/<role>.md`. Set `"review": false` to skip the reviewer turn. `/roles` shows the resolved rows with their source.
-Use `/role <name>` on a thread with no turns to pin one resolved role to that thread, switch it to single mode, and apply that role's prompt, harness, model, and effort. `/role off` clears the pin.
+Use `/role <name>` on a thread with no turns to pin one resolved role to that thread, switch it to single mode, and apply that role's prompt, harness, model, and effort. `/role off` clears the pin. If the role config cannot load, a pinned turn fails instead of running without the role.
 
 ## Hooks
 

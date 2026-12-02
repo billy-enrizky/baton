@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import shutil
 import sys
 import tempfile
 import time
@@ -121,6 +122,7 @@ def main() -> int:
     error = None
     pid = None
     master = None
+    reaped = False
     transcript = bytearray()
     try:
         if not binary.is_file():
@@ -131,6 +133,7 @@ def main() -> int:
             os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
         set_size(master, 120, 36)
         assert wait_for(master, "Ask anything", 20, transcript, 120, 36), "composer"
+        pump(master, 1.0, transcript)
         for ch in "/role implementor":
             os.write(master, ch.encode())
             pump(master, 0.005, transcript)
@@ -143,29 +146,50 @@ def main() -> int:
             pump(master, 0.005, transcript)
         os.write(master, b"\r")
         checks["turn completed"] = wait_for(master, "ROLE DONE", 30, transcript, 120, 36)
-        captured = json.loads((home / "captured-turn.json").read_text())
-        text = json.dumps(captured)
-        checks["role prompt reached the harness"] = (
-            "You are Baton's implementor." in text and "hello role" in text
-        )
+        captured_path = home / "captured-turn.json"
+        if captured_path.exists():
+            text = json.dumps(json.loads(captured_path.read_text()))
+            role_at = text.find("You are Baton's implementor.")
+            user_at = text.find("hello role")
+            checks["role prompt reached the harness"] = (
+                role_at >= 0 and user_at >= 0 and role_at < user_at
+            )
+        else:
+            checks["role prompt reached the harness"] = False
         for ch in "/quit":
             os.write(master, ch.encode())
-            pump(master, 0.01, transcript)
-        os.write(master, b"\r")
+            pump(master, 0.02, transcript)
+        assert wait_for(master, "│/quit", 2, transcript, 120, 36), "quit composer"
+        pump(master, 0.1, transcript)
+        # A completion Enter may arrive first while the suggestion list is open.
+        try:
+            os.write(master, b"\r")
+            pump(master, 0.3, transcript)
+            os.write(master, b"\r")
+        except OSError:
+            pass
+        checks["clean exit"] = reap(pid, 10) == 0
+        reaped = True
     except Exception as exc:
         error = str(exc)
     finally:
-        if pid is not None and master is not None:
+        if pid is not None and master is not None and not reaped:
             try:
                 os.write(master, b"\x03")
             except OSError:
                 pass
             try:
-                reap(pid, 10)
+                checks["clean exit"] = reap(pid, 10) == 0
             except Exception as exc:
                 checks.setdefault("cleanup", False)
                 if error is None:
                     error = f"cleanup: {exc}"
+        try:
+            shutil.rmtree(root)
+        except OSError as exc:
+            checks["temp cleanup"] = False
+            if error is None:
+                error = f"cleanup: {exc}"
         evidence = evidence_dir / f"role-pin-probe-{int(time.time())}"
         evidence.mkdir(parents=True, exist_ok=True)
         summary = dict(checks)

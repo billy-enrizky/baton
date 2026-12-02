@@ -1,5 +1,12 @@
 # Baton CI acceptance record
 
+## 2026-12-02 test codegen units rejected
+
+The Test (lib) crate compile is the CI critical path, so the last unmeasured Cargo profile lever was the test profile's codegen-unit count. Four interleaved local recompiles, each after `cargo clean -p baton` and a source mtime change, measured 11.39 and 11.27 s at the default 256 units and 17.51 then 10.35 s at 64 units. The first 64-unit sample rebuilt under the changed profile and was discarded. The warm pair was 10.35 against 11.27 s, about an 8 percent local reduction.
+
+Two workflow_dispatch runs on the branch measured the whole CI path. The cold profile run put Test (lib) at 77 s. The warm run, after the branch had saved its caches, put Test (lib) at 82 s. The preceding pull-request sample was 62 s. The local win did not survive CI cache restore and runner variance, so the profile setting was reverted and PR #624 was closed without merging. The one-minute CI target still needs a larger runner, a split test crate, or a shared compilation cache with a measured CI win.
+
+
 ## 2026-12-01 Check runs the format gate in parallel
 
 Check ran `cargo check --all-targets`, format debt, and Clippy debt one after another. rustfmt takes no cargo lock, so the format gate now runs in the same job beside the compiler pair, both logs print, and either failure fails the step. The pull-request path measured Check at 55 s, down from 65 s, with Test (lib) 65 s, Test (integration) 38 s, and 84 s end to end.

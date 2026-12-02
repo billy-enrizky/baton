@@ -171,6 +171,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/roles",
         "inspect orchestrator, planner, implementor, and reviewer roles",
     ),
+    ("/role", "pin this empty thread to one role's prompt and model"),
     ("/new", "start a new thread"),
     ("/fork", "branch this conversation into a new thread"),
     (
@@ -5143,6 +5144,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/status", _) => Some("status (no arguments)"),
         ("/activity", _) => Some("activity (no arguments)"),
         ("/roles", _) => Some("roles (no arguments)"),
+        ("/role", _) => Some("role orchestrator|planner|implementor|reviewer|off"),
         ("/threads", _) => Some("threads (no arguments)"),
         ("/projects", _) => Some("projects (no arguments)"),
         ("/inbox", _) => Some("inbox (no arguments)"),
@@ -5730,6 +5732,17 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         }
         "/threads" => {
             push_suggestion(&mut suggestions, command, "all", "include archived threads");
+        }
+        "/role" => {
+            for role in ["orchestrator", "planner", "implementor", "reviewer"] {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    role,
+                    format!("pin the {role} role"),
+                );
+            }
+            push_suggestion(&mut suggestions, command, "off", "clear the pinned role");
         }
         "/sessions" => {
             push_suggestion(&mut suggestions, command, "claude", "Claude Code sessions");
@@ -14935,6 +14948,9 @@ fn handle_command(
                 permission_status_summary(state.permission_mode, provider_default),
                 rate_limit_outline(state)
             );
+            if let Some(role) = &state.thread.role {
+                text.push_str(&format!("\nrole: {role}"));
+            }
             text.push_str(&format!("\n{}", crate::resources::status_line(&state.home)));
             let tracked = state
                 .store
@@ -15407,6 +15423,80 @@ fn handle_command(
             }
             Err(error) => state.notice = Some(format!("cannot load roles: {error}")),
         },
+        "/role" => {
+            let Some(name) = args.first() else {
+                state.notice =
+                    Some("use /role orchestrator|planner|implementor|reviewer|off".into());
+                return;
+            };
+            if args.len() != 1 {
+                state.notice = Some("use /role <name> or /role off".into());
+                return;
+            }
+            if name == "off" || name == "thread" {
+                match store
+                    .lock()
+                    .unwrap()
+                    .set_thread_role(&state.thread.id, None)
+                {
+                    Ok(()) => {
+                        state.thread.role = None;
+                        state.notice = Some("thread role cleared".into());
+                    }
+                    Err(error) => state.notice = Some(format!("cannot clear role: {error}")),
+                }
+                return;
+            }
+            let Some(id) = crate::roles::RoleId::parse(name) else {
+                state.notice = Some(format!(
+                    "unknown role {name}; use orchestrator, planner, implementor, reviewer, or off"
+                ));
+                return;
+            };
+            let has_turns = !store
+                .lock()
+                .unwrap()
+                .list_turn_records(&state.thread.id)
+                .unwrap_or_default()
+                .is_empty();
+            if has_turns {
+                state.notice = Some(
+                    "a role can only be pinned on a thread with no turns; start one with /new"
+                        .into(),
+                );
+                return;
+            }
+            let spec = match crate::roles::load(&state.home) {
+                Ok(registry) => registry.get(id).clone(),
+                Err(error) => {
+                    state.notice = Some(format!("cannot read roles: {error}"));
+                    return;
+                }
+            };
+            let result = store.lock().unwrap().set_thread_role_pin(
+                &state.thread.id,
+                spec.provider,
+                &spec.model,
+                spec.effort.as_deref(),
+                id.as_str(),
+            );
+            match result {
+                Ok(()) => {
+                    state.thread.current_provider = spec.provider;
+                    state.thread.provider_key = spec.provider.into();
+                    state.thread.current_model = Some(spec.model.clone());
+                    state.thread.reasoning_effort = spec.effort.clone();
+                    state.thread.role = Some(id.as_str().to_string());
+                    state.notice = Some(format!(
+                        "role {} pinned to {}/{}; every turn starts with its prompt",
+                        id.as_str(),
+                        spec.provider,
+                        spec.model
+                    ));
+                }
+                Err(error) => state.notice = Some(format!("cannot pin role: {error}")),
+            }
+        }
         "/keymap" => {
             state.overlay = Overlay::KeymapPicker {
                 selected: 0,
@@ -29333,7 +29423,7 @@ mod tests {
 
         let row = buffer_lines(&buffer)
             .iter()
-            .position(|line| line.contains(&selected))
+            .position(|line| line.split_whitespace().any(|token| token == selected))
             .expect("selected row rendered");
         let styled = (0..buffer.area.width).any(|x| {
             let cell = buffer.get(x, row as u16);
@@ -35407,6 +35497,64 @@ mod tests {
             state.notice.as_deref().unwrap_or_default(),
             "auto-continuing turn 1 after an interrupted exit (one attempt)"
         );
+    }
+
+    #[test]
+    fn role_command_pins_an_empty_thread_and_off_clears_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/role orchestrator");
+        assert_eq!(state.thread.role.as_deref(), Some("orchestrator"));
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+        assert_eq!(
+            state.thread.current_model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("role orchestrator pinned"), "{notice}");
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.role.as_deref(), Some("orchestrator"));
+
+        handle_command(&mut state, &store, &sender, "/role off");
+        assert!(state.thread.role.is_none());
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .unwrap();
+        assert!(stored.role.is_none());
+    }
+
+    #[test]
+    fn role_command_refuses_a_thread_with_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .add_message(&state.thread.id, 1, "user", Some("claude"), None, "hello")
+                .unwrap();
+            guard
+                .start_turn_record(&state.thread.id, 1, ProviderId::Claude, None)
+                .unwrap();
+            guard
+                .finish_turn_record(&state.thread.id, 1, TurnPhase::Completed, None)
+                .unwrap();
+        }
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/role planner");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("no turns"), "{notice}");
+        assert!(state.thread.role.is_none());
     }
 
     #[test]

@@ -1328,6 +1328,16 @@ fn cached_catalog(
     }
 }
 
+/// The markdown prompt of a pinned role. A pinned thread fails closed when
+/// the role cannot be loaded, so a broken config cannot silently drop it.
+fn role_prompt(home: &std::path::Path, role: &str) -> Result<String> {
+    let id = crate::roles::RoleId::parse(role)
+        .ok_or_else(|| anyhow::anyhow!("unknown pinned role {role}"))?;
+    let registry = crate::roles::load(home)
+        .map_err(|error| anyhow::anyhow!("cannot load pinned role {role}: {error}"))?;
+    Ok(registry.get(id).prompt.clone())
+}
+
 async fn execute_turn(
     store: &SharedStore,
     home: &std::path::PathBuf,
@@ -1344,7 +1354,7 @@ async fn execute_turn(
     engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
-    let (key, cwd, thread_title, thread_model, reasoning_effort, project_root) = {
+    let (key, cwd, thread_title, thread_model, reasoning_effort, project_root, thread_role) = {
         let store = store.lock().unwrap();
         let thread = store
             .get_thread(thread_id)?
@@ -1362,6 +1372,7 @@ async fn execute_turn(
             thread.current_model,
             thread.reasoning_effort,
             thread.project_root,
+            thread.role,
         )
     };
     // A built-in harness has config, profiles, and skill dispatch. A configured
@@ -1449,6 +1460,10 @@ async fn execute_turn(
             project_root.as_deref(),
         ))?;
     let prompt_text = crate::memory::expand_memories(&memories, text);
+    let prompt_text = match thread_role.as_deref() {
+        Some(role) => format!("{}\n\n{prompt_text}", role_prompt(home, role)?),
+        None => prompt_text,
+    };
 
     let (prior_messages, turn, session) = {
         let store = store.lock().unwrap();
@@ -1892,6 +1907,10 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
             store.set_thread_effort(&created.id, thread.reasoning_effort.as_deref())?;
             created.reasoning_effort = thread.reasoning_effort.clone();
         }
+        if thread.role.is_some() {
+            store.set_thread_role(&created.id, thread.role.as_deref())?;
+            created.role = thread.role.clone();
+        }
         *thread = created;
     }
     Ok(())
@@ -2099,6 +2118,23 @@ mod tests {
 
     use super::*;
     use crate::adapters::TurnEventSender;
+
+    #[test]
+    fn ensure_persisted_keeps_a_drafts_role() {
+        let store = BatonStore::memory().unwrap();
+        let mut draft = store.draft_thread(NewThread {
+            title: "New thread".into(),
+            cwd: "/work".into(),
+            provider_key: None,
+            current_provider: ProviderId::Claude,
+            current_model: Some("m".into()),
+        });
+        draft.role = Some("orchestrator".into());
+        ensure_persisted(&store, &mut draft).unwrap();
+        assert_eq!(draft.role.as_deref(), Some("orchestrator"));
+        let stored = store.get_thread(&draft.id).unwrap().unwrap();
+        assert_eq!(stored.role.as_deref(), Some("orchestrator"));
+    }
 
     #[test]
     fn ensure_persisted_keeps_a_drafts_permission_mode() {
@@ -3092,6 +3128,134 @@ mod tests {
 
         let prompt = captured.lock().unwrap().clone().expect("prompt captured");
         assert_eq!(prompt, "next", "a skipped handoff sends the prompt alone");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_role_prepends_its_prompt_to_the_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "role".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_role(&thread.id, Some("orchestrator"))
+            .unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            true,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+
+        let prompt = captured.lock().unwrap().clone().expect("prompt captured");
+        assert!(
+            prompt.starts_with("You are Baton's orchestrator."),
+            "{prompt}"
+        );
+        assert!(prompt.ends_with("\n\nnext"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_role_that_cannot_load_fails_the_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "role".into(),
+                cwd,
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_role(&thread.id, Some("orchestrator"))
+            .unwrap();
+        std::fs::write(home.path().join("roles.json"), "{not json").unwrap();
+
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let error = execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            true,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect_err("a broken role config stops the turn");
+
+        assert!(
+            error.to_string().contains("cannot load pinned role"),
+            "{error}"
+        );
+        assert!(captured.lock().unwrap().is_none(), "provider never started");
     }
 
     #[tokio::test]

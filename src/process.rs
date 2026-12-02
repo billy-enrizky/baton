@@ -289,6 +289,44 @@ pub fn terminate_host_children(_store: &BatonStore, _host_id: &str) -> Result<Re
     Ok(ReapReport::default())
 }
 
+/// One process sample: resident memory and CPU percent as `ps` reports them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProcessUsage {
+    pub rss_bytes: u64,
+    pub cpu_percent: f64,
+}
+
+#[cfg(unix)]
+pub fn usage(pid: u32) -> Option<ProcessUsage> {
+    if pid == 0 {
+        return None;
+    }
+    let output = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "rss=", "-o", "pcpu="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_usage(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(not(unix))]
+pub fn usage(_pid: u32) -> Option<ProcessUsage> {
+    None
+}
+
+/// Parses one `ps -o rss= -o pcpu=` row. RSS is in KiB on macOS and Linux.
+pub fn parse_usage(text: &str) -> Option<ProcessUsage> {
+    let mut parts = text.split_whitespace();
+    let rss_kib: u64 = parts.next()?.parse().ok()?;
+    let cpu_percent: f64 = parts.next()?.parse().ok()?;
+    Some(ProcessUsage {
+        rss_bytes: rss_kib * 1024,
+        cpu_percent,
+    })
+}
+
 #[cfg(unix)]
 pub fn identities(pids: &[u32]) -> HashMap<u32, ProcessIdentity> {
     let mut seen = Vec::new();
@@ -658,6 +696,15 @@ fn watchdog_script(parent_pid: u32, server_pid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_usage_reads_rss_and_cpu_columns() {
+        let usage = parse_usage("  204800   12.5\n").unwrap();
+        assert_eq!(usage.rss_bytes, 204800 * 1024);
+        assert_eq!(usage.cpu_percent, 12.5);
+        assert!(parse_usage("").is_none());
+        assert!(parse_usage("not-a-number").is_none());
+    }
 
     struct ChildGuard(std::process::Child);
 

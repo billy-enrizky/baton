@@ -847,6 +847,7 @@ fn main_result(started: Instant) -> Result<()> {
             url,
             json,
             thread,
+            threads,
             messages,
             after,
             limit,
@@ -864,6 +865,7 @@ fn main_result(started: Instant) -> Result<()> {
             url,
             json,
             thread,
+            threads,
             messages,
             after,
             limit,
@@ -3442,6 +3444,7 @@ fn run_attach(
     url: Option<String>,
     json: bool,
     thread: Option<String>,
+    threads: bool,
     messages: bool,
     after: i64,
     limit: usize,
@@ -3471,6 +3474,15 @@ fn run_attach(
     }
     if idempotency_key.is_some() && submit.is_none() && respond.is_none() && answer.is_none() {
         anyhow::bail!("--idempotency-key needs --submit, --respond, or --answer");
+    }
+    if threads {
+        let listed = attach::query_threads(home, &credential, attach::ATTACH_TIMEOUT)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&listed.json())?);
+        } else {
+            print!("{}", listed.text());
+        }
+        return Ok(());
     }
     if approvals {
         let pending =

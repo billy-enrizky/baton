@@ -15453,12 +15453,13 @@ fn handle_command(
                 ));
                 return;
             };
-            let has_turns = !store
-                .lock()
-                .unwrap()
-                .list_turn_records(&state.thread.id)
-                .unwrap_or_default()
-                .is_empty();
+            let has_turns = match store.lock().unwrap().list_turn_records(&state.thread.id) {
+                Ok(turns) => !turns.is_empty(),
+                Err(error) => {
+                    state.notice = Some(format!("cannot read turn history: {error}"));
+                    return;
+                }
+            };
             if has_turns {
                 state.notice = Some(
                     "a role can only be pinned on a thread with no turns; start one with /new"
@@ -15473,15 +15474,21 @@ fn handle_command(
                     return;
                 }
             };
-            let result = store.lock().unwrap().set_thread_role_pin(
-                &state.thread.id,
-                spec.provider,
-                &spec.model,
-                spec.effort.as_deref(),
-                id.as_str(),
-            );
+            let result = {
+                let guard = store.lock().unwrap();
+                ensure_persisted(&guard, &mut state.thread).and_then(|()| {
+                    guard.set_thread_role_pin(
+                        &state.thread.id,
+                        spec.provider,
+                        &spec.model,
+                        spec.effort.as_deref(),
+                        id.as_str(),
+                    )
+                })
+            };
             match result {
                 Ok(()) => {
+                    state.set_session_mode(store, SessionMode::Single);
                     state.thread.current_provider = spec.provider;
                     state.thread.provider_key = spec.provider.into();
                     state.thread.current_model = Some(spec.model.clone());
@@ -35507,6 +35514,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/role orchestrator");
         assert_eq!(state.thread.role.as_deref(), Some("orchestrator"));
+        assert_eq!(state.thread.session_mode, SessionMode::Single);
         assert_eq!(state.thread.current_provider, ProviderId::Claude);
         assert_eq!(
             state.thread.current_model.as_deref(),
@@ -35531,6 +35539,37 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(stored.role.is_none());
+    }
+
+    #[test]
+    fn role_command_persists_a_draft_before_pinning() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread = store.lock().unwrap().draft_thread(NewThread {
+            title: "draft".into(),
+            cwd: home.path().to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        });
+        let draft_id = state.thread.id.clone();
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&draft_id)
+            .unwrap()
+            .is_none());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/role reviewer");
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&draft_id)
+            .unwrap()
+            .expect("draft persisted");
+        assert_eq!(stored.role.as_deref(), Some("reviewer"));
+        assert_eq!(stored.session_mode, SessionMode::Single);
     }
 
     #[test]

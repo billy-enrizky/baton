@@ -9,8 +9,9 @@ use std::path::Path;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Level {
+    #[default]
     None,
     Elevated,
     Severe,
@@ -238,6 +239,182 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// One line with no leading label, for the shared doctor and status surface.
+/// Levels and the instant each non-calm level began. The file under the baton
+/// home keeps the instant across restarts, so a warning can say how long a
+/// condition has held instead of only that it holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PressureState {
+    pub memory: Level,
+    pub memory_since: Option<String>,
+    pub disk: Level,
+    pub disk_since: Option<String>,
+}
+
+const PRESSURE_STATE_MAX_BYTES: u64 = 4096;
+
+pub fn pressure_state_path(home: &Path) -> std::path::PathBuf {
+    home.join("resources-state.json")
+}
+
+fn level_from_str(value: Option<&str>) -> Level {
+    match value {
+        Some("severe") => Level::Severe,
+        Some("elevated") => Level::Elevated,
+        _ => Level::None,
+    }
+}
+
+/// Reads the persisted state. A missing, symlinked, oversized, or malformed
+/// file starts calm instead of failing the caller.
+pub fn load_pressure_state(home: &Path) -> PressureState {
+    let path = pressure_state_path(home);
+    let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        return PressureState::default();
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return PressureState::default();
+    }
+    if metadata.len() > PRESSURE_STATE_MAX_BYTES {
+        return PressureState::default();
+    }
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return PressureState::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return PressureState::default();
+    };
+    PressureState {
+        memory: level_from_str(value.get("memory").and_then(|level| level.as_str())),
+        memory_since: value
+            .get("memory_since")
+            .and_then(|since| since.as_str())
+            .map(str::to_string),
+        disk: level_from_str(value.get("disk").and_then(|level| level.as_str())),
+        disk_since: value
+            .get("disk_since")
+            .and_then(|since| since.as_str())
+            .map(str::to_string),
+    }
+}
+
+/// Writes the state with mode 0600 through a temporary file and a rename, so a
+/// reader never sees a half-written file.
+pub fn save_pressure_state(home: &Path, state: &PressureState) -> std::io::Result<()> {
+    let path = pressure_state_path(home);
+    let text = serde_json::json!({
+        "memory": state.memory.as_str(),
+        "memory_since": state.memory_since,
+        "disk": state.disk.as_str(),
+        "disk_since": state.disk_since,
+    });
+    let temporary = path.with_extension("json.tmp");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        std::io::Write::write_all(&mut file, text.to_string().as_bytes())?;
+    }
+    std::fs::rename(&temporary, &path)
+}
+
+fn next_since(level: Level, previous: Level, since: Option<String>, now: &str) -> Option<String> {
+    if level == Level::None {
+        return None;
+    }
+    if level == previous && since.is_some() {
+        return since;
+    }
+    Some(now.to_string())
+}
+
+/// Updates the persisted state from levels the caller already decided. The
+/// instant is kept while a level holds and replaced when it changes.
+pub fn observe_levels(home: &Path, memory: Level, disk: Level, now: &str) -> PressureState {
+    let previous = load_pressure_state(home);
+    let state = PressureState {
+        memory,
+        memory_since: next_since(memory, previous.memory, previous.memory_since.clone(), now),
+        disk,
+        disk_since: next_since(disk, previous.disk, previous.disk_since.clone(), now),
+    };
+    if state != previous {
+        let _ = save_pressure_state(home, &state);
+    }
+    state
+}
+
+/// Samples the levels with the saved level as the hysteresis starting point,
+/// then updates the persisted state.
+pub fn observe_pressure(home: &Path, resources: &HostResources, now: &str) -> PressureState {
+    let previous = load_pressure_state(home);
+    let memory = grade_memory_with_previous(
+        previous.memory,
+        resources.memory_available_bytes,
+        resources.memory_total_bytes,
+    );
+    let disk = grade_disk_with_previous(
+        previous.disk,
+        resources.disk_free_bytes,
+        resources.disk_total_bytes,
+    );
+    observe_levels(home, memory, disk, now)
+}
+
+fn elapsed_label(since: &str, now_ms: i64) -> Option<String> {
+    let since = chrono::DateTime::parse_from_rfc3339(since).ok()?;
+    let seconds = ((now_ms - since.timestamp_millis()) / 1000).max(0);
+    Some(match seconds {
+        0..=59 => "under a minute".to_string(),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86399 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    })
+}
+
+/// The severe-since sentence for the badge or a status line, empty while
+/// nothing is severe.
+pub fn severe_since_text(state: &PressureState, now_ms: i64) -> String {
+    let mut parts = Vec::new();
+    if state.memory == Level::Severe {
+        if let Some(since) = state
+            .memory_since
+            .as_deref()
+            .and_then(|since| elapsed_label(since, now_ms))
+        {
+            parts.push(format!("memory severe for {since}"));
+        }
+    }
+    if state.disk == Level::Severe {
+        if let Some(since) = state
+            .disk_since
+            .as_deref()
+            .and_then(|since| elapsed_label(since, now_ms))
+        {
+            parts.push(format!("disk severe for {since}"));
+        }
+    }
+    parts.join(" | ")
+}
+
+pub fn describe_with_pressure(
+    resources: &HostResources,
+    state: &PressureState,
+    now_ms: i64,
+) -> String {
+    let mut text = describe(resources);
+    let since = severe_since_text(state, now_ms);
+    if !since.is_empty() {
+        text.push_str(" | ");
+        text.push_str(&since);
+    }
+    text
+}
+
 pub fn describe(resources: &HostResources) -> String {
     let mut parts = Vec::new();
     match (
@@ -335,7 +512,14 @@ pub fn describe_agents(agents: &[AgentUsage]) -> String {
 }
 
 pub fn status_line(home: &Path) -> String {
-    format!("resources: {}", describe(&HostResources::sample(home)))
+    let resources = HostResources::sample(home);
+    let now = crate::store::now_iso();
+    let state = observe_pressure(home, &resources, &now);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    format!(
+        "resources: {}",
+        describe_with_pressure(&resources, &state, now_ms)
+    )
 }
 
 pub fn to_json(resources: &HostResources) -> serde_json::Value {
@@ -694,6 +878,69 @@ mod tests {
         let combined = badge(&both).unwrap();
         assert_eq!(combined.text, "! mem 6% | !! disk 4.0G");
         assert_eq!(combined.level, Level::Severe);
+    }
+
+    #[test]
+    fn observe_levels_sets_keeps_and_clears_since() {
+        let home = tempfile::tempdir().unwrap();
+        let first = observe_levels(
+            home.path(),
+            Level::Severe,
+            Level::None,
+            "2026-12-02T10:00:00.000Z",
+        );
+        assert_eq!(
+            first.memory_since.as_deref(),
+            Some("2026-12-02T10:00:00.000Z")
+        );
+        let second = observe_levels(
+            home.path(),
+            Level::Severe,
+            Level::None,
+            "2026-12-02T10:05:00.000Z",
+        );
+        assert_eq!(second.memory_since, first.memory_since);
+        let cleared = observe_levels(
+            home.path(),
+            Level::None,
+            Level::None,
+            "2026-12-02T10:10:00.000Z",
+        );
+        assert!(cleared.memory_since.is_none());
+        let reloaded = load_pressure_state(home.path());
+        assert_eq!(reloaded, cleared);
+    }
+
+    #[test]
+    fn pressure_state_survives_a_reload_and_malformed_files_start_calm() {
+        let home = tempfile::tempdir().unwrap();
+        let state = PressureState {
+            memory: Level::Severe,
+            memory_since: Some("2026-12-02T10:00:00.000Z".into()),
+            disk: Level::Elevated,
+            disk_since: Some("2026-12-02T09:00:00.000Z".into()),
+        };
+        save_pressure_state(home.path(), &state).unwrap();
+        assert_eq!(load_pressure_state(home.path()), state);
+
+        std::fs::write(pressure_state_path(home.path()), "{not json").unwrap();
+        assert_eq!(load_pressure_state(home.path()), PressureState::default());
+    }
+
+    #[test]
+    fn describe_with_pressure_names_how_long_a_severe_level_held() {
+        let resources = resources();
+        let state = PressureState {
+            memory: Level::Severe,
+            memory_since: Some("2026-12-02T10:00:00.000Z".into()),
+            disk: Level::None,
+            disk_since: None,
+        };
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-02T10:12:00.000Z")
+            .unwrap()
+            .timestamp_millis();
+        let text = describe_with_pressure(&resources, &state, now);
+        assert!(text.contains("memory severe for 12m"), "{text}");
     }
 
     #[cfg(unix)]

@@ -4,8 +4,8 @@ Use these files with `../SKILL.md`. Each journey is written for an agent that ha
 
 | Feature | Surface | Proof |
 |---|---|---|
-| Doctor | CLI | `baton doctor` next action, six providers, readiness, active profile, database count |
-| TUI status | TUI | `/status` shows thread, effective permissions with the selected mode and provider default, phase, queue, adapter lifecycle, and the cached rate-limit plan with window percentages and a `/limits` refresh hint |
+| Doctor | CLI | `baton doctor` next action, six providers, readiness, active profile, database count, and `agent_usage`, the heaviest tracked provider processes by resident memory with CPU percent, proven by `resources::tests::rank_agents_samples_a_live_process_and_describes_it` and `agent_usage_probe.py` |
+| TUI status | TUI | `/status` shows thread, effective permissions with the selected mode and provider default, phase, queue, adapter lifecycle, the cached rate-limit plan with window percentages and a `/limits` refresh hint, and an `agents:` line ranking tracked provider processes by resident memory when any are live |
 | Queued follow-ups | TUI | `/queue` opens the queue; Enter sends, `e` edits, `d` deletes, `c` twice clears, and Ctrl+Up/Ctrl+Down reorder; every action persists through the store |
 | Slash choices | TUI | typing a command argument lists valid choices or its syntax, filters them, and completes with Tab or Enter; `slash_sweep.py` runs every registered command plus argument variants and prints its own case count, and `slash_probe.py` covers `/quit` and the cross-command journeys |
 | Export | TUI | `/export` writes a timestamped file under the temp directory and names it; a second export takes its own file and leaves the first byte for byte intact |

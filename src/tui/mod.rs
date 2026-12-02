@@ -191,6 +191,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
     ("/sessions", "resume a Claude or Codex CLI session in a new thread"),
+    ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
     (
@@ -683,6 +684,22 @@ enum IssuePickerEvent {
     },
 }
 
+enum RemoteEvent {
+    Threads {
+        request: u64,
+        credential: crate::attach::PairingCredential,
+        grant: String,
+        result: Result<crate::attach::AttachThreads, String>,
+    },
+    Messages {
+        request: u64,
+        grant: String,
+        thread_id: String,
+        title: String,
+        result: Result<crate::attach::AttachMessages, String>,
+    },
+}
+
 enum FileRefEvent {
     Loaded {
         root: String,
@@ -1044,6 +1061,21 @@ enum Overlay {
     SessionsPicker {
         selected: usize,
         sessions: Vec<crate::scanner::DiscoveredSession>,
+    },
+    RemoteThreadsPicker {
+        selected: usize,
+        threads: Vec<crate::attach::RemoteThread>,
+        credential: crate::attach::PairingCredential,
+        grant: String,
+    },
+    RemoteView {
+        thread_id: String,
+        title: String,
+        grant: String,
+        messages: Vec<crate::attach::RemoteMessage>,
+        scroll: usize,
+        loading: bool,
+        error: Option<String>,
     },
     InboxPicker {
         selected: usize,
@@ -1465,6 +1497,9 @@ pub struct TuiState {
     issue_picker_sender: std::sync::mpsc::Sender<IssuePickerEvent>,
     issue_picker_receiver: std::sync::mpsc::Receiver<IssuePickerEvent>,
     issue_request: u64,
+    remote_sender: std::sync::mpsc::Sender<RemoteEvent>,
+    remote_receiver: std::sync::mpsc::Receiver<RemoteEvent>,
+    remote_request: u64,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -1536,6 +1571,7 @@ pub fn run_tui(
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
     let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
+    let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
     let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
@@ -1670,6 +1706,9 @@ pub fn run_tui(
         issue_picker_sender,
         issue_picker_receiver,
         issue_request: 0,
+        remote_sender,
+        remote_receiver,
+        remote_request: 0,
         pending_editor_open: None,
         pending_login: None,
         grep_picker_sender,
@@ -1825,6 +1864,10 @@ pub fn run_tui(
         }
         while let Ok(event) = state.issue_picker_receiver.try_recv() {
             apply_issue_picker_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.remote_receiver.try_recv() {
+            apply_remote_event(&mut state, event);
             redraw = true;
         }
         let mut grep_events = Vec::new();
@@ -5030,6 +5073,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
         ("/sessions", _) => Some("sessions [claude|codex]"),
+        ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
         ("/rewind", _) => Some("rewind [--native]"),
@@ -10542,6 +10586,137 @@ fn handle_key(
             }
             _ => state.overlay = Overlay::SessionsPicker { selected, sessions },
         },
+        Overlay::RemoteThreadsPicker {
+            selected,
+            threads,
+            credential,
+            grant,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                let selected = if threads.is_empty() {
+                    0
+                } else {
+                    (selected + threads.len() - 1) % threads.len()
+                };
+                state.overlay = Overlay::RemoteThreadsPicker {
+                    selected,
+                    threads,
+                    credential,
+                    grant,
+                };
+            }
+            KeyCode::Down => {
+                let selected = if threads.is_empty() {
+                    0
+                } else {
+                    (selected + 1) % threads.len()
+                };
+                state.overlay = Overlay::RemoteThreadsPicker {
+                    selected,
+                    threads,
+                    credential,
+                    grant,
+                };
+            }
+            KeyCode::Enter => {
+                let Some(thread) = threads.get(selected).cloned() else {
+                    state.overlay = Overlay::RemoteThreadsPicker {
+                        selected,
+                        threads,
+                        credential,
+                        grant,
+                    };
+                    return;
+                };
+                state.overlay = Overlay::RemoteView {
+                    thread_id: thread.id.clone(),
+                    title: thread.title.clone(),
+                    grant: grant.clone(),
+                    messages: Vec::new(),
+                    scroll: 0,
+                    loading: true,
+                    error: None,
+                };
+                request_remote_messages(state, credential, grant, thread.id, thread.title);
+            }
+            _ => {
+                state.overlay = Overlay::RemoteThreadsPicker {
+                    selected,
+                    threads,
+                    credential,
+                    grant,
+                };
+            }
+        },
+        Overlay::RemoteView {
+            thread_id,
+            title,
+            grant,
+            messages,
+            scroll,
+            loading,
+            error,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                state.overlay = Overlay::RemoteView {
+                    thread_id,
+                    title,
+                    grant,
+                    messages,
+                    scroll: scroll.saturating_sub(1),
+                    loading,
+                    error,
+                };
+            }
+            KeyCode::Down => {
+                let scroll = (scroll + 1).min(messages.len().saturating_sub(1));
+                state.overlay = Overlay::RemoteView {
+                    thread_id,
+                    title,
+                    grant,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                };
+            }
+            KeyCode::PageUp => {
+                state.overlay = Overlay::RemoteView {
+                    thread_id,
+                    title,
+                    grant,
+                    messages,
+                    scroll: scroll.saturating_sub(8),
+                    loading,
+                    error,
+                };
+            }
+            KeyCode::PageDown => {
+                let scroll = (scroll + 8).min(messages.len().saturating_sub(1));
+                state.overlay = Overlay::RemoteView {
+                    thread_id,
+                    title,
+                    grant,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::RemoteView {
+                    thread_id,
+                    title,
+                    grant,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                };
+            }
+        },
         Overlay::CommandPalette {
             mut selected,
             mut query,
@@ -11579,6 +11754,141 @@ fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
             return;
         }
     };
+}
+
+fn remote_label(grant: &str) -> String {
+    grant.chars().take(8).collect()
+}
+
+fn request_remote_threads(state: &mut TuiState, url: &str) {
+    let credential = match crate::attach::parse_pairing_url(url) {
+        Ok(credential) => credential,
+        Err(error) => {
+            state.notice = Some(format!("remote: {error}"));
+            return;
+        }
+    };
+    state.remote_request += 1;
+    let request = state.remote_request;
+    let grant = remote_label(&credential.grant_id);
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    let credential_for_call = credential.clone();
+    let grant_for_event = grant.clone();
+    state.notice = Some(format!("remote: asking grant {grant} for its threads"));
+    std::thread::spawn(move || {
+        let result = crate::attach::query_threads(
+            &home,
+            &credential_for_call,
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::Threads {
+            request,
+            credential,
+            grant: grant_for_event,
+            result,
+        });
+    });
+}
+
+fn request_remote_messages(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    grant: String,
+    thread_id: String,
+    title: String,
+) {
+    state.remote_request += 1;
+    let request = state.remote_request;
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    let credential_for_call = credential.clone();
+    std::thread::spawn(move || {
+        let result = crate::attach::query_messages(
+            &home,
+            &credential_for_call,
+            &thread_id,
+            0,
+            200,
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::Messages {
+            request,
+            grant,
+            thread_id,
+            title,
+            result,
+        });
+    });
+}
+
+fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
+    match event {
+        RemoteEvent::Threads {
+            request,
+            credential,
+            grant,
+            result,
+        } => {
+            if request != state.remote_request {
+                return;
+            }
+            match result {
+                Ok(listed) if listed.threads.is_empty() => {
+                    state.notice = Some(format!(
+                        "remote grant {grant}: no threads this grant can read"
+                    ));
+                }
+                Ok(listed) => {
+                    state.notice = None;
+                    state.overlay = Overlay::RemoteThreadsPicker {
+                        selected: 0,
+                        threads: listed.threads,
+                        credential,
+                        grant,
+                    };
+                }
+                Err(error) => state.notice = Some(format!("remote: {error}")),
+            }
+        }
+        RemoteEvent::Messages {
+            request,
+            grant,
+            thread_id,
+            title,
+            result,
+        } => {
+            if request != state.remote_request {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    state.overlay = Overlay::RemoteView {
+                        thread_id,
+                        title,
+                        grant,
+                        messages: page.messages,
+                        scroll: 0,
+                        loading: false,
+                        error: None,
+                    };
+                }
+                Err(error) => {
+                    state.overlay = Overlay::RemoteView {
+                        thread_id,
+                        title,
+                        grant,
+                        messages: Vec::new(),
+                        scroll: 0,
+                        loading: false,
+                        error: Some(error),
+                    };
+                }
+            }
+        }
+    }
 }
 
 fn start_issue_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, number: u64) {
@@ -13349,7 +13659,8 @@ fn handle_command(
     let mut parts = raw.split_whitespace();
     let command = parts.next().unwrap_or("");
     let args: Vec<String> = parts.map(str::to_string).collect();
-    if state.client_refusal.is_some() && !matches!(command, "/quit" | "/exit" | "/help" | "/clear")
+    if state.client_refusal.is_some()
+        && !matches!(command, "/quit" | "/exit" | "/help" | "/clear" | "/remote")
     {
         state.notice = state.client_refusal.clone();
         return;
@@ -15196,6 +15507,10 @@ fn handle_command(
                 Err(error) => state.notice = Some(format!("session scan failed: {error}")),
             }
         }
+        "/remote" => match (args.first(), args.len()) {
+            (Some(url), 1) => request_remote_threads(state, url),
+            _ => state.notice = Some("use /remote <pairing url>".into()),
+        },
         "/pin" => {
             if args.first().is_some_and(|arg| arg == "move") {
                 if args.len() < 3 {
@@ -16737,6 +17052,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::SessionsPicker { sessions, .. } => sessions.len().min(8) + 4,
+            Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
+            Overlay::RemoteView { .. } => 14,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
             Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
@@ -17041,6 +17358,31 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
             }
+            Overlay::RemoteThreadsPicker {
+                selected,
+                threads,
+                grant,
+                ..
+            } => draw_remote_threads_picker(frame, chunks[2], threads, *selected, grant),
+            Overlay::RemoteView {
+                thread_id,
+                title,
+                grant,
+                messages,
+                scroll,
+                loading,
+                error,
+            } => draw_remote_view(
+                frame,
+                chunks[2],
+                thread_id,
+                title,
+                grant,
+                messages,
+                *scroll,
+                *loading,
+                error.as_deref(),
+            ),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
             }
@@ -21213,6 +21555,121 @@ fn session_age(last_active_ms: i64) -> String {
     }
 }
 
+fn draw_remote_threads_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    threads: &[crate::attach::RemoteThread],
+    selected: usize,
+    grant: &str,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "remote grant {} | {} thread(s) | ↑↓ select | enter open | esc close",
+            remote_label(grant),
+            threads.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let visible = 8;
+    let start = if threads.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible - 1)
+            .min(threads.len() - visible)
+    };
+    for (offset, thread) in threads.iter().skip(start).take(visible).enumerate() {
+        let index = start + offset;
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let title = crate::sanitize::sanitize_terminal_text(&thread.title);
+        let state = if thread.running_turns > 0 {
+            format!("{} running", thread.running_turns)
+        } else {
+            "idle".to_string()
+        };
+        let provider = crate::sanitize::sanitize_single_line(&thread.provider);
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {}  {}  {}  {}",
+                &thread.id[..8.min(thread.id.len())],
+                provider,
+                state,
+                title
+            ),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_remote_view(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    thread_id: &str,
+    title: &str,
+    grant: &str,
+    messages: &[crate::attach::RemoteMessage],
+    scroll: usize,
+    loading: bool,
+    error: Option<&str>,
+) {
+    let title = crate::sanitize::sanitize_terminal_text(title);
+    let heading = format!(
+        "remote {} | {} | grant {} | ↑↓ scroll | esc close",
+        &thread_id[..8.min(thread_id.len())],
+        title,
+        remote_label(grant)
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
+    if loading {
+        lines.push(Line::styled(
+            "loading the thread's messages...".to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    } else if let Some(error) = error {
+        let error = crate::sanitize::sanitize_terminal_text(error);
+        lines.push(Line::styled(
+            format!("remote read failed: {error}"),
+            Style::default().fg(COLORS.warning),
+        ));
+    } else if messages.is_empty() {
+        lines.push(Line::styled(
+            "this thread has no messages".to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        for message in messages.iter().skip(scroll) {
+            let speaker = crate::sanitize::sanitize_single_line(&message.role);
+            let text = crate::sanitize::sanitize_terminal_text(&message.text);
+            lines.push(Line::styled(
+                format!("{speaker} | {text}"),
+                Style::default().fg(COLORS.text),
+            ));
+            lines.push(Line::from(""));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(ratatui::widgets::Wrap { trim: false }),
+        area,
+    );
+}
+
 fn draw_sessions_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -25304,6 +25761,7 @@ mod tests {
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
         let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
+        let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
         let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
@@ -25438,6 +25896,9 @@ mod tests {
             issue_picker_sender,
             issue_picker_receiver,
             issue_request: 0,
+            remote_sender,
+            remote_receiver,
+            remote_request: 0,
             pending_editor_open: None,
             pending_login: None,
             grep_picker_sender,
@@ -31764,6 +32225,143 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn pairing_credential() -> crate::attach::PairingCredential {
+        crate::attach::PairingCredential {
+            grant_id: "00000000-0000-4000-8000-000000000000".into(),
+            secret: "a".repeat(64),
+        }
+    }
+
+    fn remote_thread(id: &str, title: &str) -> crate::attach::RemoteThread {
+        crate::attach::RemoteThread {
+            id: id.into(),
+            title: title.into(),
+            cwd: "/work/parser".into(),
+            provider: "codex".into(),
+            running_turns: 0,
+        }
+    }
+
+    #[test]
+    fn remote_runs_in_a_read_only_client_under_a_live_host() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.client_refusal = Some("pid 1 owns this store".into());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/remote nope");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("pairing URL must start with baton://local#"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn remote_command_refuses_a_url_without_the_pairing_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/remote nope");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("pairing URL must start with baton://local#"),
+            "{notice}"
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn remote_threads_event_opens_the_picker_and_renders_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.remote_request = 1;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Threads {
+                request: 1,
+                credential: pairing_credential(),
+                grant: "00000000".into(),
+                result: Ok(crate::attach::AttachThreads {
+                    threads: vec![remote_thread(
+                        "11111111-2222-4333-8444-555555555555",
+                        "parser work",
+                    )],
+                }),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::RemoteThreadsPicker { .. }));
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("remote grant 00000000"), "{text}");
+        assert!(text.contains("parser work"), "{text}");
+        assert!(text.contains("enter open | esc close"), "{text}");
+        assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
+    }
+
+    #[test]
+    fn remote_messages_event_fills_the_view_and_renders_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.remote_request = 2;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Messages {
+                request: 2,
+                grant: "00000000".into(),
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                title: "parser work".into(),
+                result: Ok(crate::attach::AttachMessages {
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    cursor: 1,
+                    running_turns: 0,
+                    messages: vec![crate::attach::RemoteMessage {
+                        id: 1,
+                        turn: 1,
+                        role: "user".into(),
+                        provider: Some("codex".into()),
+                        model: None,
+                        text: "first remote prompt".into(),
+                        created_at: "2026-12-01T10:00:00.000Z".into(),
+                    }],
+                }),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("remote 11111111"), "{text}");
+        assert!(text.contains("user | first remote prompt"), "{text}");
+        assert!(text.contains("esc close"), "{text}");
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn a_stale_remote_event_does_not_replace_the_current_view() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.remote_request = 5;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Threads {
+                request: 4,
+                credential: pairing_credential(),
+                grant: "00000000".into(),
+                result: Ok(crate::attach::AttachThreads {
+                    threads: vec![remote_thread(
+                        "11111111-2222-4333-8444-555555555555",
+                        "stale",
+                    )],
+                }),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::None));
     }
 
     #[test]

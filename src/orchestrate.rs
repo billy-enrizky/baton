@@ -819,7 +819,8 @@ pub fn plan_task_dependencies(plan: &Plan, index: usize) -> Vec<usize> {
 const WORKER_PREAMBLE: &str = "You are a worker in an isolated git worktree. Treat the current working directory as the repository root. Do not read or write the source checkout outside this worktree. If you cannot finish without a user decision or information only the user can provide, stop and end your reply with exactly one line formatted as `BATON_QUESTION: <question>`. Do not guess. Otherwise finish the task.";
 
 const MAX_TASK_PROMPT_BYTES: usize = 12 * 1024;
-const MAX_ORCHESTRATION_GOAL_BYTES: usize = 6 * 1024;
+pub const MAX_ORCHESTRATION_GOAL_BYTES: usize = 6 * 1024;
+pub const MAX_PLAN_BYTES: usize = 64 * 1024;
 
 pub const QUESTION_PREFIX: &str = "BATON_QUESTION:";
 
@@ -1310,7 +1311,13 @@ fn worker_prompt(implementor_prompt: &str, task_prompt: &str) -> String {
 }
 
 fn load_plan(path: &Path, max_tasks: usize) -> Result<Plan> {
-    let text = std::fs::read_to_string(path)?;
+    let file = std::fs::File::open(path)?;
+    let mut text = String::new();
+    file.take((MAX_PLAN_BYTES + 1) as u64)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_PLAN_BYTES {
+        anyhow::bail!("orchestration plan exceeds {MAX_PLAN_BYTES} bytes");
+    }
     parse_plan(&text, max_tasks)
 }
 
@@ -3558,7 +3565,7 @@ fn run_with_worker_bin_and_progress(
                     &reviewer_bin,
                     host_id.as_deref(),
                     permission_mode,
-                    None,
+                    cancel,
                 )
             } else {
                 ReviewOutcome {
@@ -3598,7 +3605,25 @@ fn run_with_worker_bin_and_progress(
     } else {
         "partial"
     };
-    store.finish_orchestration_run(&run_id, status)?;
+    let environment =
+        crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+    let audit = crate::audit::event(
+        crate::audit::LOCAL_CLI_ACTOR,
+        &environment,
+        Some(&run_id),
+        None,
+        crate::audit::AuditAction::OrchestrationSettle,
+        &serde_json::json!({
+            "run_id": &run_id,
+            "status": status,
+            "tasks": tasks.len(),
+            "completed": completed,
+            "cancelled": cancelled,
+            "needs_input": needs_input,
+            "needs_review": !blocked_reviews.is_empty(),
+        }),
+    )?;
+    store.finish_orchestration_run_with_audit(&run_id, status, &audit)?;
     Ok(RunReport {
         run_id,
         goal: goal.to_string(),
@@ -4013,6 +4038,24 @@ mod tests {
         format!(
             "{{\"id\":\"{id}\",\"title\":\"{id}\",\"provider\":\"codex\",\"prompt\":\"do {id}\",\"dependsOn\":[{depends}]}}"
         )
+    }
+
+    #[test]
+    fn load_plan_caps_file_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.json");
+        let base = plan_json(&task_json("one", ""));
+        let mut text = base.clone();
+        text.push_str(&" ".repeat(MAX_PLAN_BYTES - text.len()));
+        assert_eq!(text.len(), MAX_PLAN_BYTES);
+        std::fs::write(&path, &text).unwrap();
+        assert!(load_plan(&path, 1).is_ok());
+        text.push(' ');
+        std::fs::write(&path, &text).unwrap();
+        let error = load_plan(&path, 1).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("orchestration plan exceeds 65536 bytes"));
     }
 
     #[test]
@@ -6157,6 +6200,29 @@ exit 1
         assert_eq!(start.target.as_deref(), Some(report.run_id.as_str()));
         assert_eq!(start.scope, crate::audit::ORCHESTRATE_SCOPE);
         assert_eq!(start.actor, crate::audit::LOCAL_CLI_ACTOR);
+        let settle = events
+            .iter()
+            .find(|event| {
+                event.action == "orchestration.settle"
+                    && event.target.as_deref() == Some(report.run_id.as_str())
+            })
+            .expect("a completed run writes its settle row");
+        assert_eq!(settle.target.as_deref(), Some(report.run_id.as_str()));
+        assert_eq!(settle.actor, crate::audit::LOCAL_CLI_ACTOR);
+        assert_eq!(settle.scope, crate::audit::ADMIN_SCOPE);
+        assert_eq!(
+            settle.payload_digest,
+            crate::audit::payload_digest(&serde_json::json!({
+                "run_id": report.run_id,
+                "status": "completed",
+                "tasks": 1,
+                "completed": 1,
+                "cancelled": false,
+                "needs_input": false,
+                "needs_review": false,
+            }))
+            .unwrap()
+        );
         assert_eq!(
             std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
             "dirty\n"

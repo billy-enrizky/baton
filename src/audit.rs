@@ -42,6 +42,7 @@ pub enum AuditAction {
     GitMerge,
     SettingsWrite,
     OrchestrationStart,
+    OrchestrationStartRequest,
     OrchestrationSettle,
     MemoryAdd,
     MemoryRemove,
@@ -80,6 +81,7 @@ impl AuditAction {
             AuditAction::GitMerge => "git.merge",
             AuditAction::SettingsWrite => "settings.write",
             AuditAction::OrchestrationStart => "orchestration.start",
+            AuditAction::OrchestrationStartRequest => "orchestration.start_request",
             AuditAction::OrchestrationSettle => "orchestration.settle",
             AuditAction::MemoryAdd => "memory.add",
             AuditAction::MemoryRemove => "memory.remove",
@@ -130,7 +132,9 @@ impl AuditAction {
             | AuditAction::GitReview
             | AuditAction::GitMerge => GIT_SCOPE,
             AuditAction::SettingsWrite => SETTINGS_SCOPE,
-            AuditAction::OrchestrationStart => ORCHESTRATE_SCOPE,
+            AuditAction::OrchestrationStart | AuditAction::OrchestrationStartRequest => {
+                ORCHESTRATE_SCOPE
+            }
             AuditAction::OrchestrationSettle => ADMIN_SCOPE,
             AuditAction::MemoryAdd
             | AuditAction::MemoryRemove
@@ -168,6 +172,18 @@ pub fn event(
     action: AuditAction,
     payload: &Value,
 ) -> Result<NewAuditEvent> {
+    event_with_result(actor, environment, target, thread_id, action, payload, "ok")
+}
+
+pub fn event_with_result(
+    actor: &str,
+    environment: &str,
+    target: Option<&str>,
+    thread_id: Option<&str>,
+    action: AuditAction,
+    payload: &Value,
+    result: &str,
+) -> Result<NewAuditEvent> {
     Ok(NewAuditEvent {
         actor: actor.to_string(),
         environment: environment.to_string(),
@@ -177,7 +193,7 @@ pub fn event(
         scope: action.scope().to_string(),
         confirmation: confirmation_for(actor).to_string(),
         payload_digest: payload_digest(payload)?,
-        result: "ok".to_string(),
+        result: result.to_string(),
         retention: DURABLE_RETENTION.to_string(),
     })
 }
@@ -326,6 +342,10 @@ mod tests {
         assert_eq!(AuditAction::GitMerge.scope(), GIT_SCOPE);
         assert_eq!(AuditAction::SettingsWrite.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::OrchestrationStart.scope(), ORCHESTRATE_SCOPE);
+        assert_eq!(
+            AuditAction::OrchestrationStartRequest.scope(),
+            ORCHESTRATE_SCOPE
+        );
         assert_eq!(AuditAction::OrchestrationSettle.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::MemoryAdd.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::MemoryRemove.scope(), SETTINGS_SCOPE);
@@ -392,6 +412,10 @@ mod tests {
         assert_eq!(
             AuditAction::OrchestrationStart.as_str(),
             "orchestration.start"
+        );
+        assert_eq!(
+            AuditAction::OrchestrationStartRequest.as_str(),
+            "orchestration.start_request"
         );
         assert_eq!(
             AuditAction::OrchestrationSettle.as_str(),

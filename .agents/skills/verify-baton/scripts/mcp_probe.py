@@ -93,11 +93,12 @@ def run(binary: str, evidence: Path) -> dict:
         listed = rpc.call("tools/list")
         tools = [tool["name"] for tool in listed["result"]["tools"]]
         required = {
-            "baton_status", "baton_threads", "baton_turns", "baton_agents", "baton_queue",
-            "baton_messages", "baton_search", "baton_latest_diff", "baton_doctor",
-            "baton_processes", "baton_orchestration_runs",
-            "baton_orchestration_report", "baton_fork", "baton_activity",
-            "baton_memories", "baton_send",
+            "baton_status", "baton_wait", "baton_threads", "baton_turns", "baton_agents",
+            "baton_queue", "baton_messages", "baton_search", "baton_latest_diff",
+            "baton_doctor", "baton_processes", "baton_activity", "baton_memories",
+            "baton_send", "baton_fork", "baton_orchestration_runs",
+            "baton_orchestration_report", "baton_orchestration_settle",
+            "baton_orchestration_start",
         }
         status_error, status = rpc.tool("baton_status")
         turns_error, turns = rpc.tool("baton_turns")
@@ -140,6 +141,20 @@ def run(binary: str, evidence: Path) -> dict:
         send_read_only_response = read_only.call(
             "tools/call",
             {"name": "baton_send", "arguments": {"text": "blocked"}},
+        )
+        start_read_only_response = read_only.call(
+            "tools/call",
+            {
+                "name": "baton_orchestration_start",
+                "arguments": {"goal": "blocked", "confirm": True},
+            },
+        )
+        settle_read_only_response = read_only.call(
+            "tools/call",
+            {
+                "name": "baton_orchestration_settle",
+                "arguments": {"run": "blocked", "status": "cancelled"},
+            },
         )
         queue_read_error, queue_read = read_only.tool(
             "baton_queue", {"thread": thread_id}
@@ -216,6 +231,10 @@ def run(binary: str, evidence: Path) -> dict:
             "read_only_tool_count": len(read_only_tools),
             "read_only_fork_hidden": "baton_fork" not in read_only_tools,
             "read_only_send_hidden": "baton_send" not in read_only_tools,
+            "read_only_start_hidden": "baton_orchestration_start" not in read_only_tools,
+            "read_only_start_error": (start_read_only_response.get("error") or {}).get("code"),
+            "read_only_settle_hidden": "baton_orchestration_settle" not in read_only_tools,
+            "read_only_settle_error": (settle_read_only_response.get("error") or {}).get("code"),
             "read_only_queue_listed": "baton_queue" in read_only_tools,
             "read_only_instructions": read_only_init["result"]["instructions"],
             "read_only_fork_error": (fork_response.get("error") or {}).get("code"),
@@ -237,57 +256,63 @@ def run(binary: str, evidence: Path) -> dict:
             "allow_exit_code": allow_exit,
             "allow_stderr": allow_stderr[-300:],
         }
-        passed = (
-            result["protocol_version"] == "2025-06-18"
-            and server.get("name") == "baton"
-            and not result["required_tools"]
-            and result["tool_count"] == len(required)
-            and not status_error
-            and status.get("thread_id") == thread_id
-            and status.get("provider") == provider
-            and (status.get("latest_turn") or {}).get("phase") is None
-            and status.get("queue_count") == 0
-            and not agents_error
-            and agents.get("count") == 0
-            and not turns_error
-            and not send_error
-            and send.get("queued") is True
-            and send.get("count") == 1
-            and not clear_error
-            and cleared.get("count") == 0
-            and "baton_send" not in read_only_tools
-            and (send_read_only_response.get("error") or {}).get("code") == -32003
-            and turns.get("count") == 0
-            and not threads_error
-            and threads.get("count") == 1
-            and not doctor_error
-            and doctor.get("next_action")
-            and unknown_error
-            and "unknown baton tool" in json.dumps(unknown)
-            and exit_code == 0
-            and result["read_only_tool_count"] == len(required) - 2
-            and result["read_only_fork_hidden"]
-            and result["read_only_queue_listed"]
-            and "read-only" in result["read_only_instructions"]
-            and result["read_only_fork_error"] == -32003
-            and result["read_only_queue_clear_error"] == -32003
-            and not result["read_only_queue_list_error"]
-            and result["read_only_queue_count"] == 0
-            and read_only_exit == 0
-            and not read_only_stderr
-            and result["allow_tool_count"] == 2
-            and result["allow_tools"] == ["baton_status", "baton_queue"]
-            and "baton_status" in result["allow_instructions"]
-            and "baton_queue" in result["allow_instructions"]
-            and not result["allow_status_error"]
-            and result["allow_status_provider"] == provider
-            and result["allow_turns_error"] == -32003
-            and result["allow_fork_error"] == -32003
-            and not result["allow_queue_list_error"]
-            and result["allow_queue_count"] == 0
-            and allow_exit == 0
-            and not allow_stderr
-        )
+        checks = {
+            "protocol_version": result["protocol_version"] == "2025-06-18",
+            "server_name": server.get("name") == "baton",
+            "required_tools": not result["required_tools"],
+            "tool_count": result["tool_count"] == len(required),
+            "status_error": not status_error,
+            "status_thread": status.get("thread_id") == thread_id,
+            "status_provider": status.get("provider") == provider,
+            "status_phase": (status.get("latest_turn") or {}).get("phase") is None,
+            "status_queue": status.get("queue_count") == 0,
+            "agents_error": not agents_error,
+            "agents_count": agents.get("count") == 0,
+            "turns_error": not turns_error,
+            "send_error": not send_error,
+            "send_queued": send.get("queued") is True,
+            "send_count": send.get("count") == 1,
+            "clear_error": not clear_error,
+            "clear_count": cleared.get("count") == 0,
+            "read_only_send_hidden": "baton_send" not in read_only_tools,
+            "read_only_send_error": (send_read_only_response.get("error") or {}).get("code") == -32003,
+            "turns_count": turns.get("count") == 0,
+            "threads_error": not threads_error,
+            "threads_count": threads.get("count") == 1,
+            "doctor_error": not doctor_error,
+            "doctor_next_action": bool(doctor.get("next_action")),
+            "unknown_error": bool(unknown_error),
+            "unknown_tool": "unknown baton tool" in json.dumps(unknown),
+            "exit_code": exit_code == 0,
+            "read_only_tool_count": result["read_only_tool_count"] == len(required) - 4,
+            "read_only_fork_hidden": result["read_only_fork_hidden"],
+            "read_only_start_hidden": result["read_only_start_hidden"],
+            "read_only_start_error": result["read_only_start_error"] == -32003,
+            "read_only_settle_hidden": result["read_only_settle_hidden"],
+            "read_only_settle_error": result["read_only_settle_error"] == -32003,
+            "read_only_queue_listed": result["read_only_queue_listed"],
+            "read_only_instructions": "read-only" in result["read_only_instructions"],
+            "read_only_fork_error": result["read_only_fork_error"] == -32003,
+            "read_only_queue_clear_error": result["read_only_queue_clear_error"] == -32003,
+            "read_only_queue_list_error": not result["read_only_queue_list_error"],
+            "read_only_queue_count": result["read_only_queue_count"] == 0,
+            "read_only_exit": read_only_exit == 0,
+            "read_only_stderr": not read_only_stderr,
+            "allow_tool_count": result["allow_tool_count"] == 2,
+            "allow_tools": result["allow_tools"] == ["baton_status", "baton_queue"],
+            "allow_status_instruction": "baton_status" in result["allow_instructions"],
+            "allow_queue_instruction": "baton_queue" in result["allow_instructions"],
+            "allow_status_error": not result["allow_status_error"],
+            "allow_status_provider": result["allow_status_provider"] == provider,
+            "allow_turns_error": result["allow_turns_error"] == -32003,
+            "allow_fork_error": result["allow_fork_error"] == -32003,
+            "allow_queue_list_error": not result["allow_queue_list_error"],
+            "allow_queue_count": result["allow_queue_count"] == 0,
+            "allow_exit": allow_exit == 0,
+            "allow_stderr": not allow_stderr,
+        }
+        result["failed_checks"] = [name for name, ok in checks.items() if not ok]
+        passed = not result["failed_checks"]
         result["passed"] = passed
         (evidence / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
         return result

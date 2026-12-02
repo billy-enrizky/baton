@@ -163,6 +163,7 @@ def run(binary: str, evidence: Path) -> dict:
                 "protocol_version": initialized["result"]["protocolVersion"],
                 "tools_status": tools_status,
                 "tool_count": len(tools_names),
+                "start_hidden": "baton_orchestration_start" not in tools_names,
                 "required_tools_present": {
                     "baton_status",
                     "baton_queue",
@@ -182,7 +183,8 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["session_present"]
                 and result["protocol_version"] == "2025-06-18"
                 and result["tools_status"] == 200
-                and result["tool_count"] == 15
+                and result["tool_count"] == 18
+                and result["start_hidden"]
                 and result["required_tools_present"]
                 and result["status_status"] == 200
                 and not result["status_error"]

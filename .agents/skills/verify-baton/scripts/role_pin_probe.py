@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pty
@@ -129,8 +130,11 @@ def main() -> int:
             raise FileNotFoundError(f"baton binary not found: {binary}")
         pid, master = pty.fork()
         if pid == 0:
-            os.chdir(project)
-            os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
+            try:
+                os.chdir(project)
+                os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
+            except Exception:
+                os._exit(127)
         set_size(master, 120, 36)
         assert wait_for(master, "Ask anything", 20, transcript, 120, 36), "composer"
         pump(master, 1.0, transcript)
@@ -194,6 +198,13 @@ def main() -> int:
         evidence.mkdir(parents=True, exist_ok=True)
         summary = dict(checks)
         summary["passed"] = error is None and bool(checks) and all(checks.values())
+        if binary.is_file():
+            summary["binary"] = {
+                "path": str(binary),
+                "sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            }
+        else:
+            summary["binary"] = {"path": str(binary)}
         if error is not None:
             summary["error"] = error
         (evidence / "summary.json").write_text(json.dumps(summary, indent=2))

@@ -17778,7 +17778,7 @@ fn draw_model_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "{provider} models | {position}/{} | {filter_label} | enter | esc",
+            "{provider} models | {position}/{} | {filter_label} | enter apply | esc close",
             filtered.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -18401,7 +18401,7 @@ fn draw_skills_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | x off/on | esc",
+            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | x off/on | esc close",
             skills.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -21229,7 +21229,7 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
     let action = if filter.is_empty() {
         "ctrl+o open | enter insert | esc close"
     } else {
-        "ctrl+o open | enter insert | esc clears"
+        "ctrl+o open | enter insert | esc clear | esc again close"
     };
     let heading = format!("grep \"{base_query}\"{options}{filter_label} | {count} | {action}");
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
@@ -21275,7 +21275,7 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
     } else if filter.is_empty() {
         "type to narrow | esc close".to_string()
     } else {
-        "type to narrow | backspace edits | esc clears".to_string()
+        "type to narrow | backspace edits | esc clear | esc again close".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
     let block = Block::default()
@@ -21778,7 +21778,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     let action = if filter.is_empty() {
         "enter insert | ctrl+o open | esc close"
     } else {
-        "enter insert | ctrl+o open | esc clears"
+        "enter insert | ctrl+o open | esc clear | esc again close"
     };
     let line_label = line
         .map(|line| format!(" | line {line}"))
@@ -21828,7 +21828,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     } else if filter.is_empty() {
         "type to filter | esc close".to_string()
     } else {
-        "type to narrow | backspace edits | esc clears".to_string()
+        "type to narrow | backspace edits | esc clear | esc again close".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
     let block = Block::default()
@@ -28979,6 +28979,8 @@ mod tests {
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("16/20"), "position header: {text}");
+        assert!(text.contains("enter apply"), "enter action: {text}");
+        assert!(text.contains("esc close"), "close hint: {text}");
         assert!(text.contains("model-15"), "selected model: {text}");
         assert!(
             !text.contains("model-00"),
@@ -31586,6 +31588,7 @@ mod tests {
         assert!(text.contains("i install"), "{text}");
         assert!(text.contains("u update"), "{text}");
         assert!(text.contains("d remove"), "{text}");
+        assert!(text.contains("esc close"), "{text}");
 
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(
@@ -36900,7 +36903,7 @@ mod tests {
         assert!(text.contains("line 12"), "{text}");
         assert!(text.contains("src/parser.rs"), "{text}");
         assert!(!text.contains("src/other.rs"), "{text}");
-        assert!(text.contains("esc clears"), "{text}");
+        assert!(text.contains("esc clear | esc again close"), "{text}");
         handle_key(
             &mut state,
             &store,

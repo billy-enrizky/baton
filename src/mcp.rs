@@ -304,7 +304,7 @@ impl McpServer {
             args.plan_file.as_deref(),
         ));
         let provider = role.provider;
-        let model = role.model.clone();
+        let model = orchestrate::role_model(role, &self.home);
         let request_id = uuid::Uuid::new_v4().to_string();
         let environment = crate::claim::ensure_installation_id(&self.home)?;
         let payload = json!({
@@ -313,6 +313,7 @@ impl McpServer {
             "max_tasks": args.max_tasks,
             "plan_file": args.plan_file.as_ref().map(|path| path.display().to_string()),
             "timeout_seconds": args.timeout.as_secs(),
+            "permission_mode": self.permission_mode.as_str(),
         });
         let audit = crate::audit::event_with_result(
             crate::audit::MCP_STDIO_ACTOR,
@@ -482,6 +483,12 @@ impl McpServer {
             anyhow::bail!(
                 "plan_file is not an existing regular file: {}",
                 candidate.display()
+            );
+        }
+        if metadata.len() > orchestrate::MAX_PLAN_BYTES as u64 {
+            anyhow::bail!(
+                "orchestration plan exceeds {} bytes",
+                orchestrate::MAX_PLAN_BYTES
             );
         }
         let canonical = candidate.canonicalize().with_context(|| {
@@ -2379,12 +2386,42 @@ mod tests {
     }
 
     #[test]
+    fn orchestration_start_rejects_an_oversized_plan_before_audit() {
+        let (server, root) = start_server();
+        let plan = root.path().join("project").join("plan.json");
+        std::fs::write(&plan, vec![b'{'; orchestrate::MAX_PLAN_BYTES + 1]).unwrap();
+        assert_eq!(std::fs::metadata(&plan).unwrap().len(), 65_537);
+
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "plan_file": "plan.json"}),
+        );
+        assert!(is_error, "{error}");
+        assert_eq!(
+            error["error"].as_str(),
+            Some("orchestration plan exceeds 65536 bytes")
+        );
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
+        assert!(server.store.list_orchestration_runs(10).unwrap().is_empty());
+    }
+
+    #[test]
     fn orchestration_start_returns_a_report_and_passes_the_server_mode() {
         let (server, root) = start_server();
         let project = root.path().join("project");
         std::fs::write(project.join("plan.json"), "{}").unwrap();
         let expected_cwd = project.canonicalize().unwrap();
         let expected_plan = expected_cwd.join("plan.json").canonicalize().unwrap();
+        let expected_payload = json!({
+            "goal": "do work",
+            "cwd": expected_cwd.display().to_string(),
+            "max_tasks": 2,
+            "plan_file": expected_plan.display().to_string(),
+            "timeout_seconds": 30,
+            "permission_mode": "acceptEdits",
+        });
+        let expected_digest = crate::audit::payload_digest(&expected_payload).unwrap();
         let seen = Arc::new(Mutex::new(None));
         let seen_clone = seen.clone();
         let server = server
@@ -2439,6 +2476,31 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].action, "orchestration.start_request");
         assert_eq!(events[0].target.as_deref(), Some(audit_request_id));
+        assert_eq!(events[0].payload_digest, expected_digest);
+    }
+
+    #[test]
+    fn orchestration_start_uses_a_configured_provider_default_model() {
+        let (server, root) = start_server();
+        std::fs::write(
+            root.path().join("config.json"),
+            r#"{"defaultModels":{"claude":"gateway/claude"}}"#,
+        )
+        .unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = seen.clone();
+        let server = server.with_orchestration_runner(Box::new(move |request, _cancel| {
+            *seen_clone.lock().unwrap() = Some(request.model.clone());
+            Ok(fake_report())
+        }));
+
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true}),
+        );
+        assert!(!is_error, "{value}");
+        assert_eq!(seen.lock().unwrap().as_deref(), Some("gateway/claude"));
     }
 
     #[test]

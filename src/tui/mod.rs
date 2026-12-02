@@ -712,6 +712,10 @@ enum RemoteEvent {
         request_id: String,
         result: Result<crate::attach::AttachQuestionAnswer, String>,
     },
+    SubmitDone {
+        thread_id: String,
+        result: Result<crate::attach::AttachSubmit, String>,
+    },
 }
 
 enum FileRefEvent {
@@ -1521,6 +1525,8 @@ pub struct TuiState {
     remote_sender: std::sync::mpsc::Sender<RemoteEvent>,
     remote_receiver: std::sync::mpsc::Receiver<RemoteEvent>,
     remote_request: u64,
+    remote_composing: bool,
+    remote_draft: String,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -1730,6 +1736,8 @@ pub fn run_tui(
         remote_sender,
         remote_receiver,
         remote_request: 0,
+        remote_composing: false,
+        remote_draft: String::new(),
         pending_editor_open: None,
         pending_login: None,
         grep_picker_sender,
@@ -10707,6 +10715,68 @@ fn handle_key(
             questions,
             questions_note,
         } => {
+            if state.remote_composing {
+                match key.code {
+                    KeyCode::Esc => {
+                        state.remote_composing = false;
+                        state.remote_draft.clear();
+                    }
+                    KeyCode::Enter => {
+                        let text = state.remote_draft.trim().to_string();
+                        if !text.is_empty() {
+                            let credential_for_call = credential.clone();
+                            state.remote_composing = false;
+                            state.remote_draft.clear();
+                            state.overlay = remote_view_overlay(
+                                thread_id.clone(),
+                                title,
+                                grant,
+                                credential,
+                                messages,
+                                scroll,
+                                loading,
+                                error,
+                                running_turns,
+                                follow,
+                                approvals,
+                                approvals_note,
+                                questions,
+                                questions_note,
+                            );
+                            submit_remote_prompt(state, credential_for_call, thread_id, text);
+                            return;
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        state.remote_draft.pop();
+                    }
+                    KeyCode::Char(character)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        state.remote_draft.push(character);
+                    }
+                    _ => {}
+                }
+                state.overlay = remote_view_overlay(
+                    thread_id,
+                    title,
+                    grant,
+                    credential,
+                    messages,
+                    scroll,
+                    loading,
+                    error,
+                    running_turns,
+                    follow,
+                    approvals,
+                    approvals_note,
+                    questions,
+                    questions_note,
+                );
+                return;
+            }
             let pending = approvals.first();
             let allow = pending.and_then(|approval| {
                 approval
@@ -10907,6 +10977,26 @@ fn handle_key(
                             std::time::Duration::ZERO,
                         );
                     }
+                }
+                KeyCode::Char('i') => {
+                    state.remote_composing = true;
+                    state.remote_draft.clear();
+                    state.overlay = remote_view_overlay(
+                        thread_id,
+                        title,
+                        grant,
+                        credential,
+                        messages,
+                        scroll,
+                        loading,
+                        error,
+                        running_turns,
+                        follow,
+                        approvals,
+                        approvals_note,
+                        questions,
+                        questions_note,
+                    );
                 }
                 KeyCode::Char('a') => {
                     let credential_for_call = credential.clone();
@@ -12247,6 +12337,30 @@ fn answer_remote_question(
     });
 }
 
+fn submit_remote_prompt(
+    state: &mut TuiState,
+    credential: crate::attach::PairingCredential,
+    thread_id: String,
+    text: String,
+) {
+    let home = state.home.clone();
+    let sender = state.remote_sender.clone();
+    state.notice = Some("remote: sending the prompt".to_string());
+    std::thread::spawn(move || {
+        let key = uuid::Uuid::new_v4().to_string();
+        let result = crate::attach::submit(
+            &home,
+            &credential,
+            &thread_id,
+            &text,
+            &key,
+            crate::attach::ATTACH_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        let _ = sender.send(RemoteEvent::SubmitDone { thread_id, result });
+    });
+}
+
 fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
     match event {
         RemoteEvent::Threads {
@@ -12525,6 +12639,57 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
             }
             Err(error) => {
                 state.notice = Some(format!("question {request_id} failed: {error}"));
+            }
+        },
+        RemoteEvent::SubmitDone { thread_id, result } => match result {
+            Ok(accepted) => {
+                let verb = if accepted.accepted {
+                    "accepted the prompt"
+                } else {
+                    "refused the prompt"
+                };
+                state.notice = Some(format!(
+                    "remote {} {verb}",
+                    &accepted.thread_id[..8.min(accepted.thread_id.len())]
+                ));
+                if accepted.accepted {
+                    let view = match &state.overlay {
+                        Overlay::RemoteView {
+                            credential,
+                            thread_id,
+                            ..
+                        } => Some((credential.clone(), thread_id.clone())),
+                        _ => None,
+                    };
+                    if let Some((credential, open_thread)) = view {
+                        request_remote_messages(
+                            state,
+                            credential.clone(),
+                            String::new(),
+                            open_thread.clone(),
+                            String::new(),
+                        );
+                        schedule_remote_approvals(
+                            state,
+                            credential.clone(),
+                            open_thread.clone(),
+                            std::time::Duration::from_millis(300),
+                        );
+                        schedule_remote_questions(
+                            state,
+                            credential,
+                            open_thread,
+                            std::time::Duration::from_millis(300),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                state.notice = Some(if error.contains("not_permitted") {
+                    "remote send needs a grant with the operate scope".to_string()
+                } else {
+                    format!("remote send failed: {error}")
+                });
             }
         },
     }
@@ -18034,6 +18199,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 approvals_note.as_deref(),
                 questions,
                 questions_note.as_deref(),
+                state.remote_composing,
+                &state.remote_draft,
             ),
             Overlay::InboxPicker { selected, items } => {
                 draw_inbox_picker(frame, chunks[2], items, *selected)
@@ -22281,6 +22448,8 @@ fn draw_remote_view(
     approvals_note: Option<&str>,
     questions: &[crate::attach::RemoteQuestion],
     questions_note: Option<&str>,
+    composing: bool,
+    draft: &str,
 ) {
     let title = crate::sanitize::sanitize_terminal_text(title);
     let state = if running_turns > 0 {
@@ -22290,12 +22459,21 @@ fn draw_remote_view(
     };
     let follow_label = if follow { "f pause" } else { "f follow" };
     let heading = format!(
-        "remote {} | {} | grant {} | {state} | {follow_label} | r refresh | ↑↓ scroll | esc close",
+        "remote {} | {} | grant {} | {state} | {follow_label} | r refresh | i send | ↑↓ scroll | esc close",
         &thread_id[..8.min(thread_id.len())],
         title,
         remote_label(grant)
     );
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
+    if composing {
+        lines.push(Line::styled(
+            format!(
+                "send: {} | enter send | esc cancel",
+                crate::sanitize::sanitize_terminal_text(draft)
+            ),
+            Style::default().fg(COLORS.accent),
+        ));
+    }
     if let Some(note) = approvals_note {
         lines.push(Line::styled(
             crate::sanitize::sanitize_terminal_text(note),
@@ -26649,6 +26827,8 @@ mod tests {
             remote_sender,
             remote_receiver,
             remote_request: 0,
+            remote_composing: false,
+            remote_draft: String::new(),
             pending_editor_open: None,
             pending_login: None,
             grep_picker_sender,
@@ -33378,6 +33558,76 @@ mod tests {
             panic!("expected the remote view");
         };
         assert!(questions.is_empty());
+    }
+
+    #[test]
+    fn remote_i_types_a_prompt_and_enter_submits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('i')));
+        assert!(state.remote_composing);
+        for character in "hello remote".chars() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Char(character)));
+        }
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("send: hello remote | enter send | esc cancel"),
+            "{text}"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(!state.remote_composing);
+        assert!(state.remote_draft.is_empty());
+        assert!(matches!(state.overlay, Overlay::RemoteView { .. }));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("sending the prompt"), "{notice}");
+    }
+
+    #[test]
+    fn remote_submit_event_reports_acceptance() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::SubmitDone {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Ok(crate::attach::AttachSubmit {
+                    thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                    accepted: true,
+                    replayed: false,
+                }),
+            },
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("remote 11111111 accepted the prompt"),
+            "{notice}"
+        );
+        assert!(matches!(state.overlay, Overlay::RemoteView { .. }));
+    }
+
+    #[test]
+    fn remote_submit_without_the_operate_scope_names_the_scope() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_remote_view(&mut state, 0, false);
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::SubmitDone {
+                thread_id: "11111111-2222-4333-8444-555555555555".into(),
+                result: Err("not_permitted: the grant lacks the operate scope".into()),
+            },
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("remote send needs a grant with the operate scope"),
+            "{notice}"
+        );
     }
 
     #[test]

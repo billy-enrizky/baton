@@ -80,7 +80,7 @@ baton doctor
 
 ## Upgrade
 
-Re-run the installer, run `brew upgrade billy-enrizky/baton/baton`, run `baton update` from a source checkout, or run `cargo install --path . --locked`. `baton doctor` will report the new version on the next start.
+`baton update` detects a Homebrew copy, a Cargo or install-script copy under your home directory, and a source checkout, then runs the matching upgrade. A copy installed outside your home directory prints the exact upgrade commands. You can also re-run the installer or run `brew upgrade billy-enrizky/baton/baton`. `baton doctor` will report the new version on the next start.
 
 ## Uninstall
 

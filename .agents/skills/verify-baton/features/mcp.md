@@ -3,11 +3,15 @@
 ## Sub-features
 - Newline-delimited JSON-RPC 2.0 over stdio (`baton mcp`)
 - `initialize` echoes the requested protocol version and names `baton`
-- `tools/list` exposes 16 tools
-- Read-only tools: status, threads, turns, agents, queue, messages, search, latest diff, doctor, processes, orchestration runs, orchestration report
+- `tools/list` exposes 19 tools
+- Read-only tools: status, wait, threads, turns, agents, activity, queue, messages, search, latest diff, doctor, processes, memories, orchestration runs, and orchestration report
+- `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, writes an `orchestration.start_request` row, and returns the settled report or a timeout cancellation
 - `baton_fork` creates a new thread or attaches a native Codex/OpenCode session
-- `baton_queue` can clear the queue explicitly; `baton_send` queues a follow-up with a `queue.add` audit row, and the follow-up waits until the current turn ends or the next turn starts; everything else is read-only
-- `--read-only` hides `baton_fork` and `baton_send` and refuses queue clearing; queue listing and every other read tool stay available
+- `baton_queue` can clear the queue explicitly; `baton_send` queues a follow-up with a `queue.add` audit row, and the follow-up waits until the current turn ends or the next turn starts
+- The mutating tools are fork, send, queue clear, orchestration start, and orchestration settle; every other tool reads state
+- A start call blocks other stdio tools until it returns; a retry starts a distinct run because there is no idempotency key; the plan-file check does not defend against a concurrent local writer that swaps the file after validation
+- `--read-only` hides `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and refuses queue clearing; queue listing and every other read tool stay available
+- HTTP hides `baton_orchestration_start`; the tool is stdio-only
 - Repeatable `--allow-tool` exposes only the named tools and refuses every other name with `-32003`
 - `--tls-cert` and `--tls-key` serve HTTPS; the key must be mode 0600, and TLS conflicts with `--trusted-overlay`
 - An HTTP `initialize` returns an `Mcp-Session-Id`; later POSTs must send it, and `DELETE /mcp` ends it
@@ -71,9 +75,20 @@ The probe creates one empty thread with `baton new`, starts `baton mcp` in the
 same throwaway cwd, and sends `initialize`, `tools/list`, `baton_status`,
 `baton_turns`, `baton_threads`, `baton_agents`, `baton_doctor`, and one unknown
 tool. It needs no provider turn or external account. It passes only when the
-protocol version echoes, all 16 tools are present, the status, turn, and agent
+protocol version echoes, all 19 tools are present, the status, turn, and agent
 counts match the seeded thread, doctor has a next action, the unknown tool is an
-error, stderr is empty, and the server exits 0.
+error, stderr is empty, and the server exits 0. The read-only run lists 15 tools,
+hides start and settle, refuses both, and still serves queue listing. The HTTP
+probes list 18 tools because start is stdio-only, and the token-reload probe
+asserts that start is absent.
+
+The focused start probe spends one small Codex ICA turn:
+
+```sh
+.agents/skills/verify-baton/scripts/mcp_orchestration_start_probe.py \
+  --binary target/debug/baton --require-live \
+  --evidence-dir local_docs/verification/evidence
+```
 
 ## Gotchas
 - MCP stdio is one JSON object per line, not Content-Length framing.

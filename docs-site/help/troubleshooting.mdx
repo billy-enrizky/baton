@@ -10,6 +10,23 @@ Run `baton doctor`. It lists each harness binary it found on `PATH` and the auth
 
 If a harness is missing, install its CLI and run `baton doctor` again. For a harness installed in a nonstandard location, add its directory to `PATH` before you start Baton.
 
+## Baton says `schema_too_new`
+
+The store was written by a newer Baton than the binary that runs now. Upgrade the binary on `PATH`:
+
+```sh
+command -v baton
+brew upgrade billy-enrizky/baton/baton
+```
+
+For an install-script copy, run the installer again:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh
+```
+
+Do not downgrade the store or delete `~/.baton` to bypass the check. A pinned thread and its history would be lost.
+
 ## A harness reports a missing key
 
 ```sh

@@ -1027,6 +1027,7 @@ Baton sends no telemetry and has no hosted service. Prompts go to the harness yo
 |---|---|
 | `no harness` or a missing binary | Install the harness CLI and put it on `PATH` |
 | A command is missing or `/auth` looks different | Run `baton --version`. `command -v baton` names the install that runs; upgrade that one |
+| `schema_too_new: store schema ...` | The store was written by a newer Baton. Run `command -v baton` to name the binary, then upgrade that install with `brew upgrade billy-enrizky/baton/baton` or the curl installer |
 | `/auth` says `missing <VARIABLE>` | Set that variable, then reopen `/auth` |
 | `/auth` says `cannot read config` | Fix `~/.baton/config.json`; the picker did not overwrite it |
 | A turn fails immediately | Run `baton doctor` and read the harness error |

@@ -22,6 +22,7 @@ const RESPOND_REQUEST_ID: u64 = 5;
 const QUESTIONS_REQUEST_ID: u64 = 6;
 const ANSWER_REQUEST_ID: u64 = 7;
 const THREADS_REQUEST_ID: u64 = 8;
+const RETRY_REQUEST_ID: u64 = 9;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingCredential {
@@ -208,6 +209,57 @@ impl AttachSubmit {
             "schema_version": crate::status::SCHEMA_VERSION,
             "thread_id": self.thread_id,
             "accepted": self.accepted,
+            "replayed": self.replayed,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachRetry {
+    pub thread_id: String,
+    pub turn: i64,
+    pub accepted: bool,
+    pub replayed: bool,
+}
+
+impl AttachRetry {
+    pub fn from_response(value: &Value) -> Result<AttachRetry> {
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("host response has no result object"))?;
+        let thread_id = result
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("host response has no thread id"))?
+            .to_string();
+        let turn = result
+            .get("turn")
+            .and_then(Value::as_i64)
+            .filter(|turn| *turn >= 1)
+            .ok_or_else(|| anyhow::anyhow!("host response has no turn number"))?;
+        let accepted = result
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("host response has no accepted flag"))?;
+        Ok(AttachRetry {
+            thread_id,
+            turn,
+            accepted,
+            replayed: result
+                .get("replayed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "schema_version": crate::status::SCHEMA_VERSION,
+            "thread_id": self.thread_id,
+            "turn": self.turn,
+            "accepted": self.accepted,
+            "retried": true,
             "replayed": self.replayed,
         })
     }
@@ -1001,6 +1053,30 @@ pub fn answer_questions(
 }
 
 #[cfg(unix)]
+pub fn retry(
+    home: &Path,
+    credential: &PairingCredential,
+    thread: &str,
+    turn: i64,
+    idempotency_key: &str,
+    timeout: Duration,
+) -> Result<AttachRetry> {
+    let response = request(
+        home,
+        credential,
+        "retry",
+        json!({
+            "thread": thread,
+            "turn": turn,
+            "idempotency_key": idempotency_key,
+        }),
+        RETRY_REQUEST_ID,
+        timeout,
+    )?;
+    AttachRetry::from_response(&response)
+}
+
+#[cfg(unix)]
 pub fn query_threads(
     home: &Path,
     credential: &PairingCredential,
@@ -1113,6 +1189,18 @@ pub fn query_thread_status(
 }
 
 #[cfg(not(unix))]
+pub fn retry(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _thread: &str,
+    _turn: i64,
+    _idempotency_key: &str,
+    _timeout: Duration,
+) -> Result<AttachRetry> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
 pub fn query_threads(
     _home: &Path,
     _credential: &PairingCredential,
@@ -1206,6 +1294,30 @@ mod tests {
         let mut refused = response;
         refused["result"]["threads"][0]["running_turns"] = json!(-1);
         assert!(AttachThreads::from_response(&refused).is_err());
+    }
+
+    #[test]
+    fn retry_response_is_typed() {
+        let response = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": RETRY_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "thread_id": "thread",
+                "turn": 3,
+                "accepted": true,
+                "retried": true,
+                "replayed": false
+            }
+        });
+        let retry = AttachRetry::from_response(&response).unwrap();
+        assert_eq!(retry.thread_id, "thread");
+        assert_eq!(retry.turn, 3);
+        assert!(retry.accepted);
+        let mut refused = response;
+        refused["result"]["turn"] = json!(0);
+        assert!(AttachRetry::from_response(&refused).is_err());
     }
 
     #[test]

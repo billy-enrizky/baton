@@ -486,6 +486,28 @@ impl EngineLink {
             .is_ok()
     }
 
+    /// Submits the stored prompt of a failed or unverified turn through the
+    /// host engine, pinned to the thread's current harness.
+    pub fn submit_retry(
+        &self,
+        thread_id: &str,
+        text: &str,
+        permission_mode: crate::types::PermissionMode,
+        expected_provider: crate::types::ProviderKey,
+    ) -> bool {
+        self.sender
+            .send(crate::runtime::EngineCommand::Submit {
+                thread_id: thread_id.to_string(),
+                text: text.to_string(),
+                permission_mode,
+                skip_handoff: true,
+                expected_provider: Some(expected_provider),
+                retry: true,
+                drain_queued: false,
+            })
+            .is_ok()
+    }
+
     pub fn environment(&self) -> String {
         crate::claim::installation_id(&self.home).unwrap_or_else(|| "unclaimed".into())
     }
@@ -1484,7 +1506,7 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
             return error_response(id, "unauthenticated", "grant_id and secret are required");
         };
         let required = match command {
-            "submit" => "operate",
+            "submit" | "retry" => "operate",
             "respond" | "answer" => "approve",
             _ => "read",
         };
@@ -1510,6 +1532,10 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
     if command == "submit" {
         let grant = grant.expect("submit requires a verified grant");
         return submit_request(store, engine, &grant, id, &value);
+    }
+    if command == "retry" {
+        let grant = grant.expect("retry requires a verified grant");
+        return retry_request(store, engine, &grant, id, &value);
     }
     if command == "respond" {
         let grant = grant.expect("respond requires a verified grant");
@@ -1777,6 +1803,209 @@ fn submit_request(
     }
     if !engine.submit(thread_id, text, thread.permission_mode) {
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
+        return error_response(id, "internal", "the host engine is not running");
+    }
+    response(id, body)
+}
+
+const RETRY_OPERATION: &str = "retry";
+
+/// Retries one failed or unverified turn through the host engine. The stored
+/// prompt is the original first user message of that turn; the request is
+/// pinned to the thread's current harness and refused while the thread has
+/// open work or a native session that already covers a later turn.
+fn retry_request(
+    store: &BatonStore,
+    engine: Option<&EnginePool>,
+    grant: &crate::store::GrantSummary,
+    id: Value,
+    value: &Value,
+) -> Value {
+    let Some(engine) = engine else {
+        return error_response(
+            id,
+            "not_implemented",
+            "this host has no engine; start baton serve without --stdio",
+        );
+    };
+    let args = match value.get("args") {
+        Some(Value::Object(args)) => args,
+        _ => return error_response(id, "malformed_line", "retry args must be an object"),
+    };
+    let thread_id = match args.get("thread") {
+        Some(Value::String(thread)) if !thread.is_empty() => thread.as_str(),
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "retry args.thread must be a non-empty string",
+            )
+        }
+    };
+    let turn = match args.get("turn").and_then(Value::as_i64) {
+        Some(turn) if turn >= 1 => turn,
+        _ => {
+            return error_response(
+                id,
+                "malformed_line",
+                "retry args.turn must be a positive integer",
+            )
+        }
+    };
+    let key = match request_key(args, &id) {
+        Ok(key) => key,
+        Err(error) => return error,
+    };
+    match store.replay_idempotent_request(key, RETRY_OPERATION) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    let thread = match store.get_thread(thread_id) {
+        Ok(Some(thread)) => thread,
+        Ok(None) => {
+            return error_response(id, "not_found", format!("no thread matches {thread_id}"))
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let cwd = std::fs::canonicalize(&thread.cwd).unwrap_or_else(|_| thread.cwd.clone().into());
+    if !crate::grants::allows_project(&grant.project_allowlist, &cwd) {
+        return error_response(
+            id,
+            "not_permitted",
+            format!("the grant does not allow project {}", cwd.display()),
+        );
+    }
+    if thread.permission_mode == crate::types::PermissionMode::BypassPermissions {
+        return error_response(
+            id,
+            "ceiling",
+            "the thread runs with bypassPermissions; set a safe mode before retrying remotely",
+        );
+    }
+    let ceiling = match crate::types::PermissionMode::parse(&grant.permission_ceiling) {
+        Some(ceiling) => ceiling,
+        None => {
+            return error_response(
+                id,
+                "ceiling",
+                "the grant carries an unknown permission ceiling",
+            )
+        }
+    };
+    if !thread.permission_mode.within_ceiling(ceiling) {
+        return error_response(
+            id,
+            "ceiling",
+            format!(
+                "thread {thread_id} runs with {} above the grant ceiling {ceiling}",
+                thread.permission_mode
+            ),
+        );
+    }
+    match store.thread_open_work(thread_id) {
+        Ok(None) => {}
+        Ok(Some(crate::store::ThreadOpenWork::Queue)) => {
+            return error_response(
+                id,
+                "queue",
+                "this thread still has queued messages; send or clear them before retrying",
+            )
+        }
+        Ok(Some(_)) => {
+            return error_response(
+                id,
+                "open_work",
+                "this thread still has open work; wait for settlement before retrying",
+            )
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    }
+    let retryable = match store.list_retryable_turns(thread_id) {
+        Ok(rows) => rows,
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let Some(row) = retryable.into_iter().find(|row| row.turn == turn) else {
+        return error_response(
+            id,
+            "not_retryable",
+            format!("turn {turn} is not failed or unverified with a stored prompt"),
+        );
+    };
+    if let Ok(Some(session)) = store.get_provider_session(thread_id, thread.current_provider) {
+        if session.covered_turn > turn {
+            return error_response(
+                id,
+                "session_coverage",
+                format!(
+                    "the native session already covers turn {}; retrying turn {turn} would run against later context",
+                    session.covered_turn
+                ),
+            );
+        }
+    }
+    let prompt = match store.retry_prompt(thread_id, turn, row.message_id) {
+        Ok(Some(prompt)) => prompt,
+        Ok(None) => {
+            return error_response(
+                id,
+                "not_retryable",
+                format!("turn {turn} has no stored user prompt"),
+            )
+        }
+        Err(error) => return error_response(id, "internal", error.to_string()),
+    };
+    let engine = match engine.engine_for(&cwd) {
+        Ok(engine) => engine,
+        Err(error) => {
+            return error_response(
+                id,
+                "wrong_project",
+                format!("cannot use project {}: {error}", cwd.display()),
+            )
+        }
+    };
+    let body = json!({
+        "thread_id": thread_id,
+        "turn": turn,
+        "accepted": true,
+        "retried": true,
+    });
+    match store.claim_idempotent_request(key, RETRY_OPERATION, thread_id, &body.to_string()) {
+        Ok(Some(stored)) => return replay_response(id, &stored),
+        Ok(None) => {}
+        Err(error) => return error_response(id, "idempotency_conflict", error.to_string()),
+    }
+    let audit = match crate::audit::grant_event(
+        &grant.grant_id,
+        &engine.environment(),
+        Some(thread_id),
+        Some(thread_id),
+        crate::audit::AuditAction::TurnSubmitRequest,
+        &json!({
+            "thread_id": thread_id,
+            "turn": turn,
+            "retry": true,
+            "prompt_len": prompt.chars().count(),
+        }),
+    ) {
+        Ok(audit) => audit,
+        Err(error) => {
+            let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
+            return error_response(id, "internal", error.to_string());
+        }
+    };
+    if let Err(error) = store.append_audit_event(&audit) {
+        let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
+        return error_response(id, "internal", error.to_string());
+    }
+    if !engine.submit_retry(
+        thread_id,
+        &prompt,
+        thread.permission_mode,
+        crate::types::ProviderKey::from(thread.current_provider),
+    ) {
+        let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
         return error_response(id, "internal", "the host engine is not running");
     }
     response(id, body)
@@ -4177,6 +4406,129 @@ mod tests {
         let accepted = handle_socket_line(&store, &request(&right, 2), Some(&engine));
         assert_eq!(accepted["ok"], true, "{accepted}");
         assert!(receiver.try_recv().is_ok());
+    }
+
+    #[test]
+    fn retry_requires_a_failed_turn_and_replays_one_key() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "retry".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(
+                &thread.id,
+                1,
+                "user",
+                Some("codex"),
+                None,
+                "original prompt",
+            )
+            .unwrap();
+        store
+            .start_turn_record(&thread.id, 1, ProviderId::Codex, Some("m"))
+            .unwrap();
+        store
+            .finish_turn_record(&thread.id, 1, crate::types::TurnPhase::Failed, Some("boom"))
+            .unwrap();
+        let mut grant_request = GrantRequest::new(vec![Scope::Read, Scope::Operate]);
+        grant_request.project_allowlist = vec![root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()];
+        let grant = mint(&store, home.path(), &grant_request).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link.clone());
+        let request = |id: u64, key: &str, thread_id: &str, turn: i64| {
+            format!(
+                r#"{{"v":1,"kind":"request","id":{id},"command":"retry","grant_id":"{}","secret":"{}","args":{{"thread":"{thread_id}","turn":{turn},"idempotency_key":"{key}"}}}}"#,
+                grant.summary.grant_id, grant.secret
+            )
+        };
+
+        let first = handle_socket_line(&store, &request(1, "r-1", &thread.id, 1), Some(&engine));
+        assert_eq!(first["ok"], true, "{first}");
+        match receiver.try_recv().expect("the retry reaches the engine") {
+            crate::runtime::EngineCommand::Submit {
+                text,
+                retry,
+                skip_handoff,
+                expected_provider,
+                ..
+            } => {
+                assert_eq!(text, "original prompt");
+                assert!(retry);
+                assert!(skip_handoff);
+                assert_eq!(
+                    expected_provider,
+                    Some(crate::types::ProviderKey::from(ProviderId::Codex))
+                );
+            }
+            _ => panic!("expected a submit command"),
+        }
+        let replay = handle_socket_line(&store, &request(2, "r-1", &thread.id, 1), Some(&engine));
+        assert_eq!(replay["result"]["replayed"], true, "{replay}");
+        assert!(
+            receiver.try_recv().is_err(),
+            "a replay starts no second turn"
+        );
+
+        let missing = handle_socket_line(&store, &request(3, "r-2", &thread.id, 2), Some(&engine));
+        assert_eq!(missing["error"]["code"], "not_retryable", "{missing}");
+
+        store.enqueue_message(&thread.id, "queued").unwrap();
+        let queued = handle_socket_line(&store, &request(4, "r-3", &thread.id, 1), Some(&engine));
+        assert_eq!(queued["error"]["code"], "queue", "{queued}");
+
+        let covered = store
+            .create_thread(NewThread {
+                title: "covered".into(),
+                cwd: root.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .add_message(&covered.id, 1, "user", Some("codex"), None, "old prompt")
+            .unwrap();
+        store
+            .start_turn_record(&covered.id, 1, ProviderId::Codex, Some("m"))
+            .unwrap();
+        store
+            .finish_turn_record(
+                &covered.id,
+                1,
+                crate::types::TurnPhase::Failed,
+                Some("boom"),
+            )
+            .unwrap();
+        store
+            .upsert_provider_session(&covered.id, ProviderId::Codex, "native-covered", None, None)
+            .unwrap();
+        store
+            .mark_provider_session_covered(&covered.id, ProviderId::Codex, 2)
+            .unwrap();
+        let refused = handle_socket_line(&store, &request(5, "r-4", &covered.id, 1), Some(&engine));
+        assert_eq!(refused["error"]["code"], "session_coverage", "{refused}");
     }
 
     #[test]

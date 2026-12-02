@@ -143,6 +143,10 @@ def run(binary: str, evidence: Path) -> dict:
                 "new_protocol": new_init.get("result", {}).get("protocolVersion"),
                 "new_tools_status": new_tools_status,
                 "new_tool_count": len(new_tools.get("result", {}).get("tools", [])),
+                "new_start_hidden": all(
+                    tool.get("name") != "baton_orchestration_start"
+                    for tool in new_tools.get("result", {}).get("tools", [])
+                ),
                 "kept_status_after_invalid_reload": kept_status,
                 "stderr_has_reload": any("reloaded the MCP bearer token" in line for line in lines),
                 "stderr_has_failure": any("MCP token reload failed" in line for line in lines),
@@ -152,13 +156,14 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["first_session_present"]
                 and result["first_protocol"] == "2025-06-18"
                 and result["first_tools_status"] == 200
-                and result["first_tool_count"] == 15
+                and result["first_tool_count"] == 18
                 and result["old_status_after_reload"] == 401
                 and result["new_status_after_reload"] == 200
                 and result["new_session_present"]
                 and result["new_protocol"] == "2025-06-18"
                 and result["new_tools_status"] == 200
-                and result["new_tool_count"] == 15
+                and result["new_tool_count"] == 18
+                and result["new_start_hidden"]
                 and result["kept_status_after_invalid_reload"] == 200
                 and result["stderr_has_reload"]
                 and result["stderr_has_failure"]

@@ -1,6 +1,7 @@
 //! Minimal MCP server exposing baton's durable thread state to coding agents.
-//! The default is read-only except for queue add, queue clear, and fork;
-//! `--read-only` hides fork and send and refuses queue clear.
+//! The default is writable with bounded mutations: send, queue clear, fork,
+//! orchestration start over stdio, and orchestration settle. `--read-only`
+//! hides those mutating tools and refuses queue clear.
 
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -31,14 +32,51 @@ pub fn known_tool_names() -> Vec<String> {
         .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpTransport {
+    Stdio,
+    Http,
+}
+
+pub(crate) struct OrchestrationRequest {
+    pub goal: String,
+    pub cwd: PathBuf,
+    pub home: PathBuf,
+    pub provider: crate::types::ProviderId,
+    pub model: String,
+    pub max_tasks: usize,
+    pub plan_file: Option<PathBuf>,
+    pub permission_mode: crate::types::PermissionMode,
+    pub timeout: Duration,
+}
+
+pub(crate) struct OrchestrationStart {
+    goal: String,
+    cwd: PathBuf,
+    max_tasks: usize,
+    plan_file: Option<PathBuf>,
+    timeout: Duration,
+}
+
+#[cfg(test)]
+type OrchestrationRunner = Box<
+    dyn Fn(&OrchestrationRequest, &std::sync::atomic::AtomicBool) -> Result<orchestrate::RunReport>
+        + Send
+        + Sync,
+>;
+
 pub struct McpServer {
     store: BatonStore,
     home: PathBuf,
     cwd: PathBuf,
     access: McpAccess,
+    transport: McpTransport,
+    permission_mode: crate::types::PermissionMode,
     allowed_tools: Option<BTreeSet<String>>,
     /// Why the server fell back to read-only, when a live host owns the store.
     client_notice: Option<String>,
+    #[cfg(test)]
+    orchestration_runner: Option<OrchestrationRunner>,
 }
 
 impl McpServer {
@@ -48,13 +86,27 @@ impl McpServer {
             home,
             cwd,
             access: McpAccess::ReadWrite,
+            transport: McpTransport::Stdio,
+            permission_mode: crate::types::PermissionMode::Default,
             allowed_tools: None,
             client_notice: None,
+            #[cfg(test)]
+            orchestration_runner: None,
         }
     }
 
     pub fn read_only(mut self) -> Self {
         self.access = McpAccess::ReadOnly;
+        self
+    }
+
+    pub fn with_http(mut self) -> Self {
+        self.transport = McpTransport::Http;
+        self
+    }
+
+    pub fn with_permission_mode(mut self, mode: crate::types::PermissionMode) -> Self {
+        self.permission_mode = mode;
         self
     }
 
@@ -67,6 +119,12 @@ impl McpServer {
     /// instructions explain why mutations are unavailable.
     pub fn with_client_notice(mut self, notice: String) -> Self {
         self.client_notice = Some(notice);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_orchestration_runner(mut self, runner: OrchestrationRunner) -> Self {
+        self.orchestration_runner = Some(runner);
         self
     }
 
@@ -98,10 +156,19 @@ impl McpServer {
         let result = match method {
             "initialize" => {
                 let mut instructions = if self.access == McpAccess::ReadOnly {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, and queue clearing are disabled.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, baton_orchestration_settle, baton_orchestration_start, and queue clearing are disabled.".to_string()
                 } else {
                     "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
+                if self.transport == McpTransport::Http {
+                    instructions
+                        .push_str(" baton_orchestration_start is available only over stdio.");
+                } else if self.access == McpAccess::ReadOnly {
+                    instructions
+                        .push_str(" baton_orchestration_start is disabled on a read-only server.");
+                } else {
+                    instructions.push_str(" baton_orchestration_start starts a durable orchestration run over stdio; it requires confirm=true and waits for the settled report. Provider, model, and effort fields are ignored.");
+                }
                 if let Some(notice) = &self.client_notice {
                     instructions.push(' ');
                     instructions.push_str(notice);
@@ -163,6 +230,9 @@ impl McpServer {
                 return Some(format!("MCP server does not allow {name}"));
             }
         }
+        if name == "baton_orchestration_start" && self.transport == McpTransport::Http {
+            return Some("baton_orchestration_start is available only over stdio".to_string());
+        }
         if self.access != McpAccess::ReadOnly {
             return None;
         }
@@ -174,6 +244,9 @@ impl McpServer {
         }
         if name == "baton_orchestration_settle" {
             return Some("read-only MCP server refuses baton_orchestration_settle".to_string());
+        }
+        if name == "baton_orchestration_start" {
+            return Some("read-only MCP server refuses baton_orchestration_start".to_string());
         }
         if name == "baton_queue"
             && params
@@ -189,6 +262,9 @@ impl McpServer {
 
     fn visible_tools(&self) -> Vec<Value> {
         let mut tools = tool_descriptors(self.access);
+        if self.transport == McpTransport::Http {
+            tools.retain(|tool| tool["name"] != "baton_orchestration_start");
+        }
         if let Some(allowed) = &self.allowed_tools {
             tools.retain(|tool| {
                 tool.get("name")
@@ -212,6 +288,212 @@ impl McpServer {
             Ok(value) => Ok(tool_content(&value, false)),
             Err(error) => Ok(tool_content(&json!({ "error": error.to_string() }), true)),
         }
+    }
+
+    fn orchestration_start(&self, arguments: &Value) -> Result<Value> {
+        if self.transport == McpTransport::Http {
+            anyhow::bail!("baton_orchestration_start is available only over stdio");
+        }
+        if self.access == McpAccess::ReadOnly {
+            anyhow::bail!("read-only MCP server refuses baton_orchestration_start");
+        }
+        let args = self.orchestration_start_args(arguments)?;
+        let registry = crate::roles::load(&self.home)?;
+        let role = registry.get(orchestrate::coordinator_role_for(
+            &args.goal,
+            args.plan_file.as_deref(),
+        ));
+        let provider = role.provider;
+        let model = role.model.clone();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let environment = crate::claim::ensure_installation_id(&self.home)?;
+        let payload = json!({
+            "goal": &args.goal,
+            "cwd": args.cwd.display().to_string(),
+            "max_tasks": args.max_tasks,
+            "plan_file": args.plan_file.as_ref().map(|path| path.display().to_string()),
+            "timeout_seconds": args.timeout.as_secs(),
+        });
+        let audit = crate::audit::event_with_result(
+            crate::audit::MCP_STDIO_ACTOR,
+            &environment,
+            Some(&request_id),
+            None,
+            crate::audit::AuditAction::OrchestrationStartRequest,
+            &payload,
+            "accepted",
+        )?;
+        self.store.append_audit_event(&audit)?;
+        let request = OrchestrationRequest {
+            goal: args.goal,
+            cwd: args.cwd,
+            home: self.home.clone(),
+            provider,
+            model,
+            max_tasks: args.max_tasks,
+            plan_file: args.plan_file,
+            permission_mode: self.permission_mode,
+            timeout: args.timeout,
+        };
+        let report = self.run_orchestration(&request)?;
+        Ok(json!({
+            "schema_version": 1,
+            "started_by": "mcp",
+            "audit_request_id": request_id,
+            "report": orchestrate::to_json(&report),
+        }))
+    }
+
+    fn run_orchestration(&self, request: &OrchestrationRequest) -> Result<orchestrate::RunReport> {
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (finished_sender, finished_receiver) = std::sync::mpsc::channel();
+        let watcher_cancel = cancel.clone();
+        let timeout = request.timeout;
+        let watcher = std::thread::spawn(move || {
+            if finished_receiver.recv_timeout(timeout).is_err() {
+                watcher_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        #[cfg(test)]
+        if let Some(runner) = &self.orchestration_runner {
+            let result = runner(request, cancel.as_ref());
+            let _ = finished_sender.send(());
+            let _ = watcher.join();
+            return result;
+        }
+        let result = orchestrate::run_with_progress(
+            &request.goal,
+            &request.cwd,
+            &request.home,
+            request.provider,
+            &request.model,
+            request.max_tasks,
+            request.plan_file.as_deref(),
+            &self.store,
+            request.permission_mode,
+            None,
+            Some(cancel.as_ref()),
+        );
+        let _ = finished_sender.send(());
+        let _ = watcher.join();
+        result
+    }
+
+    fn orchestration_start_args(&self, arguments: &Value) -> Result<OrchestrationStart> {
+        if arguments.get("confirm").and_then(Value::as_bool) != Some(true) {
+            anyhow::bail!("confirm must be true to start orchestration");
+        }
+        let goal = arguments
+            .get("goal")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if goal.is_empty() {
+            anyhow::bail!("goal is required");
+        }
+        if goal.len() > orchestrate::MAX_ORCHESTRATION_GOAL_BYTES {
+            anyhow::bail!(
+                "orchestration goal exceeds {} bytes",
+                orchestrate::MAX_ORCHESTRATION_GOAL_BYTES
+            );
+        }
+        let max_tasks = match arguments.get("max_tasks") {
+            None => 4usize,
+            Some(value) => value
+                .as_u64()
+                .filter(|value| (1..=orchestrate::MAX_TASKS as u64).contains(value))
+                .ok_or_else(|| anyhow::anyhow!("max_tasks must be an integer between 1 and 16"))?
+                as usize,
+        };
+        let timeout = match arguments.get("timeout_seconds") {
+            None => Duration::from_secs(600),
+            Some(value) => Duration::from_secs(
+                value
+                    .as_u64()
+                    .filter(|value| (1..=3600).contains(value))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("timeout_seconds must be an integer between 1 and 3600")
+                    })?,
+            ),
+        };
+        let cwd = self.orchestration_cwd(arguments)?;
+        let plan_file = self.orchestration_plan_file(&cwd, arguments)?;
+        Ok(OrchestrationStart {
+            goal,
+            cwd,
+            max_tasks,
+            plan_file,
+            timeout,
+        })
+    }
+
+    fn orchestration_cwd(&self, arguments: &Value) -> Result<PathBuf> {
+        let raw = match arguments.get("cwd") {
+            None => "",
+            Some(Value::String(value)) => value.as_str(),
+            Some(_) => anyhow::bail!("cwd must be a string"),
+        };
+        let server_cwd = self.cwd.canonicalize().unwrap_or_else(|_| self.cwd.clone());
+        let candidate = if raw.trim().is_empty() {
+            server_cwd.clone()
+        } else {
+            let path = Path::new(raw);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                server_cwd.join(path)
+            }
+        };
+        let canonical = candidate.canonicalize().with_context(|| {
+            format!("cwd is not an existing directory: {}", candidate.display())
+        })?;
+        if !canonical.is_dir() {
+            anyhow::bail!("cwd is not an existing directory: {}", canonical.display());
+        }
+        if !canonical.starts_with(&server_cwd) {
+            anyhow::bail!("cwd must stay inside the server working directory");
+        }
+        Ok(canonical)
+    }
+
+    fn orchestration_plan_file(&self, cwd: &Path, arguments: &Value) -> Result<Option<PathBuf>> {
+        let raw = match arguments.get("plan_file") {
+            None => return Ok(None),
+            Some(Value::String(value)) => value.trim(),
+            Some(_) => anyhow::bail!("plan_file must be a string"),
+        };
+        if raw.is_empty() {
+            anyhow::bail!("plan_file must not be empty");
+        }
+        let path = Path::new(raw);
+        let candidate = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let metadata = std::fs::symlink_metadata(&candidate).with_context(|| {
+            format!(
+                "plan_file is not an existing regular file: {}",
+                candidate.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            anyhow::bail!(
+                "plan_file is not an existing regular file: {}",
+                candidate.display()
+            );
+        }
+        let canonical = candidate.canonicalize().with_context(|| {
+            format!(
+                "plan_file is not an existing regular file: {}",
+                candidate.display()
+            )
+        })?;
+        if !canonical.starts_with(cwd) {
+            anyhow::bail!("plan_file must stay inside the working directory");
+        }
+        Ok(Some(canonical))
     }
 
     fn tool_value(&self, name: &str, arguments: &Value) -> Result<Value> {
@@ -567,6 +849,7 @@ impl McpServer {
                 let report = orchestrate::report_from_rows(&self.store, &self.cwd, run)?;
                 Ok(orchestrate::to_json(&report))
             }
+            "baton_orchestration_start" => self.orchestration_start(arguments),
             "baton_orchestration_settle" => {
                 let run = arguments
                     .get("run")
@@ -603,9 +886,9 @@ impl McpServer {
                     crate::audit::AuditAction::OrchestrationSettle,
                     &json!({ "run_id": run_id, "verdict": status, "forced": force }),
                 )?;
-                let settlement = self.store.settle_orchestration_run_with_audit(
-                    &run_id, verdict, force, &audit,
-                )?;
+                let settlement = self
+                    .store
+                    .settle_orchestration_run_with_audit(&run_id, verdict, force, &audit)?;
                 Ok(json!({
                     "schema_version": orchestrate::SCHEMA_VERSION,
                     "run_id": run_id,
@@ -1024,6 +1307,27 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
             "annotations": { "readOnlyHint": true }
         }),
         json!({
+            "name": "baton_orchestration_start",
+            "description": format!(
+                "Start a durable orchestration run from a goal and wait for its settled report. Stdio only. Requires confirm=true. Uses roles.json for coordinator, implementor, and reviewer settings; provider, model, and effort fields are ignored. Goal is limited to {} bytes. The stdio server handles one request at a time, so this call blocks other tools until it returns. A retry starts a distinct run because there is no idempotency key, and the plan-file check does not protect against a concurrent local writer that swaps the file after validation.",
+                orchestrate::MAX_ORCHESTRATION_GOAL_BYTES
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": format!("Goal for the run, at most {} bytes.", orchestrate::MAX_ORCHESTRATION_GOAL_BYTES) },
+                    "cwd": { "type": "string", "description": "Repository path inside the server working directory. Defaults to the server cwd." },
+                    "max_tasks": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4 },
+                    "plan_file": { "type": "string", "description": "Existing regular plan file under cwd." },
+                    "confirm": { "type": "boolean", "description": "Must be true." },
+                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
+                },
+                "required": ["goal", "confirm"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }),
+        json!({
             "name": "baton_orchestration_settle",
             "description": "Settle a running orchestration run with a verdict. A completed verdict is accepted only when every task completed and no turn is open; other verdicts close open tasks and turns. Mutations are audited.",
             "inputSchema": {
@@ -1063,6 +1367,7 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
             tool["name"] != "baton_fork"
                 && tool["name"] != "baton_send"
                 && tool["name"] != "baton_orchestration_settle"
+                && tool["name"] != "baton_orchestration_start"
         });
         if let Some(queue) = tools.iter_mut().find(|tool| tool["name"] == "baton_queue") {
             queue["description"] = json!(
@@ -1165,6 +1470,7 @@ pub fn run_http(
     trusted_overlay: bool,
     tls: Option<(&Path, &Path)>,
 ) -> Result<()> {
+    let server = server.with_http();
     let token = Arc::new(RwLock::new(read_token_file(token_file)?));
     let tls_acceptor = tls
         .map(|(cert_path, key_path)| {
@@ -1828,6 +2134,432 @@ mod tests {
         );
         let text = response["result"]["content"][0]["text"].as_str().unwrap();
         serde_json::from_str(text).unwrap()
+    }
+
+    fn tool_result(server: &McpServer, name: &str, arguments: Value) -> (bool, Value) {
+        let response = request(
+            server,
+            4,
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        );
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().unwrap();
+        (
+            result["isError"].as_bool().unwrap_or(false),
+            serde_json::from_str(text).unwrap(),
+        )
+    }
+
+    fn start_server() -> (McpServer, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        (
+            McpServer::new(
+                BatonStore::memory().unwrap(),
+                root.path().to_path_buf(),
+                cwd,
+            ),
+            root,
+        )
+    }
+
+    fn fake_report() -> orchestrate::RunReport {
+        orchestrate::RunReport {
+            run_id: "run-test".into(),
+            goal: "goal".into(),
+            coordinator_provider: ProviderId::Claude,
+            coordinator_model: "claude-opus-5-5".into(),
+            summary: None,
+            plan: orchestrate::Plan {
+                summary: None,
+                tasks: Vec::new(),
+                role_defaults_applied: true,
+            },
+            repo_root: None,
+            dirty_source: false,
+            status: "completed".into(),
+            archived_at: None,
+            tasks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn orchestration_start_refuses_confirmation_and_bad_arguments_without_rows() {
+        let (server, root) = start_server();
+        let project = root.path().join("project").canonicalize().unwrap();
+        let missing_cwd = project.join("missing-dir");
+        let cases = [
+            (
+                json!({"goal": "do work"}),
+                "confirm must be true to start orchestration".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": false}),
+                "confirm must be true to start orchestration".to_string(),
+            ),
+            (
+                json!({"goal": "   ", "confirm": true}),
+                "goal is required".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "max_tasks": 0}),
+                "max_tasks must be an integer between 1 and 16".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "max_tasks": 17}),
+                "max_tasks must be an integer between 1 and 16".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "max_tasks": "4"}),
+                "max_tasks must be an integer between 1 and 16".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "max_tasks": 4.5}),
+                "max_tasks must be an integer between 1 and 16".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "timeout_seconds": 0}),
+                "timeout_seconds must be an integer between 1 and 3600".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "timeout_seconds": 3601}),
+                "timeout_seconds must be an integer between 1 and 3600".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "cwd": 5}),
+                "cwd must be a string".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "plan_file": 5}),
+                "plan_file must be a string".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "plan_file": ""}),
+                "plan_file must not be empty".to_string(),
+            ),
+            (
+                json!({"goal": "do work", "confirm": true, "cwd": "missing-dir"}),
+                format!(
+                    "cwd is not an existing directory: {}",
+                    missing_cwd.display()
+                ),
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let (is_error, error) = tool_result(&server, "baton_orchestration_start", arguments);
+            assert!(is_error, "{error}");
+            assert_eq!(error["error"].as_str(), Some(expected.as_str()), "{error}");
+        }
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
+        assert!(server.store.list_orchestration_runs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orchestration_start_rejects_an_existing_cwd_outside_the_server_root() {
+        let (server, root) = start_server();
+        std::fs::create_dir_all(root.path().join("outside")).unwrap();
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "cwd": "../outside"}),
+        );
+        assert!(is_error, "{error}");
+        assert_eq!(
+            error["error"].as_str(),
+            Some("cwd must stay inside the server working directory")
+        );
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
+        assert!(server.store.list_orchestration_runs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orchestration_start_accepts_a_descendant_cwd() {
+        let (server, root) = start_server();
+        let descendant = root.path().join("project").join("nested");
+        std::fs::create_dir_all(&descendant).unwrap();
+        let expected = descendant.canonicalize().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = seen.clone();
+        let server = server.with_orchestration_runner(Box::new(move |request, _cancel| {
+            *seen_clone.lock().unwrap() = Some(request.cwd.clone());
+            Ok(fake_report())
+        }));
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "cwd": "../project/nested"}),
+        );
+        assert!(!is_error, "{value}");
+        assert_eq!(seen.lock().unwrap().clone(), Some(expected));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestration_start_resolves_a_symlinked_server_cwd() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        let server = McpServer::new(
+            BatonStore::memory().unwrap(),
+            root.path().to_path_buf(),
+            link,
+        );
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = seen.clone();
+        let server = server.with_orchestration_runner(Box::new(move |request, _cancel| {
+            *seen_clone.lock().unwrap() = Some(request.cwd.clone());
+            Ok(fake_report())
+        }));
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true}),
+        );
+        assert!(!is_error, "{value}");
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            Some(target.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn orchestration_start_refuses_http_and_read_only_before_writing() {
+        let (http_server, _http_root) = start_server();
+        let http = http_server.with_http();
+        let response = request(
+            &http,
+            7,
+            "tools/call",
+            json!({"name": "baton_orchestration_start", "arguments": {"goal": "x", "confirm": true}}),
+        );
+        assert_eq!(response["error"]["code"], -32003);
+        assert!(http
+            .visible_tools()
+            .iter()
+            .all(|tool| tool["name"] != "baton_orchestration_start"));
+
+        let (read_only_server, _read_only_root) = start_server();
+        let read_only = read_only_server.read_only();
+        let response = request(
+            &read_only,
+            8,
+            "tools/call",
+            json!({"name": "baton_orchestration_start", "arguments": {"goal": "x", "confirm": true}}),
+        );
+        assert_eq!(response["error"]["code"], -32003);
+        assert!(read_only
+            .visible_tools()
+            .iter()
+            .all(|tool| tool["name"] != "baton_orchestration_start"));
+        assert!(read_only.store.list_audit_events(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orchestration_start_writes_a_request_audit_row_and_fails_before_a_run() {
+        let (server, _root) = start_server();
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true}),
+        );
+        assert!(is_error, "{error}");
+        let events = server.store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "orchestration.start_request");
+        assert_eq!(events[0].actor, crate::audit::MCP_STDIO_ACTOR);
+        assert_eq!(events[0].result, "accepted");
+        assert!(events[0].target.is_some());
+        assert!(server.store.list_orchestration_runs(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orchestration_start_returns_a_report_and_passes_the_server_mode() {
+        let (server, root) = start_server();
+        let project = root.path().join("project");
+        std::fs::write(project.join("plan.json"), "{}").unwrap();
+        let expected_cwd = project.canonicalize().unwrap();
+        let expected_plan = expected_cwd.join("plan.json").canonicalize().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let seen_clone = seen.clone();
+        let server = server
+            .with_permission_mode(PermissionMode::AcceptEdits)
+            .with_orchestration_runner(Box::new(move |request, _cancel| {
+                *seen_clone.lock().unwrap() = Some((
+                    request.permission_mode,
+                    request.provider,
+                    request.model.clone(),
+                    request.cwd.clone(),
+                    request.max_tasks,
+                    request.plan_file.clone(),
+                    request.timeout,
+                ));
+                Ok(fake_report())
+            }));
+        let started = Instant::now();
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({
+                "goal": "do work",
+                "confirm": true,
+                "max_tasks": 2,
+                "timeout_seconds": 30,
+                "plan_file": "plan.json",
+                "effort": "max",
+                "provider": "codex",
+                "model": "ignored"
+            }),
+        );
+        let elapsed = started.elapsed();
+        assert!(!is_error, "{value}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "immediate success waited {elapsed:?} against a 30 second timeout"
+        );
+        assert_eq!(value["started_by"], "mcp");
+        let audit_request_id = value["audit_request_id"]
+            .as_str()
+            .expect("audit_request_id must be a string");
+        assert_eq!(value["report"]["run_id"], "run-test");
+        let seen = seen.lock().unwrap().clone().expect("runner was not called");
+        assert_eq!(seen.0, PermissionMode::AcceptEdits);
+        assert_eq!(seen.1, ProviderId::Claude);
+        assert_eq!(seen.2, "claude-opus-5-5");
+        assert_eq!(seen.3, expected_cwd);
+        assert_eq!(seen.4, 2);
+        assert_eq!(seen.5.as_deref(), Some(expected_plan.as_path()));
+        assert_eq!(seen.6, Duration::from_secs(30));
+        let events = server.store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "orchestration.start_request");
+        assert_eq!(events[0].target.as_deref(), Some(audit_request_id));
+    }
+
+    #[test]
+    fn orchestration_start_timeout_sets_cancel_and_returns_cancelled() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (server, _root) = start_server();
+        let observed = Arc::new(AtomicBool::new(false));
+        let observed_clone = observed.clone();
+        let server = server.with_orchestration_runner(Box::new(move |_request, cancel| {
+            for _ in 0..500 {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            observed_clone.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+            Err(anyhow::anyhow!(orchestrate::CANCELLED_ERROR))
+        }));
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "timeout_seconds": 1}),
+        );
+        assert!(is_error, "{value}");
+        assert_eq!(value["error"].as_str(), Some("orchestration cancelled"));
+        assert!(
+            observed.load(Ordering::Relaxed),
+            "runner did not observe cancellation"
+        );
+    }
+
+    #[test]
+    fn orchestration_start_refuses_a_missing_server_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let server = McpServer::new(
+            BatonStore::memory().unwrap(),
+            root.path().to_path_buf(),
+            missing.clone(),
+        );
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true}),
+        );
+        assert!(is_error, "{error}");
+        let expected = format!("cwd is not an existing directory: {}", missing.display());
+        assert_eq!(error["error"].as_str(), Some(expected.as_str()), "{error}");
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn orchestration_start_rejects_an_outside_plan_goal_cap_and_directory() {
+        let (server, root) = start_server();
+        let cwd = root.path().join("project");
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({
+                "goal": "do work",
+                "confirm": true,
+                "plan_file": outside.display().to_string()
+            }),
+        );
+        assert!(is_error);
+        assert!(
+            error
+                .to_string()
+                .contains("plan_file must stay inside the working directory"),
+            "{error}"
+        );
+        let directory = cwd.join("plan-dir");
+        std::fs::create_dir_all(&directory).unwrap();
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "plan_file": "plan-dir"}),
+        );
+        assert!(is_error);
+        assert!(
+            error
+                .to_string()
+                .contains("plan_file is not an existing regular file"),
+            "{error}"
+        );
+        let (is_error, error) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "x".repeat(orchestrate::MAX_ORCHESTRATION_GOAL_BYTES + 1), "confirm": true}),
+        );
+        assert!(is_error);
+        assert!(
+            error
+                .to_string()
+                .contains("orchestration goal exceeds 6144 bytes"),
+            "{error}"
+        );
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orchestration_start_rejects_a_symlinked_plan_file() {
+        use std::os::unix::fs::symlink;
+
+        let (server, root) = start_server();
+        let cwd = root.path().join("project");
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let link = cwd.join("plan.json");
+        symlink(&outside, &link).unwrap();
+        let (is_error, _) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({"goal": "do work", "confirm": true, "plan_file": "plan.json"}),
+        );
+        assert!(is_error);
+        assert!(server.store.list_audit_events(10).unwrap().is_empty());
     }
 
     #[cfg(unix)]
@@ -2868,10 +3600,11 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert_eq!(names, descriptors);
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
         assert!(names.contains(&"baton_fork".to_string()));
         assert!(names.contains(&"baton_send".to_string()));
         assert!(names.contains(&"baton_orchestration_settle".to_string()));
+        assert!(names.contains(&"baton_orchestration_start".to_string()));
     }
 
     #[test]

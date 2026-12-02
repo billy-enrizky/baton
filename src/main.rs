@@ -993,7 +993,9 @@ fn main_result(started: Instant) -> Result<()> {
             // A live serve host owns the store. The MCP server still starts,
             // read-only, and names the owner so a hosted turn keeps its tools.
             let (store, client_refusal) = claim::open_tui_store(&paths::baton_db_path())?;
-            let mut server = mcp::McpServer::new(store, home.clone(), cwd.clone());
+            let permission_mode = permission_override.unwrap_or(PermissionMode::Default);
+            let mut server = mcp::McpServer::new(store, home.clone(), cwd.clone())
+                .with_permission_mode(permission_mode);
             if let Some(refusal) = client_refusal {
                 let notice = format!(
                     "The store is owned by the live host pid {} (started {}), so this server is read-only. Use baton attach against the host for mutations.",

@@ -694,7 +694,7 @@ Add `--read-only` to hide `baton_fork` and `baton_send` and refuse queue clearin
 
 ### 11.2 Tools
 
-The server exposes 16 tools: `baton_doctor`, `baton_status`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_send`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_activity`, `baton_memories`, and `baton_fork`.
+The server exposes 18 tools: `baton_doctor`, `baton_status`, `baton_wait`, `baton_threads`, `baton_turns`, `baton_agents`, `baton_messages`, `baton_queue`, `baton_send`, `baton_search`, `baton_latest_diff`, `baton_processes`, `baton_orchestration_runs`, `baton_orchestration_report`, `baton_orchestration_settle`, `baton_activity`, `baton_memories`, and `baton_fork`. `baton_orchestration_settle` records a verdict for a running run, closes its open tasks and turns unless the verdict is completed, and writes an `orchestration.settle` audit row in the same transaction; `--read-only` hides it.
 
 The server only reads state, except for `baton_send`, which queues a follow-up for an existing thread, `baton_queue` clear, and `baton_fork`, which creates a new thread and leaves the source unchanged. A queued follow-up runs after the current turn through the same durable queue the TUI drains; with no turn running it waits until the next turn. Every send writes a `queue.add` audit row with the actor recorded as `mcp_stdio`.
 

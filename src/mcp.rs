@@ -172,6 +172,9 @@ impl McpServer {
         if name == "baton_send" {
             return Some("read-only MCP server refuses baton_send".to_string());
         }
+        if name == "baton_orchestration_settle" {
+            return Some("read-only MCP server refuses baton_orchestration_settle".to_string());
+        }
         if name == "baton_queue"
             && params
                 .get("arguments")
@@ -563,6 +566,54 @@ impl McpServer {
                     .ok_or_else(|| anyhow::anyhow!("run is required"))?;
                 let report = orchestrate::report_from_rows(&self.store, &self.cwd, run)?;
                 Ok(orchestrate::to_json(&report))
+            }
+            "baton_orchestration_settle" => {
+                let run = arguments
+                    .get("run")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|run| !run.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("run is required"))?;
+                let status = arguments
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("status is required"))?;
+                let verdict = match status {
+                    "completed" => crate::store::RunVerdict::Completed,
+                    "partial" => crate::store::RunVerdict::Partial,
+                    "failed" => crate::store::RunVerdict::Failed,
+                    "cancelled" => crate::store::RunVerdict::Cancelled,
+                    "needs_review" => crate::store::RunVerdict::NeedsReview,
+                    "needs_input" => crate::store::RunVerdict::NeedsInput,
+                    other => anyhow::bail!(
+                        "status must be completed, partial, failed, cancelled, needs_review, or needs_input, not {other}"
+                    ),
+                };
+                let force = arguments
+                    .get("force")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let run_id = orchestrate::resolve_run_id(&self.store, run)?;
+                let environment = crate::claim::ensure_installation_id(&self.home)?;
+                let audit = crate::audit::event(
+                    crate::audit::MCP_STDIO_ACTOR,
+                    &environment,
+                    Some(&run_id),
+                    None,
+                    crate::audit::AuditAction::OrchestrationSettle,
+                    &json!({ "run_id": run_id, "verdict": status, "forced": force }),
+                )?;
+                let settlement = self.store.settle_orchestration_run_with_audit(
+                    &run_id, verdict, force, &audit,
+                )?;
+                Ok(json!({
+                    "schema_version": orchestrate::SCHEMA_VERSION,
+                    "run_id": run_id,
+                    "status": status,
+                    "tasks_settled": settlement.tasks,
+                    "turns_settled": settlement.turns,
+                    "forced": force,
+                }))
             }
             "baton_processes" => {
                 let rows = self.store.list_provider_processes()?;
@@ -973,6 +1024,25 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
             "annotations": { "readOnlyHint": true }
         }),
         json!({
+            "name": "baton_orchestration_settle",
+            "description": "Settle a running orchestration run with a verdict. A completed verdict is accepted only when every task completed and no turn is open; other verdicts close open tasks and turns. Mutations are audited.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run": { "type": "string", "description": "Run id or unique prefix." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["completed", "partial", "failed", "cancelled", "needs_review", "needs_input"],
+                        "description": "Verdict to record."
+                    },
+                    "force": { "type": "boolean", "description": "Settle even when a live owner still holds the run." }
+                },
+                "required": ["run", "status"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": true }
+        }),
+        json!({
             "name": "baton_fork",
             "description": "Create a new thread by copying a conversation, optionally only through a completed turn. The source thread is unchanged.",
             "inputSchema": {
@@ -989,7 +1059,11 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
     ];
     if access == McpAccess::ReadOnly {
-        tools.retain(|tool| tool["name"] != "baton_fork" && tool["name"] != "baton_send");
+        tools.retain(|tool| {
+            tool["name"] != "baton_fork"
+                && tool["name"] != "baton_send"
+                && tool["name"] != "baton_orchestration_settle"
+        });
         if let Some(queue) = tools.iter_mut().find(|tool| tool["name"] == "baton_queue") {
             queue["description"] = json!(
                 "List a thread's durable queued follow-ups. This server is read-only, so clear is refused."
@@ -2659,6 +2733,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(!names.contains(&"baton_fork"));
         assert!(!names.contains(&"baton_send"));
+        assert!(!names.contains(&"baton_orchestration_settle"));
         assert!(names.contains(&"baton_queue"));
 
         let init = request(&server, 2, "initialize", json!({}));
@@ -2699,6 +2774,16 @@ mod tests {
             json!({ "name": "baton_send", "arguments": { "text": "blocked" } }),
         );
         assert_eq!(send["error"]["code"], -32003);
+        let settle = request(
+            &server,
+            6,
+            "tools/call",
+            json!({
+                "name": "baton_orchestration_settle",
+                "arguments": { "run": "run-1", "status": "cancelled" }
+            }),
+        );
+        assert_eq!(settle["error"]["code"], -32003);
         assert_eq!(server.store.list_threads(None).unwrap().len(), 1);
         assert_eq!(
             server.store.list_queued_messages(&thread_id).unwrap().len(),
@@ -2783,9 +2868,10 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert_eq!(names, descriptors);
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
         assert!(names.contains(&"baton_fork".to_string()));
         assert!(names.contains(&"baton_send".to_string()));
+        assert!(names.contains(&"baton_orchestration_settle".to_string()));
     }
 
     #[test]
@@ -2826,6 +2912,88 @@ mod tests {
         assert_eq!(processes["processes"][0]["provider"], "opencode");
         assert_eq!(processes["processes"][0]["process_alive"], false);
         assert_eq!(processes["processes"][0]["command_matches"], false);
+    }
+
+    fn seed_running_orchestration(server: &McpServer) {
+        server
+            .store
+            .create_orchestration_run(
+                "run-settle-1",
+                "settle me",
+                ProviderId::Codex,
+                "model-1",
+                Some("one worker"),
+                r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#,
+                false,
+            )
+            .unwrap();
+        server
+            .store
+            .add_orchestration_task(
+                "task-settle-1",
+                "run-settle-1",
+                1,
+                "worker",
+                ProviderId::Codex,
+                "model-1",
+                "do it",
+                None,
+                None,
+                None,
+                None,
+                "running",
+                None,
+                None,
+                "2026-12-02T00:00:00Z",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn orchestration_settle_closes_open_tasks_and_audits() {
+        let server = server();
+        seed_running_orchestration(&server);
+        let settled = tool_json(
+            &server,
+            "baton_orchestration_settle",
+            json!({ "run": "run-settle", "status": "cancelled" }),
+        );
+        assert_eq!(settled["run_id"], "run-settle-1");
+        assert_eq!(settled["status"], "cancelled");
+        assert_eq!(settled["tasks_settled"], 1);
+        let events = crate::audit::list(&server.store, 10).unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.action == "orchestration.settle")
+            .expect("the settle writes its audit row");
+        assert_eq!(event.actor, crate::audit::MCP_STDIO_ACTOR);
+        assert_eq!(event.target.as_deref(), Some("run-settle-1"));
+    }
+
+    #[test]
+    fn orchestration_settle_refuses_completed_on_open_work() {
+        let server = server();
+        seed_running_orchestration(&server);
+        let response = request(
+            &server,
+            9,
+            "tools/call",
+            json!({
+                "name": "baton_orchestration_settle",
+                "arguments": { "run": "run-settle", "status": "completed" }
+            }),
+        );
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("completed"), "{text}");
+        let events = crate::audit::list(&server.store, 10).unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| event.action == "orchestration.settle"));
     }
 
     #[test]

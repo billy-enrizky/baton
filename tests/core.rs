@@ -2043,6 +2043,43 @@ fn store_provider_sessions_per_provider() {
 }
 
 #[test]
+fn role_pin_refuses_a_thread_with_turns_at_the_write() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "role".into(),
+            cwd: "/tmp/x".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .start_turn_record(&thread.id, 1, ProviderId::Codex, None)
+        .unwrap();
+    store
+        .finish_turn_record(&thread.id, 1, TurnPhase::Completed, None)
+        .unwrap();
+    store
+        .set_thread_session_mode(&thread.id, SessionMode::Orchestrate)
+        .unwrap();
+    let error = store
+        .set_thread_role_pin(
+            &thread.id,
+            ProviderId::Claude,
+            "claude-opus-5-5",
+            None,
+            "orchestrator",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("no turns"), "{error}");
+    let stored = store.get_thread(&thread.id).unwrap().unwrap();
+    assert!(stored.role.is_none());
+    assert_eq!(stored.current_provider, ProviderId::Codex);
+    assert_eq!(stored.session_mode, SessionMode::Orchestrate, "no partial pin");
+}
+
+#[test]
 fn store_provider_sessions_record_and_clear_the_profile() {
     let store = BatonStore::memory().unwrap();
     let thread = store

@@ -10,6 +10,7 @@
 - Parses and validates JSON hook declarations, and runs all six declared hooks (`before_plan`, `after_plan`, `before_implement`, `after_implement`, `before_review`, `after_review`) with their declared timeout.
 - Runs the reviewer over each completed worker's commit. The verdict gates integration and shipping: `APPROVE` proceeds, `REQUEST_CHANGES` fails the run closed as `needs_review`, and `failed` covers a broken reviewer turn or hook. `"review": false` skips the turn.
 - `/roles` shows the four rows and their detail; `baton roles --json` returns model, effort, prompt source/path, and parsed hook declarations.
+- `/role <name>` pins one resolved role to an empty thread, applies its harness, model, and effort, and sends its prompt before every turn; `/role off` clears the pin.
 
 ## Problem statement
 
@@ -19,7 +20,7 @@ Role behavior was implicit in one coordinator prompt and one worker preamble. Us
 
 Goals: one validated role registry, explicit defaults, user prompt and model overrides, role-driven planning and worker execution, a TUI submenu, a machine-readable CLI, and fail-closed malformed configuration.
 
-Still out of scope: full orchestrator turns for normal conversation, mutating role files from the TUI, and project-scoped roles. A greeting fallback copies only the orchestrator provider, model, and effort.
+Still out of scope: full orchestrator delegation and reviewer loops for normal conversation, mutating role files from the TUI, and project-scoped roles. `/role` pins a role prompt and model without starting a run. A greeting fallback copies only the orchestrator provider, model, and effort.
 
 ## Approach
 
@@ -50,7 +51,7 @@ Still out of scope: full orchestrator turns for normal conversation, mutating ro
 - Project role overrides need a trust decision and are deliberately deferred.
 
 ## How to get to it (user POV)
-Type `/roles` in the TUI to open the picker. Enter on a row shows the resolved provider/model/effort, config source, prompt source, prompt path, and global hook events. Run `baton roles` for a non-interactive table, or `baton roles --json` for the full registry including `prompt_path` and `hook_events`. A normal CLI or TUI orchestration uses the planner role for its coordinator turn and the implementor role for matching worker tasks. The banner labels the current single-turn harness as `thread`; `/roles` lists the resolved roles and the orchestration preview shows the coordinator provider/model. The direct-plan greeting fallback copies the orchestrator provider, model, and effort, but it is not a full orchestrator turn: the worker still receives the implementor prompt. The TUI also routes normal conversational greetings through the current thread's single harness. Routing every conversational turn through the full orchestrator role remains a follow-up. `orchestrate` rejects `--provider`, `--model`, and `--effort`; change the role settings in `roles.json` instead.
+Type `/roles` in the TUI to open the picker. Enter on a row shows the resolved provider/model/effort, config source, prompt source, prompt path, and global hook events. Run `baton roles` for a non-interactive table, or `baton roles --json` for the full registry including `prompt_path` and `hook_events`. A normal CLI or TUI orchestration uses the planner role for its coordinator turn and the implementor role for matching worker tasks. The banner labels the current single-turn harness as `thread`; `/roles` lists the resolved roles and the orchestration preview shows the coordinator provider/model. The direct-plan greeting fallback copies the orchestrator provider, model, and effort, but it is not a full orchestrator turn: the worker still receives the implementor prompt. The TUI also routes normal conversational greetings through the current thread's single harness. On a thread with no turns, `/role <name>` pins one resolved role to that thread, switches its harness, model, and effort, and prepends the role prompt to every normal turn. `/role off` clears it. Full orchestrator delegation and reviewer loops for ordinary conversation remain a follow-up. `orchestrate` rejects `--provider`, `--model`, and `--effort`; change the role settings in `roles.json` instead.
 
 ## Verification paths
 
@@ -63,6 +64,8 @@ Type `/roles` in the TUI to open the picker. Enter on a row shows the resolved p
 
 The slash probe seeds an all-Codex role override, opens `/roles`, requires all four rows and the override model, and checks detail-only `config:` and `prompt:` fields after Enter.
 
+`.agents/skills/verify-baton/scripts/role_pin_probe.py` drives `/role implementor` in a real TUI, checks the pin notice, sends a turn through a fake Codex app server, and verifies that the role prompt and the user text both reach `turn/start`.
+
 ### Unit and CLI
 
 The tests cover role prompt ordering, placeholder preservation, implementor defaults, explicit task overrides, the distinct orchestrator greeting fallback, coordinator selection in the TUI, prompt caps, git-only worker execution, and registry validation:
@@ -70,6 +73,10 @@ The tests cover role prompt ordering, placeholder preservation, implementor defa
 ```sh
 cargo test --locked roles::tests
 cargo test --locked models::tests::codex_catalog_includes_the_default_role_models
+cargo test --locked --lib role_command
+cargo test --locked --lib a_pinned_role_prepends
+cargo test --locked --lib a_pinned_role_that_cannot_load
+cargo test --locked --lib ensure_persisted_keeps_a_drafts_role
 cargo test --locked --test core roles_json_reports_overrides_and_hook_declarations
 cargo test --locked --test core orchestrate_plan_only_uses_the_orchestrator_role_for_greetings
 cargo test --locked orchestrate::tests::planner_prompt_asks_for_the_smallest_plan_and_lists_available_harnesses

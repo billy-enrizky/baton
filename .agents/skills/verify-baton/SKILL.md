@@ -91,6 +91,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Review overlay, line note, unsent storage | `scripts/review_probe.py` | one small Codex turn |
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
+| Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |
 | Codex user-input questions | `scripts/question_probe.py` | zero, fake Codex app-server |

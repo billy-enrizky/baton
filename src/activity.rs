@@ -275,6 +275,7 @@ mod tests {
             archived_at: None,
             created_at: String::new(),
             updated_at: String::new(),
+            role: None,
             project_root: None,
         }
     }

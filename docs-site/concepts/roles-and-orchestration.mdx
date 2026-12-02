@@ -15,6 +15,8 @@ A role is a named harness, model, reasoning effort, and markdown prompt. Baton h
 
 `/roles` shows the resolved rows for this machine, including any override you added. `baton roles --json` returns the same registry as JSON.
 
+To use one role in a normal conversation, start a thread and run `/role <name>` before its first turn. Baton switches that thread to the role's harness, model, and effort, and starts every turn with the role prompt. `/role off` clears the pin. A pinned role does not start an orchestration run.
+
 ## How one run flows
 
 ```mermaid

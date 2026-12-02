@@ -37,6 +37,8 @@ pub struct McpServer {
     cwd: PathBuf,
     access: McpAccess,
     allowed_tools: Option<BTreeSet<String>>,
+    /// Why the server fell back to read-only, when a live host owns the store.
+    client_notice: Option<String>,
 }
 
 impl McpServer {
@@ -47,6 +49,7 @@ impl McpServer {
             cwd,
             access: McpAccess::ReadWrite,
             allowed_tools: None,
+            client_notice: None,
         }
     }
 
@@ -57,6 +60,13 @@ impl McpServer {
 
     pub fn with_allowed_tools(mut self, tools: impl IntoIterator<Item = String>) -> Self {
         self.allowed_tools = Some(tools.into_iter().collect());
+        self
+    }
+
+    /// Records the host that forced read-only access, so the initialize
+    /// instructions explain why mutations are unavailable.
+    pub fn with_client_notice(mut self, notice: String) -> Self {
+        self.client_notice = Some(notice);
         self
     }
 
@@ -92,6 +102,10 @@ impl McpServer {
                 } else {
                     "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
+                if let Some(notice) = &self.client_notice {
+                    instructions.push(' ');
+                    instructions.push_str(notice);
+                }
                 if let Some(allowed) = &self.allowed_tools {
                     instructions.push_str(&format!(
                         " This server allows only these tools: {}.",
@@ -2694,6 +2708,30 @@ mod tests {
 
         let queue = tool_json(&server, "baton_queue", json!({}));
         assert_eq!(queue["count"], 1);
+    }
+
+    #[test]
+    fn client_notice_names_the_live_host_in_the_initialize_instructions() {
+        let notice = "The store is owned by the live host pid 42 (started now), so this server is read-only. Use baton attach against the host for mutations.";
+        let hosted = server().read_only().with_client_notice(notice.to_string());
+        let init = request(&hosted, 1, "initialize", json!({}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains(notice), "{instructions}");
+        let tools = request(&hosted, 2, "tools/list", json!({}));
+        let names = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        assert!(!names.contains(&"baton_fork"));
+        assert!(!names.contains(&"baton_send"));
+
+        let writable = request(&server(), 3, "initialize", json!({}));
+        assert!(!writable["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("live host pid"));
     }
 
     #[test]

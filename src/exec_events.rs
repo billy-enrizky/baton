@@ -283,6 +283,7 @@ mod tests {
                 credits_balance: Some("12.50".into()),
                 credits_unlimited: false,
                 windows: Vec::new(),
+                spend: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             },
         };
@@ -311,6 +312,7 @@ mod tests {
                     window_duration_mins: Some(300),
                     resets_at: None,
                 }],
+                spend: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             },
         };
@@ -321,6 +323,34 @@ mod tests {
             "Gemini | 5-hour"
         );
         assert_eq!(value["rate_limits"]["windows"][0]["used_percent"], 10);
+    }
+
+    #[test]
+    fn rate_limit_events_carry_gateway_spend() {
+        let event = TurnEvent::RateLimits {
+            provider: ProviderId::Codex,
+            info: RateLimitInfo {
+                plan_type: Some("Gateway".into()),
+                primary: None,
+                secondary: None,
+                credits_balance: None,
+                credits_unlimited: false,
+                windows: Vec::new(),
+                spend: Some(crate::types::RateLimitSpend {
+                    unit: "usd".into(),
+                    limit: "25000".into(),
+                    used: "8000".into(),
+                    remaining_percent: 68,
+                    resets_at: Some(1_767_000_000),
+                    reached: Some(true),
+                }),
+                reported_at: "2026-11-26T03:00:00Z".into(),
+            },
+        };
+        let value = turn_event_json("thread-1", &event);
+        assert_eq!(value["rate_limits"]["spend"]["unit"], "usd");
+        assert_eq!(value["rate_limits"]["spend"]["limit"], "25000");
+        assert_eq!(value["rate_limits"]["spend"]["reached"], true);
     }
 
     #[test]

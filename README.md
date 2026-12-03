@@ -992,6 +992,8 @@ Baton reads Claude settings, Codex config, and the OpenCode model setting. A key
 
 Antigravity uses an isolated profile under `~/.baton/antigravity/gemini`. If `~/.gemini/config/mcp_config.json` exists and the profile has no MCP configuration of its own, Baton links the global file into the profile before starting the harness. A nonempty profile file is left unchanged. Windows uses a copy instead of a link.
 
+Codex rate limits also show a gateway or workspace spend cap when the account reports one, including the USD or credit unit, used and limit amounts, remaining percent, reset, and whether the cap is reached.
+
 For a subscription login, `/limits` runs `agy usage --json` with a private copied credential and shows every Gemini and Claude/GPT quota window. API-key billing has no account quota. The command requires Antigravity 1.5.22 or newer.
 
 `contextWindows.<provider>.<model>` supplies an exact context window for a harness that does not report one. `/context` shows it as `configured`, and a model-reported window always wins. Values must be positive integers at most 100,000,000; a malformed, zero, negative, or oversized value is ignored without rejecting the rest of the config. The lookup uses the thread's effective model, including a `defaultModels` fallback, and counts only usage recorded for that provider and model.

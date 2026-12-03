@@ -1121,6 +1121,44 @@ fn rate_limit_window(value: Option<&Value>) -> Option<crate::types::RateLimitWin
     })
 }
 
+fn rate_limit_amount(value: Option<&Value>) -> Option<String> {
+    let amount = value?.as_str()?.trim();
+    if amount == "unlimited"
+        || (!amount.is_empty()
+            && amount
+                .chars()
+                .all(|character| character.is_ascii_digit() || character == '.'))
+    {
+        Some(amount.to_string())
+    } else {
+        None
+    }
+}
+
+fn rate_limit_spend(value: &Value) -> Option<crate::types::RateLimitSpend> {
+    let spend = value.get("individualLimit")?;
+    let unit = if spend.get("unit").and_then(Value::as_str) == Some("usd") {
+        "usd"
+    } else {
+        "credit"
+    };
+    Some(crate::types::RateLimitSpend {
+        unit: unit.to_string(),
+        limit: rate_limit_amount(spend.get("limit"))?,
+        used: rate_limit_amount(spend.get("used"))?,
+        remaining_percent: spend
+            .get("remainingPercent")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, 100),
+        resets_at: spend
+            .get("resetsAt")
+            .and_then(Value::as_i64)
+            .filter(|value| *value > 0),
+        reached: value.get("spendControlReached").and_then(Value::as_bool),
+    })
+}
+
 fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo> {
     let value = value?;
     let credits = value.get("credits");
@@ -1128,6 +1166,7 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
         plan_type: value
             .get("planType")
             .and_then(Value::as_str)
+            .or_else(|| value.get("limitName").and_then(Value::as_str))
             .map(str::to_string),
         primary: rate_limit_window(value.get("primary")),
         secondary: rate_limit_window(value.get("secondary")),
@@ -1140,13 +1179,15 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
             .and_then(Value::as_bool)
             .unwrap_or(false),
         windows: Vec::new(),
+        spend: rate_limit_spend(value),
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     (info.primary.is_some()
         || info.secondary.is_some()
         || info.credits_balance.is_some()
         || info.plan_type.is_some()
-        || !info.windows.is_empty())
+        || !info.windows.is_empty()
+        || info.spend.is_some())
     .then_some(info)
 }
 
@@ -1191,6 +1232,51 @@ mod rate_limit_tests {
         let value = serde_json::json!({"primary": {"usedPercent": 12.6}});
         let info = rate_limit_info(Some(&value)).expect("parsed");
         assert_eq!(info.primary.expect("primary").used_percent, 13);
+    }
+
+    #[test]
+    fn gateway_spend_uses_usd_name_and_reached_state() {
+        let response = serde_json::json!({
+            "rateLimits": {
+                "limitName": "Gateway",
+                "individualLimit": {
+                    "unit": "usd",
+                    "limit": "25000",
+                    "used": "8000",
+                    "remainingPercent": 68,
+                    "resetsAt": 1_767_000_000
+                },
+                "spendControlReached": true
+            }
+        });
+        let info = rate_limit_response_info(&response).expect("parsed");
+        assert_eq!(info.plan_type.as_deref(), Some("Gateway"));
+        let spend = info.spend.expect("spend");
+        assert_eq!(spend.unit, "usd");
+        assert_eq!(spend.limit, "25000");
+        assert_eq!(spend.used, "8000");
+        assert_eq!(spend.remaining_percent, 68);
+        assert_eq!(spend.resets_at, Some(1_767_000_000));
+        assert_eq!(spend.reached, Some(true));
+    }
+
+    #[test]
+    fn gateway_spend_defaults_to_credits_and_can_be_unlimited() {
+        let value = serde_json::json!({
+            "individualLimit": {
+                "limit": "unlimited",
+                "used": "12",
+                "remainingPercent": 100,
+                "resetsAt": 0
+            }
+        });
+        let info = rate_limit_info(Some(&value)).expect("parsed");
+        let spend = info.spend.expect("spend");
+        assert_eq!(spend.unit, "credit");
+        assert_eq!(spend.limit, "unlimited");
+        assert_eq!(spend.used, "12");
+        assert_eq!(spend.resets_at, None);
+        assert_eq!(spend.reached, None);
     }
 
     #[test]

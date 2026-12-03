@@ -28,9 +28,6 @@ struct AcpRuntime {
     current_emit: AsyncMutex<Option<TurnEventSender>>,
     active_session: AsyncMutex<Option<String>>,
     session_cwd: AsyncMutex<Option<PathBuf>>,
-    /// The last mode Baton knows for each session. A failed default reset is
-    /// tolerated only when no permissive mode is known to be active.
-    session_modes: Mutex<HashMap<String, String>>,
     /// The initialize handshake and its one-time authenticate run once per
     /// process, not once per turn.
     initialized: AtomicBool,
@@ -82,6 +79,9 @@ pub struct AcpAdapter {
     notification_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<(String, Value)>>,
     next_id: Arc<AtomicU32>,
     auth_signature: Arc<Mutex<Option<String>>>,
+    /// The last mode Baton knows for each session. This survives an ACP
+    /// runtime restart, so a new process cannot forget a permissive mode.
+    session_modes: Mutex<HashMap<String, String>>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -823,23 +823,24 @@ fn reported_mode_id(value: &Value) -> Option<&str> {
         })
 }
 
-fn remember_mode(runtime: &AcpRuntime, session_id: &str, mode_id: Option<&str>) {
+fn remember_mode(
+    session_modes: &Mutex<HashMap<String, String>>,
+    session_id: &str,
+    mode_id: Option<&str>,
+) {
     if let Some(mode_id) = mode_id {
-        runtime
-            .session_modes
+        session_modes
             .lock()
             .unwrap()
             .insert(session_id.to_string(), mode_id.to_string());
     }
 }
 
-fn remembered_mode(runtime: &AcpRuntime, session_id: &str) -> Option<String> {
-    runtime
-        .session_modes
-        .lock()
-        .unwrap()
-        .get(session_id)
-        .cloned()
+fn remembered_mode(
+    session_modes: &Mutex<HashMap<String, String>>,
+    session_id: &str,
+) -> Option<String> {
+    session_modes.lock().unwrap().get(session_id).cloned()
 }
 
 fn parse_usage(usage: &Value) -> TurnUsage {
@@ -1023,6 +1024,7 @@ impl AcpAdapter {
             notification_receiver: None,
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
+            session_modes: Mutex::new(HashMap::new()),
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1039,6 +1041,7 @@ impl AcpAdapter {
             notification_receiver: None,
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
+            session_modes: Mutex::new(HashMap::new()),
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1068,7 +1071,6 @@ impl AcpAdapter {
                 current_emit: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
                 session_cwd: AsyncMutex::new(None),
-                session_modes: Mutex::new(HashMap::new()),
                 initialized: AtomicBool::new(false),
                 warm_session: AsyncMutex::new(None),
             });
@@ -1181,7 +1183,7 @@ impl AcpAdapter {
         let mode_id = acp_mode_id(self.builtin, mode);
         let default = mode == PermissionMode::Default;
         let plan = mode == PermissionMode::Plan;
-        let previous = remembered_mode(runtime, session_id);
+        let previous = remembered_mode(&self.session_modes, session_id);
         let timeout = std::time::Duration::from_secs(2);
         let option = json!({
             "sessionId": session_id,
@@ -1245,14 +1247,14 @@ impl AcpAdapter {
                 .and_then(|option| option.get("currentValue"))
                 .and_then(Value::as_str);
             if current.is_some_and(|current| current != mode_id) {
-                remember_mode(runtime, session_id, current);
+                remember_mode(&self.session_modes, session_id, current);
                 anyhow::bail!("{} did not enter {} mode", self.key, mode);
             }
             if plan && current.is_none() {
                 anyhow::bail!("{} did not enter {} mode", self.key, mode);
             }
         }
-        remember_mode(runtime, session_id, Some(mode_id));
+        remember_mode(&self.session_modes, session_id, Some(mode_id));
         Ok(())
     }
 
@@ -1337,7 +1339,7 @@ impl BatonAdapter for AcpAdapter {
             )
             .await?;
         if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
-            remember_mode(&runtime, session_id, reported_mode_id(&created));
+            remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
             *runtime.warm_session.lock().await = Some(WarmSession {
                 cwd: input.cwd.clone(),
                 session_id: session_id.to_string(),
@@ -1360,7 +1362,7 @@ impl BatonAdapter for AcpAdapter {
         let Some(session_id) = created.get("sessionId").and_then(Value::as_str) else {
             anyhow::bail!("acp agent did not return a session id");
         };
-        remember_mode(&runtime, session_id, reported_mode_id(&created));
+        remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
         *runtime.warm_session.lock().await = Some(WarmSession {
             cwd: input.cwd,
             session_id: session_id.to_string(),
@@ -1401,7 +1403,7 @@ impl BatonAdapter for AcpAdapter {
                     Err(_) => self.request(&runtime, "session/load", params).await?,
                 };
                 remember_mode(
-                    &runtime,
+                    &self.session_modes,
                     &session.native_session_id,
                     reported_mode_id(&resumed),
                 );
@@ -1416,7 +1418,7 @@ impl BatonAdapter for AcpAdapter {
                         let created = self.request(&runtime, "session/new", params).await?;
                         match created.get("sessionId").and_then(Value::as_str) {
                             Some(session_id) => {
-                                remember_mode(&runtime, session_id, reported_mode_id(&created));
+                                remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
                                 session_id.to_string()
                             }
                             None => anyhow::bail!("acp agent did not return a session id"),
@@ -1479,7 +1481,7 @@ impl BatonAdapter for AcpAdapter {
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
                     if variant == "current_mode_update" {
                         remember_mode(
-                            &runtime,
+                            &self.session_modes,
                             &session_id,
                             update.get("currentModeId").and_then(Value::as_str),
                         );
@@ -1524,7 +1526,7 @@ impl BatonAdapter for AcpAdapter {
                                 let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
                                 if variant == "current_mode_update" {
                                     remember_mode(
-                                        &runtime,
+                                        &self.session_modes,
                                         &session_id,
                                         update.get("currentModeId").and_then(Value::as_str),
                                     );

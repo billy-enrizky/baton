@@ -34,7 +34,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": message_id, "result": {"protocolVersion": 2}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": message_id, "result": {"sessionId": session_id}})
-    elif method in ("session/set_model", "session/set_config_option"):
+    elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
         send({"jsonrpc": "2.0", "id": message_id, "result": {}})
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "method": "session/update", "params": {

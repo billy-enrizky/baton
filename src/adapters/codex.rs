@@ -1139,12 +1139,14 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
             .and_then(|credits| credits.get("unlimited"))
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        windows: Vec::new(),
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     (info.primary.is_some()
         || info.secondary.is_some()
         || info.credits_balance.is_some()
-        || info.plan_type.is_some())
+        || info.plan_type.is_some()
+        || !info.windows.is_empty())
     .then_some(info)
 }
 

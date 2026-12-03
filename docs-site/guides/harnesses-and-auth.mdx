@@ -76,6 +76,8 @@ Set `apiKeyEnv` to give Baton a provider-neutral variable name. The harness stil
 
 Antigravity runs `agy acp` and appends `/v1beta`, so its base URL is the endpoint root. Do not add `/v1`. A subscription profile serves the families that `agy` reports, such as `gemini-4-neon`, and `/model` lists the live catalog. The `defaultModels` example applies to a gateway profile. Grok uses the OpenAI-compatible `/v1` base. Cursor rejects a custom endpoint; use `cursor-agent login`. OpenCode keeps its own provider settings in `opencode.json`.
 
+A subscription login also supplies Antigravity account limits. `/limits` runs `agy usage --json` with a private copied credential and lists every Gemini and Claude/GPT window with used percent, duration, and reset. API-key billing has no account quota. Antigravity 1.5.22 or newer is required.
+
 ## Keep more than one account
 
 A named profile is an alternate auth entry for the same harness. Define it under `profiles.<provider>.<name>`, select it with `activeProfiles.<provider>`, and switch from the TUI with `/profile`.

@@ -3308,13 +3308,9 @@ fn apply_orchestration_event(
                 }
                 if let Some(thread_id) = thread_id {
                     if state.thread.id == thread_id {
-                        if state.streaming_text.is_empty() {
-                            push_text_delta(&mut state.streaming_text, &text);
-                        }
+                        push_worker_message(&mut state.streaming_text, &text);
                     } else if let Some(run) = state.background_runs.get_mut(&thread_id) {
-                        if run.streaming_text.is_empty() {
-                            push_text_delta(&mut run.streaming_text, &text);
-                        }
+                        push_worker_message(&mut run.streaming_text, &text);
                     }
                 }
             }
@@ -4171,6 +4167,15 @@ fn start_orchestration(
 
 fn push_text_delta(streaming_text: &mut String, text: &str) {
     streaming_text.push_str(&crate::sanitize::sanitize_terminal_text(text));
+}
+
+/// A worker that sends no text delta can still send more than one whole
+/// assistant message. Keep each message separate in the live fallback.
+fn push_worker_message(streaming_text: &mut String, text: &str) {
+    if !streaming_text.is_empty() && !streaming_text.ends_with('\n') {
+        streaming_text.push('\n');
+    }
+    push_text_delta(streaming_text, text);
 }
 
 fn track_tool_started(
@@ -51168,9 +51173,18 @@ exit 1
                 text: "FALLBACK TEXT".to_string(),
             }),
         );
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerMessage {
+                index: 1,
+                title: "worker two".to_string(),
+                text: "FALLBACK TWO".to_string(),
+            }),
+        );
         assert_eq!(
             background_state.background_runs[&background.id].streaming_text,
-            "FALLBACK TEXT"
+            "FALLBACK TEXT\nFALLBACK TWO"
         );
     }
 

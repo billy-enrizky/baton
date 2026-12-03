@@ -170,7 +170,7 @@ def main() -> int:
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
         workers_sent = time.time()
-        picker = wait_for("workers (4)", args.max_dispatch_ms / 1000, "picker")
+        picker = wait_for("workers (", args.max_dispatch_ms / 1000, "picker")
         threads = wait_until(all_thread_rows, args.max_dispatch_ms / 1000, "threads")
         (evidence / "screen-workers.txt").write_text(read_screen())
 

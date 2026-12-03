@@ -44,3 +44,9 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - A fresh ACP profile answers `Authentication required` until the client sends `authenticate {methodId: "gemini-api-key"}`. A stored OAuth profile needs no authenticate call.
 - Do not use `session/set_model` with an Antigravity `-high` id; the server silently keeps its default. Use the family with `session/set_config_option`.
 - The user's `~/.gemini` profile is not used; baton keeps an isolated profile under `~/.baton/antigravity/gemini`.
+
+## Permission modes
+
+Baton applies its permission mode to the ACP session before the prompt. Antigravity uses `session/set_config_option` with `configId: "mode"` and the live ids `default`, `accept-edits`, `auto` for bypass, and `plan`. Other ACP harnesses use `session/set_mode` with the Baton ids. An explicit non-default mode fails closed when neither request shape can apply it, so a requested permission level is never silently downgraded. Default tolerates an agent with no mode methods. The config response is checked when it reports a mode value.
+
+Proven by `antigravity_plan_mode_is_applied_and_verified`, `antigravity_plan_mode_fails_closed_when_refused`, `antigravity_non_default_modes_use_the_live_ids`, `grok_plan_mode_uses_set_mode`, `grok_explicit_mode_fails_closed_when_refused`, `grok_default_mode_tolerates_a_mode_refusal`, and `local_docs/verification/acp-mode-state-machine`, which covers 25 distinct states and five mutants. A real Antigravity plan turn reported `current_mode_update: plan`, ran only a read-only `ls`, and created no requested file.

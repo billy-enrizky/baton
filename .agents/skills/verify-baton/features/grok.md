@@ -6,3 +6,12 @@ Baton runs `grok agent stdio`. With `grok.mode=api`,
 `XAI_API_KEY`, `GROK_XAI_API_BASE_URL`, and `GROK_MODELS_BASE_URL`.
 Run `.agents/skills/verify-baton/scripts/grok_probe.py`; it passes on `GROK_OK`.
 Model `gemini-3.7-flash` works on the ICA endpoint.
+
+## Permission modes
+
+Grok 1.0.89 accepts `session/set_mode` with `default` and `plan`. It rejects
+`acceptEdits`, `accept-edits`, `auto`, `bypassPermissions`, and `dontAsk` with
+`unknown mode id`. Baton therefore sends an explicit supported mode before the
+prompt and refuses an explicit mode Grok cannot apply instead of silently
+running in default mode. The default mode remains tolerant of harnesses that
+expose no mode methods.

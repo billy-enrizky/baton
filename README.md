@@ -430,7 +430,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/switch` | Pick a harness, then a model, for this thread |
 | `/model` | Pick a model for the current harness |
 | `/effort` | Pick a reasoning effort on Codex or Claude; `/effort default` clears it |
-| `/mode` | Pick a permission mode for harnesses that support it: `default`, `acceptEdits`, `bypassPermissions`, or `plan` |
+| `/mode` | Pick a permission mode for harnesses that support it: `default`, `acceptEdits`, `bypassPermissions`, or `plan`. An ACP harness applies an explicit mode before the prompt |
 | `/auth` | Pick a billing mode for any harness; `/auth codex` scopes it. Queries stay available during work; writes wait until it ends |
 | `/profile` | Pick a named provider profile or return a harness to its default entry; `n` clones, `e` edits the key variable, inline key, endpoint, or billing mode, `r` renames, and `d` deletes a named profile in the scoped picker; the banner and `/status` name the active profile |
 | `/login` | Sign in to a harness; pick one from the list or run `/login codex` |
@@ -975,7 +975,7 @@ Set `BATON_HOME` to relocate Baton's data directory, including configuration, da
 | `bypassPermissions` | No permission checks; use only in trusted work |
 | `plan` | Read-only; the harness proposes a plan |
 
-Baton passes these modes to Claude and Codex. Cursor, Grok, OpenCode, and Antigravity keep their own permission flow.
+Baton passes these modes to Claude, Codex, and ACP harnesses. An ACP harness receives the matching session mode before the prompt. When an explicit non-default mode cannot be applied, the turn is refused before the prompt. The default mode tolerates a harness that exposes no mode methods. OpenCode keeps its own permission flow.
 
 ### 13.4 Roles
 

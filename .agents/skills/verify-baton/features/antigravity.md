@@ -9,6 +9,7 @@
 - `apiKeyEnv` names the variable baton reads; the child receives `GEMINI_API_KEY`
 - `apiBaseUrl` maps to `GOOGLE_GEMINI_BASE_URL`; it is the endpoint root, not the OpenAI `/v1` base
 - ACP `usage_update` frames report `used` tokens and a positive `size`; Baton maps them to the context used and window, so `/context` and the 80 percent composer warning work for this harness
+- A subscription login reports account quota through `agy usage --json`. Baton copies the isolated OAuth token into a private usage home, runs the command with a 20-second limit, and maps every Gemini and Claude/GPT bucket to a named window. API-key billing returns no account quota. The command requires Antigravity 1.5.22 or newer.
 - Baton inherits the global MCP configuration into its isolated Antigravity profile before the next `agy acp` start. A missing global file removes only a matching dangling Baton link. A directory or profile-owned file at the profile path is never replaced.
 - ACP `fs/read_text_file` is advertised read-only: relative paths resolve against the active session workspace, canonical paths must stay inside it, and reads are bounded to 8 MiB of UTF-8 text with optional line and limit
 - An `agy` exit fails the active turn, rejects pending client requests immediately, cancels an open question, and forces a fresh runtime on the next turn
@@ -46,6 +47,13 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `antigravity_profile::tests::removes_a_dangling_link_when_the_user_config_disappears`
 - `antigravity_profile::tests::replaces_a_wrong_profile_symlink`
 - `local_docs/verification/antigravity-mcp-profile-state-machine`, 36 generated states, 24 distinct states, and four caught mutants
+- `antigravity_usage::tests::parses_grouped_windows_and_ignores_the_epoch_reset`
+- `antigravity_usage::tests::an_api_key_has_no_account_quota`
+- `antigravity_usage::tests::command_output_reaches_the_parser_and_an_old_cli_is_named`
+- `tui::tests::limits_render_named_provider_windows`
+- `tests/acp_adapter.rs::antigravity_reads_limits_from_the_usage_command`
+- `scripts/antigravity_limits_probe.py`
+- `local_docs/verification/antigravity-usage-credential-state-machine`, 12 generated states, 7 distinct states, and three caught mutants
 
 ## Gotchas
 - The base URL is the host root. `agy` appends `/v1beta/models/...`; adding `/v1` returns HTTP 404.

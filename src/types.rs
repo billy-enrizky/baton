@@ -315,12 +315,28 @@ pub struct RateLimitWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NamedRateLimitWindow {
+    pub id: String,
+    pub label: String,
+    /// `session`, `weekly`, or the provider's own name for another window.
+    pub kind: String,
+    pub used_percent: i64,
+    pub window_duration_mins: Option<i64>,
+    /// Unix seconds reported by the provider.
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateLimitInfo {
     pub plan_type: Option<String>,
     pub primary: Option<RateLimitWindow>,
     pub secondary: Option<RateLimitWindow>,
     pub credits_balance: Option<String>,
     pub credits_unlimited: bool,
+    /// Named groups and windows for a provider that reports more than the
+    /// primary and secondary pair. An older stored snapshot reads as empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<NamedRateLimitWindow>,
     /// When Baton received the snapshot, as an RFC 3339 timestamp.
     pub reported_at: String,
 }

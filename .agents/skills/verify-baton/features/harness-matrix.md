@@ -174,9 +174,15 @@ uv run --no-project python .agents/skills/verify-baton/scripts/harness_reply_syn
 The four adapter families cover the six built-in harnesses because Cursor,
 Grok, and Antigravity share the ACP adapter. The probe spends no model turn.
 
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
+  --binary target/debug/baton --max-reply-ms 1000
+```
+
 A separate local probe, `real_codex_sync_probe.py`, timestamps real Codex app-server output through a `codex` shim. It checks the same 500 ms spinner and 1,000 ms tool and reply budgets on a live ICA turn without putting either marker in the prompt. The zero-cost matrix remains the CI gate; the live probe is an integration proof.
 
 ```sh
-.agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
-  --binary target/debug/baton --max-reply-ms 1000
+test -n "$CODEX_ICA_API_KEY" || { echo "set CODEX_ICA_API_KEY"; exit 1; }
+uv run --no-project python .agents/skills/verify-baton/scripts/real_codex_sync_probe.py \
+  --binary target/debug/baton --max-sync-ms 1000 --max-spinner-ms 500
 ```

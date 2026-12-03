@@ -4,7 +4,7 @@
 
 The `Sync budget` job now runs `scripts/harness_reply_sync_probe.py` after the configured-agent and orchestrate probes. The script starts one isolated TUI per adapter family: a scripted Codex app-server, Claude CLI, ACP harness, and OpenCode server. Each fake sends the non-prompt marker `SYNC_OK` and records the send time. The step fails when the screen shows the marker more than 1,000 ms after the fake sent it. Cursor, Grok, and Antigravity share the ACP adapter, so four families cover the six built-in harnesses.
 
-Local results on the debug binary: Codex 358 ms emit-to-screen and 411 ms submit-to-screen; Claude 350 and 701 ms; ACP 313 and 403 ms; OpenCode 312 and 402 ms. A `--max-sync-ms 1` control failed at 345 ms, so the budget can fail the step. The probe spends no model turn and records per-case screen, transcript, wrapper calls, errors, and summary files.
+Local results on the debug binary: Codex 358 ms emit-to-screen and 411 ms submit-to-screen; Claude 350 and 701 ms; ACP 313 and 403 ms; OpenCode 312 and 402 ms. A `--max-sync-ms 1` control failed at 345 ms, so the budget can fail the step. Linux Performance run 47167246604 passed both jobs: the four families measured 355, 327, 355, and 352 ms emit-to-screen, the configured-agent reply measured 189 ms, and the two-worker deep dive showed its live marker at 69 ms. The probe spends no model turn and records per-case screen, transcript, wrapper calls, errors, and summary files.
 
 ## 2026-12-03 Orchestrate dispatch budget in the Performance workflow
 

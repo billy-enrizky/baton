@@ -1773,7 +1773,10 @@ fn main_result(started: Instant) -> Result<()> {
                 )?
             } else if progress {
                 let sink = |event: orchestrate::OrchestrationProgress| {
-                    eprintln!("{}", orchestrate::render_progress(&event));
+                    let line = orchestrate::render_progress(&event);
+                    if !line.is_empty() {
+                        eprintln!("{line}");
+                    }
                 };
                 orchestrate::run_with_progress(
                     &goal,

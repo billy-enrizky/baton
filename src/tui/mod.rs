@@ -3300,7 +3300,8 @@ fn apply_orchestration_event(
                     .find(|worker| worker.index == index)
                     .and_then(|worker| worker.thread_id.clone());
                 let view = orchestration_worker(state, index, &title);
-                view.activity.push(format!("says {text}"));
+                view.activity
+                    .push(format!("says {}", truncate_chars(&text, 160)));
                 if view.activity.len() > WORKER_ACTIVITY_ROWS {
                     let excess = view.activity.len() - WORKER_ACTIVITY_ROWS;
                     view.activity.drain(..excess);
@@ -4208,24 +4209,33 @@ fn track_tool_completed(
 ) {
     let label = match detail {
         Some(detail) => format!("{tool} {detail}"),
-        None => tool,
+        None => tool.clone(),
     };
     let status = if exit_code.unwrap_or(0) != 0 {
         ToolStatus::Failed
     } else {
         ToolStatus::Done
     };
-    let matched = match id.as_deref() {
+    let tool_prefix = format!("{tool} ");
+    let position = match id.as_deref() {
         Some(id) => lines
-            .iter_mut()
-            .rev()
-            .find(|line| line.status == ToolStatus::Running && line.id.as_deref() == Some(id)),
+            .iter()
+            .rposition(|line| line.status == ToolStatus::Running && line.id.as_deref() == Some(id))
+            .or_else(|| {
+                lines.iter().rposition(|line| {
+                    line.status == ToolStatus::Running
+                        && line.id.is_none()
+                        && (line.label == tool || line.label.starts_with(&tool_prefix))
+                })
+            }),
         None => lines
-            .iter_mut()
-            .rev()
-            .find(|line| line.status == ToolStatus::Running),
+            .iter()
+            .rposition(|line| line.status == ToolStatus::Running),
     };
-    if let Some(line) = matched {
+    if let Some(position) = position {
+        let line = &mut lines[position];
+        line.id = id;
+        line.label = label;
         line.status = status;
     } else {
         lines.push(ToolLine { id, label, status });
@@ -51071,6 +51081,35 @@ exit 1
             }),
         );
         assert!(matches!(state.tool_lines[0].status, ToolStatus::Done));
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
+                index: 1,
+                title: "worker one".to_string(),
+                id: None,
+                tool: "edit".to_string(),
+                detail: Some("src/lib.rs".to_string()),
+                completed: false,
+                exit_code: None,
+            }),
+        );
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
+                index: 1,
+                title: "worker one".to_string(),
+                id: Some("tool-3".to_string()),
+                tool: "edit".to_string(),
+                detail: Some("src/lib.rs".to_string()),
+                completed: true,
+                exit_code: Some(0),
+            }),
+        );
+        assert_eq!(state.tool_lines.len(), 2);
+        assert_eq!(state.tool_lines[1].id.as_deref(), Some("tool-3"));
+        assert!(matches!(state.tool_lines[1].status, ToolStatus::Done));
 
         let background = store
             .lock()

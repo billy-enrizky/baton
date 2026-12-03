@@ -187,12 +187,13 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/orchestrate-sync-evidence" \
             > "$RUNNER_TEMP/perf-orchestrate-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-orchestrate-sync.json"
-      - name: All-harness reply sync budget
+      - name: All-harness spinner, tool, and reply sync budget
         run: |
           set -euo pipefail
           python3 .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
             --binary target/debug/baton \
             --max-sync-ms 1000 \
+            --max-spinner-ms 500 \
             --evidence-dir "$RUNNER_TEMP/harness-sync-evidence" \
             > "$RUNNER_TEMP/perf-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-harness-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-harness-sync.json"

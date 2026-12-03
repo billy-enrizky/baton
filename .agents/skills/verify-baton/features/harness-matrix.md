@@ -98,3 +98,16 @@ A live pass requires turn exit 0, the expected exact text, no provider error, an
 - Codex Gemini requests fail at ICA with an unsupported `prompt_cache_key` parameter. Keep the known Codex ICA model or add a harness-specific request option before changing the matrix default.
 - Never print the API key. The script records the source variable name only and redacts the value from captured output.
 - Python 3.10 or newer is required. Use `uv run --no-project python`; a bare `python3` on macOS 3.9 exits with a version message before any harness starts.
+
+## Configured agent launch
+
+`baton -p <agent>` must start that agent, not the default harness. The probe
+writes a throwaway config and a fake ACP agent, launches the TUI with
+`-p fake`, asserts the banner names `fake/fake-model`, sends one prompt, and
+expects the fake reply `ZQ7`. It costs no model turn.
+
+```sh
+.agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+```

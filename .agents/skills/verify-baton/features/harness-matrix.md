@@ -146,6 +146,23 @@ not on screen within 1000 ms. The nightly Performance workflow runs both
 probes, so a submit, dispatch, or render regression fails a job instead of
 relying on a hand run.
 
+## Answer-to-screen sync for every adapter family
+
+This probe runs one single-harness TUI for each adapter family: a scripted
+Codex app-server, Claude CLI, ACP harness, and OpenCode server. Each fake
+ignores the prompt and sends the non-prompt marker `SYNC_OK`. The fake records
+the send time, and the probe fails when the marker reaches the screen more than
+1,000 ms after that time. It also records submit-to-screen latency so model
+time is not reported as app sync.
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
+  --binary target/debug/baton --max-sync-ms 1000
+```
+
+The four adapter families cover the six built-in harnesses because Cursor,
+Grok, and Antigravity share the ACP adapter. The probe spends no model turn.
+
 ```sh
 .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
   --binary target/debug/baton --max-reply-ms 1000

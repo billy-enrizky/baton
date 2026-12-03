@@ -157,14 +157,16 @@ regression fails a job instead of relying on a hand run.
 
 This probe runs one single-harness TUI for each adapter family: a scripted
 Codex app-server, Claude CLI, ACP harness, and OpenCode server. Each fake
-ignores the prompt and sends the non-prompt marker `SYNC_OK`. The fake records
-the send time, and the probe fails when the marker reaches the screen more than
-1,000 ms after that time. It also records submit-to-screen latency so model
-time is not reported as app sync.
+exposes the Thinking spinner, then sends a tool row named `SYNC_TOOL`, then
+sends the non-prompt reply marker `SYNC_OK`. The fake records the tool and text
+emit times. The probe fails when the spinner takes more than 500 ms, or when a
+tool row or reply reaches the screen more than 1,000 ms after its emit time. It
+also records submit-to-screen latency so model time is not reported as app
+sync.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
-  --binary target/debug/baton --max-sync-ms 1000
+  --binary target/debug/baton --max-sync-ms 1000 --max-spinner-ms 500
 ```
 
 The four adapter families cover the six built-in harnesses because Cursor,

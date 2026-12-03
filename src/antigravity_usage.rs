@@ -237,6 +237,7 @@ fn parse_usage(stdout: &str) -> Result<RateLimitInfo> {
         credits_balance: None,
         credits_unlimited: false,
         windows,
+        spend: None,
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     })
 }

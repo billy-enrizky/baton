@@ -6137,6 +6137,9 @@ fn rate_limit_outline(state: &TuiState) -> String {
     } else if let Some(balance) = info.credits_balance.as_deref() {
         parts.push(format!("credits {balance}"));
     }
+    if let Some(spend) = info.spend.as_ref() {
+        parts.push(rate_limit_spend_outline(spend));
+    }
     format!(
         "limits: {provider} | {} | cached; /limits refreshes",
         parts.join(" | ")
@@ -6218,6 +6221,9 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
         } else if let Some(balance) = info.credits_balance.as_deref() {
             lines.push(format!("  credits | {balance}"));
         }
+        if let Some(spend) = info.spend.as_ref() {
+            lines.push(format!("  {}", rate_limit_spend_line(spend, now)));
+        }
     }
     if !seen {
         lines.insert(0, "no rate-limit data yet".into());
@@ -6241,6 +6247,50 @@ fn rate_limit_length(minutes: Option<i64>) -> String {
             }
         })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn rate_limit_spend_unit(unit: &str) -> &str {
+    if unit == "usd" {
+        "USD"
+    } else {
+        "credits"
+    }
+}
+
+fn rate_limit_spend_outline(spend: &crate::types::RateLimitSpend) -> String {
+    let unit = rate_limit_spend_unit(&spend.unit);
+    let mut line = if spend.limit == "unlimited" {
+        format!("spend {} {unit} used | unlimited", spend.used)
+    } else {
+        format!(
+            "spend {}/{} {unit} | {}% left",
+            spend.used, spend.limit, spend.remaining_percent
+        )
+    };
+    if spend.reached == Some(true) {
+        line.push_str(" | reached");
+    }
+    line
+}
+
+fn rate_limit_spend_line(
+    spend: &crate::types::RateLimitSpend,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let unit = rate_limit_spend_unit(&spend.unit);
+    let mut line = if spend.limit == "unlimited" {
+        format!("spend | {} {unit} used | unlimited", spend.used)
+    } else {
+        format!(
+            "spend | {} / {} {unit} used | {}% remaining",
+            spend.used, spend.limit, spend.remaining_percent
+        )
+    };
+    line.push_str(&rate_limit_reset(spend.resets_at, now));
+    if spend.reached == Some(true) {
+        line.push_str(" | cap reached");
+    }
+    line
 }
 
 fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) -> String {
@@ -37879,6 +37929,27 @@ mod tests {
             credits_balance: Some("12.50".into()),
             credits_unlimited: false,
             windows: Vec::new(),
+            spend: None,
+            reported_at: "2026-11-26T03:00:00Z".into(),
+        }
+    }
+
+    fn gateway_rate_limits() -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: Some("Gateway".into()),
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: Some(crate::types::RateLimitSpend {
+                unit: "usd".into(),
+                limit: "25000".into(),
+                used: "8000".into(),
+                remaining_percent: 68,
+                resets_at: None,
+                reached: Some(false),
+            }),
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -37908,6 +37979,7 @@ mod tests {
                     resets_at: None,
                 },
             ],
+            spend: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -37993,6 +38065,29 @@ mod tests {
         );
         assert!(
             outline.contains("Claude & GPT | Weekly 60% used"),
+            "{outline}"
+        );
+    }
+
+    #[test]
+    fn limits_render_gateway_spend() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state
+            .rate_limits
+            .insert(ProviderId::Codex, gateway_rate_limits());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        let text = rate_limit_lines(&state).join("\n");
+        assert!(text.contains("codex | Gateway | reported"), "{text}");
+        assert!(
+            text.contains("spend | 8000 / 25000 USD used | 68% remaining"),
+            "{text}"
+        );
+        let outline = rate_limit_outline(&state);
+        assert!(
+            outline.contains("spend 8000/25000 USD | 68% left"),
             "{outline}"
         );
     }

@@ -42,6 +42,14 @@ pub enum EngineCommand {
     Interrupt {
         thread_id: String,
     },
+    /// Starts a harness runtime before the first turn. The engine answers
+    /// immediately and bootstraps on its own task. The provider and cwd ride
+    /// in the command because a new thread may not be persisted yet.
+    Warm {
+        thread_id: String,
+        provider: crate::types::ProviderKey,
+        cwd: String,
+    },
     Quit,
 }
 
@@ -709,6 +717,8 @@ pub async fn run_engine(
         indices
     });
     let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+    let warm_in_flight: Arc<Mutex<HashSet<crate::types::ProviderKey>>> =
+        Arc::new(Mutex::new(HashSet::new()));
     let turn_cancellations: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     while let Some(command) = command_receiver.recv().await {
@@ -930,6 +940,42 @@ pub async fn run_engine(
                     });
                 });
             }
+            EngineCommand::Warm {
+                thread_id,
+                provider,
+                cwd,
+            } => {
+                let key = provider;
+                let first = warm_in_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(key.clone());
+                if !first {
+                    continue;
+                }
+                let adapters = adapters.clone();
+                let adapter_indices = adapter_indices.clone();
+                let home = home.clone();
+                let store = store.clone();
+                let in_flight = warm_in_flight.clone();
+                let warm_thread = thread_id.clone();
+                tokio::spawn(async move {
+                    warm_adapter(
+                        &store,
+                        &home,
+                        &adapters,
+                        &adapter_indices,
+                        &key,
+                        &cwd,
+                        &warm_thread,
+                    )
+                    .await;
+                    in_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&key);
+                });
+            }
             EngineCommand::Interrupt { thread_id } => {
                 let provider = store
                     .lock()
@@ -1065,6 +1111,51 @@ fn adapter_index_for(
         .get(key)
         .copied()
         .ok_or_else(|| anyhow::anyhow!("no adapter for {key}"))
+}
+
+/// Best-effort bootstrap for one harness. A busy adapter is skipped because
+/// its turn warms the runtime anyway, and a warm failure is left for the next
+/// turn's normal start path to report.
+async fn warm_adapter(
+    store: &SharedStore,
+    home: &std::path::Path,
+    adapters: &[SharedAdapter],
+    adapter_indices: &HashMap<crate::types::ProviderKey, usize>,
+    key: &crate::types::ProviderKey,
+    cwd: &str,
+    thread_id: &str,
+) {
+    let Some(index) = adapter_indices.get(key).copied() else {
+        return;
+    };
+    let Ok(mut adapter) = adapters[index].try_lock() else {
+        return;
+    };
+    let auth_env = match key.builtin() {
+        Some(provider) => {
+            let pinned = store
+                .lock()
+                .ok()
+                .and_then(|store| store.get_thread_profile(thread_id, provider).ok().flatten());
+            let config = crate::config::resolve_provider_config_pinned(
+                provider,
+                home,
+                std::path::Path::new(cwd),
+                None,
+                None,
+                None,
+                pinned.as_deref(),
+            );
+            provider_auth_env(&config)
+        }
+        None => Vec::new(),
+    };
+    let _ = adapter
+        .warm(crate::adapters::WarmInput {
+            cwd: cwd.to_string(),
+            auth_env,
+        })
+        .await;
 }
 
 async fn run_turn(
@@ -4349,6 +4440,112 @@ mod tests {
         async fn dispose(&mut self) -> Result<()> {
             Ok(())
         }
+    }
+
+    struct WarmCountingAdapter {
+        warms: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for WarmCountingAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            ProviderId::Codex.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn warm(&mut self, _input: crate::adapters::WarmInput) -> Result<()> {
+            self.warms.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(())
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            _emit: TurnEventSender,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_warm_burst_bootstraps_each_harness_once() {
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "warm".into(),
+                cwd: "/tmp/warm".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let warms = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            WarmCountingAdapter {
+                warms: warms.clone(),
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store,
+            std::path::PathBuf::from("/tmp"),
+            adapters,
+            Vec::new(),
+            Vec::new(),
+            command_receiver,
+            event_sender,
+            turn_sender,
+        ));
+
+        for _ in 0..3 {
+            command_sender
+                .send(EngineCommand::Warm {
+                    thread_id: thread.id.clone(),
+                    provider: ProviderId::Codex.into(),
+                    cwd: "/tmp/warm".into(),
+                })
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            warms.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the in-flight warm is shared by the burst"
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        command_sender
+            .send(EngineCommand::Warm {
+                thread_id: thread.id.clone(),
+                provider: ProviderId::Codex.into(),
+                cwd: "/tmp/warm".into(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            warms.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a warm after the first settles starts a new bootstrap"
+        );
+        command_sender.send(EngineCommand::Quit).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), engine)
+            .await
+            .expect("the engine exits")
+            .expect("the engine task joins")
+            .expect("the engine loop returns");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

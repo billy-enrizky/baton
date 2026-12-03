@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import re
 import shlex
 import shutil
 import subprocess
@@ -63,6 +64,20 @@ for line in sys.stdin:
         turns += 1
         turn_id = f"fake-turn-{turns}"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+        send({
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "threadId": native_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": "fake-tool-1",
+                    "type": "commandExecution",
+                    "command": "echo DEEP_TOOL",
+                    "status": "inProgress",
+                },
+            },
+        })
         if release_dir:
             send({
                 "jsonrpc": "2.0",
@@ -79,6 +94,21 @@ for line in sys.stdin:
             deadline = time.time() + 30
             while not release.exists() and time.time() < deadline:
                 time.sleep(0.05)
+        send({
+            "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "threadId": native_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": "fake-tool-1",
+                    "type": "commandExecution",
+                    "command": "echo DEEP_TOOL",
+                    "status": "completed",
+                    "exitCode": 0,
+                },
+            },
+        })
         send({
             "jsonrpc": "2.0",
             "method": "item/agentMessage/delta",
@@ -117,12 +147,6 @@ def plan_tasks(fake_codex: bool) -> list[dict[str, str]]:
         }
         for title in titles
     ]
-
-
-def screen_text(transcript: bytearray, width: int, height: int) -> str:
-    screen = Screen(width, height)
-    screen.feed(bytes(transcript).decode("utf-8", "replace"))
-    return "\n".join(screen.lines())
 
 
 def git(repo: Path, *args: str) -> None:
@@ -206,18 +230,51 @@ def main() -> int:
 
     set_size(master, args.width, args.height)
     transcript = bytearray()
+    screen = Screen(args.width, args.height)
+    screen_offset = 0
+
+    def read_screen() -> str:
+        nonlocal screen_offset
+        if screen_offset < len(transcript):
+            screen.feed(bytes(transcript[screen_offset:]).decode("utf-8", "replace"))
+            screen_offset = len(transcript)
+        return "\n".join(screen.lines())
 
     def wait_until(predicate, timeout: float, key: str) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             pump(master, 0.05, transcript)
-            if predicate(screen_text(transcript, args.width, args.height)):
+            if predicate(read_screen()):
                 marks[key] = time.time()
                 return True
         return False
 
     def wait_for(needle: str, timeout: float, key: str) -> bool:
         return wait_until(lambda text: needle in text, timeout, key)
+
+    selected_worker: int | None = None
+
+    def wait_for_available_worker(text: str) -> bool:
+        nonlocal selected_worker
+        for line in text.splitlines():
+            match = re.search(r"(\d+)\s+\[[^\]]+\].*thread [0-9a-f]{8}", line)
+            if match:
+                selected_worker = int(match.group(1))
+                return True
+        return False
+
+    def tool_in_worker_transcript(text: str) -> bool:
+        lines = text.splitlines()
+        tool = next((index for index, line in enumerate(lines) if "DEEP_TOOL" in line), None)
+        orchestration = next(
+            (
+                index
+                for index, line in enumerate(lines)
+                if "Orchestrating" in line or "coordinator |" in line
+            ),
+            len(lines),
+        )
+        return tool is not None and tool < orchestration
 
     marks: dict[str, float] = {}
     metrics: dict[str, object] = {}
@@ -243,30 +300,44 @@ def main() -> int:
             "workers",
         )
         (evidence / "screen-dispatched.txt").write_text(
-            screen_text(transcript, args.width, args.height)
+            read_screen()
         )
         # Open the worker picker and the worker's own thread.
-        workers_sent = time.time()
         for character in "/workers":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
+        workers_sent = time.time()
         picker = wait_for("workers (", args.max_dispatch_ms / 1000, "picker")
-        thread_row = wait_for("thread ", args.max_dispatch_ms / 1000, "thread_row")
-        (evidence / "screen-workers.txt").write_text(
-            screen_text(transcript, args.width, args.height)
+        thread_row = wait_until(
+            wait_for_available_worker,
+            args.max_dispatch_ms / 1000,
+            "thread_row",
         )
+        (evidence / "screen-workers.txt").write_text(
+            read_screen()
+        )
+        if selected_worker is not None:
+            for _ in range(selected_worker - 1):
+                os.write(master, b"\x1b[B")
+                pump(master, 0.01, transcript)
         os.write(master, b"\r")
         deep_dive_sent = time.time()
+        opened = wait_for(
+            "You are a worker in an isolated", args.max_deep_dive_ms / 1000, "opened"
+        )
         live_seen = True
         live_before_final = True
         if args.fake_codex:
+            tool_seen = wait_until(
+                tool_in_worker_transcript,
+                args.max_deep_dive_ms / 1000,
+                "worker_tool",
+            )
             live_seen = wait_for(
                 "WORKER_LIVE", args.max_deep_dive_ms / 1000, "worker_live"
             )
-            live_before_final = live_seen and final_marker not in screen_text(
-                transcript, args.width, args.height
-            )
+            live_before_final = live_seen and final_marker not in read_screen()
             if release_dir is not None:
                 (release_dir / "release").write_text("release")
         final_seen = wait_for(final_marker, args.timeout, "worker_reply")
@@ -277,12 +348,8 @@ def main() -> int:
                 args.max_deep_dive_ms / 1000,
                 "live_replaced",
             )
-        final_visible = final_seen and final_marker in screen_text(
-            transcript, args.width, args.height
-        )
-        (evidence / "screen-worker-thread.txt").write_text(
-            screen_text(transcript, args.width, args.height)
-        )
+        final_visible = final_seen and final_marker in read_screen()
+        (evidence / "screen-worker-thread.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         metrics = {
             "orchestrating_ms": int((marks["orchestrating"] - sent) * 1000)
@@ -300,17 +367,26 @@ def main() -> int:
             "picker_ms": int((marks["picker"] - workers_sent) * 1000)
             if "picker" in marks
             else None,
-            "thread_row_ms": int((marks["thread_row"] - workers_sent) * 1000)
-            if "thread_row" in marks
+            "thread_row_ms": int((marks["thread_row"] - marks["picker"]) * 1000)
+            if "thread_row" in marks and "picker" in marks
+            else None,
+            "opened": opened,
+            "open_requested_ms": int((marks["opened"] - deep_dive_sent) * 1000)
+            if "opened" in marks
             else None,
             "coordinator_seen": coordinator_seen,
             "first_worker_seen": first_worker_seen,
             "all_workers_seen": all_workers_seen,
             "picker": picker,
             "thread_row": thread_row,
+            "worker_opened": selected_worker,
             "deep_dive_live_ms": int((marks["worker_live"] - deep_dive_sent) * 1000)
             if "worker_live" in marks
             else None,
+            "deep_dive_tool_ms": int((marks["worker_tool"] - deep_dive_sent) * 1000)
+            if "worker_tool" in marks
+            else None,
+            "tool_seen": tool_seen if args.fake_codex else True,
             "live_seen": live_seen,
             "live_before_final": live_before_final,
             "final_seen": final_seen,
@@ -359,6 +435,7 @@ def main() -> int:
         and metrics["picker_ms"] <= budget
         and metrics.get("thread_row_ms") is not None
         and metrics["thread_row_ms"] <= budget
+        and metrics.get("opened") is True
         and metrics.get("final_seen") is True
     )
     if args.fake_codex:
@@ -366,6 +443,9 @@ def main() -> int:
             ok
             and metrics.get("deep_dive_live_ms") is not None
             and metrics["deep_dive_live_ms"] <= args.max_deep_dive_ms
+            and metrics.get("deep_dive_tool_ms") is not None
+            and metrics["deep_dive_tool_ms"] <= args.max_deep_dive_ms
+            and metrics.get("tool_seen") is True
             and metrics.get("live_before_final") is True
             and metrics.get("live_replaced") is True
             and metrics.get("final_visible") is True

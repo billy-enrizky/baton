@@ -838,6 +838,7 @@ fn open_worker_choice(
     match choice.thread_id.as_deref() {
         Some(thread_id) => {
             state.overlay = Overlay::None;
+            state.orchestration_report = None;
             open_thread_by_id(state, store, thread_id);
         }
         None => {
@@ -3072,6 +3073,11 @@ fn apply_orchestration_event(
             }
         }
         OrchestrationEvent::Done(report) => {
+            let viewing_worker = report
+                .tasks
+                .iter()
+                .any(|task| task.thread_id.as_deref() == Some(state.thread.id.as_str()));
+            let keep_report_for_picker = matches!(state.overlay, Overlay::WorkerPicker { .. });
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
             state.orchestration_planner = None;
@@ -3108,7 +3114,11 @@ fn apply_orchestration_event(
                     report.tasks.len()
                 )
             });
-            state.orchestration_report = Some(*report);
+            state.orchestration_report = if viewing_worker && !keep_report_for_picker {
+                None
+            } else {
+                Some(*report)
+            };
         }
         OrchestrationEvent::Failed(error) => {
             state.orchestration_pending = false;
@@ -8365,7 +8375,9 @@ fn handle_key(
         return;
     }
 
-    if state.orchestration_report.is_some() {
+    if state.orchestration_report.is_some()
+        && !matches!(state.overlay, Overlay::WorkerPicker { .. })
+    {
         handle_orchestration_key(state, store, key);
         return;
     }
@@ -18337,10 +18349,12 @@ fn draw_floating_request(frame: &mut ratatui::Frame, area: Rect, state: &TuiStat
 fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     let area = frame.area();
     if let Some(report) = &state.orchestration_report {
-        hide_transcript_view(state);
-        draw_orchestration_report(frame, area, state, report);
-        draw_floating_request(frame, area, state);
-        return;
+        if !matches!(state.overlay, Overlay::WorkerPicker { .. }) {
+            hide_transcript_view(state);
+            draw_orchestration_report(frame, area, state, report);
+            draw_floating_request(frame, area, state);
+            return;
+        }
     }
     if let Overlay::Terminal { pane } = &state.overlay {
         draw_terminal(frame, area, pane, state.notice.as_deref());
@@ -51259,6 +51273,82 @@ exit 1
             "{:?}",
             pending.notice
         );
+    }
+
+    #[test]
+    fn a_finished_run_keeps_an_open_worker_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        load_thread_state(&mut state, &store, worker.clone());
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(sample_report(Some(worker.id.clone())))),
+        );
+        assert_eq!(state.thread.id, worker.id, "the worker thread stays open");
+        assert!(
+            state.orchestration_report.is_none(),
+            "the report must not replace the worker thread"
+        );
+        assert!(state.notice.as_deref().unwrap_or("").contains("completed"));
+    }
+
+    #[test]
+    fn a_finished_run_keeps_the_worker_picker_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker one".to_string(),
+            provider: ProviderId::Codex,
+            model: "gpt-test".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: Some(worker.id.clone()),
+            error: None,
+            activity: Vec::new(),
+        }];
+        state.overlay = Overlay::WorkerPicker { selected: 0 };
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(sample_report(Some(worker.id.clone())))),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::WorkerPicker { selected: 0 }
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("workers ("), "{text}");
+        let choices = worker_choices(&state);
+        open_worker_choice(&mut state, &store, &choices, 0);
+        assert_eq!(state.thread.id, worker.id);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.orchestration_report.is_none());
     }
 
     #[test]

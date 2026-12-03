@@ -70,7 +70,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/multi` | Opens a harness picker, then fans one prompt across the chosen harnesses, or across isolated worktrees that each run a trusted repository setup. A prompt typed after `/multi` is kept while you choose |
 | `/questions` | List open worker questions and open the worker thread |
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
-| `/workers` | Open a dispatched worker's own thread from the current or last run; bare `/workers` lists every worker, and Enter opens the selected thread while it is still running. Each worker reserves its thread before its harness process starts. The thread shows the worker's reply and tool rows as they stream, then replaces the live state with the stored transcript when the worker finishes |
+| `/workers` | Open a dispatched worker's own thread from the current or last run; bare `/workers` lists every worker, and Enter opens the selected thread while it is still running. Baton reserves each worker's thread before its harness process starts when the store is available; otherwise the child reports its thread when it starts. The thread shows the worker's reply and tool rows as they stream, then replaces the live state with the stored transcript when the worker finishes |
 | `/agents` | Inspect subagent calls, live and persisted |
 
 ## Git

@@ -63,7 +63,8 @@ def main() -> int:
     home = root / "home"
     repo = root / "repo"
     bin_dir = root / "bin"
-    for path in (home, repo, bin_dir):
+    gate_dir = root / "gate"
+    for path in (home, repo, bin_dir, gate_dir):
         path.mkdir()
     for _case, command, _model, source in CASES:
         write_fake(bin_dir, command, source)
@@ -101,6 +102,7 @@ def main() -> int:
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
+        env["BATON_SYNC_GATE_DIR"] = str(gate_dir)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         os.execvpe(
             str(binary),
@@ -189,7 +191,9 @@ def main() -> int:
         pump(master, 0.01, transcript)
         os.write(master, b"\r")
         deep_dive_sent = time.time()
-        opened = wait_for("You are a worker in an isolated", args.max_dispatch_ms / 1000, "opened")
+        opened = wait_for("opened claude worker", args.max_dispatch_ms / 1000, "opened")
+        (gate_dir / "tool_release").write_text("release")
+        (gate_dir / "text_release").write_text("release")
         reply = wait_until(marker_in_worker_transcript, args.timeout, "reply")
         metrics = {
             "orchestrating_ms": int((marks["orchestrating"] - sent) * 1000)
@@ -224,6 +228,11 @@ def main() -> int:
         (evidence / "screen-worker.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
     finally:
+        for name in ("tool_release", "text_release"):
+            try:
+                (gate_dir / name).write_text("release")
+            except OSError:
+                pass
         try:
             os.write(master, b"\x03")
             time.sleep(0.2)

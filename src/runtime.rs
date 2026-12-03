@@ -3642,6 +3642,7 @@ mod tests {
                 credits_balance: None,
                 credits_unlimited: false,
                 windows: Vec::new(),
+                spend: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }))
         }

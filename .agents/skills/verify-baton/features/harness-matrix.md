@@ -114,9 +114,9 @@ expects the fake reply `ZQ7`. It costs no model turn.
 
 ## Orchestrate dispatch and worker deep dive
 
-The coordinator row is set on the submit frame. Each worker reports its own
-thread id before the first token, and `/workers` opens that thread while the
-worker is still running. In live mode the probe writes a one-task plan, runs a
+The coordinator row is set on the submit frame. Each worker reserves its own
+thread before the harness process starts, and `/workers` opens that thread while
+the worker is still running. In live mode the probe writes a one-task plan, runs a
 real Codex worker, and asserts that the coordinator row and the worker row
 appear within one second, that the picker shows the worker thread, and that
 opening it shows the worker's own reply.
@@ -143,9 +143,15 @@ nightly Performance workflow runs this mode.
 
 The configured-agent probe also enforces the one-second sync budget. It waits
 750 ms for the warm runtime, types one prompt, and fails when the fake reply is
-not on screen within 1000 ms. The nightly Performance workflow runs both
-probes, so a submit, dispatch, or render regression fails a job instead of
-relying on a hand run.
+not on screen within 1000 ms.
+
+`orchestrate_harnesses_probe.py` sends one plan task to Codex, Claude, ACP, and
+OpenCode at once. It installs the same scripted adapter family binaries, then
+requires every worker row and every deep-dive thread row within 1,000 ms of the
+`/workers` command. It opens the Claude worker and checks its reply. The nightly
+Performance workflow runs the scripted orchestrate, all-harness reply, and
+all-harness orchestrate probes, so a submit, dispatch, deep-dive, or render
+regression fails a job instead of relying on a hand run.
 
 ## Answer-to-screen sync for every adapter family
 

@@ -282,6 +282,21 @@ def main() -> int:
         def lower_text() -> str:
             return text().lower()
 
+        def tool_row_visible(current: str, needle: str) -> bool:
+            return any(
+                needle in line.lower()
+                and not line.lower().startswith((">_", "codex |"))
+                and "ask anything" not in line.lower()
+                for line in current.splitlines()
+            )
+
+        def reply_visible(current: str, needle: str) -> bool:
+            return any(
+                needle in line.lower()
+                and not line.lstrip().startswith(("✓", "✗"))
+                for line in current.splitlines()
+            )
+
         def wait_for(needle: str, timeout: float, key: str) -> bool:
             deadline = time.time() + timeout
             while time.time() < deadline:
@@ -293,7 +308,8 @@ def main() -> int:
             return False
 
         try:
-            assert wait_for("ask anything", 20, "composer"), "composer missing"
+            if not wait_for("ask anything", 20, "composer"):
+                raise RuntimeError("composer missing")
             for char in args.prompt:
                 os.write(master, char.encode())
                 pump_new()
@@ -316,10 +332,14 @@ def main() -> int:
                 if (
                     "tool" not in marks
                     and "echoed" in marks
-                    and tool_needle in current
+                    and tool_row_visible(current, tool_needle)
                 ):
                     marks["tool"] = time.time()
-                if "reply" not in marks and "tool" in marks and reply_needle in current:
+                if (
+                    "reply" not in marks
+                    and "tool" in marks
+                    and reply_visible(current, reply_needle)
+                ):
                     marks["reply"] = time.time()
                     break
                 time.sleep(0.02)
@@ -369,6 +389,9 @@ def main() -> int:
             return None
         return int(value * 1000 - emitted / 1_000_000)
 
+    def within_budget(value: int | None, maximum: int) -> bool:
+        return value is not None and 0 <= value <= maximum
+
     metrics = {
         "model": args.model,
         "echoed": echoed,
@@ -393,12 +416,9 @@ def main() -> int:
         and reply
         and tool_ns is not None
         and reply_ns is not None
-        and metrics["spinner_visible_ms"] is not None
-        and metrics["spinner_visible_ms"] <= args.max_spinner_ms
-        and metrics["tool_emit_to_screen_ms"] is not None
-        and metrics["tool_emit_to_screen_ms"] <= args.max_sync_ms
-        and metrics["reply_emit_to_screen_ms"] is not None
-        and metrics["reply_emit_to_screen_ms"] <= args.max_sync_ms
+        and within_budget(metrics["spinner_visible_ms"], args.max_spinner_ms)
+        and within_budget(metrics["tool_emit_to_screen_ms"], args.max_sync_ms)
+        and within_budget(metrics["reply_emit_to_screen_ms"], args.max_sync_ms)
     )
     metrics["passed"] = passed
     (evidence / "summary.json").write_text(

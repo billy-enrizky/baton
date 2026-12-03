@@ -118,6 +118,21 @@ fi
 bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-test-command.yml" --allow-change >/dev/null
 
 set +e
+output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/added-forbidden-job.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI013 job added: rogue' <<< "$output"; then
+  echo "a forbidden added job did not fail with CI013" >&2
+  exit 1
+fi
+
+if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/added-allowed-job.yml" 2>&1); then
+  echo "the allowed windows job was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-job-wiring.yml" --allow-change 2>&1)
 code=$?
 set -e

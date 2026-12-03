@@ -6118,12 +6118,18 @@ fn rate_limit_outline(state: &TuiState) -> String {
         .as_deref()
         .unwrap_or("unknown plan")
         .to_string()];
-    for (label, window) in [
-        ("primary", info.primary.as_ref()),
-        ("secondary", info.secondary.as_ref()),
-    ] {
-        if let Some(window) = window {
-            parts.push(format!("{label} {}% used", window.used_percent));
+    if info.windows.is_empty() {
+        for (label, window) in [
+            ("primary", info.primary.as_ref()),
+            ("secondary", info.secondary.as_ref()),
+        ] {
+            if let Some(window) = window {
+                parts.push(format!("{label} {}% used", window.used_percent));
+            }
+        }
+    } else {
+        for window in &info.windows {
+            parts.push(format!("{} {}% used", window.label, window.used_percent));
         }
     }
     if info.credits_unlimited {
@@ -6169,10 +6175,10 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let mut seen = false;
     for provider in ordered {
         let Some(info) = state.rate_limits.get(&provider) else {
-            let reason = if provider == ProviderId::Codex {
+            let reason = if provider == state.thread.current_provider {
                 "no rate-limit data yet | run /limits again or start a turn"
             } else {
-                "no rate-limit data from this harness | only Codex reports limits through its protocol"
+                "no rate-limit data from this harness | /limits refreshes or start a turn"
             };
             lines.push(format!("{} | {reason}", provider.as_str()));
             continue;
@@ -6184,30 +6190,28 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
             info.plan_type.as_deref().unwrap_or("unknown plan"),
             age_label(&info.reported_at, now)
         ));
-        for (label, window) in [
-            ("primary", info.primary.as_ref()),
-            ("secondary", info.secondary.as_ref()),
-        ] {
-            let Some(window) = window else { continue };
-            let length = window
-                .window_duration_mins
-                .map(|mins| {
-                    if mins % 60 == 0 {
-                        format!("{}h", mins / 60)
-                    } else {
-                        format!("{mins}m")
-                    }
-                })
-                .unwrap_or_else(|| "unknown".to_string());
-            let reset = window
-                .resets_at
-                .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
-                .map(|stamp| format!(" | resets {}", crate::snooze::wake_label(stamp, now)))
-                .unwrap_or_default();
-            lines.push(format!(
-                "  {label} | {length} window | {}% used{reset}",
-                window.used_percent
-            ));
+        if info.windows.is_empty() {
+            for (label, window) in [
+                ("primary", info.primary.as_ref()),
+                ("secondary", info.secondary.as_ref()),
+            ] {
+                let Some(window) = window else { continue };
+                let length = rate_limit_length(window.window_duration_mins);
+                let reset = rate_limit_reset(window.resets_at, now);
+                lines.push(format!(
+                    "  {label} | {length} window | {}% used{reset}",
+                    window.used_percent
+                ));
+            }
+        } else {
+            for window in &info.windows {
+                let length = rate_limit_length(window.window_duration_mins);
+                let reset = rate_limit_reset(window.resets_at, now);
+                lines.push(format!(
+                    "  {} | {length} | {}% used{reset}",
+                    window.label, window.used_percent
+                ));
+            }
         }
         if info.credits_unlimited {
             lines.push("  credits | unlimited".into());
@@ -6225,6 +6229,25 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
         lines.push(format!("{provider} rate-limit refresh failed | {error}"));
     }
     lines
+}
+
+fn rate_limit_length(minutes: Option<i64>) -> String {
+    minutes
+        .map(|mins| {
+            if mins % 60 == 0 {
+                format!("{}h", mins / 60)
+            } else {
+                format!("{mins}m")
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) -> String {
+    resets_at
+        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
+        .map(|stamp| format!(" | resets {}", crate::snooze::wake_label(stamp, now)))
+        .unwrap_or_default()
 }
 
 fn apply_archive_command(
@@ -37855,6 +37878,36 @@ mod tests {
             }),
             credits_balance: Some("12.50".into()),
             credits_unlimited: false,
+            windows: Vec::new(),
+            reported_at: "2026-11-26T03:00:00Z".into(),
+        }
+    }
+
+    fn antigravity_rate_limits() -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: Some("subscription".into()),
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: vec![
+                crate::types::NamedRateLimitWindow {
+                    id: "gemini-5h".into(),
+                    label: "Gemini | 5-hour".into(),
+                    kind: "session".into(),
+                    used_percent: 10,
+                    window_duration_mins: Some(300),
+                    resets_at: None,
+                },
+                crate::types::NamedRateLimitWindow {
+                    id: "3p-weekly".into(),
+                    label: "Claude & GPT | Weekly".into(),
+                    kind: "weekly".into(),
+                    used_percent: 60,
+                    window_duration_mins: Some(10_080),
+                    resets_at: None,
+                },
+            ],
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -37913,6 +37966,38 @@ mod tests {
     }
 
     #[test]
+    fn limits_render_named_provider_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state
+            .rate_limits
+            .insert(ProviderId::Antigravity, antigravity_rate_limits());
+        let text = rate_limit_lines(&state).join("\n");
+        assert!(
+            text.contains("antigravity | subscription | reported"),
+            "{text}"
+        );
+        assert!(text.contains("Gemini | 5-hour | 5h | 10% used"), "{text}");
+        assert!(
+            text.contains("Claude & GPT | Weekly | 168h | 60% used"),
+            "{text}"
+        );
+        assert!(!text.contains("primary |"), "{text}");
+        state.thread.current_provider = ProviderId::Antigravity;
+        state.thread.provider_key = ProviderId::Antigravity.into();
+        let outline = rate_limit_outline(&state);
+        assert!(
+            outline.contains("Gemini | 5-hour 10% used"),
+            "{outline}"
+        );
+        assert!(
+            outline.contains("Claude & GPT | Weekly 60% used"),
+            "{outline}"
+        );
+    }
+
+    #[test]
     fn limits_name_why_a_harness_has_no_data() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -37921,12 +38006,12 @@ mod tests {
         handle_command(&mut state, &store, &engine_command_sender, "/limits");
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("codex | no rate-limit data yet | run /limits again or start a turn"),
+            text.contains("claude | no rate-limit data yet | run /limits again or start a turn"),
             "{text}"
         );
         assert!(
             text.contains(
-                "claude | no rate-limit data from this harness | only Codex reports limits"
+                "codex | no rate-limit data from this harness | /limits refreshes or start a turn"
             ),
             "{text}"
         );

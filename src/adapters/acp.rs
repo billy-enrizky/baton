@@ -82,6 +82,8 @@ pub struct AcpAdapter {
     /// The last mode Baton knows for each session. This survives an ACP
     /// runtime restart, so a new process cannot forget a permissive mode.
     session_modes: Mutex<HashMap<String, String>>,
+    /// Antigravity reads account quota through a separate CLI subcommand.
+    antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1029,8 +1031,23 @@ impl AcpAdapter {
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
+            antigravity_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
+    }
+
+    /// The Antigravity adapter. `agy usage` needs the same isolated profile as
+    /// `agy acp`, but it runs in a short-lived process owned by this adapter.
+    pub fn new_antigravity(
+        spawner: HalvesSpawner,
+        command: PathBuf,
+        profile_dir: PathBuf,
+    ) -> Self {
+        let mut adapter = Self::new(ProviderId::Antigravity, spawner);
+        adapter.antigravity_usage = Some(
+            crate::antigravity_usage::AntigravityUsageProbe::new(command, profile_dir),
+        );
+        adapter
     }
 
     /// An adapter for an agent the user configured by name. It speaks the
@@ -1046,6 +1063,7 @@ impl AcpAdapter {
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
+            antigravity_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1329,6 +1347,18 @@ impl BatonAdapter for AcpAdapter {
                 });
             }
         })
+    }
+
+    async fn read_rate_limits(
+        &mut self,
+        auth_env: &[(String, String)],
+    ) -> Result<Option<crate::types::RateLimitInfo>> {
+        let Some(usage) = self.antigravity_usage.as_ref() else {
+            return Ok(None);
+        };
+        let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
+        self.lifecycle.starting("rate-limits");
+        usage.read(auth_env).await
     }
 
     async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {

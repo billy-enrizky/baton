@@ -656,12 +656,14 @@ pub fn build_adapters(
             )) as Box<dyn crate::adapters::BatonAdapter>,
         )),
         crate::provider_runtime::build_opencode_adapter(store, cwd),
-        Arc::new(tokio::sync::Mutex::new(
-            Box::new(crate::adapters::acp::AcpAdapter::new(
-                ProviderId::Antigravity,
+        Arc::new(tokio::sync::Mutex::new(Box::new(
+            crate::adapters::acp::AcpAdapter::new_antigravity(
                 antigravity_spawner,
-            )) as Box<dyn crate::adapters::BatonAdapter>,
-        )),
+                std::path::PathBuf::from("agy"),
+                antigravity_home.join("gemini"),
+            ),
+        )
+            as Box<dyn crate::adapters::BatonAdapter>)),
     ];
     // One generic ACP adapter per configured agent. The command is spawned
     // directly, never through a shell, so the config cannot inject one.
@@ -3639,6 +3641,7 @@ mod tests {
                 secondary: None,
                 credits_balance: None,
                 credits_unlimited: false,
+                windows: Vec::new(),
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }))
         }

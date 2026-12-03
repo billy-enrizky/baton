@@ -248,6 +248,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/runs", "list or reopen orchestration runs"),
     (
+        "/workers",
+        "open a dispatched harness thread from the current or last run",
+    ),
+    (
         "/activity",
         "inspect every turn, its tool calls, diff, and usage",
     ),
@@ -752,6 +756,8 @@ struct OrchestrationWorkerView {
     model: String,
     status: String,
     worktree: Option<String>,
+    /// The worker thread, once the subprocess prints its deep-dive handle.
+    thread_id: Option<String>,
     error: Option<String>,
     /// The worker's own tool and message rows, newest last. Bounded so a long
     /// turn cannot push the rest of the run out of view.
@@ -760,6 +766,88 @@ struct OrchestrationWorkerView {
 
 /// How many worker activity rows stay on screen per worker.
 const WORKER_ACTIVITY_ROWS: usize = 4;
+
+/// The harness that is planning or coordinating the current run. It is set on
+/// the submit frame, before the planner has answered.
+struct OrchestrationPlannerView {
+    provider: crate::types::ProviderKey,
+    model: String,
+    status: String,
+}
+
+/// One dispatched harness in the `/workers` picker. Live runs use the
+/// in-memory view; a finished run falls back to its stored report.
+#[derive(Clone, Debug)]
+struct WorkerChoice {
+    index: usize,
+    title: String,
+    provider: String,
+    model: String,
+    status: String,
+    thread_id: Option<String>,
+}
+
+fn worker_choices(state: &TuiState) -> Vec<WorkerChoice> {
+    if !state.orchestration_workers.is_empty() {
+        return state
+            .orchestration_workers
+            .iter()
+            .map(|worker| WorkerChoice {
+                index: worker.index,
+                title: worker.title.clone(),
+                provider: worker.provider.to_string(),
+                model: worker.model.clone(),
+                status: worker.status.clone(),
+                thread_id: worker.thread_id.clone(),
+            })
+            .collect();
+    }
+    state
+        .orchestration_report
+        .as_ref()
+        .map(|report| {
+            report
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(index, task)| WorkerChoice {
+                    index: index + 1,
+                    title: task.title.clone(),
+                    provider: task.provider.to_string(),
+                    model: task.model.clone(),
+                    status: task.status.clone(),
+                    thread_id: task.thread_id.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Opens one worker's own thread. A running worker publishes its thread id
+/// before its first token, so the deep dive works while it is still running.
+fn open_worker_choice(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    choices: &[WorkerChoice],
+    position: usize,
+) {
+    let Some(choice) = choices.get(position) else {
+        state.notice = Some("no worker selected".into());
+        return;
+    };
+    match choice.thread_id.as_deref() {
+        Some(thread_id) => {
+            state.overlay = Overlay::None;
+            open_thread_by_id(state, store, thread_id);
+        }
+        None => {
+            state.notice = Some(format!(
+                "worker {} has not reported its thread yet; try again in a moment",
+                choice.index
+            ));
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct InputRow {
@@ -982,6 +1070,9 @@ enum Overlay {
     RunPicker {
         selected: usize,
         runs: Vec<RunChoice>,
+    },
+    WorkerPicker {
+        selected: usize,
     },
     ModePicker {
         selected: usize,
@@ -1502,6 +1593,7 @@ pub struct TuiState {
     orchestration_cancel: Arc<AtomicBool>,
     orchestration_cancelling: bool,
     orchestration_workers: Vec<OrchestrationWorkerView>,
+    orchestration_planner: Option<OrchestrationPlannerView>,
     /// The last issue list the picker loaded, as number and title, so that
     /// `/task` completions cost no network call on a keystroke.
     known_issues: Vec<(u64, String)>,
@@ -1721,6 +1813,7 @@ pub fn run_tui(
         orchestration_cancel: Arc::new(AtomicBool::new(false)),
         orchestration_cancelling: false,
         orchestration_workers: Vec::new(),
+        orchestration_planner: None,
         known_issues: Vec::new(),
         orchestration_report: None,
         orchestration_scroll: 0,
@@ -2952,6 +3045,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         OrchestrationEvent::Preview(preview) => {
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
+            state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_report = None;
             state.orchestration_scroll = 0;
@@ -2966,6 +3060,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         OrchestrationEvent::PreviewFailed(error) => {
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
+            state.orchestration_planner = None;
             if error == orchestrate::CANCELLED_ERROR {
                 state.notice = Some("planning cancelled".into());
             } else {
@@ -2975,6 +3070,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         OrchestrationEvent::Done(report) => {
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
+            state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_scroll = 0;
             state.orchestration_confirm_ship = false;
@@ -3013,6 +3109,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
         OrchestrationEvent::Failed(error) => {
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
+            state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_report = None;
             state.orchestration_scroll = 0;
@@ -3040,6 +3137,7 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                         model: String::new(),
                         status: "queued".to_string(),
                         worktree: None,
+                        thread_id: None,
                         error: None,
                         activity: Vec::new(),
                     })
@@ -3048,6 +3146,14 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                     "orchestrating: {} worker(s) planned",
                     state.orchestration_workers.len()
                 ));
+            }
+            OrchestrationProgress::WorkerThread {
+                index,
+                title,
+                thread_id,
+            } => {
+                let view = orchestration_worker(state, index, &title);
+                view.thread_id = Some(thread_id);
             }
             OrchestrationProgress::WorkerStarted {
                 index,
@@ -3236,6 +3342,7 @@ fn orchestration_worker<'a>(
         model: String::new(),
         status: "queued".to_string(),
         worktree: None,
+        thread_id: None,
         error: None,
         activity: Vec::new(),
     });
@@ -3738,6 +3845,11 @@ fn start_orchestration_preview(
         .unwrap_or(false);
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
+    state.orchestration_planner = Some(OrchestrationPlannerView {
+        provider: provider.into(),
+        model: model.clone(),
+        status: "planning".into(),
+    });
     let cancel = Arc::new(AtomicBool::new(false));
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
@@ -3895,6 +4007,11 @@ fn start_orchestration(
     record_user_message(state, effective_goal.clone());
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
+    state.orchestration_planner = Some(OrchestrationPlannerView {
+        provider: provider.into(),
+        model: model.clone(),
+        status: "planned".into(),
+    });
     let cancel = Arc::new(AtomicBool::new(false));
     state.orchestration_cancel = cancel.clone();
     state.orchestration_workers.clear();
@@ -5161,6 +5278,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
             Some("orchestrate on|off|--plan-only|--max-tasks|--plan-file|<goal>")
         }
         ("/runs", _) => Some("runs --all|<run id>"),
+        ("/workers", _) => Some("workers [n]"),
         ("/commands", _) => Some("commands [turn]"),
         ("/agents", _) => Some("agents (no arguments)"),
         ("/git", "review") => Some("git review approve|request-changes|comment [body]"),
@@ -5550,6 +5668,21 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     command,
                     &id,
                     format!("open {} run: {}{archived}", run.status, run.goal),
+                );
+            }
+        }
+        "/workers" => {
+            for choice in worker_choices(state) {
+                let model = if choice.model.is_empty() {
+                    choice.provider.clone()
+                } else {
+                    format!("{}/{}", choice.provider, choice.model)
+                };
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    &choice.index.to_string(),
+                    format!("{} | {} | {}", choice.title, model, choice.status),
                 );
             }
         }
@@ -9215,6 +9348,30 @@ fn handle_key(
                 state.overlay = Overlay::RunPicker { selected, runs };
             }
         },
+        Overlay::WorkerPicker { mut selected } => {
+            let choices = worker_choices(state);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    if !choices.is_empty() {
+                        selected = (selected + choices.len() - 1) % choices.len();
+                    }
+                    state.overlay = Overlay::WorkerPicker { selected };
+                }
+                KeyCode::Down => {
+                    if !choices.is_empty() {
+                        selected = (selected + 1) % choices.len();
+                    }
+                    state.overlay = Overlay::WorkerPicker { selected };
+                }
+                KeyCode::Enter => {
+                    open_worker_choice(state, store, &choices, selected);
+                }
+                _ => {
+                    state.overlay = Overlay::WorkerPicker { selected };
+                }
+            }
+        }
         Overlay::CopyPicker { selected, replies } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -14957,6 +15114,30 @@ fn handle_command(
                 open_runs_picker(state, store, include_archived);
             }
         }
+        "/workers" => {
+            let choices = worker_choices(state);
+            match args.first() {
+                None => {
+                    if choices.is_empty() {
+                        state.notice =
+                            Some("no orchestration workers; start /orchestrate first".into());
+                    } else {
+                        state.overlay = Overlay::WorkerPicker { selected: 0 };
+                    }
+                }
+                Some(value) => match value.parse::<usize>() {
+                    Ok(index) if index >= 1 && index <= choices.len() => {
+                        open_worker_choice(state, store, &choices, index - 1);
+                    }
+                    _ => {
+                        state.notice = Some(format!(
+                            "no worker {value}; use 1 through {}",
+                            choices.len()
+                        ));
+                    }
+                },
+            }
+        }
         "/status" => {
             let turns = store
                 .lock()
@@ -18070,6 +18251,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RolesPicker { roles, .. } => roles.len() + 6,
             Overlay::CopyPicker { replies, .. } => replies.len().min(8) + 4,
             Overlay::RunPicker { runs, .. } => runs.len().min(8) + 4,
+            Overlay::WorkerPicker { .. } => worker_choices(state).len().min(8) + 4,
             Overlay::ModePicker { .. } => 7,
             Overlay::AuthProviderPicker { .. } => 5,
             Overlay::ProfileProviderPicker { .. } => PROVIDERS.len() + 4,
@@ -18266,6 +18448,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::RunPicker { selected, runs } => {
                 draw_run_picker(frame, chunks[2], runs, *selected)
+            }
+            Overlay::WorkerPicker { selected } => {
+                let choices = worker_choices(state);
+                draw_worker_picker(frame, chunks[2], &choices, *selected)
             }
             Overlay::SkillsPicker { selected, skills } => {
                 draw_skills_picker(frame, chunks[2], skills, *selected)
@@ -19656,6 +19842,53 @@ fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], s
         };
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} {}", run.label), style));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_worker_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    choices: &[WorkerChoice],
+    selected: usize,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "workers ({}) | enter opens the harness thread | esc close",
+            choices.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let (start, visible) = picker_window(choices.len(), selected, 8);
+    for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let thread = choice
+            .thread_id
+            .as_deref()
+            .map(|thread_id| format!(" | thread {}", &thread_id[..8.min(thread_id.len())]))
+            .unwrap_or_else(|| " | thread pending".to_string());
+        let model = if choice.model.is_empty() {
+            choice.provider.clone()
+        } else {
+            format!("{}/{}", choice.provider, choice.model)
+        };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {} [{}] {} | {}{thread}",
+                choice.index, choice.status, choice.title, model
+            ),
+            style,
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -24477,6 +24710,20 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 }),
             ),
         ]));
+        if let Some(planner) = &state.orchestration_planner {
+            live.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(spinner, Style::default().fg(COLORS.secondary)),
+                Span::raw(" "),
+                Span::styled(
+                    format!(
+                        "coordinator | {}/{} | {}",
+                        planner.provider, planner.model, planner.status
+                    ),
+                    Style::default().fg(COLORS.secondary),
+                ),
+            ]));
+        }
         for worker in &state.orchestration_workers {
             let (marker, color) = if worker.status.starts_with("completed") {
                 ("✓", COLORS.success)
@@ -27051,6 +27298,7 @@ mod tests {
             orchestration_cancel: Arc::new(AtomicBool::new(false)),
             orchestration_cancelling: false,
             orchestration_workers: Vec::new(),
+            orchestration_planner: None,
             known_issues: Vec::new(),
             orchestration_report: None,
             orchestration_scroll: 0,
@@ -50250,8 +50498,21 @@ exit 1
                 error: Some("boom".to_string()),
             }),
         );
+        apply_orchestration_event(
+            &mut state,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "first task".to_string(),
+                thread_id: "thread-first".to_string(),
+            }),
+        );
         assert_eq!(state.orchestration_workers[0].status, "running");
         assert_eq!(state.orchestration_workers[1].status, "failed");
+        assert_eq!(
+            state.orchestration_workers[0].thread_id.as_deref(),
+            Some("thread-first"),
+            "the worker publishes its deep-dive handle while it runs"
+        );
         apply_orchestration_event(
             &mut state,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
@@ -50295,6 +50556,97 @@ exit 1
         );
         assert!(text.contains("[2] second task"), "{text}");
         assert!(text.contains("failed | boom"), "{text}");
+    }
+
+    #[test]
+    fn workers_picker_opens_the_dispatched_harness_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.orchestration_workers = vec![
+            OrchestrationWorkerView {
+                index: 1,
+                title: "worker one".to_string(),
+                provider: ProviderId::Codex,
+                model: "gpt-test".to_string(),
+                status: "running".to_string(),
+                worktree: None,
+                thread_id: Some(worker.id.clone()),
+                error: None,
+                activity: Vec::new(),
+            },
+            OrchestrationWorkerView {
+                index: 2,
+                title: "worker two".to_string(),
+                provider: ProviderId::Claude,
+                model: String::new(),
+                status: "queued".to_string(),
+                worktree: None,
+                thread_id: None,
+                error: None,
+                activity: Vec::new(),
+            },
+        ];
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/workers");
+        assert!(
+            matches!(state.overlay, Overlay::WorkerPicker { selected: 0 }),
+            "bare /workers opens the picker"
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/workers 1");
+        assert_eq!(state.thread.id, worker.id, "the worker thread opens");
+        assert!(matches!(state.overlay, Overlay::None));
+
+        let mut pending = test_state(home.path(), &store, Vec::new());
+        pending.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker one".to_string(),
+            provider: ProviderId::Codex,
+            model: "gpt-test".to_string(),
+            status: "queued".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        handle_command(&mut pending, &store, &engine_command_sender, "/workers 1");
+        assert!(
+            pending
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("has not reported its thread yet")),
+            "{:?}",
+            pending.notice
+        );
+    }
+
+    #[test]
+    fn the_planner_row_shows_before_the_plan() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "gpt-test".to_string(),
+            status: "planning".to_string(),
+        });
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("coordinator | codex/gpt-test | planning"),
+            "{text}"
+        );
     }
 
     #[test]

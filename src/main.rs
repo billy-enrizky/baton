@@ -514,6 +514,15 @@ fn main_result(started: Instant) -> Result<()> {
             let mut timed_out = false;
             let machine = json || stream_json;
             let show_progress = std::io::stderr().is_terminal() && !machine;
+            if stream_json {
+                // The orchestration runner learns this worker's deep-dive
+                // handle before the harness has produced any output.
+                println!(
+                    "{}",
+                    serde_json::json!({ "type": "thread_started", "thread_id": thread.id })
+                );
+                let _ = std::io::stdout().flush();
+            }
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
             loop {
                 if std::time::Instant::now() > deadline {

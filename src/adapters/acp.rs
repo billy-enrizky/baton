@@ -13,8 +13,8 @@ use crate::adapters::{
 };
 use crate::config::auth_signature;
 use crate::types::{
-    ApprovalChoice, ApprovalDecision, NativeSessionRef, ProviderId, QuestionAnswer, QuestionOption,
-    QuestionPrompt, TurnUsage,
+    ApprovalChoice, ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+    QuestionOption, QuestionPrompt, TurnUsage,
 };
 
 struct AcpRuntime {
@@ -751,6 +751,20 @@ fn collect_model_values(value: &Value, models: &mut Vec<String>) {
     }
 }
 
+/// Antigravity uses hyphenated mode ids from its live config option. The
+/// other ACP harnesses use Baton's permission spelling directly.
+fn acp_mode_id(builtin: Option<ProviderId>, mode: PermissionMode) -> &'static str {
+    if builtin == Some(ProviderId::Antigravity) {
+        return match mode {
+            PermissionMode::Default => "default",
+            PermissionMode::AcceptEdits => "accept-edits",
+            PermissionMode::BypassPermissions => "auto",
+            PermissionMode::Plan => "plan",
+        };
+    }
+    mode.as_str()
+}
+
 /// Antigravity exposes model families as config values and encodes the
 /// thinking level in the variant id. The ACP config option accepts the family.
 fn antigravity_model_family(model: &str) -> &str {
@@ -1023,7 +1037,23 @@ impl AcpAdapter {
         Ok(slot.as_ref().cloned().expect("acp runtime spawned"))
     }
 
-    async fn request(&self, runtime: &Arc<AcpRuntime>, method: &str, params: Value) -> Result<Value> {
+    async fn request(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        self.request_with_timeout(runtime, method, params, std::time::Duration::from_secs(120))
+            .await
+    }
+
+    async fn request_with_timeout(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        method: &str,
+        params: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value> {
         acp_debug(&format!("request {method}"));
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
@@ -1033,7 +1063,7 @@ impl AcpAdapter {
             let mut writer = runtime.writer.lock().await;
             writer.write_line(&serde_json::to_string(&frame)?).await?;
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(120), receiver).await {
+        match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(value))) => {
                 acp_debug(&format!("response {method} ok"));
                 Ok(value)
@@ -1093,6 +1123,79 @@ impl AcpAdapter {
             .await?;
         }
         runtime.initialized.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Applies Baton's permission mode to the ACP session before the prompt.
+    /// Plan mode is a read-only promise, so a harness that cannot enter it is
+    /// refused instead of being allowed to edit files.
+    async fn select_mode(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        session_id: &str,
+        mode: PermissionMode,
+    ) -> Result<()> {
+        let mode_id = acp_mode_id(self.builtin, mode);
+        let default = mode == PermissionMode::Default;
+        let plan = mode == PermissionMode::Plan;
+        let timeout = std::time::Duration::from_secs(2);
+        let option = json!({
+            "sessionId": session_id,
+            "configId": "mode",
+            "value": mode_id,
+        });
+        let set_mode = json!({ "sessionId": session_id, "modeId": mode_id });
+        let prefer_option = self.builtin == Some(ProviderId::Antigravity);
+        let primary = if prefer_option {
+            self.request_with_timeout(
+                runtime,
+                "session/set_config_option",
+                option.clone(),
+                timeout,
+            )
+            .await
+        } else {
+            self.request_with_timeout(runtime, "session/set_mode", set_mode.clone(), timeout)
+                .await
+        };
+        let (response, via_option) = match primary {
+            Ok(response) => (response, prefer_option),
+            Err(error) => {
+                let fallback = if prefer_option {
+                    self.request_with_timeout(runtime, "session/set_mode", set_mode, timeout)
+                        .await
+                } else {
+                    self.request_with_timeout(runtime, "session/set_config_option", option, timeout)
+                        .await
+                };
+                match fallback {
+                    Ok(response) => (response, !prefer_option),
+                    Err(_) if default => return Ok(()),
+                    Err(fallback) => {
+                        return Err(anyhow::anyhow!(
+                            "{} cannot enter {} mode: {error}; {fallback}",
+                            self.key,
+                            mode
+                        ))
+                    }
+                }
+            }
+        };
+        if via_option {
+            let current = response
+                .get("configOptions")
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| option.get("id").and_then(Value::as_str) == Some("mode"))
+                })
+                .and_then(|option| option.get("currentValue"))
+                .and_then(Value::as_str);
+            if current.is_some_and(|current| current != mode_id) || (plan && current.is_none()) {
+                anyhow::bail!("{} did not enter {} mode", self.key, mode);
+            }
+        }
         Ok(())
     }
 
@@ -1260,7 +1363,10 @@ impl BatonAdapter for AcpAdapter {
             native_session_id: session_id.clone(),
             rollout_path: None,
         });
-        self.select_model(&runtime, &session_id, &input.model).await?;
+        self.select_model(&runtime, &session_id, &input.model)
+            .await?;
+        self.select_mode(&runtime, &session_id, input.permission_mode)
+            .await?;
 
         let prompt_params = json!({
             "sessionId": session_id,

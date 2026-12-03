@@ -485,13 +485,13 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 |---|---|
 | `/orchestrate on`, `/orchestrate off` | Switch this thread between orchestrate and single mode |
 | `/orchestrate --plan-only <goal>` | Preview the plan before workers start |
-| `/workers` | List every dispatched worker in the current or last run. Enter opens that worker's own thread, even while it is still running |
+| `/workers` | List every dispatched worker in the current or last run. Enter opens that worker's own thread, even while it is still running; its reply streams there as the harness sends it |
 | `/multi` | Opens a harness picker, then fans one prompt across the chosen providers, or across isolated worktrees that each run a trusted repository setup. A prompt typed after `/multi` is kept while you choose |
 | `/questions` | List open worker questions and open the worker thread to answer |
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
 | `/agents` | Inspect subagent calls, live and persisted |
 
-The orchestration view lists the coordinator and every planned worker as soon as the plan exists. Each worker publishes its own thread before its first token, so `/workers` can open a live harness thread without waiting for the run to finish.
+The orchestration view lists the coordinator and every planned worker as soon as the plan exists. Each worker publishes its own thread before its first token, so `/workers` can open a live harness thread without waiting for the run to finish. The open worker thread shows its reply as it streams. When the worker finishes, the stored transcript replaces the live text.
 
 ### 7.6 Git
 
@@ -526,7 +526,7 @@ A coordinator receives the goal and returns tasks. Each task has a title, a prov
 
 ### 8.2 Workers
 
-A worker starts in its own git worktree under `$BATON_HOME/worktrees/<short-run>/<task-slug>` on branch `baton/<short-run>/<task-slug>`. Workers run through the normal `baton exec` path. Tasks with no unmet dependency run in parallel; a task starts only after every dependency completes, and a failed or skipped dependency skips its dependents and leaves the run `partial` or `failed`. A worker that changes files commits as `baton worker: <title>`.
+A worker starts in its own git worktree under `$BATON_HOME/worktrees/<short-run>/<task-slug>` on branch `baton/<short-run>/<task-slug>`. Workers run through the normal `baton exec` path. Tasks with no unmet dependency run in parallel; a task starts only after every dependency completes, and a failed or skipped dependency skips its dependents and leaves the run `partial` or `failed`. A worker that changes files commits as `baton worker: <title>`. Open a running worker with `/workers` to read its reply while the run continues.
 
 If the source checkout is dirty, Baton asks first. Enter snapshots tracked and untracked non-ignored files into each worktree; `s` runs one harness in the live checkout; Esc cancels.
 

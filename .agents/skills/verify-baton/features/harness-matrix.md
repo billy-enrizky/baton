@@ -129,12 +129,15 @@ opening it shows the worker's own reply.
 
 `--fake-codex` puts a scripted app-server first on `PATH`, writes a two-task
 plan, and checks both dispatch rows plus the picker and thread row inside the
-same one-second budget. It spends no model turn, so the nightly Performance
-workflow runs this mode.
+same one-second budget. Each worker sends `WORKER_LIVE`, waits for the probe to
+open the worker thread, then stores `WORKER_DONE`. The probe fails unless the
+live marker appears within `--max-deep-dive-ms`, arrives before the stored
+reply, and is replaced by that stored transcript. It spends no model turn, so
+the nightly Performance workflow runs this mode.
 
 ```sh
 .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
-  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000
+  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000 --max-deep-dive-ms 1000
 ```
 
 The configured-agent probe also enforces the one-second sync budget. It waits

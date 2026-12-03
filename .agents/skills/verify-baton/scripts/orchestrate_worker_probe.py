@@ -393,7 +393,7 @@ def main() -> int:
             "deep_dive_tool_ms": int((marks["worker_tool"] - deep_dive_sent) * 1000)
             if "worker_tool" in marks
             else None,
-            "tool_seen": tool_seen if args.fake_codex else True,
+            "tool_seen": tool_seen if args.fake_codex else None,
             "live_seen": live_seen,
             "live_before_final": live_before_final,
             "final_seen": final_seen,

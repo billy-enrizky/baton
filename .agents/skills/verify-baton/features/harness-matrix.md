@@ -148,8 +148,10 @@ not on screen within 1000 ms.
 `orchestrate_harnesses_probe.py` sends one plan task to Codex, Claude, ACP, and
 OpenCode at once. It installs the same scripted adapter family binaries, then
 requires every worker row and every deep-dive thread row within 1,000 ms of the
-`/workers` command. It opens the Claude worker and checks its reply. The nightly
-Performance workflow runs the scripted orchestrate, all-harness reply, and
+`/workers` command. The scripted workers stay gated open until the deep dive is
+opened, so the probe exercises the running state, not a completed report. It
+opens the Claude worker and checks its reply. The nightly Performance workflow
+runs the scripted orchestrate, all-harness reply, and
 all-harness orchestrate probes, so a submit, dispatch, deep-dive, or render
 regression fails a job instead of relying on a hand run.
 

@@ -4793,28 +4793,65 @@ fn run_chat(
         None => None,
     };
 
+    // A configured agent name must reach its adapter. Parsing only built-in
+    // providers here used to fall back to Codex and run the wrong harness.
+    let (requested_provider, requested_agent) = match cli.provider.as_deref() {
+        Some(value) => {
+            let key = crate::types::ProviderKey::parse(value)
+                .ok_or_else(|| anyhow::anyhow!("unknown provider {value}"))?;
+            match key.builtin() {
+                Some(provider) => (Some(provider), None),
+                None => {
+                    let configured = crate::config::configured_agents(home)
+                        .unwrap_or_default()
+                        .contains_key(&key);
+                    if configured {
+                        (None, Some(key))
+                    } else {
+                        anyhow::bail!("unknown provider {key}");
+                    }
+                }
+            }
+        }
+        None => (None, None),
+    };
+    if cli.thread.is_some() {
+        if let Some(agent) = requested_agent.as_ref() {
+            anyhow::bail!(
+                "agent {agent} cannot switch an existing thread yet; start a new thread with -p {agent}"
+            );
+        }
+    }
     let mut thread = match &cli.thread {
         Some(thread_id) => {
             let guard = store.lock().unwrap();
             resolve_thread(&guard, thread_id)?
         }
         None => {
-            let provider = cli
-                .provider
-                .as_deref()
-                .and_then(ProviderId::parse)
-                .unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
+            let provider =
+                requested_provider.unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
+            let agent_model = requested_agent.as_ref().and_then(|key| {
+                crate::config::configured_agents(home)
+                    .ok()
+                    .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()))
+            });
             let model = cli
                 .model
                 .clone()
+                .or(agent_model)
                 .or_else(|| Some(resolved.for_provider(provider).model.clone()));
             let mut thread = guard_draft_thread(&store, provider, model, cwd)?;
+            if let Some(agent) = requested_agent.as_ref() {
+                thread.provider_key = agent.clone();
+            }
             thread.session_mode = config::get_default_session_mode(home);
             thread.permission_mode = resolved.for_provider(provider).permission_mode;
             thread
         }
     };
-    if cli.thread.is_none() {
+    // An explicit -p names the harness the user wants; resuming an
+    // interrupted thread for this cwd must not silently override it.
+    if cli.thread.is_none() && cli.provider.is_none() {
         if let Ok(Some(interrupted)) = store
             .lock()
             .unwrap()

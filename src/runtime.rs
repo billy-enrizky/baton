@@ -1897,7 +1897,10 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
             NewThread {
                 title: thread.title.clone(),
                 cwd: thread.cwd.clone(),
-                provider_key: None,
+                // A configured agent lives in provider_key. Dropping it here
+                // persisted the thread as its built-in fallback and the turn
+                // ran the wrong harness.
+                provider_key: Some(thread.provider_key.clone()),
                 current_provider: thread.current_provider,
                 current_model: thread.current_model.clone(),
             },
@@ -2123,6 +2126,29 @@ mod tests {
 
     use super::*;
     use crate::adapters::TurnEventSender;
+
+    #[test]
+    fn ensure_persisted_keeps_a_drafts_configured_agent() {
+        let store = BatonStore::memory().unwrap();
+        let agent = crate::types::ProviderKey::parse("fake").unwrap();
+        let mut draft = store.draft_thread(NewThread {
+            title: "agent".into(),
+            cwd: "/work".into(),
+            provider_key: Some(agent.clone()),
+            current_provider: ProviderId::Codex,
+            current_model: Some("fake-model".into()),
+        });
+        ensure_persisted(&store, &mut draft).unwrap();
+        assert_eq!(draft.provider_key, agent);
+        let stored = store
+            .get_thread(&draft.id)
+            .unwrap()
+            .expect("thread persisted");
+        assert_eq!(
+            stored.provider_key, agent,
+            "the configured agent survives persistence"
+        );
+    }
 
     #[test]
     fn ensure_persisted_keeps_a_drafts_role() {

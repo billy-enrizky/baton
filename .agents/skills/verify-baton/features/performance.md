@@ -135,6 +135,6 @@ The nightly Performance workflow runs the single-harness probe with the same one
 
 ## Expected
 
-- The ACP config-first mode change measured 540, 581, and 521 ms across three warm runs, a 540 ms median, after the previous fallback order measured 2,173 ms.
-- The orchestrate probe measured `Orchestrating` at 173 ms, the coordinator row at 235 ms, the worker row at 403 ms, the `/workers` picker at 275 ms, and the worker thread row at 328 ms.
+- The ACP config-first mode change measured 712, 481, and 499 ms across three warm runs, a 499 ms median, after the previous fallback order measured 2,173 ms.
+- The orchestrate probe measured `Orchestrating` at 249 ms, the coordinator row at 311 ms, the worker row at 479 ms, the `/workers` picker at 271 ms, and the worker thread row at 345 ms.
 - Each mode shape gets a 300 ms timeout, so even two silent shapes finish inside the one-second sync budget. `a_silent_config_option_falls_back_within_one_second` and `two_silent_mode_shapes_still_finish_within_one_second` pin the adapter paths.

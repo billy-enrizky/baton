@@ -2425,3 +2425,39 @@ async fn two_silent_mode_shapes_still_finish_within_one_second() {
     );
     assert_eq!(events.lock().unwrap().as_slice(), ["prompt"]);
 }
+
+#[tokio::test]
+async fn grok_plan_mode_retries_set_mode_after_a_missing_config_report() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.set_mode = true;
+    options.response = ModeResponse::Missing;
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
+        .await
+        .expect("set_mode applies the mode after an unverified config response");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:plan", "set_mode:plan", "prompt"]
+    );
+}
+
+#[tokio::test]
+async fn grok_plan_mode_retries_set_mode_after_a_mismatched_config_report() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.set_mode = true;
+    options.response = ModeResponse::Mismatch;
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
+        .await
+        .expect("set_mode corrects a mismatched config response");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:plan", "set_mode:plan", "prompt"]
+    );
+}

@@ -215,4 +215,5 @@ jobs:
             ${{ runner.temp }}/perf-orchestrate-sync.json
             ${{ runner.temp }}/perf-harness-sync.json
             ${{ runner.temp }}/perf-orchestrate-harness-sync.json
+            ${{ runner.temp }}/orchestrate-harness-sync-evidence
           retention-days: 30

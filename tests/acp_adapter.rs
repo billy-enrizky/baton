@@ -2466,3 +2466,41 @@ async fn grok_plan_mode_retries_set_mode_after_a_mismatched_config_report() {
         ["config:plan", "set_mode:plan", "prompt"]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn antigravity_reads_limits_from_the_usage_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profile");
+    std::fs::create_dir_all(profile.join("antigravity-acp")).unwrap();
+    std::fs::write(
+        profile.join("antigravity-acp/antigravity-oauth-token"),
+        "token",
+    )
+    .unwrap();
+    let script = root.path().join("agy");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat <<'JSON'
+{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.9}]}]}}}
+JSON
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let spawner: baton::adapters::acp::HalvesSpawner =
+        Arc::new(|_| Err(anyhow::anyhow!("the usage probe must not start ACP")));
+    let mut adapter = AcpAdapter::new_antigravity(spawner, script, profile);
+    let info = adapter
+        .read_rate_limits(&[])
+        .await
+        .expect("usage read")
+        .expect("quota snapshot");
+    assert_eq!(info.plan_type.as_deref(), Some("subscription"));
+    assert_eq!(info.windows.len(), 1);
+    assert_eq!(info.windows[0].label, "Gemini | 5-hour");
+    assert_eq!(info.windows[0].used_percent, 10);
+}

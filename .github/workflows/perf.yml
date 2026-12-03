@@ -183,6 +183,7 @@ jobs:
             --binary target/debug/baton \
             --fake-codex \
             --max-dispatch-ms 1000 \
+            --max-deep-dive-ms 1000 \
             --evidence-dir "$RUNNER_TEMP/orchestrate-sync-evidence" \
             > "$RUNNER_TEMP/perf-orchestrate-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-orchestrate-sync.json"

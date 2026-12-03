@@ -1983,7 +1983,7 @@ pub fn run_tui(
             redraw = true;
         }
         while let Ok(event) = orchestration_receiver.try_recv() {
-            apply_orchestration_event(&mut state, event);
+            apply_orchestration_event(&mut state, &store, event);
             redraw = true;
         }
         while let Ok(event) = native_rewind_receiver.try_recv() {
@@ -3040,7 +3040,11 @@ fn apply_engine_event(
     }
 }
 
-fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
+fn apply_orchestration_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: OrchestrationEvent,
+) {
     match event {
         OrchestrationEvent::Preview(preview) => {
             state.orchestration_pending = false;
@@ -3153,7 +3157,30 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 thread_id,
             } => {
                 let view = orchestration_worker(state, index, &title);
-                view.thread_id = Some(thread_id);
+                view.thread_id = Some(thread_id.clone());
+                if state.thread.id == thread_id {
+                    state.running = true;
+                } else {
+                    state.background_runs.entry(thread_id).or_default().running = true;
+                }
+            }
+            OrchestrationProgress::WorkerTextDelta { index, text, .. } => {
+                let thread_id = state
+                    .orchestration_workers
+                    .iter()
+                    .find(|worker| worker.index == index)
+                    .and_then(|worker| worker.thread_id.clone());
+                let Some(thread_id) = thread_id else {
+                    return;
+                };
+                if state.thread.id == thread_id {
+                    state.running = true;
+                    push_text_delta(&mut state.streaming_text, &text);
+                } else {
+                    let run = state.background_runs.entry(thread_id).or_default();
+                    run.running = true;
+                    push_text_delta(&mut run.streaming_text, &text);
+                }
             }
             OrchestrationProgress::WorkerStarted {
                 index,
@@ -3175,6 +3202,11 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                 commit,
                 error,
             } => {
+                let thread_id = state
+                    .orchestration_workers
+                    .iter()
+                    .find(|worker| worker.index == index)
+                    .and_then(|worker| worker.thread_id.clone());
                 let view = orchestration_worker(state, index, &title);
                 view.status = if status == "completed" {
                     commit
@@ -3185,6 +3217,22 @@ fn apply_orchestration_event(state: &mut TuiState, event: OrchestrationEvent) {
                     status
                 };
                 view.error = error;
+                if let Some(thread_id) = thread_id {
+                    if state.thread.id == thread_id {
+                        let history = store.lock().unwrap().list_messages(&thread_id).ok();
+                        if let Some(history) = history {
+                            state.history = history;
+                            state.streaming_text.clear();
+                            state.tool_lines.clear();
+                            state.live_subagents.clear();
+                        }
+                        state.running = false;
+                        state.submit_pending = false;
+                        state.queued_provider = None;
+                    } else {
+                        state.background_runs.remove(&thread_id);
+                    }
+                }
             }
             OrchestrationProgress::WorkerActivity {
                 index,
@@ -48379,6 +48427,7 @@ exit 1
         let worker_id = "thread-worker".to_string();
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerPlanReported {
                 thread_id: worker_id.clone(),
                 provider: ProviderId::Codex,
@@ -50462,6 +50511,7 @@ exit 1
         state.orchestration_pending = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Preview(Box::new(OrchestrationPreview {
                 goal: "split the work".to_string(),
                 plan,
@@ -50526,6 +50576,7 @@ exit 1
         state.orchestration_pending = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Done(Box::new(sample_report(None))),
         );
         assert!(!state.orchestration_pending);
@@ -50533,7 +50584,11 @@ exit 1
         assert!(state.notice.as_deref().unwrap_or("").contains("completed"));
 
         state.orchestration_pending = true;
-        apply_orchestration_event(&mut state, OrchestrationEvent::Failed("boom".to_string()));
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Failed("boom".to_string()),
+        );
         assert!(!state.orchestration_pending);
         assert!(state.orchestration_report.is_none());
         assert!(state.notice.as_deref().unwrap_or("").contains("boom"));
@@ -50632,6 +50687,7 @@ exit 1
         state.orchestration_pending = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::PlanReady {
                 summary: Some("two workers".to_string()),
                 tasks: vec![
@@ -50660,6 +50716,7 @@ exit 1
         assert_eq!(state.orchestration_workers[0].status, "queued");
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerStarted {
                 index: 1,
                 title: "first task".to_string(),
@@ -50670,6 +50727,7 @@ exit 1
         );
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerFinished {
                 index: 2,
                 title: "second task".to_string(),
@@ -50680,6 +50738,7 @@ exit 1
         );
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
                 index: 1,
                 title: "first task".to_string(),
@@ -50695,6 +50754,7 @@ exit 1
         );
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
                 index: 1,
                 title: "first task".to_string(),
@@ -50710,6 +50770,7 @@ exit 1
         for step in 0..10 {
             apply_orchestration_event(
                 &mut state,
+                &store,
                 OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
                     index: 1,
                     title: "first task".to_string(),
@@ -50736,6 +50797,143 @@ exit 1
         );
         assert!(text.contains("[2] second task"), "{text}");
         assert!(text.contains("failed | boom"), "{text}");
+    }
+
+    #[test]
+    fn worker_text_streams_in_the_open_thread_and_final_history_replaces_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        load_thread_state(&mut state, &store, worker.clone());
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker one".to_string(),
+            provider: ProviderId::Codex,
+            model: "gpt-test".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker one".to_string(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTextDelta {
+                index: 1,
+                title: "worker one".to_string(),
+                text: "WORKER LIVE".to_string(),
+            }),
+        );
+        assert!(state.running, "the open worker keeps its spinner");
+        assert_eq!(state.streaming_text, "WORKER LIVE");
+        let live_text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(live_text.contains("WORKER LIVE"), "{live_text}");
+
+        store
+            .lock()
+            .unwrap()
+            .add_message(&worker.id, 1, "assistant", Some("codex"), None, "WORKER OK")
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerFinished {
+                index: 1,
+                title: "worker one".to_string(),
+                status: "completed".to_string(),
+                commit: None,
+                error: None,
+            }),
+        );
+        assert!(!state.running);
+        assert!(state.streaming_text.is_empty());
+        let final_text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(final_text.contains("WORKER OK"), "{final_text}");
+        assert!(!final_text.contains("WORKER LIVE"), "{final_text}");
+
+        let background = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker two".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let mut background_state = test_state(home.path(), &store, Vec::new());
+        background_state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker two".to_string(),
+            provider: ProviderId::Claude,
+            model: "claude-test".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker two".to_string(),
+                thread_id: background.id.clone(),
+            }),
+        );
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTextDelta {
+                index: 1,
+                title: "worker two".to_string(),
+                text: "QUEUED LIVE".to_string(),
+            }),
+        );
+        assert_eq!(
+            background_state.background_runs[&background.id].streaming_text,
+            "QUEUED LIVE"
+        );
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerFinished {
+                index: 1,
+                title: "worker two".to_string(),
+                status: "completed".to_string(),
+                commit: None,
+                error: None,
+            }),
+        );
+        assert!(
+            !background_state
+                .background_runs
+                .contains_key(&background.id),
+            "a finished background worker is read from the store next time"
+        );
     }
 
     #[test]
@@ -50884,6 +51082,7 @@ exit 1
         state.orchestration_integrating = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Integrated(Box::new(sample_integrate_report())),
         );
         assert!(!state.orchestration_integrating);
@@ -50906,6 +51105,7 @@ exit 1
         state.orchestration_integrating = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::IntegrateFailed("boom".to_string()),
         );
         assert!(!state.orchestration_integrating);
@@ -50971,6 +51171,7 @@ exit 1
         state.orchestration_shipping = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::Shipped(Box::new(sample_ship_report())),
         );
         assert!(!state.orchestration_shipping);
@@ -51002,6 +51203,7 @@ exit 1
         state.orchestration_shipping = true;
         apply_orchestration_event(
             &mut state,
+            &store,
             OrchestrationEvent::ShipFailed("no git remote".to_string()),
         );
         assert!(!state.orchestration_shipping);

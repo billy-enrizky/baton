@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import shlex
 import shutil
 import subprocess
 import sys
@@ -18,11 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 
 DEFAULT_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
-WORKER_PROMPT = "Reply with exactly WORKER_OK. Do not use tools."
-FAKE_CODEX = '''#!/usr/bin/env python3
+FAKE_PROMPT = "Reply with a short confirmation. Do not use tools."
+REAL_PROMPT = "Reply with only the answer to nineteen plus twenty-three, as digits."
+REAL_ANSWER = "42"
+FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
 import sys
+import time
+from pathlib import Path
 
 if "app-server" not in sys.argv:
     print("codex 0.0.0")
@@ -36,6 +41,9 @@ def send(value):
 
 native_id = f"fake-native-{os.getpid()}"
 turns = 0
+release_dir = os.environ.get("BATON_PROBE_RELEASE_DIR")
+
+
 for line in sys.stdin:
     try:
         frame = json.loads(line)
@@ -55,6 +63,22 @@ for line in sys.stdin:
         turns += 1
         turn_id = f"fake-turn-{turns}"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+        if release_dir:
+            send({
+                "jsonrpc": "2.0",
+                "method": "item/agentMessage/delta",
+                "params": {
+                    "threadId": native_id,
+                    "turnId": turn_id,
+                    "itemId": f"fake-live-message-{turns}",
+                    "delta": "WORKER_LIVE",
+                },
+            })
+            Path(release_dir, f"live-{os.getpid()}-{turns}.ready").write_text("ready")
+            release = Path(release_dir, "release")
+            deadline = time.time() + 30
+            while not release.exists() and time.time() < deadline:
+                time.sleep(0.05)
         send({
             "jsonrpc": "2.0",
             "method": "item/agentMessage/delta",
@@ -62,7 +86,7 @@ for line in sys.stdin:
                 "threadId": native_id,
                 "turnId": turn_id,
                 "itemId": f"fake-message-{turns}",
-                "delta": "WORKER_OK",
+                "delta": "WORKER_DONE",
             },
         })
         send({
@@ -73,7 +97,7 @@ for line in sys.stdin:
                 "turn": {
                     "id": turn_id,
                     "status": "completed",
-                    "items": [{"type": "agentMessage", "id": f"fake-message-{turns}", "text": "WORKER_OK"}],
+                    "items": [{"type": "agentMessage", "id": f"fake-message-{turns}", "text": "WORKER_DONE"}],
                 },
             },
         })
@@ -89,7 +113,7 @@ def plan_tasks(fake_codex: bool) -> list[dict[str, str]]:
             "title": title,
             "provider": "codex",
             "model": DEFAULT_MODEL,
-            "prompt": WORKER_PROMPT,
+            "prompt": FAKE_PROMPT if fake_codex else REAL_PROMPT,
         }
         for title in titles
     ]
@@ -123,17 +147,33 @@ def main() -> int:
         help="put a scripted codex app-server first on PATH, with two workers and no model spend",
     )
     parser.add_argument("--max-dispatch-ms", type=int, default=1000)
+    parser.add_argument("--max-deep-dive-ms", type=int, default=1000)
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
     tasks = plan_tasks(args.fake_codex)
     titles = [task["title"] for task in tasks]
+    final_marker = "WORKER_DONE" if args.fake_codex else REAL_ANSWER
 
     home = Path(tempfile.mkdtemp(prefix="baton-orchestrate-home-"))
     repo = Path(tempfile.mkdtemp(prefix="baton-orchestrate-repo-"))
     fake_bin = Path(tempfile.mkdtemp(prefix="baton-orchestrate-bin-")) if args.fake_codex else None
+    release_dir = (
+        Path(tempfile.mkdtemp(prefix="baton-orchestrate-release-"))
+        if args.fake_codex
+        else None
+    )
     if fake_bin is not None:
+        agent = fake_bin / "fake_codex.py"
+        agent.write_text(FAKE_CODEX)
+        agent.chmod(0o755)
+        calls = fake_bin / "calls.log"
+        errors = fake_bin / "errors.log"
         codex = fake_bin / "codex"
-        codex.write_text(FAKE_CODEX)
+        codex.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
+            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(agent))} \"$@\" 2>> {shlex.quote(str(errors))}\n"
+        )
         codex.chmod(0o755)
     git(repo, "init", "-q")
     git(repo, "config", "user.email", "probe@example.com")
@@ -156,6 +196,8 @@ def main() -> int:
         env["EDITOR"] = "/bin/true"
         if fake_bin is not None:
             env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
+        if release_dir is not None:
+            env["BATON_PROBE_RELEASE_DIR"] = str(release_dir)
         os.execvpe(
             str(binary),
             [str(binary), "--yolo", "--mode", "single", "-C", str(repo)],
@@ -215,10 +257,33 @@ def main() -> int:
             screen_text(transcript, args.width, args.height)
         )
         os.write(master, b"\r")
-        opened = wait_for("WORKER_OK", args.timeout, "worker_reply")
+        deep_dive_sent = time.time()
+        live_seen = True
+        live_before_final = True
+        if args.fake_codex:
+            live_seen = wait_for(
+                "WORKER_LIVE", args.max_deep_dive_ms / 1000, "worker_live"
+            )
+            live_before_final = live_seen and final_marker not in screen_text(
+                transcript, args.width, args.height
+            )
+            if release_dir is not None:
+                (release_dir / "release").write_text("release")
+        final_seen = wait_for(final_marker, args.timeout, "worker_reply")
+        live_replaced = True
+        if args.fake_codex and live_seen:
+            live_replaced = wait_until(
+                lambda text: "WORKER_LIVE" not in text,
+                args.max_deep_dive_ms / 1000,
+                "live_replaced",
+            )
+        final_visible = final_seen and final_marker in screen_text(
+            transcript, args.width, args.height
+        )
         (evidence / "screen-worker-thread.txt").write_text(
             screen_text(transcript, args.width, args.height)
         )
+        (evidence / "transcript.raw").write_bytes(bytes(transcript))
         metrics = {
             "orchestrating_ms": int((marks["orchestrating"] - sent) * 1000)
             if "orchestrating" in marks
@@ -243,8 +308,16 @@ def main() -> int:
             "all_workers_seen": all_workers_seen,
             "picker": picker,
             "thread_row": thread_row,
-            "opened": opened,
+            "deep_dive_live_ms": int((marks["worker_live"] - deep_dive_sent) * 1000)
+            if "worker_live" in marks
+            else None,
+            "live_seen": live_seen,
+            "live_before_final": live_before_final,
+            "final_seen": final_seen,
+            "final_visible": final_visible,
+            "live_replaced": live_replaced,
             "max_dispatch_ms": args.max_dispatch_ms,
+            "max_deep_dive_ms": args.max_deep_dive_ms,
         }
     finally:
         try:
@@ -256,7 +329,16 @@ def main() -> int:
         shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(repo, ignore_errors=True)
         if fake_bin is not None:
+            calls = fake_bin / "calls.log"
+            if calls.exists():
+                shutil.copyfile(calls, evidence / "codex-calls.log")
+            errors = fake_bin / "errors.log"
+            if errors.exists():
+                shutil.copyfile(errors, evidence / "codex-errors.log")
             shutil.rmtree(fake_bin, ignore_errors=True)
+        if release_dir is not None:
+            (release_dir / "release").write_text("release")
+            shutil.rmtree(release_dir, ignore_errors=True)
 
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
     (Path(args.evidence_dir) / "orchestrate-worker-probe-latest.path").write_text(
@@ -277,8 +359,17 @@ def main() -> int:
         and metrics["picker_ms"] <= budget
         and metrics.get("thread_row_ms") is not None
         and metrics["thread_row_ms"] <= budget
-        and metrics.get("opened") is True
+        and metrics.get("final_seen") is True
     )
+    if args.fake_codex:
+        ok = (
+            ok
+            and metrics.get("deep_dive_live_ms") is not None
+            and metrics["deep_dive_live_ms"] <= args.max_deep_dive_ms
+            and metrics.get("live_before_final") is True
+            and metrics.get("live_replaced") is True
+            and metrics.get("final_visible") is True
+        )
     return 0 if ok else 1
 
 

@@ -14,4 +14,4 @@ Grok 1.0.89 accepts `session/set_mode` with `default` and `plan`. It rejects
 `unknown mode id`. Baton therefore sends an explicit supported mode before the
 prompt and refuses an explicit mode Grok cannot apply instead of silently
 running in default mode. Default is tolerated when no non-default mode is
-known; a failed reset from a known permissive mode is refused.
+known; a failed reset from a known non-default mode is refused.

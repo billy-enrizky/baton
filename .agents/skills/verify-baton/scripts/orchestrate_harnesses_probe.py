@@ -209,6 +209,8 @@ def main() -> int:
             "reply_seen": reply,
             "max_dispatch_ms": args.max_dispatch_ms,
         }
+        if not picker or not threads:
+            metrics["screen_dispatched"] = read_screen()
         (evidence / "screen-worker.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
     finally:

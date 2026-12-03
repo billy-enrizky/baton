@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import json
 import os
 import pty
@@ -232,11 +233,12 @@ def main() -> int:
     transcript = bytearray()
     screen = Screen(args.width, args.height)
     screen_offset = 0
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def read_screen() -> str:
         nonlocal screen_offset
         if screen_offset < len(transcript):
-            screen.feed(bytes(transcript[screen_offset:]).decode("utf-8", "replace"))
+            screen.feed(decoder.decode(bytes(transcript[screen_offset:]), final=False))
             screen_offset = len(transcript)
         return "\n".join(screen.lines())
 
@@ -367,7 +369,12 @@ def main() -> int:
             "picker_ms": int((marks["picker"] - workers_sent) * 1000)
             if "picker" in marks
             else None,
-            "thread_row_ms": int((marks["thread_row"] - marks["picker"]) * 1000)
+            "thread_row_ms": int((marks["thread_row"] - workers_sent) * 1000)
+            if "thread_row" in marks
+            else None,
+            "thread_row_after_picker_ms": int(
+                (marks["thread_row"] - marks["picker"]) * 1000
+            )
             if "thread_row" in marks and "picker" in marks
             else None,
             "opened": opened,

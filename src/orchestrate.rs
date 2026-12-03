@@ -458,7 +458,10 @@ fn worker_message_row(line: &str) -> Option<String> {
         return None;
     }
     let text = value.get("text").and_then(serde_json::Value::as_str)?;
-    Some(bounded_activity_text(text))
+    if text.is_empty() {
+        return None;
+    }
+    Some(bounded_stream_text(text))
 }
 
 /// Drop a terminal escape sequence, including its CSI body, so a provider's
@@ -2013,6 +2016,7 @@ fn run_worker_inner(
         .env("BATON_DISABLE_SKILL_DISPATCH", "1");
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
     // tool and message rows keeps the transcript honest while it runs.
+    let saw_text_delta = AtomicBool::new(false);
     let relay = |line: &str| {
         if let Some(thread_id) = worker_thread_row(line) {
             emit(
@@ -2026,6 +2030,7 @@ fn run_worker_inner(
             return;
         }
         if let Some(text) = worker_text_delta(line) {
+            saw_text_delta.store(true, Ordering::Relaxed);
             emit(
                 progress,
                 OrchestrationProgress::WorkerTextDelta {
@@ -2052,14 +2057,16 @@ fn run_worker_inner(
             return;
         }
         if let Some(text) = worker_message_row(line) {
-            emit(
-                progress,
-                OrchestrationProgress::WorkerMessage {
-                    index: index + 1,
-                    title: task.title.clone(),
-                    text,
-                },
-            );
+            if !saw_text_delta.load(Ordering::Relaxed) {
+                emit(
+                    progress,
+                    OrchestrationProgress::WorkerMessage {
+                        index: index + 1,
+                        title: task.title.clone(),
+                        text,
+                    },
+                );
+            }
         }
     };
     let output = run_command_cancellable_streaming(command, cancel, &relay);
@@ -4921,6 +4928,7 @@ printf worker > worker.txt"#,
         assert_eq!(worker_message_row(text).as_deref(), Some("the answer"));
         for ignored in [
             r#"{"type":"tool_started","tool":"shell"}"#,
+            r#"{"type":"assistant_text","text":""}"#,
             r#"{"type":"text_delta","text":"a"}"#,
             r#"{"type":"provider_turn_id","id":"x"}"#,
             r#"{"type":"result","phase":"completed"}"#,
@@ -4935,13 +4943,20 @@ printf worker > worker.txt"#,
     fn worker_message_text_is_capped_and_clean() {
         let long = format!(
             r#"{{"type":"assistant_text","text":"{}"}}"#,
-            "x".repeat(400)
+            "x".repeat(20_000)
         );
         let text = worker_message_row(&long).expect("row");
-        assert_eq!(text.chars().count(), 163, "160 chars plus three dots");
+        assert_eq!(
+            text.chars().count(),
+            16 * 1024 + "[...truncated]".chars().count()
+        );
+        assert!(text.ends_with("[...truncated]"));
         let messy = r#"{"type":"assistant_text","text":"a\u001b[31m   b   c"}"#;
         let text = worker_message_row(messy).expect("row");
-        assert_eq!(text, "a b c", "control codes and extra spacing are gone");
+        assert_eq!(
+            text, "a   b   c",
+            "control codes are gone and spacing stays"
+        );
     }
 
     #[test]

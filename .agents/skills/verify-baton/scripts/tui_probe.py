@@ -65,11 +65,13 @@ class Screen:
         self.grid = [[" "] * width for _ in range(height)]
         self.row = 0
         self.col = 0
+        self.pending = ""
 
     def clear(self) -> None:
         self.grid = [[" "] * self.width for _ in range(self.height)]
         self.row = 0
         self.col = 0
+        self.pending = ""
 
     def scroll(self) -> None:
         self.grid.pop(0)
@@ -137,26 +139,40 @@ class Screen:
             self.row = max(0, min(self.height - 1, (first or 1) - 1))
 
     def feed(self, text: str) -> None:
+        if self.pending:
+            text = self.pending + text
+            self.pending = ""
         index = 0
         while index < len(text):
             char = text[index]
-            if char == "\x1b":
+            if char != "\x1b":
+                self.put(char)
+                index += 1
+                continue
+            if index + 1 >= len(text):
+                self.pending = text[index:]
+                return
+            following = text[index + 1]
+            if following == "[":
                 match = re.match(r"\x1b\[([0-9;?<>]*)([@-~])", text[index:])
                 if match:
                     self.csi(match.group(1), match.group(2))
                     index += len(match.group(0))
                     continue
-                match = re.match(r"\x1b\][^\x07]*\x07", text[index:])
+                rest = text[index:]
+                if re.fullmatch(r"\x1b\[[0-9;?<>]*", rest):
+                    self.pending = rest
+                    return
+                index += 2
+                continue
+            if following == "]":
+                match = re.match(r"\x1b\][^\x07]*(?:\x07|\x1b\\)", text[index:])
                 if match:
                     index += len(match.group(0))
                     continue
-                if index + 1 < len(text):
-                    index += 2
-                    continue
-                index += 1
-                continue
-            self.put(char)
-            index += 1
+                self.pending = text[index:]
+                return
+            index += 2
 
     def lines(self) -> list[str]:
         return ["".join(row).rstrip() for row in self.grid]

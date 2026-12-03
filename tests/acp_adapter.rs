@@ -316,7 +316,7 @@ async fn fake_acp_agent_exits_with_question(
                 )
                 .await;
             }
-            "session/set_model" | "session/set_config_option" => {
+            "session/set_mode" | "session/set_model" | "session/set_config_option" => {
                 send(
                     &mut write,
                     json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -420,7 +420,7 @@ async fn fake_acp_plan(
                 )
                 .await;
             }
-            "session/set_model" | "session/set_config_option" => {
+            "session/set_mode" | "session/set_model" | "session/set_config_option" => {
                 send(
                     &mut write,
                     json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -1092,7 +1092,8 @@ async fn fake_acp_agent_with_permission(
         let method = frame.get("method").and_then(Value::as_str).unwrap_or("").to_string();
         let id = frame.get("id").cloned();
         match method.as_str() {
-            "initialize" | "session/resume" | "session/load" | "session/set_model" => {
+            "initialize" | "session/resume" | "session/load" | "session/set_mode"
+            | "session/set_model" | "session/set_config_option" => {
                 send(
                     &mut write,
                     json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -1607,7 +1608,7 @@ async fn fake_acp_counting(
                 )
                 .await;
             }
-            "session/set_model" | "session/set_config_option" => {
+            "session/set_mode" | "session/set_model" | "session/set_config_option" => {
                 send(
                     &mut write,
                     json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
@@ -2388,15 +2389,14 @@ async fn a_silent_config_option_falls_back_within_one_second() {
     let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
-    adapter
-        .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
-        .await
-        .expect("the fallback mode turn completes");
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "the silent config path exceeded the sync budget: {:?}",
-        started.elapsed()
-    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        adapter.start_turn(mode_input(PermissionMode::Plan), None, event_sender),
+    )
+    .await
+    .expect("the silent config path exceeded the sync budget")
+    .expect("the fallback mode turn completes");
+    assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(
         events.lock().unwrap().as_slice(),
         ["set_mode:plan", "prompt"]
@@ -2404,7 +2404,7 @@ async fn a_silent_config_option_falls_back_within_one_second() {
 }
 
 #[tokio::test]
-async fn two_silent_mode_shapes_still_finish_within_one_second() {
+async fn two_silent_mode_shapes_fail_closed_within_one_second() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut options = accepted_mode_options();
     options.config_option = false;
@@ -2414,16 +2414,21 @@ async fn two_silent_mode_shapes_still_finish_within_one_second() {
     let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let started = std::time::Instant::now();
-    adapter
-        .start_turn(mode_input(PermissionMode::Default), None, event_sender)
-        .await
-        .expect("a default turn proceeds when no non-default mode is known");
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        adapter.start_turn(mode_input(PermissionMode::Default), None, event_sender),
+    )
+    .await
+    .expect("two silent shapes exceeded the sync budget")
+    .expect_err("an unconfirmed default mode is refused");
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "two silent shapes exceeded the sync budget: {:?}",
-        started.elapsed()
+        error
+            .to_string()
+            .contains("cannot reset from unknown to default mode"),
+        "{error}"
     );
-    assert_eq!(events.lock().unwrap().as_slice(), ["prompt"]);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(events.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

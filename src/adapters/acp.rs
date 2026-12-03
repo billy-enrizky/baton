@@ -804,6 +804,10 @@ fn model_options(setup: &Value) -> Vec<String> {
     models
 }
 
+fn request_timed_out(error: &anyhow::Error) -> bool {
+    error.to_string().contains("acp request timed out:")
+}
+
 fn reported_mode_id(value: &Value) -> Option<&str> {
     value
         .get("modes")
@@ -1182,7 +1186,6 @@ impl AcpAdapter {
     ) -> Result<()> {
         let mode_id = acp_mode_id(self.builtin, mode);
         let default = mode == PermissionMode::Default;
-        let previous = remembered_mode(&self.session_modes, session_id);
         // Config options are ACP's preferred shape, but a successful RPC is
         // only proof when it reports the requested value. The set_mode
         // fallback gets a longer local timeout.
@@ -1210,9 +1213,17 @@ impl AcpAdapter {
                     remember_mode(&self.session_modes, session_id, Some(current));
                     format!("did not enter {} mode", mode)
                 }
-                None => format!("did not enter {} mode", mode),
+                None => {
+                    remember_mode(&self.session_modes, session_id, Some("unknown"));
+                    format!("did not enter {} mode", mode)
+                }
             },
-            Err(error) => error.to_string(),
+            Err(error) => {
+                if request_timed_out(error) {
+                    remember_mode(&self.session_modes, session_id, Some("unknown"));
+                }
+                error.to_string()
+            }
         };
         let mode_result = self
             .request_with_timeout(
@@ -1228,12 +1239,15 @@ impl AcpAdapter {
         }
         let mode_problem = mode_result
             .err()
-            .map(|error| error.to_string())
+            .map(|error| {
+                if request_timed_out(&error) {
+                    remember_mode(&self.session_modes, session_id, Some("unknown"));
+                }
+                error.to_string()
+            })
             .unwrap_or_else(|| "mode request failed".to_string());
-        if default && previous.as_deref() == Some("default") {
-            return Ok(());
-        }
-        if default && previous.is_none() {
+        let previous = remembered_mode(&self.session_modes, session_id);
+        if default && matches!(previous.as_deref(), None | Some("default")) {
             return Ok(());
         }
         if default {

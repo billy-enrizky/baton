@@ -4019,7 +4019,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": 2, "authMethods": []}})
     elif method == "session/new":
         send({"jsonrpc": "2.0", "id": ident, "result": {"sessionId": "fake-session"}})
-    elif method == "session/set_model":
+    elif method in ("session/set_model", "session/set_mode", "session/set_config_option"):
         send({"jsonrpc": "2.0", "id": ident, "result": {}})
     elif method == "session/prompt":
         send({"jsonrpc": "2.0", "method": "session/update", "params": {

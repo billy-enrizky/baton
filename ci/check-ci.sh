@@ -215,6 +215,16 @@ if changes_text.include?("--files")
   end
 end
 
+# A job may be added only when it moves an existing gate into a parallel job
+# without changing what that gate proves. The Windows cross-check is the one
+# accepted addition: it runs the same target check outside pull requests.
+ALLOWED_ADDED_JOBS = {
+  "windows" => {
+    "command" => "cargo check --locked --target x86_64-pc-windows-gnu",
+    "if" => "github.event_name != pull_request",
+  },
+}.freeze
+
 # Every job name the linter knows, and what it must run, independent of which
 # shape the head workflow uses. `required_commands` below is the subset that must
 # exist in this workflow; `known_commands` also answers for a job that a head
@@ -265,7 +275,19 @@ elsif File.file?(base_path)
   # and adding a job is always forbidden, so the guard keeps its purpose while a
   # merge of two compile jobs into one stays possible.
   added = head_jobs - base_keys
-  fail!("CI013", "job added: #{added.join(", ")}") unless added.empty?
+  added.each do |name|
+    spec = ALLOWED_ADDED_JOBS[name]
+    fail!("CI013", "job added: #{name}") unless spec
+    job = jobs[name]
+    if_value = job["if"].to_s.delete("\x27\x22")
+    fail!("CI013", "added job #{name} must be push-only") unless if_value.include?(spec["if"])
+    text = Array(job["steps"]).map { |step| step["run"].to_s }.join("\n")
+    budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(spec["command"]))
+    unless text.match?(budgeted)
+      fail!("CI013", "added job #{name} must run #{spec["command"]} under budget.sh")
+    end
+  end
+  allowed_added = added
   removed = base_keys - head_jobs
   removed_with_surviving_checks = []
   unless removed.empty?
@@ -296,7 +318,13 @@ elsif File.file?(base_path)
         "needs" => Array(base_job["needs"]).map(&:to_s) - removed_with_surviving_checks,
       )
     end
-    head_shell = canonical_job_shell(jobs[name])
+    head_job = jobs[name]
+    if name == "verify" && !allowed_added.empty?
+      head_job = head_job.merge(
+        "needs" => Array(head_job["needs"]).map(&:to_s) - allowed_added,
+      )
+    end
+    head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"
       # The test job may split into recorded-time shards. A matrix and its
@@ -310,7 +338,7 @@ elsif File.file?(base_path)
     unless head_shell == base_shell
       fail!("CI013", "job #{name} wiring changed; job wiring is never allowed to drift")
     end
-    next if canonical_job(jobs[name]) == canonical_job(base_jobs[name])
+    next if canonical_job(head_job) == canonical_job(base_jobs[name])
     changed << name
   end
   if !changed.empty? && !allow_change

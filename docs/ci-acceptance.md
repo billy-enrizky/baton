@@ -815,3 +815,13 @@ not link, but a build script may still need a C compiler), or cache the mingw
 package set. Do not move it back into Check: that restores the 87-second Check
 critical path. Do not drop the target from push runs without an explicit,
 recorded decision.
+
+## 2026-12-03 Sync budget in the Performance workflow
+
+The fake configured-agent probe now asserts that a submitted prompt produces a
+reply on screen within 1000 ms after a 750 ms warm settle. Three local runs
+measured 500, 649, and 753 ms. The nightly Performance workflow runs the probe
+with `--max-reply-ms 1000`, so a submit or render regression fails a job. This
+is the first input-latency budget enforced by a workflow rather than by a hand
+run; typing, slash, and idle CPU budgets remain nightly checks.
+

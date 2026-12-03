@@ -126,3 +126,13 @@ it shows the worker's own reply.
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence
 ```
+
+The configured-agent probe also enforces the one-second sync budget. It waits
+750 ms for the warm runtime, types one prompt, and fails when the fake reply is
+not on screen within 1000 ms. The nightly Performance workflow runs it, so a
+submit or render regression fails a job instead of relying on a hand run.
+
+```sh
+.agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
+  --binary target/debug/baton --max-reply-ms 1000
+```

@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod antigravity_profile;
 pub mod adapters;
 pub mod attach;
 pub mod audit;

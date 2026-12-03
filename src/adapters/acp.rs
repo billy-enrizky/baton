@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    standard_approval_choices, AdapterLifecycle, AdapterTurnGuard, BatonAdapter, LineReader,
-    LineWriter, ModelListInput, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
+    standard_approval_choices, AdapterLifecycle, AdapterState, AdapterTurnGuard, BatonAdapter,
+    LineReader, LineWriter, ModelListInput, TransportHalves, TurnEvent, TurnEventSender,
+    TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -27,6 +28,9 @@ struct AcpRuntime {
     current_emit: AsyncMutex<Option<TurnEventSender>>,
     active_session: AsyncMutex<Option<String>>,
     session_cwd: AsyncMutex<Option<PathBuf>>,
+    /// The last mode Baton knows for each session. A failed default reset is
+    /// tolerated only when no permissive mode is known to be active.
+    session_modes: Mutex<HashMap<String, String>>,
     /// The initialize handshake and its one-time authenticate run once per
     /// process, not once per turn.
     initialized: AtomicBool,
@@ -800,6 +804,44 @@ fn model_options(setup: &Value) -> Vec<String> {
     models
 }
 
+fn reported_mode_id(value: &Value) -> Option<&str> {
+    value
+        .get("modes")
+        .and_then(|modes| modes.get("currentModeId"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .get("configOptions")
+                .and_then(Value::as_array)
+                .and_then(|options| {
+                    options
+                        .iter()
+                        .find(|option| option.get("id").and_then(Value::as_str) == Some("mode"))
+                })
+                .and_then(|option| option.get("currentValue"))
+                .and_then(Value::as_str)
+        })
+}
+
+fn remember_mode(runtime: &AcpRuntime, session_id: &str, mode_id: Option<&str>) {
+    if let Some(mode_id) = mode_id {
+        runtime
+            .session_modes
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), mode_id.to_string());
+    }
+}
+
+fn remembered_mode(runtime: &AcpRuntime, session_id: &str) -> Option<String> {
+    runtime
+        .session_modes
+        .lock()
+        .unwrap()
+        .get(session_id)
+        .cloned()
+}
+
 fn parse_usage(usage: &Value) -> TurnUsage {
     TurnUsage {
         input_tokens: usage.get("inputTokens").and_then(Value::as_i64).unwrap_or(0),
@@ -1026,6 +1068,7 @@ impl AcpAdapter {
                 current_emit: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
                 session_cwd: AsyncMutex::new(None),
+                session_modes: Mutex::new(HashMap::new()),
                 initialized: AtomicBool::new(false),
                 warm_session: AsyncMutex::new(None),
             });
@@ -1138,6 +1181,7 @@ impl AcpAdapter {
         let mode_id = acp_mode_id(self.builtin, mode);
         let default = mode == PermissionMode::Default;
         let plan = mode == PermissionMode::Plan;
+        let previous = remembered_mode(runtime, session_id);
         let timeout = std::time::Duration::from_secs(2);
         let option = json!({
             "sessionId": session_id,
@@ -1170,7 +1214,15 @@ impl AcpAdapter {
                 };
                 match fallback {
                     Ok(response) => (response, !prefer_option),
-                    Err(_) if default => return Ok(()),
+                    Err(_) if default && previous.as_deref() == Some("default") => return Ok(()),
+                    Err(_) if default && previous.is_none() => return Ok(()),
+                    Err(fallback) if default => {
+                        return Err(anyhow::anyhow!(
+                            "{} cannot reset from {} to default mode: {error}; {fallback}",
+                            self.key,
+                            previous.as_deref().unwrap_or("an unknown mode")
+                        ))
+                    }
                     Err(fallback) => {
                         return Err(anyhow::anyhow!(
                             "{} cannot enter {} mode: {error}; {fallback}",
@@ -1192,10 +1244,15 @@ impl AcpAdapter {
                 })
                 .and_then(|option| option.get("currentValue"))
                 .and_then(Value::as_str);
-            if current.is_some_and(|current| current != mode_id) || (plan && current.is_none()) {
+            if current.is_some_and(|current| current != mode_id) {
+                remember_mode(runtime, session_id, current);
+                anyhow::bail!("{} did not enter {} mode", self.key, mode);
+            }
+            if plan && current.is_none() {
                 anyhow::bail!("{} did not enter {} mode", self.key, mode);
             }
         }
+        remember_mode(runtime, session_id, Some(mode_id));
         Ok(())
     }
 
@@ -1280,6 +1337,7 @@ impl BatonAdapter for AcpAdapter {
             )
             .await?;
         if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
+            remember_mode(&runtime, session_id, reported_mode_id(&created));
             *runtime.warm_session.lock().await = Some(WarmSession {
                 cwd: input.cwd.clone(),
                 session_id: session_id.to_string(),
@@ -1302,6 +1360,7 @@ impl BatonAdapter for AcpAdapter {
         let Some(session_id) = created.get("sessionId").and_then(Value::as_str) else {
             anyhow::bail!("acp agent did not return a session id");
         };
+        remember_mode(&runtime, session_id, reported_mode_id(&created));
         *runtime.warm_session.lock().await = Some(WarmSession {
             cwd: input.cwd,
             session_id: session_id.to_string(),
@@ -1334,13 +1393,18 @@ impl BatonAdapter for AcpAdapter {
                 runtime.warm_session.lock().await.take();
                 *runtime.active_session.lock().await = Some(session.native_session_id.clone());
                 let params = json!({ "sessionId": session.native_session_id, "cwd": input.cwd, "mcpServers": [] });
-                if self
+                let resumed = match self
                     .request(&runtime, "session/resume", params.clone())
                     .await
-                    .is_err()
                 {
-                    self.request(&runtime, "session/load", params).await?;
-                }
+                    Ok(response) => response,
+                    Err(_) => self.request(&runtime, "session/load", params).await?,
+                };
+                remember_mode(
+                    &runtime,
+                    &session.native_session_id,
+                    reported_mode_id(&resumed),
+                );
                 session.native_session_id
             }
             None => {
@@ -1351,7 +1415,10 @@ impl BatonAdapter for AcpAdapter {
                         let params = json!({ "cwd": input.cwd, "mcpServers": [] });
                         let created = self.request(&runtime, "session/new", params).await?;
                         match created.get("sessionId").and_then(Value::as_str) {
-                            Some(session_id) => session_id.to_string(),
+                            Some(session_id) => {
+                                remember_mode(&runtime, session_id, reported_mode_id(&created));
+                                session_id.to_string()
+                            }
                             None => anyhow::bail!("acp agent did not return a session id"),
                         }
                     }
@@ -1367,6 +1434,13 @@ impl BatonAdapter for AcpAdapter {
             .await?;
         self.select_mode(&runtime, &session_id, input.permission_mode)
             .await?;
+        if self.lifecycle.state() == AdapterState::Cancelling {
+            *runtime.active_session.lock().await = None;
+            let _ = emit.send(TurnEvent::TurnInterrupted {
+                reason: Some("cancelled during mode selection".into()),
+            });
+            return Ok(());
+        }
 
         let prompt_params = json!({
             "sessionId": session_id,
@@ -1403,6 +1477,13 @@ impl BatonAdapter for AcpAdapter {
                     }
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                    if variant == "current_mode_update" {
+                        remember_mode(
+                            &runtime,
+                            &session_id,
+                            update.get("currentModeId").and_then(Value::as_str),
+                        );
+                    }
                     match variant {
                         "state_update" => {
                             let state = update.get("state").and_then(Value::as_str).unwrap_or("");
@@ -1441,6 +1522,13 @@ impl BatonAdapter for AcpAdapter {
                                 }
                                 let update = params.get("update").cloned().unwrap_or(Value::Null);
                                 let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                                if variant == "current_mode_update" {
+                                    remember_mode(
+                                        &runtime,
+                                        &session_id,
+                                        update.get("currentModeId").and_then(Value::as_str),
+                                    );
+                                }
                                 if variant == "state_update" {
                                     if let Some(state_usage) = update.get("usage") {
                                         usage = Some(parse_usage(state_usage));

@@ -13,5 +13,5 @@ Grok 1.0.89 accepts `session/set_mode` with `default` and `plan`. It rejects
 `acceptEdits`, `accept-edits`, `auto`, `bypassPermissions`, and `dontAsk` with
 `unknown mode id`. Baton therefore sends an explicit supported mode before the
 prompt and refuses an explicit mode Grok cannot apply instead of silently
-running in default mode. The default mode remains tolerant of harnesses that
-expose no mode methods.
+running in default mode. Default is tolerated when no non-default mode is
+known; a failed reset from a known permissive mode is refused.

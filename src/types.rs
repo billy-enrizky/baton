@@ -327,6 +327,20 @@ pub struct NamedRateLimitWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RateLimitSpend {
+    /// `usd` or `credit`. An older server omits this for credits.
+    pub unit: String,
+    /// Decimal amount, or `unlimited` when the provider has no cap.
+    pub limit: String,
+    pub used: String,
+    pub remaining_percent: i64,
+    /// Unix seconds reported by the provider.
+    pub resets_at: Option<i64>,
+    /// The provider reports that its spend control has been reached.
+    pub reached: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RateLimitInfo {
     pub plan_type: Option<String>,
     pub primary: Option<RateLimitWindow>,
@@ -337,6 +351,9 @@ pub struct RateLimitInfo {
     /// primary and secondary pair. An older stored snapshot reads as empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<NamedRateLimitWindow>,
+    /// Gateway or workspace spend control, when the provider reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<RateLimitSpend>,
     /// When Baton received the snapshot, as an RFC 3339 timestamp.
     pub reported_at: String,
 }

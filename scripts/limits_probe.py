@@ -57,10 +57,18 @@ for line in sys.stdin:
                 handle.write(f"{reads}\\n")
         used = 12 if reads == 1 else 34
         snapshot = {
-            "planType": "plus",
+            "limitName": "Gateway",
             "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1767000000},
             "secondary": {"usedPercent": 48, "windowDurationMins": 10080, "resetsAt": None},
             "credits": {"hasCredits": True, "unlimited": False, "balance": "12.50"},
+            "individualLimit": {
+                "unit": "usd",
+                "limit": "25000",
+                "used": "8000" if reads == 1 else "12000",
+                "remainingPercent": 68 if reads == 1 else 52,
+                "resetsAt": 1767000000,
+            },
+            "spendControlReached": False,
         }
         send({
             "jsonrpc": "2.0",
@@ -160,7 +168,24 @@ def main() -> int:
         pump(master, 1.0, transcript)
 
         os.write(master, b"/limits\r")
-        first = wait_for_screen(master, "12% used", args.timeout, args.width, args.height, transcript)
+        first = wait_for_screen(
+            master,
+            "12% used",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if first is None:
+            raise RuntimeError("the first live snapshot did not render")
+        first = wait_for_screen(
+            master,
+            "spend | 8000 / 25000 USD used | 68% remaining",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
         if first is None:
             raise RuntimeError("the first live snapshot did not render")
         pump(master, 0.3, transcript)
@@ -172,7 +197,24 @@ def main() -> int:
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
         os.write(master, b"/limits\r")
-        second = wait_for_screen(master, "34% used", args.timeout, args.width, args.height, transcript)
+        second = wait_for_screen(
+            master,
+            "34% used",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
+        if second is None:
+            raise RuntimeError("the second live snapshot did not render")
+        second = wait_for_screen(
+            master,
+            "spend | 12000 / 25000 USD used | 52% remaining",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        )
         if second is None:
             raise RuntimeError("the second live snapshot did not render")
         pump(master, 0.3, transcript)

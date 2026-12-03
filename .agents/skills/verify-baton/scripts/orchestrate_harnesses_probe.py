@@ -55,6 +55,9 @@ def main() -> int:
     parser.add_argument("--max-dispatch-ms", type=int, default=1000)
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
+    if not binary.is_file():
+        print(json.dumps({"passed": False, "error": f"missing binary: {binary}"}))
+        return 2
 
     root = Path(tempfile.mkdtemp(prefix="baton-orchestrate-harnesses-"))
     home = root / "home"
@@ -135,8 +138,14 @@ def main() -> int:
         return all(f"[{index}] {case} worker" in text for index, (case, *_rest) in enumerate(CASES, 1))
 
     def all_thread_rows(text: str) -> bool:
-        rows = [line for line in text.splitlines() if re.search(r"\d+ \[[^\]]+\] .+ \| .+ \| thread [0-9a-f]{8}", line)]
-        return len(rows) == len(CASES)
+        for index, (case, provider, model, _source) in enumerate(CASES, 1):
+            pattern = (
+                rf"{index} \[[^\]]+\] {re.escape(case)} worker \| "
+                rf"{re.escape(provider)}/{re.escape(model)} \| thread [0-9a-f]{{8}}"
+            )
+            if not re.search(pattern, text):
+                return False
+        return True
 
     def marker_in_worker_transcript(text: str) -> bool:
         lines = text.splitlines()
@@ -172,7 +181,8 @@ def main() -> int:
         workers_sent = time.time()
         picker = wait_for("workers (", args.max_dispatch_ms / 1000, "picker")
         threads = wait_until(all_thread_rows, args.max_dispatch_ms / 1000, "threads")
-        (evidence / "screen-workers.txt").write_text(read_screen())
+        picker_screen = read_screen()
+        (evidence / "screen-workers.txt").write_text(picker_screen)
 
         # Open the Claude worker, a non-Codex adapter family.
         os.write(master, b"\x1b[B")
@@ -210,7 +220,7 @@ def main() -> int:
             "max_dispatch_ms": args.max_dispatch_ms,
         }
         if not picker or not threads:
-            metrics["screen_dispatched"] = read_screen()
+            metrics["screen_workers"] = picker_screen
         (evidence / "screen-worker.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
     finally:

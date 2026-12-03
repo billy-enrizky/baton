@@ -167,7 +167,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked
-      - name: Sync budget
+      - name: Single-harness sync budget
         run: |
           set -euo pipefail
           python3 .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
@@ -176,10 +176,22 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/sync-evidence" \
             > "$RUNNER_TEMP/perf-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-sync.json"
-      - name: Upload the sync report
+      - name: Orchestrate sync budget
+        run: |
+          set -euo pipefail
+          python3 .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+            --binary target/debug/baton \
+            --fake-codex \
+            --max-dispatch-ms 1000 \
+            --evidence-dir "$RUNNER_TEMP/orchestrate-sync-evidence" \
+            > "$RUNNER_TEMP/perf-orchestrate-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-sync.json"; exit 1; }
+          cat "$RUNNER_TEMP/perf-orchestrate-sync.json"
+      - name: Upload the sync reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: perf-sync-${{ github.run_id }}
-          path: ${{ runner.temp }}/perf-sync.json
+          path: |
+            ${{ runner.temp }}/perf-sync.json
+            ${{ runner.temp }}/perf-orchestrate-sync.json
           retention-days: 30

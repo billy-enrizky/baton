@@ -129,12 +129,16 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_agent_provide
   --binary target/debug/baton --max-reply-ms 1000 --settle-ms 750
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton
+uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000
 ```
 
-The nightly Performance workflow runs the single-harness probe with the same one-second budget. The orchestrate probe uses one real Codex turn.
+The nightly Performance workflow runs both probes with the same one-second budget. Its orchestrate run uses `--fake-codex`, so it starts two workers from a scripted app-server, spends no model turn, and checks both dispatch rows plus the `/workers` picker and thread row. Without the flag, the orchestrate probe uses one real Codex turn for a live check.
 
 ## Expected
 
 - The ACP config-first mode change measured 498, 424, and 426 ms across three warm runs, a 426 ms median, after the previous fallback order measured 2,173 ms.
 - The orchestrate probe measured `Orchestrating` at 180 ms, the coordinator row at 236 ms, the worker row at 365 ms, the `/workers` picker at 297 ms, and the worker thread row at 372 ms.
+- The installed 0.4.25 binary with the scripted two-worker app-server measured `Orchestrating` at 197 ms, the coordinator row at 274 ms, the first worker row at 418 ms, both worker rows at 489 ms, the `/workers` picker at 265 ms, and the first worker thread row at 341 ms. Every value is below the 1,000 ms budget, and the probe spends no model turn.
+- A negative control with `--max-dispatch-ms 1` exited 1 and set a dispatch measurement to null, so the budget can fail the job.
 - The config shape gets 250 ms and the set-mode fallback gets 500 ms. A silent config option falls back inside the budget; two silent shapes mark the mode unknown and fail closed inside the same budget. `a_silent_config_option_falls_back_within_one_second` and `two_silent_mode_shapes_fail_closed_within_one_second` pin the adapter paths.

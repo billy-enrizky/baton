@@ -130,10 +130,11 @@ opening it shows the worker's own reply.
 `--fake-codex` puts a scripted app-server first on `PATH`, writes a two-task
 plan, and checks both dispatch rows plus the picker and thread row inside the
 same one-second budget. Each worker sends `WORKER_LIVE`, waits for the probe to
-open the worker thread, then stores `WORKER_DONE`. The probe fails unless the
-live marker appears within `--max-deep-dive-ms`, arrives before the stored
-reply, and is replaced by that stored transcript. It spends no model turn, so
-the nightly Performance workflow runs this mode.
+open the worker thread, then stores `WORKER_DONE`. The worker also emits an
+`echo DEEP_TOOL` tool call. The probe fails unless the tool row and live marker
+appear within `--max-deep-dive-ms`, the live marker arrives before the stored
+reply, and that stored transcript replaces it. It spends no model turn, so the
+nightly Performance workflow runs this mode.
 
 ```sh
 .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \

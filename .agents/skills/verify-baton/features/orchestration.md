@@ -57,7 +57,7 @@ In the TUI:
 The transcript shows a live per-worker list while the run is active: queued, running, completed with commit, failed with the error, or cancelled. Ctrl+C cancels the run, terminates the worker process groups, and kills a running repository setup command. If the orchestrator process dies, the next Baton start marks unfinished tasks failed, keeps completed tasks and commits, settles the run, and shows a recovery notice in the TUI. A run owned by another live Baton process is left alone. `--progress` prints the same lines to stderr. When it
 finishes, the full-screen report lists each worker. A `?` row is waiting for input; the report prints its `BATON_QUESTION:` line, and Enter opens the worker thread so the answer can be sent as a normal follow-up. Up/Down selects a worker,
 Enter opens that worker's thread (with its worktree as cwd), PageUp/PageDown
-scrolls, and Esc closes the report. A thread opened from `/workers` while its worker is still running shows the reply text as it arrives. When the worker finishes, Baton reads the stored transcript and replaces the live text. `/clear` also dismisses the report. Press `i` to
+scrolls, and Esc closes the report. A thread opened from `/workers` while its worker is still running shows the reply text and the commands it runs as they arrive. When the worker finishes, Baton reads the stored transcript and replaces the live state. `/clear` also dismisses the report. Press `i` to
 integrate completed worker branches: the report asks for confirmation, merges in
 the background, then shows the merged, skipped, and conflicted workers. Press `p`
 to push eligible worker branches and open one pull request per worker; the report
@@ -87,7 +87,7 @@ BATON_HOME="$home" target/debug/baton ps --json | jq -e '.processes == []'
 
 The worker text should contain the worktree path from `.tasks[0].worktree.path`, not the source repo path.
 
-The zero-cost regression probe drives two scripted Codex workers. Each worker sends `WORKER_LIVE`, waits for the probe to open its thread and release it, then stores `WORKER_DONE`. The probe fails unless the live marker reaches the open thread within 1,000 ms, arrives before the final text, and is replaced by the stored `WORKER_DONE` transcript.
+The zero-cost regression probe drives two scripted Codex workers. Each worker emits an `echo DEEP_TOOL` tool call, sends `WORKER_LIVE`, waits for the probe to open its thread and release it, then stores `WORKER_DONE`. The probe fails unless the tool row and live marker reach the open thread within 1,000 ms, the live marker arrives before the final text, and the stored `WORKER_DONE` transcript replaces the live text.
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \

@@ -282,6 +282,7 @@ mod tests {
                 secondary: None,
                 credits_balance: Some("12.50".into()),
                 credits_unlimited: false,
+                windows: Vec::new(),
                 reported_at: "2026-11-26T03:00:00Z".into(),
             },
         };
@@ -290,6 +291,36 @@ mod tests {
         assert_eq!(value["provider"], "codex");
         assert_eq!(value["rate_limits"]["plan_type"], "plus");
         assert_eq!(value["rate_limits"]["primary"]["used_percent"], 12);
+    }
+
+    #[test]
+    fn rate_limit_events_carry_named_windows() {
+        let event = TurnEvent::RateLimits {
+            provider: ProviderId::Antigravity,
+            info: RateLimitInfo {
+                plan_type: Some("subscription".into()),
+                primary: None,
+                secondary: None,
+                credits_balance: None,
+                credits_unlimited: false,
+                windows: vec![crate::types::NamedRateLimitWindow {
+                    id: "gemini-5h".into(),
+                    label: "Gemini | 5-hour".into(),
+                    kind: "session".into(),
+                    used_percent: 10,
+                    window_duration_mins: Some(300),
+                    resets_at: None,
+                }],
+                reported_at: "2026-11-26T03:00:00Z".into(),
+            },
+        };
+        let value = turn_event_json("thread-1", &event);
+        assert_eq!(value["provider"], "antigravity");
+        assert_eq!(
+            value["rate_limits"]["windows"][0]["label"],
+            "Gemini | 5-hour"
+        );
+        assert_eq!(value["rate_limits"]["windows"][0]["used_percent"], 10);
     }
 
     #[test]

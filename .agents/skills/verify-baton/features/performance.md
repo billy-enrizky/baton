@@ -131,15 +131,18 @@ uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worke
   --binary target/debug/baton
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton --fake-codex --max-dispatch-ms 1000
+uv run --no-project python .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
+  --binary target/debug/baton --max-sync-ms 1000
 ```
 
-The nightly Performance workflow runs both probes with the same one-second budget. Its orchestrate run uses `--fake-codex`, so it starts two workers from a scripted app-server, spends no model turn, and checks both dispatch rows plus the `/workers` picker and thread row. Without the flag, the orchestrate probe uses one real Codex turn for a live check.
+The nightly Performance workflow runs all three probes with the same one-second budget. Its orchestrate run uses `--fake-codex`, so it starts two workers from a scripted app-server, spends no model turn, and checks both dispatch rows plus the `/workers` picker and thread row. Without the flag, the orchestrate probe uses one real Codex turn for a live check. The all-harness probe starts one TUI per adapter family with a scripted Codex app-server, Claude CLI, ACP harness, or OpenCode server. Each fake records when it sends `SYNC_OK`, and the probe fails when the screen shows that marker more than 1,000 ms after the fake sent it.
 
 ## Expected
 
 - The ACP config-first mode change measured 498, 424, and 426 ms across three warm runs, a 426 ms median, after the previous fallback order measured 2,173 ms.
 - The orchestrate probe measured `Orchestrating` at 180 ms, the coordinator row at 236 ms, the worker row at 365 ms, the `/workers` picker at 297 ms, and the worker thread row at 372 ms.
 - The scripted two-worker probe now opens a running worker and waits for the non-prompt marker `WORKER_LIVE` in that worker's own thread. Three local runs measured 127, 273, and 298 ms from opening `/workers`. The probe then checks that the stored `WORKER_DONE` reply replaces the live text. The same probe against the 0.4.26 binary failed because no live marker reached the thread.
+- The all-harness reply probe measured emit-to-screen latency at 358 ms for Codex, 350 ms for Claude, 313 ms for ACP, and 312 ms for OpenCode. Submit-to-screen latency was 411, 701, 403, and 402 ms. All four adapter families stayed below 1,000 ms. A `--max-sync-ms 1` control failed at 345 ms, so the budget can fail the step.
 - The installed 0.4.25 binary with the scripted two-worker app-server measured `Orchestrating` at 197 ms, the coordinator row at 274 ms, the first worker row at 418 ms, both worker rows at 489 ms, the `/workers` picker at 265 ms, and the first worker thread row at 341 ms. Every value is below the 1,000 ms budget, and the probe spends no model turn.
 - A negative control with `--max-dispatch-ms 1` exited 1 and set a dispatch measurement to null, so the budget can fail the job.
 - The config shape gets 250 ms and the set-mode fallback gets 500 ms. A silent config option falls back inside the budget; two silent shapes mark the mode unknown and fail closed inside the same budget. `a_silent_config_option_falls_back_within_one_second` and `two_silent_mode_shapes_fail_closed_within_one_second` pin the adapter paths.

@@ -1765,6 +1765,7 @@ async fn fake_acp_mode_agent(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
     events: Arc<Mutex<Vec<String>>>,
+    started: Option<Arc<tokio::sync::Notify>>,
     options: ModeAgentOptions,
 ) {
     let mut lines = BufReader::new(read);
@@ -1851,6 +1852,9 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if let Some(started) = &started {
+                    started.notify_one();
+                }
                 if options.reject_default && value == "default" {
                     send(
                         &mut write,
@@ -1904,6 +1908,9 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if let Some(started) = &started {
+                    started.notify_one();
+                }
                 if options.reject_default && value == "default" {
                     send(
                         &mut write,
@@ -1971,6 +1978,15 @@ fn mode_adapter(
     events: Arc<Mutex<Vec<String>>>,
     options: ModeAgentOptions,
 ) -> AcpAdapter {
+    mode_adapter_with_signal(provider, events, options, None)
+}
+
+fn mode_adapter_with_signal(
+    provider: ProviderId,
+    events: Arc<Mutex<Vec<String>>>,
+    options: ModeAgentOptions,
+    started: Option<Arc<tokio::sync::Notify>>,
+) -> AcpAdapter {
     let spawner = Arc::new(
         move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
             let (halves, server_read, server_write) = duplex_halves(64 * 1024);
@@ -1978,6 +1994,7 @@ fn mode_adapter(
                 server_read,
                 server_write,
                 events.clone(),
+                started.clone(),
                 options,
             ));
             Ok(halves)
@@ -2246,7 +2263,13 @@ async fn an_interrupt_during_mode_selection_sends_no_prompt() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut options = accepted_mode_options();
     options.delay_mode_ms = 250;
-    let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
+    let mode_started = Arc::new(tokio::sync::Notify::new());
+    let mut adapter = mode_adapter_with_signal(
+        ProviderId::Antigravity,
+        events.clone(),
+        options,
+        Some(mode_started.clone()),
+    );
     let interrupt = adapter.interrupt_handle();
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     let turn = tokio::spawn(async move {
@@ -2254,7 +2277,9 @@ async fn an_interrupt_during_mode_selection_sends_no_prompt() {
             .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), mode_started.notified())
+        .await
+        .expect("the mode request reaches the fake agent");
     interrupt();
     tokio::time::timeout(Duration::from_secs(5), turn)
         .await
@@ -2297,4 +2322,43 @@ async fn a_resumed_permissive_session_refuses_a_failed_default_reset() {
         "{error}"
     );
     assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_restarted_runtime_keeps_a_permissive_session_guard() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.reject_default = true;
+    let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(mode_input(PermissionMode::BypassPermissions), None, event_sender)
+        .await
+        .expect("the permissive turn completes");
+
+    let mut input = mode_input(PermissionMode::Default);
+    input.auth_env = vec![("CHANGED_AUTH".into(), "1".into())];
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = adapter
+        .start_turn(
+            input,
+            Some(NativeSessionRef {
+                native_session_id: "mode-session".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        )
+        .await
+        .expect_err("the runtime restart keeps the permissive mode");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot reset from auto to default mode"),
+        "{error}"
+    );
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:auto", "prompt"],
+        "the restarted runtime sends no second prompt"
+    );
 }

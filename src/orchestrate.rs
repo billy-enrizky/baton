@@ -342,20 +342,24 @@ pub enum OrchestrationProgress {
         entries: Vec<crate::types::PlanEntry>,
         explanation: Option<String>,
     },
-    /// One line of a running worker's own progress: a tool call it started or
-    /// finished, or a whole assistant message. Text deltas are not relayed.
-    WorkerActivity {
+    /// One tool call a running worker started or finished. The open worker
+    /// thread uses the id to update one row instead of appending duplicates.
+    WorkerTool {
         index: usize,
         title: String,
-        kind: WorkerActivityKind,
+        id: Option<String>,
+        tool: String,
+        detail: Option<String>,
+        completed: bool,
+        exit_code: Option<i64>,
+    },
+    /// A whole assistant message from a running worker. Text deltas use the
+    /// separate live stream path.
+    WorkerMessage {
+        index: usize,
+        title: String,
         text: String,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerActivityKind {
-    Tool,
-    Text,
 }
 
 pub type ProgressFn<'a> = dyn Fn(OrchestrationProgress) + Send + Sync + 'a;
@@ -397,34 +401,64 @@ fn worker_text_delta(line: &str) -> Option<String> {
     Some(bounded_stream_text(text))
 }
 
-fn worker_activity_row(line: &str) -> Option<(WorkerActivityKind, String)> {
+struct WorkerToolRow {
+    id: Option<String>,
+    tool: String,
+    detail: Option<String>,
+    completed: bool,
+    exit_code: Option<i64>,
+}
+
+fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let kind = value.get("type").and_then(serde_json::Value::as_str)?;
-    let (kind, text) = match kind {
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    match kind {
         "tool_started" => {
             let tool = value.get("tool").and_then(serde_json::Value::as_str)?;
-            let text = match value.get("detail").and_then(serde_json::Value::as_str) {
-                Some(detail) if !detail.trim().is_empty() => format!("{tool} {detail}"),
-                _ => tool.to_string(),
-            };
-            (WorkerActivityKind::Tool, text)
+            let detail = value
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .filter(|detail| !detail.trim().is_empty())
+                .map(bounded_activity_text);
+            Some(WorkerToolRow {
+                id,
+                tool: bounded_activity_text(tool),
+                detail,
+                completed: false,
+                exit_code: None,
+            })
         }
         "tool_completed" => {
             let tool = value.get("tool").and_then(serde_json::Value::as_str)?;
-            let exit = value
-                .get("exit_code")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            let mark = if exit == 0 { "done" } else { "failed" };
-            (WorkerActivityKind::Tool, format!("{mark} {tool}"))
-        }
-        "assistant_text" => {
-            let text = value.get("text").and_then(serde_json::Value::as_str)?;
-            (WorkerActivityKind::Text, text.to_string())
+            let exit_code = value.get("exit_code").and_then(serde_json::Value::as_i64);
+            let detail = value
+                .get("detail")
+                .and_then(serde_json::Value::as_str)
+                .filter(|detail| !detail.trim().is_empty())
+                .map(bounded_activity_text);
+            Some(WorkerToolRow {
+                id,
+                tool: bounded_activity_text(tool),
+                detail,
+                completed: true,
+                exit_code,
+            })
         }
         _ => return None,
-    };
-    Some((kind, bounded_activity_text(&text)))
+    }
+}
+
+fn worker_message_row(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("assistant_text") {
+        return None;
+    }
+    let text = value.get("text").and_then(serde_json::Value::as_str)?;
+    Some(bounded_activity_text(text))
 }
 
 /// Drop a terminal escape sequence, including its CSI body, so a provider's
@@ -536,18 +570,33 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             entries.len(),
             &thread_id[..8.min(thread_id.len())]
         ),
-        OrchestrationProgress::WorkerActivity {
+        OrchestrationProgress::WorkerTool {
             index,
             title,
-            kind,
-            text,
+            tool,
+            detail,
+            completed,
+            exit_code,
+            ..
         } => format!(
-            "[{index}] {title} | {}: {text}",
-            match kind {
-                WorkerActivityKind::Tool => "tool",
-                WorkerActivityKind::Text => "says",
+            "[{index}] {title} | tool: {}",
+            if *completed {
+                let mark = if exit_code.unwrap_or(0) == 0 {
+                    "done"
+                } else {
+                    "failed"
+                };
+                format!("{mark} {tool}")
+            } else {
+                match detail {
+                    Some(detail) => format!("{tool} {detail}"),
+                    None => tool.clone(),
+                }
             }
         ),
+        OrchestrationProgress::WorkerMessage { index, title, text } => {
+            format!("[{index}] {title} | says: {text}")
+        }
     }
 }
 
@@ -609,19 +658,28 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "title": title,
             "text": text,
         }),
-        OrchestrationProgress::WorkerActivity {
+        OrchestrationProgress::WorkerTool {
             index,
             title,
-            kind,
-            text,
+            id,
+            tool,
+            detail,
+            completed,
+            exit_code,
         } => serde_json::json!({
-            "type": "worker_activity",
+            "type": "worker_tool",
             "index": index,
             "title": title,
-            "kind": match kind {
-                WorkerActivityKind::Tool => "tool",
-                WorkerActivityKind::Text => "text",
-            },
+            "id": id,
+            "tool": tool,
+            "detail": detail,
+            "completed": completed,
+            "exit_code": exit_code,
+        }),
+        OrchestrationProgress::WorkerMessage { index, title, text } => serde_json::json!({
+            "type": "worker_message",
+            "index": index,
+            "title": title,
             "text": text,
         }),
         OrchestrationProgress::WorkerPlanReported {
@@ -1978,18 +2036,31 @@ fn run_worker_inner(
             );
             return;
         }
-        let Some((kind, text)) = worker_activity_row(line) else {
+        if let Some(tool) = worker_tool_row(line) {
+            emit(
+                progress,
+                OrchestrationProgress::WorkerTool {
+                    index: index + 1,
+                    title: task.title.clone(),
+                    id: tool.id,
+                    tool: tool.tool,
+                    detail: tool.detail,
+                    completed: tool.completed,
+                    exit_code: tool.exit_code,
+                },
+            );
             return;
-        };
-        emit(
-            progress,
-            OrchestrationProgress::WorkerActivity {
-                index: index + 1,
-                title: task.title.clone(),
-                kind,
-                text,
-            },
-        );
+        }
+        if let Some(text) = worker_message_row(line) {
+            emit(
+                progress,
+                OrchestrationProgress::WorkerMessage {
+                    index: index + 1,
+                    title: task.title.clone(),
+                    text,
+                },
+            );
+        }
     };
     let output = run_command_cancellable_streaming(command, cancel, &relay);
     let (thread_id, text, error, _phase, cancelled, plan) = match output {
@@ -4823,53 +4894,53 @@ printf worker > worker.txt"#,
     }
 
     #[test]
-    fn worker_activity_row_relays_tools_and_messages_only() {
+    fn worker_tool_rows_keep_the_id_detail_and_result() {
         let started = r#"{"type":"tool_started","id":"t1","tool":"shell","detail":"cargo test"}"#;
-        assert_eq!(
-            worker_activity_row(started),
-            Some((WorkerActivityKind::Tool, "shell cargo test".to_string()))
-        );
+        let row = worker_tool_row(started).expect("started tool");
+        assert_eq!(row.id.as_deref(), Some("t1"));
+        assert_eq!(row.tool, "shell");
+        assert_eq!(row.detail.as_deref(), Some("cargo test"));
+        assert!(!row.completed);
+        assert_eq!(row.exit_code, None);
         let started_bare = r#"{"type":"tool_started","tool":"edit"}"#;
-        assert_eq!(
-            worker_activity_row(started_bare),
-            Some((WorkerActivityKind::Tool, "edit".to_string()))
-        );
+        let row = worker_tool_row(started_bare).expect("bare tool");
+        assert_eq!(row.tool, "edit");
+        assert_eq!(row.detail, None);
         let completed = r#"{"type":"tool_completed","tool":"shell","exit_code":0}"#;
-        assert_eq!(
-            worker_activity_row(completed),
-            Some((WorkerActivityKind::Tool, "done shell".to_string()))
-        );
+        let row = worker_tool_row(completed).expect("completed tool");
+        assert!(row.completed);
+        assert_eq!(row.exit_code, Some(0));
         let failed = r#"{"type":"tool_completed","tool":"shell","exit_code":2}"#;
-        assert_eq!(
-            worker_activity_row(failed),
-            Some((WorkerActivityKind::Tool, "failed shell".to_string()))
-        );
+        let row = worker_tool_row(failed).expect("failed tool");
+        assert_eq!(row.exit_code, Some(2));
+    }
+
+    #[test]
+    fn worker_message_row_relays_whole_messages_only() {
         let text = r#"{"type":"assistant_text","text":"the answer"}"#;
-        assert_eq!(
-            worker_activity_row(text),
-            Some((WorkerActivityKind::Text, "the answer".to_string()))
-        );
+        assert_eq!(worker_message_row(text).as_deref(), Some("the answer"));
         for ignored in [
+            r#"{"type":"tool_started","tool":"shell"}"#,
             r#"{"type":"text_delta","text":"a"}"#,
             r#"{"type":"provider_turn_id","id":"x"}"#,
             r#"{"type":"result","phase":"completed"}"#,
             "not json",
             "",
         ] {
-            assert_eq!(worker_activity_row(ignored), None, "{ignored}");
+            assert_eq!(worker_message_row(ignored), None, "{ignored}");
         }
     }
 
     #[test]
-    fn worker_activity_text_is_capped_and_clean() {
+    fn worker_message_text_is_capped_and_clean() {
         let long = format!(
             r#"{{"type":"assistant_text","text":"{}"}}"#,
             "x".repeat(400)
         );
-        let (_, text) = worker_activity_row(&long).expect("row");
+        let text = worker_message_row(&long).expect("row");
         assert_eq!(text.chars().count(), 163, "160 chars plus three dots");
         let messy = r#"{"type":"assistant_text","text":"a\u001b[31m   b   c"}"#;
-        let (_, text) = worker_activity_row(messy).expect("row");
+        let text = worker_message_row(messy).expect("row");
         assert_eq!(text, "a b c", "control codes and extra spacing are gone");
     }
 
@@ -5006,20 +5077,55 @@ printf worker > worker.txt"#,
         assert_eq!(plan["entries"][0]["status"], "in_progress");
         assert_eq!(plan["entries"][0]["priority"], "high");
 
-        let activity = progress_json(&OrchestrationProgress::WorkerActivity {
+        let tool = progress_json(&OrchestrationProgress::WorkerTool {
             index: 1,
             title: "one".into(),
-            kind: WorkerActivityKind::Tool,
-            text: "shell cargo test".into(),
+            id: Some("t1".into()),
+            tool: "shell".into(),
+            detail: Some("cargo test".into()),
+            completed: false,
+            exit_code: None,
         });
-        assert_eq!(activity["type"], "worker_activity");
-        assert_eq!(activity["kind"], "tool");
-        assert_eq!(activity["text"], "shell cargo test");
+        assert_eq!(tool["type"], "worker_tool");
+        assert_eq!(tool["id"], "t1");
+        assert_eq!(tool["tool"], "shell");
+        assert_eq!(tool["detail"], "cargo test");
+        assert_eq!(tool["completed"], false);
         assert_eq!(
-            render_progress(&OrchestrationProgress::WorkerActivity {
+            render_progress(&OrchestrationProgress::WorkerTool {
                 index: 2,
                 title: "two".into(),
-                kind: WorkerActivityKind::Text,
+                id: Some("t2".into()),
+                tool: "shell".into(),
+                detail: Some("cargo test".into()),
+                completed: false,
+                exit_code: None,
+            }),
+            "[2] two | tool: shell cargo test"
+        );
+        assert_eq!(
+            render_progress(&OrchestrationProgress::WorkerTool {
+                index: 2,
+                title: "two".into(),
+                id: Some("t2".into()),
+                tool: "shell".into(),
+                detail: None,
+                completed: true,
+                exit_code: Some(2),
+            }),
+            "[2] two | tool: failed shell"
+        );
+        let message = progress_json(&OrchestrationProgress::WorkerMessage {
+            index: 1,
+            title: "one".into(),
+            text: "done".into(),
+        });
+        assert_eq!(message["type"], "worker_message");
+        assert_eq!(message["text"], "done");
+        assert_eq!(
+            render_progress(&OrchestrationProgress::WorkerMessage {
+                index: 2,
+                title: "two".into(),
                 text: "done".into(),
             }),
             "[2] two | says: done"

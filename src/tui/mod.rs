@@ -3234,21 +3234,87 @@ fn apply_orchestration_event(
                     }
                 }
             }
-            OrchestrationProgress::WorkerActivity {
+            OrchestrationProgress::WorkerTool {
                 index,
                 title,
-                kind,
-                text,
+                id,
+                tool,
+                detail,
+                completed,
+                exit_code,
             } => {
+                let thread_id = state
+                    .orchestration_workers
+                    .iter()
+                    .find(|worker| worker.index == index)
+                    .and_then(|worker| worker.thread_id.clone());
                 let view = orchestration_worker(state, index, &title);
-                let text = match kind {
-                    crate::orchestrate::WorkerActivityKind::Tool => text,
-                    crate::orchestrate::WorkerActivityKind::Text => format!("says {text}"),
+                let label = if completed {
+                    let mark = if exit_code.unwrap_or(0) == 0 {
+                        "done"
+                    } else {
+                        "failed"
+                    };
+                    format!("{mark} {tool}")
+                } else {
+                    match detail.as_deref() {
+                        Some(detail) => format!("{tool} {detail}"),
+                        None => tool.clone(),
+                    }
                 };
-                view.activity.push(text);
+                view.activity.push(label);
                 if view.activity.len() > WORKER_ACTIVITY_ROWS {
                     let excess = view.activity.len() - WORKER_ACTIVITY_ROWS;
                     view.activity.drain(..excess);
+                }
+                if let Some(thread_id) = thread_id {
+                    let active = state.thread.id == thread_id;
+                    if active {
+                        if completed {
+                            track_tool_completed(
+                                &mut state.tool_lines,
+                                id,
+                                tool,
+                                detail,
+                                exit_code,
+                            );
+                        } else {
+                            state.running = true;
+                            track_tool_started(&mut state.tool_lines, id, tool, detail);
+                        }
+                    } else {
+                        let run = state.background_runs.entry(thread_id).or_default();
+                        if completed {
+                            track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code);
+                        } else {
+                            run.running = true;
+                            track_tool_started(&mut run.tool_lines, id, tool, detail);
+                        }
+                    }
+                }
+            }
+            OrchestrationProgress::WorkerMessage { index, title, text } => {
+                let thread_id = state
+                    .orchestration_workers
+                    .iter()
+                    .find(|worker| worker.index == index)
+                    .and_then(|worker| worker.thread_id.clone());
+                let view = orchestration_worker(state, index, &title);
+                view.activity.push(format!("says {text}"));
+                if view.activity.len() > WORKER_ACTIVITY_ROWS {
+                    let excess = view.activity.len() - WORKER_ACTIVITY_ROWS;
+                    view.activity.drain(..excess);
+                }
+                if let Some(thread_id) = thread_id {
+                    if state.thread.id == thread_id {
+                        if state.streaming_text.is_empty() {
+                            push_text_delta(&mut state.streaming_text, &text);
+                        }
+                    } else if let Some(run) = state.background_runs.get_mut(&thread_id) {
+                        if run.streaming_text.is_empty() {
+                            push_text_delta(&mut run.streaming_text, &text);
+                        }
+                    }
                 }
             }
             OrchestrationProgress::WorkerPlanReported {
@@ -50755,11 +50821,14 @@ exit 1
         apply_orchestration_event(
             &mut state,
             &store,
-            OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
                 index: 1,
                 title: "first task".to_string(),
-                kind: crate::orchestrate::WorkerActivityKind::Tool,
-                text: "shell cargo test --lib".to_string(),
+                id: Some("tool-1".to_string()),
+                tool: "shell".to_string(),
+                detail: Some("cargo test --lib".to_string()),
+                completed: false,
+                exit_code: None,
             }),
         );
         assert_eq!(
@@ -50771,10 +50840,9 @@ exit 1
             apply_orchestration_event(
                 &mut state,
                 &store,
-                OrchestrationEvent::Progress(OrchestrationProgress::WorkerActivity {
+                OrchestrationEvent::Progress(OrchestrationProgress::WorkerMessage {
                     index: 1,
                     title: "first task".to_string(),
-                    kind: crate::orchestrate::WorkerActivityKind::Tool,
                     text: format!("step {step}"),
                 }),
             );
@@ -50786,7 +50854,7 @@ exit 1
         );
         assert_eq!(
             state.orchestration_workers[0].activity.last().unwrap(),
-            "step 9"
+            "says step 9"
         );
         let buffer = render_state(&state, 120, 30);
         let text = buffer_lines(&buffer).join("\n");
@@ -50933,6 +51001,137 @@ exit 1
                 .background_runs
                 .contains_key(&background.id),
             "a finished background worker is read from the store next time"
+        );
+    }
+
+    #[test]
+    fn worker_tools_stream_into_open_and_background_worker_state() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        load_thread_state(&mut state, &store, worker.clone());
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker one".to_string(),
+            provider: ProviderId::Codex,
+            model: "gpt-test".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker one".to_string(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
+                index: 1,
+                title: "worker one".to_string(),
+                id: Some("tool-1".to_string()),
+                tool: "shell".to_string(),
+                detail: Some("echo DEEP_TOOL".to_string()),
+                completed: false,
+                exit_code: None,
+            }),
+        );
+        assert_eq!(state.tool_lines.len(), 1);
+        assert!(matches!(state.tool_lines[0].status, ToolStatus::Running));
+        assert!(state.tool_lines[0].label.contains("DEEP_TOOL"));
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
+                index: 1,
+                title: "worker one".to_string(),
+                id: Some("tool-1".to_string()),
+                tool: "shell".to_string(),
+                detail: Some("echo DEEP_TOOL".to_string()),
+                completed: true,
+                exit_code: Some(0),
+            }),
+        );
+        assert!(matches!(state.tool_lines[0].status, ToolStatus::Done));
+
+        let background = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker two".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let mut background_state = test_state(home.path(), &store, Vec::new());
+        background_state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker two".to_string(),
+            provider: ProviderId::Claude,
+            model: "claude-test".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker two".to_string(),
+                thread_id: background.id.clone(),
+            }),
+        );
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerTool {
+                index: 1,
+                title: "worker two".to_string(),
+                id: Some("tool-2".to_string()),
+                tool: "read".to_string(),
+                detail: Some("src/main.rs".to_string()),
+                completed: false,
+                exit_code: None,
+            }),
+        );
+        let run = &background_state.background_runs[&background.id];
+        assert_eq!(run.tool_lines.len(), 1);
+        assert!(run.tool_lines[0].label.contains("src/main.rs"));
+        apply_orchestration_event(
+            &mut background_state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerMessage {
+                index: 1,
+                title: "worker two".to_string(),
+                text: "FALLBACK TEXT".to_string(),
+            }),
+        );
+        assert_eq!(
+            background_state.background_runs[&background.id].streaming_text,
+            "FALLBACK TEXT"
         );
     }
 

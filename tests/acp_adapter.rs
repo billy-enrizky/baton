@@ -2,7 +2,9 @@ use baton::adapters::acp::AcpAdapter;
 use baton::adapters::{
     duplex_halves, BatonAdapter, ModelListInput, TransportHalves, TurnEvent, WarmInput,
 };
-use baton::types::{ApprovalDecision, PermissionMode, ProviderId, QuestionAnswer};
+use baton::types::{
+    ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1742,7 +1744,21 @@ enum ModeResponse {
 struct ModeAgentOptions {
     set_mode: bool,
     config_option: bool,
+    reject_default: bool,
+    delay_mode_ms: u64,
+    resume_mode: Option<&'static str>,
     response: ModeResponse,
+}
+
+fn mode_options(set_mode: bool, config_option: bool, response: ModeResponse) -> ModeAgentOptions {
+    ModeAgentOptions {
+        set_mode,
+        config_option,
+        reject_default: false,
+        delay_mode_ms: 0,
+        resume_mode: None,
+        response,
+    }
 }
 
 async fn fake_acp_mode_agent(
@@ -1787,6 +1803,17 @@ async fn fake_acp_mode_agent(
                 )
                 .await;
             }
+            "session/resume" | "session/load" => {
+                let result = match options.resume_mode {
+                    Some(mode) => json!({ "modes": { "currentModeId": mode } }),
+                    None => json!({}),
+                };
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                )
+                .await;
+            }
             "session/set_model" => {
                 send(
                     &mut write,
@@ -1824,6 +1851,21 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if options.reject_default && value == "default" {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "default reset rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                if options.delay_mode_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(options.delay_mode_ms)).await;
+                }
                 events.lock().unwrap().push(format!("config:{value}"));
                 let result = match options.response {
                     ModeResponse::Echo => json!({
@@ -1862,6 +1904,21 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if options.reject_default && value == "default" {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "default reset rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                if options.delay_mode_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(options.delay_mode_ms)).await;
+                }
                 events.lock().unwrap().push(format!("set_mode:{value}"));
                 send(
                     &mut write,
@@ -1943,11 +2000,7 @@ fn mode_input(permission_mode: PermissionMode) -> baton::adapters::TurnStartInpu
 }
 
 fn accepted_mode_options() -> ModeAgentOptions {
-    ModeAgentOptions {
-        set_mode: false,
-        config_option: true,
-        response: ModeResponse::Echo,
-    }
+    mode_options(false, true, ModeResponse::Echo)
 }
 
 #[tokio::test]
@@ -1975,11 +2028,7 @@ async fn antigravity_plan_mode_fails_closed_when_refused() {
     let mut adapter = mode_adapter(
         ProviderId::Antigravity,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: false,
-            config_option: false,
-            response: ModeResponse::Echo,
-        },
+        mode_options(false, false, ModeResponse::Echo),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let error = tokio::time::timeout(
@@ -2002,11 +2051,7 @@ async fn antigravity_plan_mode_rejects_a_mismatched_mode_report() {
     let mut adapter = mode_adapter(
         ProviderId::Antigravity,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: false,
-            config_option: true,
-            response: ModeResponse::Mismatch,
-        },
+        mode_options(false, true, ModeResponse::Mismatch),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let error = tokio::time::timeout(
@@ -2029,11 +2074,7 @@ async fn antigravity_plan_mode_rejects_a_missing_mode_report() {
     let mut adapter = mode_adapter(
         ProviderId::Antigravity,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: false,
-            config_option: true,
-            response: ModeResponse::Missing,
-        },
+        mode_options(false, true, ModeResponse::Missing),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let error = tokio::time::timeout(
@@ -2083,11 +2124,7 @@ async fn grok_plan_mode_uses_set_mode() {
     let mut adapter = mode_adapter(
         ProviderId::Grok,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: true,
-            config_option: false,
-            response: ModeResponse::Echo,
-        },
+        mode_options(true, false, ModeResponse::Echo),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -2127,11 +2164,7 @@ async fn grok_explicit_mode_fails_closed_when_refused() {
     let mut adapter = mode_adapter(
         ProviderId::Grok,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: false,
-            config_option: false,
-            response: ModeResponse::Echo,
-        },
+        mode_options(false, false, ModeResponse::Echo),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let error = tokio::time::timeout(
@@ -2154,11 +2187,7 @@ async fn grok_default_mode_tolerates_a_mode_refusal() {
     let mut adapter = mode_adapter(
         ProviderId::Grok,
         events.clone(),
-        ModeAgentOptions {
-            set_mode: false,
-            config_option: false,
-            response: ModeResponse::Echo,
-        },
+        mode_options(false, false, ModeResponse::Echo),
     );
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     tokio::time::timeout(
@@ -2169,4 +2198,103 @@ async fn grok_default_mode_tolerates_a_mode_refusal() {
     .expect("the turn returns")
     .expect("a default turn proceeds when the harness has no modes");
     assert_eq!(events.lock().unwrap().as_slice(), ["prompt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_default_reset_fails_closed_after_a_permissive_mode_was_applied() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.reject_default = true;
+    let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(mode_input(PermissionMode::BypassPermissions), None, event_sender)
+        .await
+        .expect("the permissive turn completes");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:auto", "prompt"]
+    );
+
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = adapter
+        .start_turn(
+            mode_input(PermissionMode::Default),
+            Some(NativeSessionRef {
+                native_session_id: "mode-session".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        )
+        .await
+        .expect_err("a failed default reset is refused");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot reset from auto to default mode"),
+        "{error}"
+    );
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:auto", "prompt"],
+        "the refused reset sends no second prompt"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupt_during_mode_selection_sends_no_prompt() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.delay_mode_ms = 250;
+    let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
+    let interrupt = adapter.interrupt_handle();
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let turn = tokio::spawn(async move {
+        adapter
+            .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    interrupt();
+    tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the turn task returns")
+        .expect("the turn task joins")
+        .expect("the interrupted turn is handled");
+    assert!(event_receiver
+        .try_iter()
+        .any(|event| matches!(event, TurnEvent::TurnInterrupted { .. })));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:plan"],
+        "mode selection completes but the prompt is never sent"
+    );
+}
+
+#[tokio::test]
+async fn a_resumed_permissive_session_refuses_a_failed_default_reset() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.reject_default = true;
+    options.resume_mode = Some("auto");
+    let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = adapter
+        .start_turn(
+            mode_input(PermissionMode::Default),
+            Some(NativeSessionRef {
+                native_session_id: "mode-session".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        )
+        .await
+        .expect_err("the resumed permissive mode blocks a failed default reset");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot reset from auto to default mode"),
+        "{error}"
+    );
+    assert!(events.lock().unwrap().is_empty());
 }

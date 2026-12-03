@@ -257,7 +257,10 @@ def main() -> int:
             except OSError:
                 pass
             pump(master, 0.3)
-        for _ in range(3):
+        # The TUI exits on the second Ctrl-C when no turn is running. A third
+        # press can land after raw mode is restored and turn into SIGINT during
+        # shutdown, so stop at two and let reap report the real exit.
+        for _ in range(2):
             try:
                 os.write(master, b"\x03")
             except OSError:

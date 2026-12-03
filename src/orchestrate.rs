@@ -448,7 +448,7 @@ fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
                 exit_code,
             })
         }
-        _ => return None,
+        _ => None,
     }
 }
 

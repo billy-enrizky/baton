@@ -98,7 +98,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Codex plan and `/plan` overlay | `scripts/plan_probe.py` | zero, fake Codex app-server |
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
 | MCP orchestration start | `scripts/mcp_orchestration_start_probe.py` | one small Codex ICA turn with `--require-live` |
-| Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small Codex turn; fails above 250 ms for the row or 300 ms for `Thinking` |
+| Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small provider turn; `--provider`, `--model`, `--settle-ms`, and `--home-seed` scope the run; records the row, `Thinking`, first-text, and final-reply times |
 | Command palette | `scripts/palette_probe.py` | zero |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
 | One-shot shell command | `scripts/tui_probe.py --command '!printf shell-probe'` | zero |

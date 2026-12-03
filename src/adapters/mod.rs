@@ -189,6 +189,14 @@ impl Drop for AdapterTurnGuard {
     }
 }
 
+/// Bootstrap input for a harness runtime that can start before the first
+/// turn. The cwd lets an ACP harness open the session its first prompt needs.
+#[derive(Debug, Clone)]
+pub struct WarmInput {
+    pub cwd: String,
+    pub auth_env: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TurnStartInput {
     pub thread_id: String,
@@ -548,6 +556,12 @@ pub trait BatonAdapter: Send {
     /// provider cannot revert its own history.
     async fn revert_session(&mut self, _input: RevertSessionInput) -> Result<bool> {
         Ok(false)
+    }
+    /// Starts a runtime before the first turn. The default is a no-op for
+    /// harnesses that spawn their transport per turn. A warm failure is
+    /// opportunistic: the next turn retries the normal start path.
+    async fn warm(&mut self, _input: WarmInput) -> Result<()> {
+        Ok(())
     }
     async fn start_turn(
         &mut self,

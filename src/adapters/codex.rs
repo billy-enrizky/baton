@@ -2,7 +2,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
@@ -23,6 +23,8 @@ struct CodexRuntime {
     /// The baton turn and native ids published as one value so steering and
     /// interrupts never read a pair from two different turns.
     active_turn: AsyncMutex<Option<ActiveTurn>>,
+    /// The initialize handshake runs once per process, not once per turn.
+    initialized: AtomicBool,
 }
 
 /// Sends one JSON-RPC request and waits for its response. Free so the steer
@@ -415,6 +417,7 @@ impl CodexAdapter {
                 notifications: notification_sender,
                 current_emit: AsyncMutex::new(None),
                 active_turn: AsyncMutex::new(None),
+                initialized: AtomicBool::new(false),
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
@@ -435,6 +438,9 @@ impl CodexAdapter {
     }
 
     async fn ensure_initialized(&self, runtime: &Arc<CodexRuntime>) -> Result<()> {
+        if runtime.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let params = json!({
             "clientInfo": { "name": "baton", "title": "baton", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "experimentalApi": true }
@@ -447,6 +453,7 @@ impl CodexAdapter {
         let frame = json!({ "jsonrpc": "2.0", "method": "initialized", "params": null });
         let mut writer = runtime.writer.lock().await;
         writer.write_line(&serde_json::to_string(&frame)?).await?;
+        runtime.initialized.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -883,6 +890,11 @@ impl BatonAdapter for CodexAdapter {
         )
         .await?;
         Ok(true)
+    }
+
+    async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {
+        let runtime = self.ensure_runtime(&input.auth_env).await?;
+        self.ensure_initialized(&runtime).await
     }
 
     async fn start_turn(

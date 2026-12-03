@@ -27,6 +27,18 @@ struct AcpRuntime {
     current_emit: AsyncMutex<Option<TurnEventSender>>,
     active_session: AsyncMutex<Option<String>>,
     session_cwd: AsyncMutex<Option<PathBuf>>,
+    /// The initialize handshake and its one-time authenticate run once per
+    /// process, not once per turn.
+    initialized: AtomicBool,
+    /// A session opened before the first turn. The next turn for this cwd
+    /// consumes it instead of paying `session/new` on the critical path.
+    warm_session: AsyncMutex<Option<WarmSession>>,
+}
+
+#[derive(Debug, Clone)]
+struct WarmSession {
+    cwd: String,
+    session_id: String,
 }
 
 const ACP_CLIENT_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -1000,6 +1012,8 @@ impl AcpAdapter {
                 current_emit: AsyncMutex::new(None),
                 active_session: AsyncMutex::new(None),
                 session_cwd: AsyncMutex::new(None),
+                initialized: AtomicBool::new(false),
+                warm_session: AsyncMutex::new(None),
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
@@ -1041,6 +1055,9 @@ impl AcpAdapter {
         runtime: &Arc<AcpRuntime>,
         auth_env: &[(String, String)],
     ) -> Result<()> {
+        if runtime.initialized.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // The standard ACP shape. Cursor's schema rejects extra clientInfo
         // fields and duplicate info/capabilities blocks with Invalid params.
         let params = json!({
@@ -1075,6 +1092,7 @@ impl AcpAdapter {
             )
             .await?;
         }
+        runtime.initialized.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1158,7 +1176,34 @@ impl BatonAdapter for AcpAdapter {
                 json!({ "cwd": input.cwd, "mcpServers": [] }),
             )
             .await?;
+        if let Some(session_id) = created.get("sessionId").and_then(Value::as_str) {
+            *runtime.warm_session.lock().await = Some(WarmSession {
+                cwd: input.cwd.clone(),
+                session_id: session_id.to_string(),
+            });
+        }
         Ok(model_options(&created))
+    }
+
+    async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {
+        let runtime = self.ensure_runtime(&input.auth_env).await?;
+        *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
+        self.ensure_initialized(&runtime, &input.auth_env).await?;
+        let created = self
+            .request(
+                &runtime,
+                "session/new",
+                json!({ "cwd": input.cwd.clone(), "mcpServers": [] }),
+            )
+            .await?;
+        let Some(session_id) = created.get("sessionId").and_then(Value::as_str) else {
+            anyhow::bail!("acp agent did not return a session id");
+        };
+        *runtime.warm_session.lock().await = Some(WarmSession {
+            cwd: input.cwd,
+            session_id: session_id.to_string(),
+        });
+        Ok(())
     }
 
     async fn start_turn(
@@ -1183,19 +1228,30 @@ impl BatonAdapter for AcpAdapter {
 
         let session_id = match session {
             Some(session) => {
+                runtime.warm_session.lock().await.take();
                 *runtime.active_session.lock().await = Some(session.native_session_id.clone());
                 let params = json!({ "sessionId": session.native_session_id, "cwd": input.cwd, "mcpServers": [] });
-                if self.request(&runtime, "session/resume", params.clone()).await.is_err() {
+                if self
+                    .request(&runtime, "session/resume", params.clone())
+                    .await
+                    .is_err()
+                {
                     self.request(&runtime, "session/load", params).await?;
                 }
                 session.native_session_id
             }
             None => {
-                let params = json!({ "cwd": input.cwd, "mcpServers": [] });
-                let created = self.request(&runtime, "session/new", params).await?;
-                match created.get("sessionId").and_then(Value::as_str) {
-                    Some(session_id) => session_id.to_string(),
-                    None => anyhow::bail!("acp agent did not return a session id"),
+                let warm = runtime.warm_session.lock().await.take();
+                match warm.filter(|warm| warm.cwd == input.cwd) {
+                    Some(warm) => warm.session_id,
+                    None => {
+                        let params = json!({ "cwd": input.cwd, "mcpServers": [] });
+                        let created = self.request(&runtime, "session/new", params).await?;
+                        match created.get("sessionId").and_then(Value::as_str) {
+                            Some(session_id) => session_id.to_string(),
+                            None => anyhow::bail!("acp agent did not return a session id"),
+                        }
+                    }
                 }
             }
         };

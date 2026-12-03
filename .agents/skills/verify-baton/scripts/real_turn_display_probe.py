@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,10 +17,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 
-PROMPT = (
-    "Reply with exactly one short sentence about the weather on Mars, then a new line "
-    "containing DOGFOOD DONE. Do not use tools."
-)
+# The marker must not appear in the prompt. Otherwise the echoed user row
+# satisfies the wait and the probe reports the echo time as the reply time.
+PROMPT = "Reply with only the answer to nineteen plus twenty-three, as digits."
 
 
 def screen_text(transcript: bytearray, width: int, height: int) -> str:
@@ -36,15 +36,36 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     parser.add_argument("--prompt", default=PROMPT)
-    parser.add_argument("--expect", default="DOGFOOD DONE")
+    parser.add_argument("--expect", default="42")
     parser.add_argument("--expect-tool", default=None)
-    parser.add_argument("--first-text", default="Mars")
+    parser.add_argument("--first-text", default="42")
+    parser.add_argument("--provider", default=None)
+    parser.add_argument("--model", default=None)
+    parser.add_argument(
+        "--home-seed",
+        default=None,
+        help="copy this directory's contents into the isolated BATON_HOME",
+    )
+    parser.add_argument(
+        "--settle-ms",
+        type=int,
+        default=0,
+        help="wait after the composer appears before typing, to let a warm finish",
+    )
     parser.add_argument("--max-echo-ms", type=int, default=250)
     parser.add_argument("--max-spinner-ms", type=int, default=300)
     parser.add_argument("--max-first-text-ms", type=int, default=1000)
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
     home = tempfile.mkdtemp(prefix="baton-dogfood-home-")
+    if args.home_seed:
+        seed = Path(args.home_seed)
+        for entry in seed.iterdir():
+            target = Path(home) / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target)
+            else:
+                shutil.copy2(entry, target)
     workdir = Path("/Users/billy/Documents/baton")
 
     evidence = Path(args.evidence_dir) / f"dogfood-turn-probe-{int(time.time())}"
@@ -57,7 +78,14 @@ def main() -> int:
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
-        os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
+        extra = []
+        if args.provider:
+            extra += ["-p", args.provider]
+        if args.model:
+            extra += ["-m", args.model]
+        os.execvpe(
+            str(binary), [str(binary), "--yolo", "--mode", "single"] + extra, env
+        )
 
     set_size(master, args.width, args.height)
     transcript = bytearray()
@@ -74,6 +102,8 @@ def main() -> int:
 
     try:
         assert wait_for("Ask anything", 20, "composer"), "composer missing"
+        if args.settle_ms > 0:
+            time.sleep(args.settle_ms / 1000)
         for ch in args.prompt:
             os.write(master, ch.encode())
             pump(master, 0.005, transcript)

@@ -1445,6 +1445,9 @@ pub struct TuiState {
     git_pr_scroll_max: std::cell::Cell<usize>,
     running: bool,
     submit_pending: bool,
+    /// The provider whose runtime was already asked to warm. The first draw
+    /// and every provider change queue one warm request.
+    warmed_provider: Option<crate::types::ProviderKey>,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
@@ -1671,6 +1674,7 @@ pub fn run_tui(
         git_pr_scroll_max: std::cell::Cell::new(0),
         running: false,
         submit_pending: false,
+        warmed_provider: None,
         queued_provider: None,
         streaming_text: String::new(),
         tool_lines: Vec::new(),
@@ -2093,6 +2097,18 @@ pub fn run_tui(
             redraw = false;
             last_terminal_draw = Instant::now();
             terminal_frame_pending = false;
+        }
+        // Warm after the first frame and after any provider switch, so a
+        // harness bootstrap never delays the screen the user is looking at.
+        if state.client_refusal.is_none()
+            && state.warmed_provider.as_ref() != Some(&state.thread.provider_key)
+        {
+            state.warmed_provider = Some(state.thread.provider_key.clone());
+            let _ = engine_command_sender.send(EngineCommand::Warm {
+                thread_id: state.thread.id.clone(),
+                provider: state.thread.provider_key.clone(),
+                cwd: state.thread.cwd.clone(),
+            });
         }
         drop_hidden_terminal_focus(&mut state);
         // Sample after the first draw so startup is never delayed by a sampler;
@@ -26988,6 +27004,7 @@ mod tests {
             git_pr_scroll_max: std::cell::Cell::new(0),
             running: false,
             submit_pending: false,
+            warmed_provider: None,
             queued_provider: None,
             streaming_text: String::new(),
             tool_lines: Vec::new(),

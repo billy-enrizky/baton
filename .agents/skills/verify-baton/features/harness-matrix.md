@@ -116,10 +116,10 @@ expects the fake reply `ZQ7`. It costs no model turn.
 
 The coordinator row is set on the submit frame. Each worker reports its own
 thread id before the first token, and `/workers` opens that thread while the
-worker is still running. The probe writes a one-task plan file, runs a real
-Codex worker, and asserts that the coordinator row and the worker row appear
-within one second, that the picker shows the worker thread, and that opening
-it shows the worker's own reply.
+worker is still running. In live mode the probe writes a one-task plan, runs a
+real Codex worker, and asserts that the coordinator row and the worker row
+appear within one second, that the picker shows the worker thread, and that
+opening it shows the worker's own reply.
 
 ```sh
 .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
@@ -127,10 +127,21 @@ it shows the worker's own reply.
   --evidence-dir local_docs/verification/evidence
 ```
 
+`--fake-codex` puts a scripted app-server first on `PATH`, writes a two-task
+plan, and checks both dispatch rows plus the picker and thread row inside the
+same one-second budget. It spends no model turn, so the nightly Performance
+workflow runs this mode.
+
+```sh
+.agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000
+```
+
 The configured-agent probe also enforces the one-second sync budget. It waits
 750 ms for the warm runtime, types one prompt, and fails when the fake reply is
-not on screen within 1000 ms. The nightly Performance workflow runs it, so a
-submit or render regression fails a job instead of relying on a hand run.
+not on screen within 1000 ms. The nightly Performance workflow runs both
+probes, so a submit, dispatch, or render regression fails a job instead of
+relying on a hand run.
 
 ```sh
 .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \

@@ -1184,38 +1184,34 @@ impl AcpAdapter {
         let default = mode == PermissionMode::Default;
         let plan = mode == PermissionMode::Plan;
         let previous = remembered_mode(&self.session_modes, session_id);
-        let timeout = std::time::Duration::from_secs(2);
+        // ACP mode calls are local. Two failed shapes still finish inside
+        // the one-second sync budget.
+        let timeout = std::time::Duration::from_millis(400);
         let option = json!({
             "sessionId": session_id,
             "configId": "mode",
             "value": mode_id,
         });
         let set_mode = json!({ "sessionId": session_id, "modeId": mode_id });
-        let prefer_option = self.builtin == Some(ProviderId::Antigravity);
-        let primary = if prefer_option {
-            self.request_with_timeout(
+        // Config options are ACP's preferred shape. For agents that only
+        // support session modes, the rejected option returns quickly and the
+        // fallback applies the mode.
+        let (response, via_option) = match self
+            .request_with_timeout(
                 runtime,
                 "session/set_config_option",
                 option.clone(),
                 timeout,
             )
             .await
-        } else {
-            self.request_with_timeout(runtime, "session/set_mode", set_mode.clone(), timeout)
-                .await
-        };
-        let (response, via_option) = match primary {
-            Ok(response) => (response, prefer_option),
+        {
+            Ok(response) => (response, true),
             Err(error) => {
-                let fallback = if prefer_option {
+                let fallback =
                     self.request_with_timeout(runtime, "session/set_mode", set_mode, timeout)
-                        .await
-                } else {
-                    self.request_with_timeout(runtime, "session/set_config_option", option, timeout)
-                        .await
-                };
+                        .await;
                 match fallback {
-                    Ok(response) => (response, !prefer_option),
+                    Ok(response) => (response, false),
                     Err(_) if default && previous.as_deref() == Some("default") => return Ok(()),
                     Err(_) if default && previous.is_none() => return Ok(()),
                     Err(fallback) if default => {

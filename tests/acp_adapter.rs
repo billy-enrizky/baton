@@ -1747,6 +1747,7 @@ struct ModeAgentOptions {
     reject_default: bool,
     delay_mode_ms: u64,
     resume_mode: Option<&'static str>,
+    silent_config_option: bool,
     response: ModeResponse,
 }
 
@@ -1757,6 +1758,7 @@ fn mode_options(set_mode: bool, config_option: bool, response: ModeResponse) -> 
         reject_default: false,
         delay_mode_ms: 0,
         resume_mode: None,
+        silent_config_option: false,
         response,
     }
 }
@@ -1836,6 +1838,9 @@ async fn fake_acp_mode_agent(
                     continue;
                 }
                 if !options.config_option {
+                    if options.silent_config_option {
+                        continue;
+                    }
                     send(
                         &mut write,
                         json!({
@@ -2136,7 +2141,7 @@ async fn antigravity_non_default_modes_use_the_live_ids() {
 }
 
 #[tokio::test]
-async fn grok_plan_mode_uses_set_mode() {
+async fn grok_plan_mode_falls_back_to_set_mode() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut adapter = mode_adapter(
         ProviderId::Grok,
@@ -2158,7 +2163,7 @@ async fn grok_plan_mode_uses_set_mode() {
 }
 
 #[tokio::test]
-async fn grok_plan_mode_falls_back_to_the_config_option() {
+async fn grok_plan_mode_prefers_the_config_option() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), accepted_mode_options());
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
@@ -2169,10 +2174,7 @@ async fn grok_plan_mode_falls_back_to_the_config_option() {
     .await
     .expect("the turn returns")
     .expect("the fallback mode turn completes");
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        ["config:plan", "prompt"]
-    );
+    assert_eq!(events.lock().unwrap().as_slice(), ["config:plan", "prompt"]);
 }
 
 #[tokio::test]
@@ -2225,13 +2227,14 @@ async fn a_default_reset_fails_closed_after_a_permissive_mode_was_applied() {
     let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     adapter
-        .start_turn(mode_input(PermissionMode::BypassPermissions), None, event_sender)
+        .start_turn(
+            mode_input(PermissionMode::BypassPermissions),
+            None,
+            event_sender,
+        )
         .await
         .expect("the permissive turn completes");
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        ["config:auto", "prompt"]
-    );
+    assert_eq!(events.lock().unwrap().as_slice(), ["config:auto", "prompt"]);
 
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     let error = adapter
@@ -2262,7 +2265,7 @@ async fn a_default_reset_fails_closed_after_a_permissive_mode_was_applied() {
 async fn an_interrupt_during_mode_selection_sends_no_prompt() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let mut options = accepted_mode_options();
-    options.delay_mode_ms = 250;
+    options.delay_mode_ms = 300;
     let mode_started = Arc::new(tokio::sync::Notify::new());
     let mut adapter = mode_adapter_with_signal(
         ProviderId::Antigravity,
@@ -2332,7 +2335,11 @@ async fn a_restarted_runtime_keeps_a_permissive_session_guard() {
     let mut adapter = mode_adapter(ProviderId::Antigravity, events.clone(), options);
     let (event_sender, _event_receiver) = std::sync::mpsc::channel();
     adapter
-        .start_turn(mode_input(PermissionMode::BypassPermissions), None, event_sender)
+        .start_turn(
+            mode_input(PermissionMode::BypassPermissions),
+            None,
+            event_sender,
+        )
         .await
         .expect("the permissive turn completes");
 
@@ -2360,5 +2367,30 @@ async fn a_restarted_runtime_keeps_a_permissive_session_guard() {
         events.lock().unwrap().as_slice(),
         ["config:auto", "prompt"],
         "the restarted runtime sends no second prompt"
+    );
+}
+
+#[tokio::test]
+async fn a_silent_config_option_falls_back_within_one_second() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.set_mode = true;
+    options.config_option = false;
+    options.silent_config_option = true;
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    adapter
+        .start_turn(mode_input(PermissionMode::Plan), None, event_sender)
+        .await
+        .expect("the fallback mode turn completes");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the silent config path exceeded the sync budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["set_mode:plan", "prompt"]
     );
 }

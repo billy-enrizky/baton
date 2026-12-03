@@ -115,3 +115,26 @@ The probe starts an isolated home and working directory with a fake Codex app se
 ## Non-goals
 
 This measures the CLI turn path against a fake local provider. It does not measure the TUI render path, live model latency, or network time.
+
+# Harness sync budget
+
+## User path
+
+Send one prompt on a single harness and watch the reply row. The answer must appear within one second of the harness producing it, measured after the warm runtime is ready. In orchestrate mode, the coordinator and each dispatched worker must appear within one second of submit.
+
+## Drive
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
+  --binary target/debug/baton --max-reply-ms 1000 --settle-ms 750
+uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+  --binary target/debug/baton
+```
+
+The nightly Performance workflow runs the single-harness probe with the same one-second budget. The orchestrate probe uses one real Codex turn.
+
+## Expected
+
+- The ACP config-first mode change measured 628, 453, and 449 ms across three warm runs, a 453 ms median, after the previous fallback order measured 2,173 ms.
+- The orchestrate probe measured `Orchestrating` at 179 ms, the coordinator row at 233 ms, the worker row at 296 ms, the `/workers` picker at 257 ms, and the worker thread row at 319 ms.
+- A silent first mode shape gets a 400 ms timeout, and the fallback still finishes inside the one-second sync budget. `a_silent_config_option_falls_back_within_one_second` pins the adapter path.

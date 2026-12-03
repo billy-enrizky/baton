@@ -26,6 +26,32 @@ printf '%s\\n' "$*" >> {calls}
 exec {python} {agent} "$@" 2>> {errors}
 """
 
+SYNC_GATE_HELPERS = r'''
+
+def sync_gate(name, timeout=30.0):
+    root = os.environ.get("BATON_SYNC_GATE_DIR")
+    if not root:
+        return True
+    path = Path(root) / name
+    deadline = time.time() + timeout
+    while not path.exists() and time.time() < deadline:
+        time.sleep(0.02)
+    return path.exists()
+
+
+def sync_ready():
+    root = os.environ.get("BATON_SYNC_GATE_DIR")
+    if root:
+        Path(root, "ready").write_text("ready")
+
+
+def sync_tool_emit():
+    path = os.environ.get("BATON_SYNC_TOOL_EMIT_FILE")
+    if path:
+        Path(path).write_text(str(time.time_ns()))
+'''
+
+
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
@@ -68,6 +94,24 @@ for line in sys.stdin:
     elif method == "turn/start":
         turn_id = "fake-sync-turn"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+        sync_ready()
+        sync_gate("tool_release")
+        sync_tool_emit()
+        send({
+            "jsonrpc": "2.0",
+            "method": "item/started",
+            "params": {
+                "threadId": native_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": "sync-tool",
+                    "type": "commandExecution",
+                    "command": "echo SYNC_TOOL",
+                    "status": "inProgress",
+                },
+            },
+        })
+        sync_gate("text_release")
         send({
             "jsonrpc": "2.0",
             "method": "item/agentMessage/delta",
@@ -107,6 +151,26 @@ if "--version" in sys.argv:
     sys.exit(0)
 
 for _line in sys.stdin:
+    sync_ready()
+    sync_gate("tool_release")
+    sync_tool_emit()
+    tool_event = {
+        "type": "assistant",
+        "session_id": "fake-sync-claude",
+        "message": {
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "sync-tool",
+                    "name": "shell",
+                    "input": {"command": "echo SYNC_TOOL"},
+                }
+            ]
+        },
+    }
+    sys.stdout.write(json.dumps(tool_event) + "\n")
+    sys.stdout.flush()
+    sync_gate("text_release")
     event = {
         "type": "stream_event",
         "session_id": "fake-sync-claude",
@@ -164,6 +228,23 @@ for line in sys.stdin:
     elif method in ("session/set_model", "session/set_config_option", "session/set_mode"):
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "session/prompt":
+        sync_ready()
+        sync_gate("tool_release")
+        sync_tool_emit()
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "sync-tool",
+                    "title": "shell echo SYNC_TOOL",
+                    "status": "in_progress",
+                },
+            },
+        })
+        sync_gate("text_release")
         send({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -245,24 +326,35 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             if not prompt_ready.wait(10):
                 return
-            events = [
-                {"type": "session.next.text.delta", "data": {"sessionID": session_id, "delta": "SYNC_OK"}},
-                {"type": "session.next.text.ended", "data": {"sessionID": session_id, "text": "SYNC_OK"}},
-                {
-                    "type": "session.next.step.ended",
-                    "data": {
-                        "sessionID": session_id,
-                        "finish": "stop",
-                        "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
-                    },
-                },
-            ]
-            for index, event in enumerate(events):
+            def send_event(event):
                 payload = f"data: {json.dumps(event)}\n\n".encode()
                 self.wfile.write(payload)
                 self.wfile.flush()
-                if index == 0:
-                    record_emit()
+
+            sync_ready()
+            sync_gate("tool_release")
+            sync_tool_emit()
+            send_event({
+                "type": "session.next.tool.called",
+                "data": {
+                    "sessionID": session_id,
+                    "callID": "sync-tool",
+                    "tool": "shell",
+                    "input": {"command": "echo SYNC_TOOL"},
+                },
+            })
+            sync_gate("text_release")
+            send_event({"type": "session.next.text.delta", "data": {"sessionID": session_id, "delta": "SYNC_OK"}})
+            record_emit()
+            send_event({"type": "session.next.text.ended", "data": {"sessionID": session_id, "text": "SYNC_OK"}})
+            send_event({
+                "type": "session.next.step.ended",
+                "data": {
+                    "sessionID": session_id,
+                    "finish": "stop",
+                    "tokens": {"input": 1, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                },
+            })
             time.sleep(0.25)
         else:
             self.reply(404, "{}")
@@ -298,6 +390,11 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
 
 def write_fake(bin_dir: Path, name: str, source: str) -> None:
     agent = bin_dir / f"{name}.py"
+    source = source.replace(
+        "#!/usr/bin/env python3\n",
+        "#!/usr/bin/env python3\n" + SYNC_GATE_HELPERS,
+        1,
+    )
     agent.write_text(source)
     agent.chmod(0o755)
     calls = bin_dir / f"{name}.calls"
@@ -338,15 +435,25 @@ def case_env(case: str, root: Path, home: Path, bin_dir: Path) -> tuple[list[str
     raise ValueError(f"unknown case {case}")
 
 
-def run_case(case: str, binary: Path, evidence_root: Path, timeout: float) -> dict:
+def run_case(
+    case: str,
+    binary: Path,
+    evidence_root: Path,
+    timeout: float,
+    max_sync_ms: int,
+    max_spinner_ms: int,
+) -> dict:
     root = Path(tempfile.mkdtemp(prefix=f"baton-sync-{case}-"))
     home = root / "home"
     workdir = root / "work"
     bin_dir = root / "bin"
-    for path in (home, workdir, bin_dir):
+    gate_dir = root / "gate"
+    for path in (home, workdir, bin_dir, gate_dir):
         path.mkdir()
     (workdir / "README.md").write_text("sync probe\n")
     args, env = case_env(case, root, home, bin_dir)
+    env["BATON_SYNC_GATE_DIR"] = str(gate_dir)
+    env["BATON_SYNC_TOOL_EMIT_FILE"] = str(root / "tool_emit_at")
     evidence = evidence_root / f"harness-reply-sync-{case}-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
@@ -367,6 +474,15 @@ def run_case(case: str, binary: Path, evidence_root: Path, timeout: float) -> di
                 return True
         return False
 
+    def wait_for_file(path: Path, limit: float) -> bool:
+        deadline = time.time() + limit
+        while time.time() < deadline:
+            pump(master, 0.02, transcript)
+            if path.exists():
+                return True
+            time.sleep(0.01)
+        return False
+
     try:
         if not wait_for("Ask anything", 20, "composer"):
             raise RuntimeError("composer missing")
@@ -376,11 +492,22 @@ def run_case(case: str, binary: Path, evidence_root: Path, timeout: float) -> di
             pump(master, 0.005, transcript)
         sent = time.time()
         os.write(master, b"\r")
+        spinner = wait_for("Thinking", max_spinner_ms / 1000, "spinner")
+        ready = wait_for_file(gate_dir / "ready", 5.0)
+        if ready:
+            (gate_dir / "tool_release").write_text("release")
+        tool = wait_for("SYNC_TOOL", max_sync_ms / 1000, "tool")
+        (gate_dir / "text_release").write_text("release")
         seen = wait_for(MARKER, timeout, "marker")
         if seen:
             time.sleep(1.0)
             pump(master, 0.2, transcript)
     finally:
+        for name in ("tool_release", "text_release"):
+            try:
+                (gate_dir / name).write_text("release")
+            except OSError:
+                pass
         try:
             os.write(master, b"\x03")
             time.sleep(0.2)
@@ -396,6 +523,10 @@ def run_case(case: str, binary: Path, evidence_root: Path, timeout: float) -> di
                 shutil.copyfile(source, evidence / f"{command}.{name}")
         emit_source = root / "emit_at"
         emit_ns = int(emit_source.read_text()) if emit_source.exists() else None
+        tool_emit_source = root / "tool_emit_at"
+        tool_emit_ns = (
+            int(tool_emit_source.read_text()) if tool_emit_source.exists() else None
+        )
         shutil.rmtree(root, ignore_errors=True)
 
     screen = screen_text(transcript, 120, 36)
@@ -411,7 +542,22 @@ def run_case(case: str, binary: Path, evidence_root: Path, timeout: float) -> di
             "emit_to_screen_ms": int((seen_at - emit_ns / 1_000_000_000) * 1000)
             if seen_at and emit_ns
             else None,
+            "spinner_ms": int((marks["spinner"] - sent) * 1000)
+            if "spinner" in marks
+            else None,
+            "tool_visible_ms": int((marks["tool"] - sent) * 1000)
+            if "tool" in marks
+            else None,
+            "tool_emit_to_screen_ms": int(
+                (marks["tool"] - tool_emit_ns / 1_000_000_000) * 1000
+            )
+            if "tool" in marks and tool_emit_ns
+            else None,
+            "spinner": spinner,
+            "tool": tool,
+            "tool_marker_in_prompt": "SYNC_TOOL" in PROMPT,
             "emit_at_present": emit_ns is not None,
+            "tool_emit_at_present": tool_emit_ns is not None,
         }
     )
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
@@ -424,6 +570,7 @@ def main() -> int:
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--max-sync-ms", type=int, default=1000)
+    parser.add_argument("--max-spinner-ms", type=int, default=500)
     parser.add_argument("--case", choices=CASES, action="append", dest="cases")
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
@@ -434,17 +581,34 @@ def main() -> int:
     results = []
     for case in cases:
         try:
-            results.append(run_case(case, binary, evidence_root, args.timeout))
+            results.append(
+                run_case(
+                    case,
+                    binary,
+                    evidence_root,
+                    args.timeout,
+                    args.max_sync_ms,
+                    args.max_spinner_ms,
+                )
+            )
         except Exception as error:  # noqa: BLE001
             results.append({"case": case, "error": str(error)})
     summary = {
         "cases": results,
         "max_sync_ms": args.max_sync_ms,
+        "max_spinner_ms": args.max_spinner_ms,
         "passed": all(
             result.get("emit_to_screen_ms") is not None
             and result["emit_to_screen_ms"] <= args.max_sync_ms
+            and result.get("tool_emit_to_screen_ms") is not None
+            and result["tool_emit_to_screen_ms"] <= args.max_sync_ms
+            and result.get("spinner_ms") is not None
+            and result["spinner_ms"] <= args.max_spinner_ms
             and result.get("marker") is True
+            and result.get("spinner") is True
+            and result.get("tool") is True
             and result.get("marker_in_prompt") is False
+            and result.get("tool_marker_in_prompt") is False
             for result in results
         ),
     }

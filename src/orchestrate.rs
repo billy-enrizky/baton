@@ -319,6 +319,12 @@ pub enum OrchestrationProgress {
         commit: Option<String>,
         error: Option<String>,
     },
+    /// The worker subprocess printed its thread id before the first token.
+    WorkerThread {
+        index: usize,
+        title: String,
+        thread_id: String,
+    },
     WorkerPlanReported {
         thread_id: String,
         provider: ProviderId,
@@ -354,6 +360,19 @@ fn emit(progress: Option<&ProgressFn<'_>>, event: OrchestrationProgress) {
 /// A worker runs `baton exec --stream-json`, so each stdout line is one turn
 /// event. Only tool rows and whole assistant messages are relayed: text deltas
 /// arrive per token and would flood the transcript.
+/// Reads the thread id that `baton exec --stream-json` prints before the
+/// first turn event. It is the deep-dive handle for a running worker.
+fn worker_thread_row(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("thread_started") {
+        return None;
+    }
+    value
+        .get("thread_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 fn worker_activity_row(line: &str) -> Option<(WorkerActivityKind, String)> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let kind = value.get("type").and_then(serde_json::Value::as_str)?;
@@ -462,6 +481,14 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
                 .map(|error| format!(" | {error}"))
                 .unwrap_or_default()
         ),
+        OrchestrationProgress::WorkerThread {
+            index,
+            title,
+            thread_id,
+        } => format!(
+            "[{index}] {title} | thread {}",
+            &thread_id[..8.min(thread_id.len())]
+        ),
         OrchestrationProgress::WorkerPlanReported {
             thread_id, entries, ..
         } => format!(
@@ -525,6 +552,16 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "status": status,
             "commit": commit,
             "error": error,
+        }),
+        OrchestrationProgress::WorkerThread {
+            index,
+            title,
+            thread_id,
+        } => serde_json::json!({
+            "type": "worker_thread",
+            "index": index,
+            "title": title,
+            "thread_id": thread_id,
         }),
         OrchestrationProgress::WorkerActivity {
             index,
@@ -1873,6 +1910,17 @@ fn run_worker_inner(
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
     // tool and message rows keeps the transcript honest while it runs.
     let relay = |line: &str| {
+        if let Some(thread_id) = worker_thread_row(line) {
+            emit(
+                progress,
+                OrchestrationProgress::WorkerThread {
+                    index: index + 1,
+                    title: task.title.clone(),
+                    thread_id,
+                },
+            );
+            return;
+        }
         let Some((kind, text)) = worker_activity_row(line) else {
             return;
         };
@@ -4684,6 +4732,28 @@ printf worker > worker.txt"#,
         let listed = String::from_utf8_lossy(&files.stdout);
         assert!(listed.contains("hook.txt"), "{listed}");
         assert!(listed.contains("worker.txt"), "{listed}");
+    }
+
+    #[test]
+    fn worker_thread_rows_carry_the_deep_dive_handle() {
+        let row = r#"{"type":"thread_started","thread_id":"019abc-thread"}"#;
+        assert_eq!(worker_thread_row(row).as_deref(), Some("019abc-thread"));
+        assert!(worker_thread_row(r#"{"type":"tool_started","tool":"shell"}"#).is_none());
+        assert!(worker_thread_row("not json").is_none());
+        let json = progress_json(&OrchestrationProgress::WorkerThread {
+            index: 2,
+            title: "second".to_string(),
+            thread_id: "019abc-thread".to_string(),
+        });
+        assert_eq!(json["type"], "worker_thread");
+        assert_eq!(json["index"], 2);
+        assert_eq!(json["thread_id"], "019abc-thread");
+        assert!(render_progress(&OrchestrationProgress::WorkerThread {
+            index: 2,
+            title: "second".to_string(),
+            thread_id: "019abc-thread".to_string(),
+        })
+        .contains("[2] second | thread 019abc-t"));
     }
 
     #[test]

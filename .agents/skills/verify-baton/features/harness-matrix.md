@@ -111,3 +111,18 @@ expects the fake reply `ZQ7`. It costs no model turn.
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence
 ```
+
+## Orchestrate dispatch and worker deep dive
+
+The coordinator row is set on the submit frame. Each worker reports its own
+thread id before the first token, and `/workers` opens that thread while the
+worker is still running. The probe writes a one-task plan file, runs a real
+Codex worker, and asserts that the coordinator row and the worker row appear
+within one second, that the picker shows the worker thread, and that opening
+it shows the worker's own reply.
+
+```sh
+.agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+  --binary target/debug/baton \
+  --evidence-dir local_docs/verification/evidence
+```

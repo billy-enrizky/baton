@@ -1,5 +1,7 @@
 use baton::adapters::acp::AcpAdapter;
-use baton::adapters::{duplex_halves, BatonAdapter, ModelListInput, TransportHalves, TurnEvent};
+use baton::adapters::{
+    duplex_halves, BatonAdapter, ModelListInput, TransportHalves, TurnEvent, WarmInput,
+};
 use baton::types::{ApprovalDecision, PermissionMode, ProviderId, QuestionAnswer};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -409,7 +411,11 @@ async fn fake_acp_plan(
                 .await;
             }
             "session/set_model" | "session/set_config_option" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "session/prompt" => {
                 for update in &updates {
@@ -1551,4 +1557,168 @@ async fn acp_adapter_routes_antigravity_interactions_to_the_tui_surface() {
         .await
         .expect("turn completes")
         .expect("turn succeeds");
+}
+
+async fn fake_acp_counting(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    initializes: Arc<AtomicUsize>,
+    sessions: Arc<AtomicUsize>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut session_id = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                initializes.fetch_add(1, Ordering::SeqCst);
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
+            }
+            "session/new" => {
+                let count = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                session_id = format!("acp-session-{count}");
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": session_id } }),
+                )
+                .await;
+            }
+            "session/set_model" | "session/set_config_option" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "warm-ok" }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn warm_reuses_one_session_and_initializes_once() {
+    let initializes = Arc::new(AtomicUsize::new(0));
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let spawner = {
+        let initializes = initializes.clone();
+        let sessions = sessions.clone();
+        Arc::new(
+            move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_acp_counting(
+                    server_read,
+                    server_write,
+                    initializes.clone(),
+                    sessions.clone(),
+                ));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
+    adapter
+        .warm(WarmInput {
+            cwd: "/work".into(),
+            auth_env: vec![],
+        })
+        .await
+        .expect("warm completes");
+    assert_eq!(initializes.load(Ordering::SeqCst), 1);
+    assert_eq!(sessions.load(Ordering::SeqCst), 1);
+
+    let input = |cwd: &str| baton::adapters::TurnStartInput {
+        thread_id: "thread".into(),
+        turn: 1,
+        cwd: cwd.into(),
+        model: "model".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+    };
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(input("/work"), None, event_sender),
+    )
+    .await
+    .expect("the warmed turn returns")
+    .expect("the warmed turn completes");
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        1,
+        "the turn consumes the warmed session"
+    );
+    assert_eq!(
+        initializes.load(Ordering::SeqCst),
+        1,
+        "initialize ran once for the process"
+    );
+
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(input("/other"), None, event_sender),
+    )
+    .await
+    .expect("the second turn returns")
+    .expect("the second turn completes");
+    assert_eq!(
+        sessions.load(Ordering::SeqCst),
+        2,
+        "a turn for another cwd opens its own session"
+    );
+    assert_eq!(
+        initializes.load(Ordering::SeqCst),
+        1,
+        "a second turn does not repeat initialize"
+    );
 }

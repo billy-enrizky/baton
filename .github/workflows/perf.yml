@@ -196,6 +196,15 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/harness-sync-evidence" \
             > "$RUNNER_TEMP/perf-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-harness-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-harness-sync.json"
+      - name: All-harness orchestrate sync budget
+        run: |
+          set -euo pipefail
+          python3 .agents/skills/verify-baton/scripts/orchestrate_harnesses_probe.py \
+            --binary target/debug/baton \
+            --max-dispatch-ms 1000 \
+            --evidence-dir "$RUNNER_TEMP/orchestrate-harness-sync-evidence" \
+            > "$RUNNER_TEMP/perf-orchestrate-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"; exit 1; }
+          cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"
       - name: Upload the sync reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -205,4 +214,5 @@ jobs:
             ${{ runner.temp }}/perf-sync.json
             ${{ runner.temp }}/perf-orchestrate-sync.json
             ${{ runner.temp }}/perf-harness-sync.json
+            ${{ runner.temp }}/perf-orchestrate-harness-sync.json
           retention-days: 30

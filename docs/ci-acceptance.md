@@ -1,5 +1,9 @@
 # Baton CI acceptance record
 
+## 2026-12-03 Four-harness orchestrate sync budget
+
+The `Sync budget` job now runs `scripts/orchestrate_harnesses_probe.py` after the existing probes. It installs scripted Codex, Claude, ACP, and OpenCode harnesses, sends one plan task to each provider, and fails when any worker row or any deep-dive thread row appears more than 1,000 ms after the `/workers` command. The parent reserves each worker thread before the child harness process starts and the child attaches with `-t`, so the picker does not wait for adapter startup. Four local runs measured all worker rows at 348 to 406 ms and all thread rows at 710 to 829 ms. Opening the Claude worker showed its reply. The probe spends no model turn.
+
 ## 2026-12-03 All-harness reply sync in the Performance workflow
 
 The `Sync budget` job now runs `scripts/harness_reply_sync_probe.py` after the configured-agent and orchestrate probes. The script starts one isolated TUI per adapter family: a scripted Codex app-server, Claude CLI, ACP harness, and OpenCode server. Each fake sends the non-prompt marker `SYNC_OK` and records the send time. The step fails when the screen shows the marker more than 1,000 ms after the fake sent it. Cursor, Grok, and Antigravity share the ACP adapter, so four families cover the six built-in harnesses.

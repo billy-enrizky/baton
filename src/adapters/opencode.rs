@@ -776,6 +776,11 @@ impl BatonAdapter for OpenCodeAdapter {
         Ok(models)
     }
 
+    async fn warm(&mut self, input: crate::adapters::WarmInput) -> Result<()> {
+        let _ = self.ensure_runtime(&input.auth_env).await?;
+        Ok(())
+    }
+
     async fn start_turn(
         &mut self,
         input: TurnStartInput,

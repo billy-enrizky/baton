@@ -81,6 +81,6 @@ Use these files with `../SKILL.md`. Each journey is written for an agent that ha
 | Adapter lifecycle | TUI | `/status` shows one state and owner pair per adapter |
 | Missing harness | CLI and TUI | `exec`, `/switch`, and the banner name the binary and the next step |
 | Installers | Shell and PowerShell | `ci/installer-selftest.sh` selects the Linux asset, verifies its SHA-256, and rejects a corrupted archive |
-| Real provider turn display | TUI | a typed prompt appears in the transcript within 200 ms, a Thinking spinner appears while the turn runs, a tool call renders as a `✓ shell ...` row, and the reply lands in the transcript; `real_turn_display_probe.py` drives the real Codex harness and records each timing |
+| Real provider turn display | TUI | a typed prompt appears in the transcript within 200 ms, a Thinking spinner appears while the turn runs, a tool call renders as a `✓ shell ...` row, and the reply lands in the transcript; `real_turn_display_probe.py` drives a real harness with `--provider`, `--model`, `--settle-ms`, and `--home-seed` and records each timing; the marker must stay out of the prompt so the echo cannot satisfy it |
 
 Start with the feature touched by the change. One real journey is enough for a smoke proof; the map exists so a broader change can cover the rest.

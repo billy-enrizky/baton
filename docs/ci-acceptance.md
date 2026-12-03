@@ -1,5 +1,11 @@
 # Baton CI acceptance record
 
+## 2026-12-03 All-harness reply sync in the Performance workflow
+
+The `Sync budget` job now runs `scripts/harness_reply_sync_probe.py` after the configured-agent and orchestrate probes. The script starts one isolated TUI per adapter family: a scripted Codex app-server, Claude CLI, ACP harness, and OpenCode server. Each fake sends the non-prompt marker `SYNC_OK` and records the send time. The step fails when the screen shows the marker more than 1,000 ms after the fake sent it. Cursor, Grok, and Antigravity share the ACP adapter, so four families cover the six built-in harnesses.
+
+Local results on the debug binary: Codex 358 ms emit-to-screen and 411 ms submit-to-screen; Claude 350 and 701 ms; ACP 313 and 403 ms; OpenCode 312 and 402 ms. A `--max-sync-ms 1` control failed at 345 ms, so the budget can fail the step. The probe spends no model turn and records per-case screen, transcript, wrapper calls, errors, and summary files.
+
 ## 2026-12-03 Orchestrate dispatch budget in the Performance workflow
 
 The nightly `Sync budget` job now runs a second zero-cost probe with two scripted Codex workers. On the installed 0.4.25 binary, `Orchestrating` appeared at 197 ms, the coordinator row at 274 ms, the first worker row at 418 ms, both worker rows at 489 ms, the `/workers` picker at 265 ms, and the first worker thread row at 341 ms. The probe fails if any dispatch or deep-dive row exceeds 1,000 ms.

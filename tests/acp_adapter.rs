@@ -1745,9 +1745,9 @@ struct ModeAgentOptions {
     set_mode: bool,
     config_option: bool,
     reject_default: bool,
-    delay_mode_ms: u64,
     resume_mode: Option<&'static str>,
     silent_config_option: bool,
+    silent_set_mode: bool,
     response: ModeResponse,
 }
 
@@ -1756,9 +1756,9 @@ fn mode_options(set_mode: bool, config_option: bool, response: ModeResponse) -> 
         set_mode,
         config_option,
         reject_default: false,
-        delay_mode_ms: 0,
         resume_mode: None,
         silent_config_option: false,
+        silent_set_mode: false,
         response,
     }
 }
@@ -1768,6 +1768,7 @@ async fn fake_acp_mode_agent(
     mut write: tokio::io::DuplexStream,
     events: Arc<Mutex<Vec<String>>>,
     started: Option<Arc<tokio::sync::Notify>>,
+    mode_gate: Option<Arc<tokio::sync::Semaphore>>,
     options: ModeAgentOptions,
 ) {
     let mut lines = BufReader::new(read);
@@ -1872,8 +1873,8 @@ async fn fake_acp_mode_agent(
                     .await;
                     continue;
                 }
-                if options.delay_mode_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(options.delay_mode_ms)).await;
+                if let Some(gate) = &mode_gate {
+                    let _ = gate.acquire().await;
                 }
                 events.lock().unwrap().push(format!("config:{value}"));
                 let result = match options.response {
@@ -1897,6 +1898,9 @@ async fn fake_acp_mode_agent(
             }
             "session/set_mode" => {
                 if !options.set_mode {
+                    if options.silent_set_mode {
+                        continue;
+                    }
                     send(
                         &mut write,
                         json!({
@@ -1928,8 +1932,8 @@ async fn fake_acp_mode_agent(
                     .await;
                     continue;
                 }
-                if options.delay_mode_ms > 0 {
-                    tokio::time::sleep(Duration::from_millis(options.delay_mode_ms)).await;
+                if let Some(gate) = &mode_gate {
+                    let _ = gate.acquire().await;
                 }
                 events.lock().unwrap().push(format!("set_mode:{value}"));
                 send(
@@ -1983,7 +1987,7 @@ fn mode_adapter(
     events: Arc<Mutex<Vec<String>>>,
     options: ModeAgentOptions,
 ) -> AcpAdapter {
-    mode_adapter_with_signal(provider, events, options, None)
+    mode_adapter_with_signal(provider, events, options, None, None)
 }
 
 fn mode_adapter_with_signal(
@@ -1991,6 +1995,7 @@ fn mode_adapter_with_signal(
     events: Arc<Mutex<Vec<String>>>,
     options: ModeAgentOptions,
     started: Option<Arc<tokio::sync::Notify>>,
+    mode_gate: Option<Arc<tokio::sync::Semaphore>>,
 ) -> AcpAdapter {
     let spawner = Arc::new(
         move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
@@ -2000,6 +2005,7 @@ fn mode_adapter_with_signal(
                 server_write,
                 events.clone(),
                 started.clone(),
+                mode_gate.clone(),
                 options,
             ));
             Ok(halves)
@@ -2264,14 +2270,15 @@ async fn a_default_reset_fails_closed_after_a_permissive_mode_was_applied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interrupt_during_mode_selection_sends_no_prompt() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let mut options = accepted_mode_options();
-    options.delay_mode_ms = 300;
+    let options = accepted_mode_options();
     let mode_started = Arc::new(tokio::sync::Notify::new());
+    let mode_gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut adapter = mode_adapter_with_signal(
         ProviderId::Antigravity,
         events.clone(),
         options,
         Some(mode_started.clone()),
+        Some(mode_gate.clone()),
     );
     let interrupt = adapter.interrupt_handle();
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
@@ -2284,6 +2291,7 @@ async fn an_interrupt_during_mode_selection_sends_no_prompt() {
         .await
         .expect("the mode request reaches the fake agent");
     interrupt();
+    mode_gate.add_permits(1);
     tokio::time::timeout(Duration::from_secs(5), turn)
         .await
         .expect("the turn task returns")
@@ -2393,4 +2401,27 @@ async fn a_silent_config_option_falls_back_within_one_second() {
         events.lock().unwrap().as_slice(),
         ["set_mode:plan", "prompt"]
     );
+}
+
+#[tokio::test]
+async fn two_silent_mode_shapes_still_finish_within_one_second() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.config_option = false;
+    options.silent_config_option = true;
+    options.set_mode = false;
+    options.silent_set_mode = true;
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let started = std::time::Instant::now();
+    adapter
+        .start_turn(mode_input(PermissionMode::Default), None, event_sender)
+        .await
+        .expect("a default turn proceeds when no non-default mode is known");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "two silent shapes exceeded the sync budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(events.lock().unwrap().as_slice(), ["prompt"]);
 }

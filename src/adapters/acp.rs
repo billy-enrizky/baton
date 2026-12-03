@@ -1186,7 +1186,7 @@ impl AcpAdapter {
         let previous = remembered_mode(&self.session_modes, session_id);
         // ACP mode calls are local. Two failed shapes still finish inside
         // the one-second sync budget.
-        let timeout = std::time::Duration::from_millis(400);
+        let timeout = std::time::Duration::from_millis(300);
         let option = json!({
             "sessionId": session_id,
             "configId": "mode",

@@ -218,9 +218,20 @@ end
 # A job may be added only when it moves an existing gate into a parallel job
 # without changing what that gate proves. The Windows cross-check is the one
 # accepted addition: it runs the same target check outside pull requests.
+WINDOWS_COMMAND = "cargo check --locked --target x86_64-pc-windows-gnu".freeze
+
+# Steps that only carry the Windows cross-check. They may move from Check into
+# the allowed windows job without counting as a Check wiring change.
+def without_windows_steps(steps)
+  Array(steps).reject do |step|
+    step["name"].to_s.start_with?("Windows cross-check") ||
+      step["run"].to_s.include?(WINDOWS_COMMAND)
+  end
+end
+
 ALLOWED_ADDED_JOBS = {
   "windows" => {
-    "command" => "cargo check --locked --target x86_64-pc-windows-gnu",
+    "command" => WINDOWS_COMMAND,
     "if" => "github.event_name != pull_request",
   },
 }.freeze
@@ -324,6 +335,12 @@ elsif File.file?(base_path)
         "needs" => Array(head_job["needs"]).map(&:to_s) - allowed_added,
       )
     end
+    if name == "check" && allowed_added.include?("windows")
+      windows_text = Array(jobs["windows"]["steps"]).map { |step| step["run"].to_s }.join("\n")
+      fail!("CI013", "windows job lost the cross-check") unless windows_text.include?(WINDOWS_COMMAND)
+      head_job = head_job.merge("steps" => without_windows_steps(head_job["steps"]))
+      base_job = base_job.merge("steps" => without_windows_steps(base_job["steps"]))
+    end
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"
@@ -334,11 +351,15 @@ elsif File.file?(base_path)
         "strategy" => head_shell["strategy"],
         "outputs" => head_shell["outputs"],
       )
+      head_job = head_job.merge(
+        "strategy" => base_job["strategy"],
+        "outputs" => base_job["outputs"],
+      )
     end
     unless head_shell == base_shell
       fail!("CI013", "job #{name} wiring changed; job wiring is never allowed to drift")
     end
-    next if canonical_job(head_job) == canonical_job(base_jobs[name])
+    next if canonical_job(head_job) == canonical_job(base_job)
     changed << name
   end
   if !changed.empty? && !allow_change

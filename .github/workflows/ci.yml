@@ -296,21 +296,89 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/debt-selftest.sh"
-      # Pull requests stay on the Linux check so the one-minute feedback target
-      # is not spent on a second toolchain. Main pushes and merge groups compile
-      # the Windows target before a release tag can be cut.
-      - name: Windows cross-check setup
+      - name: Verify trusted tools are unchanged
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
+      - name: Verify trusted tools are unchanged
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
+
+  # The Windows cross-check runs as its own push-only job. Moving it out of
+  # Check keeps it off the pull-request critical path while still compiling
+  # the target on every main push and merge group.
+  windows:
+    name: Windows cross-check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Resolve trusted base ref
+        id: base
+        run: |
+          set -euo pipefail
+          ref='${{ github.event.merge_group.base_sha }}'
+          if [ -z "$ref" ]; then ref='${{ github.event.before }}'; fi
+          if [ -z "$ref" ] || [ "$ref" = "0000000000000000000000000000000000000000" ]; then
+            ref=$(git rev-parse HEAD~1)
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - name: Checkout trusted base tools
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ steps.base.outputs.ref }}
+          fetch-depth: 1
+          path: base
+          persist-credentials: false
+          sparse-checkout: /ci/
+          sparse-checkout-cone-mode: false
+      - name: Stage trusted tools
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/trusted-ci"
+          rm -rf "$dest"
+          if [ '${{ github.event_name }}' = "push" ] || [ '${{ github.event_name }}' = "workflow_dispatch" ]; then
+            cp -R ci "$dest"
+          else
+            cp -R base/ci "$dest"
+          fi
+          chmod -R a-w "$dest"
+          (cd "$dest" && find . -type f -print0 | sort -z | xargs -0 sha256sum) > "$RUNNER_TEMP/trusted-ci.sha256"
+      - name: Restore Rust toolchain cache
+        id: rustup-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-*
+            ~/.rustup/update-hashes/1.100.0-*
+          key: rustup-windows-1.100.0-${{ runner.os }}-${{ runner.arch }}
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: 1.100.0
+      - name: Save Rust toolchain cache
+        if: github.job == 'windows' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && steps.rustup-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.rustup/toolchains/1.100.0-*
+            ~/.rustup/update-hashes/1.100.0-*
+          key: ${{ steps.rustup-cache.outputs.cache-primary-key }}
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Windows cross-compiler
         id: windows-setup
         run: |
           set -euo pipefail
-          if [ '${{ github.event_name }}' = "pull_request" ]; then
-            echo "pull request: Windows cross-check runs on main and merge groups"
-            echo "installed=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # apt has stalled long enough to consume the whole job budget twice, on
-          # 2026-12-01 and again on its retry. Bound each attempt so a stuck
-          # mirror fails this step in minutes with a named reason.
           installed=0
           for attempt in 1 2; do
             if "$RUNNER_TEMP/trusted-ci/budget.sh" 150 sudo apt-get update -qq \
@@ -346,10 +414,6 @@ jobs:
             exit 0
           fi
           "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu
-      - name: Verify trusted tools are unchanged
-        run: |
-          set -euo pipefail
-          (cd "$RUNNER_TEMP/trusted-ci" && sha256sum -c "$RUNNER_TEMP/trusted-ci.sha256" --quiet)
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail
@@ -547,7 +611,7 @@ jobs:
   verify:
     name: Verify
     if: always()
-    needs: [changes, selection, check, build, test]
+    needs: [changes, selection, check, build, test, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

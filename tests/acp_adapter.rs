@@ -5,7 +5,7 @@ use baton::adapters::{
 use baton::types::{ApprovalDecision, PermissionMode, ProviderId, QuestionAnswer};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -50,10 +50,18 @@ async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::Dup
                 send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-session-1" } })).await;
             }
             "session/resume" | "session/load" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "session/set_mode" | "session/set_config_option" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "session/set_model" => {
                 send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
@@ -1721,4 +1729,325 @@ async fn warm_reuses_one_session_and_initializes_once() {
         1,
         "a second turn does not repeat initialize"
     );
+}
+
+async fn fake_acp_mode_agent(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    modes: Arc<Mutex<Vec<String>>>,
+    prompts: Arc<AtomicUsize>,
+    allow_mode: bool,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "sessionId": "mode-session",
+                            "modes": { "currentModeId": "default" },
+                            "configOptions": []
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/set_model" => {
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "session/set_config_option" => {
+                let config = frame
+                    .pointer("/params/configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if config != "mode" {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                    continue;
+                }
+                if !allow_mode {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "mode rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                let value = frame
+                    .pointer("/params/value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                modes.lock().unwrap().push(value.clone());
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "configOptions": [
+                                { "id": "mode", "currentValue": value, "options": [] }
+                            ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/set_mode" => {
+                if !allow_mode {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "mode rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
+                let value = frame
+                    .pointer("/params/modeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                modes.lock().unwrap().push(value);
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "session/prompt" => {
+                prompts.fetch_add(1, Ordering::SeqCst);
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "mode-session",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "MODE_OK" }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "mode-session",
+                            "update": { "sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mode_adapter(
+    provider: ProviderId,
+    modes: Arc<Mutex<Vec<String>>>,
+    prompts: Arc<AtomicUsize>,
+    allow_mode: bool,
+) -> AcpAdapter {
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_mode_agent(
+                server_read,
+                server_write,
+                modes.clone(),
+                prompts.clone(),
+                allow_mode,
+            ));
+            Ok(halves)
+        },
+    );
+    AcpAdapter::new(provider, spawner)
+}
+
+fn mode_input(permission_mode: PermissionMode) -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        thread_id: "thread".into(),
+        turn: 1,
+        cwd: "/work".into(),
+        model: "model".into(),
+        effort: None,
+        prompt: "make a plan".into(),
+        permission_mode,
+        auth_env: vec![],
+    }
+}
+
+#[tokio::test]
+async fn antigravity_plan_mode_is_applied_and_verified() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(
+        ProviderId::Antigravity,
+        modes.clone(),
+        prompts.clone(),
+        true,
+    );
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::Plan), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect("the plan turn completes");
+    assert_eq!(modes.lock().unwrap().as_slice(), ["plan"]);
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn antigravity_plan_mode_fails_closed_when_refused() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(
+        ProviderId::Antigravity,
+        modes.clone(),
+        prompts.clone(),
+        false,
+    );
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::Plan), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect_err("a plan turn without plan mode is refused");
+    assert!(
+        error.to_string().contains("cannot enter plan mode"),
+        "{error}"
+    );
+    assert!(modes.lock().unwrap().is_empty());
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "the prompt is never sent"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_non_default_modes_use_the_live_ids() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(
+        ProviderId::Antigravity,
+        modes.clone(),
+        prompts.clone(),
+        true,
+    );
+    for mode in [PermissionMode::AcceptEdits, PermissionMode::BypassPermissions] {
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            adapter.start_turn(mode_input(mode), None, event_sender),
+        )
+        .await
+        .expect("the turn returns")
+        .expect("the mode turn completes");
+    }
+    assert_eq!(
+        modes.lock().unwrap().as_slice(),
+        ["accept-edits", "auto"]
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn grok_plan_mode_uses_set_mode() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(ProviderId::Grok, modes.clone(), prompts.clone(), true);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::Plan), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect("the plan turn completes");
+    assert_eq!(modes.lock().unwrap().as_slice(), ["plan"]);
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn grok_explicit_mode_fails_closed_when_refused() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(ProviderId::Grok, modes.clone(), prompts.clone(), false);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::AcceptEdits), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect_err("an explicit mode that cannot be applied is refused");
+    assert!(
+        error.to_string().contains("cannot enter acceptEdits mode"),
+        "{error}"
+    );
+    assert!(modes.lock().unwrap().is_empty());
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn grok_default_mode_tolerates_a_mode_refusal() {
+    let modes = Arc::new(Mutex::new(Vec::new()));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let mut adapter = mode_adapter(ProviderId::Grok, modes.clone(), prompts.clone(), false);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::Default), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect("a default turn proceeds when the harness has no modes");
+    assert!(modes.lock().unwrap().is_empty());
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
 }

@@ -1,5 +1,11 @@
 # Baton CI acceptance record
 
+## 2026-12-03 Orchestrate dispatch budget in the Performance workflow
+
+The nightly `Sync budget` job now runs a second zero-cost probe with two scripted Codex workers. On the installed 0.4.25 binary, `Orchestrating` appeared at 197 ms, the coordinator row at 274 ms, the first worker row at 418 ms, both worker rows at 489 ms, the `/workers` picker at 265 ms, and the first worker thread row at 341 ms. The probe fails if any dispatch or deep-dive row exceeds 1,000 ms.
+
+A real Codex turn measured 2,950 ms to its first reply on the same binary. A scripted Codex app-server measured 208 ms, so the remaining real-turn delay was model time, not the TUI event path. The nightly probe uses the scripted server because the app-side budget must not depend on provider latency or spend.
+
 ## 2026-12-02 test codegen units rejected
 
 The Test (lib) crate compile is the CI critical path, so the last unmeasured Cargo profile lever was the test profile's codegen-unit count. Four interleaved local recompiles, each after `cargo clean -p baton` and a source mtime change, measured 11.39 and 11.27 s at the default 256 units and 17.51 then 10.35 s at 64 units. The first 64-unit sample rebuilt under the changed profile and was discarded. The warm pair was 10.35 against 11.27 s, about an 8 percent local reduction.

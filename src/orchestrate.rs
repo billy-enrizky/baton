@@ -389,6 +389,10 @@ fn worker_thread_row(line: &str) -> Option<String> {
 /// Reads one streamed text chunk from a running worker. The TUI keeps these
 /// chunks in the worker's live transcript, separate from the bounded activity
 /// rows in the orchestration view.
+fn worker_thread_is_new(reserved: Option<&str>, reported: &str) -> bool {
+    reserved != Some(reported)
+}
+
 fn worker_text_delta(line: &str) -> Option<String> {
     let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
     if value.get("type").and_then(serde_json::Value::as_str) != Some("text_delta") {
@@ -2068,16 +2072,19 @@ fn run_worker_inner(
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
     // tool and message rows keeps the transcript honest while it runs.
     let saw_text_delta = AtomicBool::new(false);
+    let reserved_thread_id = precreated_thread_id.clone();
     let relay = |line: &str| {
         if let Some(thread_id) = worker_thread_row(line) {
-            emit(
-                progress,
-                OrchestrationProgress::WorkerThread {
-                    index: index + 1,
-                    title: task.title.clone(),
-                    thread_id,
-                },
-            );
+            if worker_thread_is_new(reserved_thread_id.as_deref(), &thread_id) {
+                emit(
+                    progress,
+                    OrchestrationProgress::WorkerThread {
+                        index: index + 1,
+                        title: task.title.clone(),
+                        thread_id,
+                    },
+                );
+            }
             return;
         }
         if let Some(text) = worker_text_delta(line) {
@@ -4927,6 +4934,12 @@ printf worker > worker.txt"#,
         assert_eq!(worker_thread_row(row).as_deref(), Some("019abc-thread"));
         assert!(worker_thread_row(r#"{"type":"tool_started","tool":"shell"}"#).is_none());
         assert!(worker_thread_row("not json").is_none());
+        assert!(!worker_thread_is_new(
+            Some("019abc-thread"),
+            "019abc-thread"
+        ));
+        assert!(worker_thread_is_new(Some("019abc-thread"), "other-thread"));
+        assert!(worker_thread_is_new(None, "019abc-thread"));
         let json = progress_json(&OrchestrationProgress::WorkerThread {
             index: 2,
             title: "second".to_string(),

@@ -129,6 +129,15 @@ jobs:
             $(cat "$RUNNER_TEMP/turn-latency.flag") scripts/turn-latency-linux.json \
             --json > "$RUNNER_TEMP/perf-turn.json"
           cat "$RUNNER_TEMP/perf-turn.json"
+      - name: Sync budget
+        run: |
+          set -euo pipefail
+          python3 .agents/skills/verify-baton/scripts/tui_agent_provider_probe.py \
+            --binary target/debug/baton \
+            --max-reply-ms 1000 \
+            --evidence-dir "$RUNNER_TEMP/sync-evidence" \
+            > "$RUNNER_TEMP/perf-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-sync.json"; exit 1; }
+          cat "$RUNNER_TEMP/perf-sync.json"
       - name: Collect the baselines
         if: always()
         run: |

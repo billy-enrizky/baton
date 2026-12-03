@@ -66,6 +66,13 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=36)
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
+    parser.add_argument("--max-reply-ms", type=int, default=1000)
+    parser.add_argument(
+        "--settle-ms",
+        type=int,
+        default=750,
+        help="wait after the composer before typing so the warm runtime is ready",
+    )
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
 
@@ -91,7 +98,7 @@ def main() -> int:
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
     if pid == 0:
-        os.chdir("/Users/billy/Documents/baton")
+        os.chdir(Path.cwd())
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
         env["TERM"] = "xterm-256color"
@@ -104,25 +111,31 @@ def main() -> int:
     set_size(master, args.width, args.height)
     transcript = bytearray()
 
-    def wait_for(needle: str, timeout: float) -> bool:
+    marks: dict[str, float] = {}
+
+    def wait_for(needle: str, timeout: float, key: str) -> bool:
         deadline = time.time() + timeout
         while time.time() < deadline:
             pump(master, 0.05, transcript)
             if needle in screen_text(transcript, args.width, args.height):
+                marks[key] = time.time()
                 return True
         return False
 
     banner_named_agent = False
     replied = False
     try:
-        assert wait_for("Ask anything", 20), "composer missing"
-        banner_named_agent = wait_for("fake/fake-model", 10)
+        assert wait_for("Ask anything", 20, "composer"), "composer missing"
+        banner_named_agent = wait_for("fake/fake-model", 10, "banner")
+        if args.settle_ms > 0:
+            time.sleep(args.settle_ms / 1000)
         prompt = "Reply with only the answer to nineteen plus twenty-three, as digits."
         for character in prompt:
             os.write(master, character.encode())
             pump(master, 0.005, transcript)
+        sent = time.time()
         os.write(master, b"\r")
-        replied = wait_for("ZQ7", args.timeout)
+        replied = wait_for("ZQ7", args.timeout, "reply")
         time.sleep(0.5)
         pump(master, 0.1, transcript)
         os.write(master, b"\x03")
@@ -144,13 +157,18 @@ def main() -> int:
     metrics = {
         "banner_named_agent": banner_named_agent,
         "replied": replied,
+        "reply_ms": int((marks["reply"] - sent) * 1000) if "reply" in marks else None,
+        "max_reply_ms": args.max_reply_ms,
     }
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
     (Path(args.evidence_dir) / "agent-provider-probe-latest.path").write_text(
         str(evidence)
     )
     print(json.dumps(metrics))
-    return 0 if banner_named_agent and replied else 1
+    within_budget = (
+        metrics["reply_ms"] is not None and metrics["reply_ms"] <= args.max_reply_ms
+    )
+    return 0 if banner_named_agent and replied and within_budget else 1
 
 
 if __name__ == "__main__":

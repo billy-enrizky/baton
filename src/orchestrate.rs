@@ -1730,6 +1730,41 @@ fn worker_model(task: &PlanTask, home: &Path, cwd: &Path, provider: ProviderId) 
         .unwrap_or_else(|| resolve_config(home, cwd).for_provider(provider).model.clone())
 }
 
+/// Reserves a thread for a worker before the child process starts, so a deep
+/// dive can open the harness as soon as the worker row is visible.
+fn precreate_worker_thread(
+    home: &Path,
+    host_id: Option<&str>,
+    task: &PlanTask,
+    provider: ProviderId,
+    model: &str,
+    worker_cwd: &Path,
+) -> Option<String> {
+    let path = home.join("baton.sqlite");
+    if !path.exists() {
+        return None;
+    }
+    let store = match host_id {
+        Some(host_id) => BatonStore::open_hosted(&path, host_id),
+        None => BatonStore::open(&path),
+    }
+    .ok()?;
+    let thread_id = uuid::Uuid::new_v4().to_string();
+    store
+        .create_thread_with_id(
+            crate::store::NewThread {
+                title: task.title.clone(),
+                cwd: worker_cwd.to_string_lossy().to_string(),
+                provider_key: Some(provider.into()),
+                current_provider: provider,
+                current_model: Some(model.to_string()),
+            },
+            thread_id.clone(),
+        )
+        .ok()?;
+    Some(thread_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_worker_inner(
     task: &PlanTask,
@@ -1995,12 +2030,28 @@ fn run_worker_inner(
             worktree: worktree.as_ref().map(|worktree| worktree.path.clone()),
         },
     );
+    // Give the parent the deep-dive handle before the worker process starts.
+    // The child attaches to this thread with `-t`, so the id cannot change
+    // after a failure to start the harness.
+    let precreated_thread_id =
+        precreate_worker_thread(home, host_id, task, provider, &model, &worker_cwd);
+    if let Some(thread_id) = precreated_thread_id.as_deref() {
+        emit(
+            progress,
+            OrchestrationProgress::WorkerThread {
+                index: index + 1,
+                title: task.title.clone(),
+                thread_id: thread_id.to_string(),
+            },
+        );
+    }
     let mut command = Command::new(binary);
     apply_host_identity(&mut command, host_id);
+    command.arg("-C").arg(&worker_cwd).arg("exec");
+    if let Some(thread_id) = precreated_thread_id.as_deref() {
+        command.arg("-t").arg(thread_id);
+    }
     command
-        .arg("-C")
-        .arg(&worker_cwd)
-        .arg("exec")
         .arg("-p")
         .arg(provider.as_str())
         .arg("-m")
@@ -2070,7 +2121,7 @@ fn run_worker_inner(
         }
     };
     let output = run_command_cancellable_streaming(command, cancel, &relay);
-    let (thread_id, text, error, _phase, cancelled, plan) = match output {
+    let (reported_thread_id, text, error, _phase, cancelled, plan) = match output {
         Ok(result) => {
             let parsed = parse_exec_output(&result.stdout, &result.stderr);
             let ok = result.status.success() && parsed.phase.as_deref() == Some("completed");
@@ -2099,6 +2150,7 @@ fn run_worker_inner(
             None,
         ),
     };
+    let thread_id = precreated_thread_id.or(reported_thread_id);
     if let (Some(thread_id), Some(plan)) = (thread_id.as_deref(), plan) {
         emit(
             progress,
@@ -4889,6 +4941,51 @@ printf worker > worker.txt"#,
             thread_id: "019abc-thread".to_string(),
         })
         .contains("[2] second | thread 019abc-t"));
+    }
+
+    #[test]
+    fn a_worker_thread_is_precreated_in_its_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = home.path().join("worktrees/run/claude-worker");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let task = PlanTask {
+            title: "claude worker".to_string(),
+            provider: "claude".to_string(),
+            model: Some("claude-test".to_string()),
+            effort: None,
+            prompt: "do the work".to_string(),
+            id: None,
+            depends_on: Vec::new(),
+        };
+        assert!(precreate_worker_thread(
+            home.path(),
+            None,
+            &task,
+            ProviderId::Claude,
+            "claude-test",
+            &worktree,
+        )
+        .is_none());
+        drop(BatonStore::open(&home.path().join("baton.sqlite")).unwrap());
+        let thread_id = precreate_worker_thread(
+            home.path(),
+            None,
+            &task,
+            ProviderId::Claude,
+            "claude-test",
+            &worktree,
+        )
+        .expect("worker thread");
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        let thread = store
+            .get_thread(&thread_id)
+            .unwrap()
+            .expect("stored thread");
+        assert_eq!(thread.title, "claude worker");
+        assert_eq!(thread.cwd, worktree.to_string_lossy());
+        assert_eq!(thread.provider_key.to_string(), "claude");
+        assert_eq!(thread.current_provider, ProviderId::Claude);
+        assert_eq!(thread.current_model.as_deref(), Some("claude-test"));
     }
 
     #[test]

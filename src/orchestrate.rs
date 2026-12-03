@@ -325,6 +325,15 @@ pub enum OrchestrationProgress {
         title: String,
         thread_id: String,
     },
+    /// One streamed text chunk from a running worker. The TUI keeps this in
+    /// the worker's live run state so opening the worker thread shows text as
+    /// it arrives. The orchestration transcript does not add one row per
+    /// token.
+    WorkerTextDelta {
+        index: usize,
+        title: String,
+        text: String,
+    },
     WorkerPlanReported {
         thread_id: String,
         provider: ProviderId,
@@ -371,6 +380,21 @@ fn worker_thread_row(line: &str) -> Option<String> {
         .get("thread_id")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
+}
+
+/// Reads one streamed text chunk from a running worker. The TUI keeps these
+/// chunks in the worker's live transcript, separate from the bounded activity
+/// rows in the orchestration view.
+fn worker_text_delta(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    if value.get("type").and_then(serde_json::Value::as_str) != Some("text_delta") {
+        return None;
+    }
+    let text = value.get("text").and_then(serde_json::Value::as_str)?;
+    if text.is_empty() {
+        return None;
+    }
+    Some(bounded_stream_text(text))
 }
 
 fn worker_activity_row(line: &str) -> Option<(WorkerActivityKind, String)> {
@@ -442,6 +466,21 @@ fn bounded_activity_text(text: &str) -> String {
     capped
 }
 
+/// A streamed chunk stays close to its wire form so the deep-dive transcript
+/// reads naturally, but one pathological chunk cannot grow the in-memory
+/// buffer without bound.
+fn bounded_stream_text(text: &str) -> String {
+    const MAX_CHARS: usize = 16 * 1024;
+    let stripped = strip_escape_sequences(text);
+    let cleaned = crate::sanitize::sanitize_terminal_text(&stripped);
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned.into_owned();
+    }
+    let mut capped = cleaned.chars().take(MAX_CHARS).collect::<String>();
+    capped.push_str("[...truncated]");
+    capped
+}
+
 pub fn render_progress(event: &OrchestrationProgress) -> String {
     match event {
         OrchestrationProgress::PlanReady { summary, tasks } => format!(
@@ -489,6 +528,7 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
             "[{index}] {title} | thread {}",
             &thread_id[..8.min(thread_id.len())]
         ),
+        OrchestrationProgress::WorkerTextDelta { .. } => String::new(),
         OrchestrationProgress::WorkerPlanReported {
             thread_id, entries, ..
         } => format!(
@@ -562,6 +602,12 @@ pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
             "index": index,
             "title": title,
             "thread_id": thread_id,
+        }),
+        OrchestrationProgress::WorkerTextDelta { index, title, text } => serde_json::json!({
+            "type": "worker_text_delta",
+            "index": index,
+            "title": title,
+            "text": text,
         }),
         OrchestrationProgress::WorkerActivity {
             index,
@@ -1917,6 +1963,17 @@ fn run_worker_inner(
                     index: index + 1,
                     title: task.title.clone(),
                     thread_id,
+                },
+            );
+            return;
+        }
+        if let Some(text) = worker_text_delta(line) {
+            emit(
+                progress,
+                OrchestrationProgress::WorkerTextDelta {
+                    index: index + 1,
+                    title: task.title.clone(),
+                    text,
                 },
             );
             return;
@@ -4757,6 +4814,15 @@ printf worker > worker.txt"#,
     }
 
     #[test]
+    fn worker_text_deltas_preserve_spacing_and_skip_empty_chunks() {
+        let row = r#"{"type":"text_delta","text":"WORKER LIVE\n"}"#;
+        assert_eq!(worker_text_delta(row).as_deref(), Some("WORKER LIVE\n"));
+        assert!(worker_text_delta(r#"{"type":"text_delta","text":""}"#).is_none());
+        assert!(worker_text_delta(r#"{"type":"assistant_text","text":"done"}"#).is_none());
+        assert!(worker_text_delta("not json").is_none());
+    }
+
+    #[test]
     fn worker_activity_row_relays_tools_and_messages_only() {
         let started = r#"{"type":"tool_started","id":"t1","tool":"shell","detail":"cargo test"}"#;
         assert_eq!(
@@ -4957,6 +5023,23 @@ printf worker > worker.txt"#,
                 text: "done".into(),
             }),
             "[2] two | says: done"
+        );
+
+        let delta = progress_json(&OrchestrationProgress::WorkerTextDelta {
+            index: 1,
+            title: "one".into(),
+            text: "WORKER LIVE".into(),
+        });
+        assert_eq!(delta["type"], "worker_text_delta");
+        assert_eq!(delta["index"], 1);
+        assert_eq!(delta["text"], "WORKER LIVE");
+        assert_eq!(
+            render_progress(&OrchestrationProgress::WorkerTextDelta {
+                index: 1,
+                title: "one".into(),
+                text: "WORKER LIVE".into(),
+            }),
+            ""
         );
     }
 

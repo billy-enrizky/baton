@@ -1182,76 +1182,72 @@ impl AcpAdapter {
     ) -> Result<()> {
         let mode_id = acp_mode_id(self.builtin, mode);
         let default = mode == PermissionMode::Default;
-        let plan = mode == PermissionMode::Plan;
         let previous = remembered_mode(&self.session_modes, session_id);
-        // ACP mode calls are local. Two failed shapes still finish inside
-        // the one-second sync budget.
-        let timeout = std::time::Duration::from_millis(300);
+        // Config options are ACP's preferred shape, but a successful RPC is
+        // only proof when it reports the requested value. The set_mode
+        // fallback gets a longer local timeout.
         let option = json!({
             "sessionId": session_id,
             "configId": "mode",
             "value": mode_id,
         });
         let set_mode = json!({ "sessionId": session_id, "modeId": mode_id });
-        // Config options are ACP's preferred shape. For agents that only
-        // support session modes, the rejected option returns quickly and the
-        // fallback applies the mode.
-        let (response, via_option) = match self
+        let config = self
             .request_with_timeout(
                 runtime,
                 "session/set_config_option",
-                option.clone(),
-                timeout,
+                option,
+                std::time::Duration::from_millis(250),
             )
-            .await
-        {
-            Ok(response) => (response, true),
-            Err(error) => {
-                let fallback =
-                    self.request_with_timeout(runtime, "session/set_mode", set_mode, timeout)
-                        .await;
-                match fallback {
-                    Ok(response) => (response, false),
-                    Err(_) if default && previous.as_deref() == Some("default") => return Ok(()),
-                    Err(_) if default && previous.is_none() => return Ok(()),
-                    Err(fallback) if default => {
-                        return Err(anyhow::anyhow!(
-                            "{} cannot reset from {} to default mode: {error}; {fallback}",
-                            self.key,
-                            previous.as_deref().unwrap_or("an unknown mode")
-                        ))
-                    }
-                    Err(fallback) => {
-                        return Err(anyhow::anyhow!(
-                            "{} cannot enter {} mode: {error}; {fallback}",
-                            self.key,
-                            mode
-                        ))
-                    }
+            .await;
+        let config_problem = match &config {
+            Ok(response) => match reported_mode_id(response) {
+                Some(current) if current == mode_id => {
+                    remember_mode(&self.session_modes, session_id, Some(mode_id));
+                    return Ok(());
                 }
-            }
+                Some(current) => {
+                    remember_mode(&self.session_modes, session_id, Some(current));
+                    format!("did not enter {} mode", mode)
+                }
+                None => format!("did not enter {} mode", mode),
+            },
+            Err(error) => error.to_string(),
         };
-        if via_option {
-            let current = response
-                .get("configOptions")
-                .and_then(Value::as_array)
-                .and_then(|options| {
-                    options
-                        .iter()
-                        .find(|option| option.get("id").and_then(Value::as_str) == Some("mode"))
-                })
-                .and_then(|option| option.get("currentValue"))
-                .and_then(Value::as_str);
-            if current.is_some_and(|current| current != mode_id) {
-                remember_mode(&self.session_modes, session_id, current);
-                anyhow::bail!("{} did not enter {} mode", self.key, mode);
-            }
-            if plan && current.is_none() {
-                anyhow::bail!("{} did not enter {} mode", self.key, mode);
-            }
+        let mode_result = self
+            .request_with_timeout(
+                runtime,
+                "session/set_mode",
+                set_mode,
+                std::time::Duration::from_millis(500),
+            )
+            .await;
+        if mode_result.is_ok() {
+            remember_mode(&self.session_modes, session_id, Some(mode_id));
+            return Ok(());
         }
-        remember_mode(&self.session_modes, session_id, Some(mode_id));
-        Ok(())
+        let mode_problem = mode_result
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| "mode request failed".to_string());
+        if default && previous.as_deref() == Some("default") {
+            return Ok(());
+        }
+        if default && previous.is_none() {
+            return Ok(());
+        }
+        if default {
+            anyhow::bail!(
+                "{} cannot reset from {} to default mode: {config_problem}; set_mode: {mode_problem}",
+                self.key,
+                previous.as_deref().unwrap_or("an unknown mode")
+            );
+        }
+        anyhow::bail!(
+            "{} cannot enter {} mode: {config_problem}; set_mode: {mode_problem}",
+            self.key,
+            mode
+        )
     }
 
     async fn select_model(&self, runtime: &Arc<AcpRuntime>, session_id: &str, model: &str) -> Result<()> {

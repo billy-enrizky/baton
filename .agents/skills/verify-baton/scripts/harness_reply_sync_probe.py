@@ -496,7 +496,22 @@ def run_case(
         ready = wait_for_file(gate_dir / "ready", 5.0)
         if ready:
             (gate_dir / "tool_release").write_text("release")
-        tool = wait_for("SYNC_TOOL", max_sync_ms / 1000, "tool")
+        tool_emit_path = root / "tool_emit_at"
+        tool_emit_seen = wait_for_file(tool_emit_path, 5.0)
+        tool_emit_ns_live = None
+        if tool_emit_seen:
+            for _ in range(50):
+                try:
+                    tool_emit_ns_live = int(tool_emit_path.read_text())
+                    break
+                except (OSError, ValueError):
+                    time.sleep(0.01)
+        tool = False
+        if tool_emit_ns_live:
+            remaining = (
+                tool_emit_ns_live / 1_000_000_000 + max_sync_ms / 1000 - time.time()
+            )
+            tool = wait_for("SYNC_TOOL", max(remaining, 0.001), "tool")
         (gate_dir / "text_release").write_text("release")
         seen = wait_for(MARKER, timeout, "marker")
         if seen:

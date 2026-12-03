@@ -137,7 +137,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_harne
   --binary target/debug/baton --max-dispatch-ms 1000
 ```
 
-The nightly Performance workflow runs all four probes with the same one-second budget. Its orchestrate run uses `--fake-codex`, so it starts two workers from a scripted app-server, spends no model turn, and checks both dispatch rows plus the `/workers` picker and thread row. Without the flag, the orchestrate probe uses one real Codex turn for a live check. The all-harness probe starts one TUI per adapter family with a scripted Codex app-server, Claude CLI, ACP harness, or OpenCode server. Each fake exposes the Thinking spinner, then emits a `SYNC_TOOL` row, then sends `SYNC_OK`. The probe requires the spinner within 500 ms and both the tool row and reply within 1,000 ms of their emit times.
+The nightly Performance workflow runs all four probes with the same one-second budget. Its orchestrate run uses `--fake-codex`, so it starts two workers from a scripted app-server, spends no model turn, and checks both dispatch rows plus the `/workers` picker and thread row. Without the flag, the orchestrate probe uses one real Codex turn for a live check. The all-harness probe starts one TUI per adapter family with a scripted Codex app-server, Claude CLI, ACP harness, or OpenCode server. Baton renders `Thinking` after submit. Each fake emits a `SYNC_TOOL` row, then sends `SYNC_OK`. The probe requires Baton to render the spinner within 500 ms and both the tool row and final reply within 1,000 ms of their emit times.
 
 ## Expected
 

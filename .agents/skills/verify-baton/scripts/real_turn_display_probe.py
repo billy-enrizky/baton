@@ -42,6 +42,13 @@ def main() -> int:
     parser.add_argument("--provider", default=None)
     parser.add_argument("--model", default=None)
     parser.add_argument(
+        "--permission",
+        choices=("yolo", "full-auto", "plan", "none"),
+        default="yolo",
+        help="permission flags for the launched TUI",
+    )
+    parser.add_argument("--mode", choices=("single", "orchestrate"), default="single")
+    parser.add_argument(
         "--home-seed",
         default=None,
         help="copy this directory's contents into the isolated BATON_HOME",
@@ -83,8 +90,16 @@ def main() -> int:
             extra += ["-p", args.provider]
         if args.model:
             extra += ["-m", args.model]
+        permission = {
+            "yolo": ["--yolo"],
+            "full-auto": ["--full-auto"],
+            "plan": ["--plan"],
+            "none": [],
+        }[args.permission]
         os.execvpe(
-            str(binary), [str(binary), "--yolo", "--mode", "single"] + extra, env
+            str(binary),
+            [str(binary), *permission, "--mode", args.mode, *extra],
+            env,
         )
 
     set_size(master, args.width, args.height)

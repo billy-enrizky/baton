@@ -785,3 +785,33 @@ gh api repos/billy-enrizky/baton/actions/jobs/<job-id> \
 ```
 
 Read the cache key and size from the step named `Restore Cargo cache`. The action is `Swatinem/rust-cache`. Do not give the workflow a new step name unless this command changes too.
+
+## 2026-12-03 Windows cross-check parallel job
+
+The Windows cross-check moved from Check into its own push-only job. Compare
+the last push before the move (run 47032453176) with the first two after it
+(runs 47033142505 and 47033603303):
+
+| Job | Before the move | After, first push | After, warm dispatch |
+| --- | ---: | ---: | ---: |
+| Test (lib) | 46 s | 60 s | 49 s |
+| Test (integration) | 48 s | 53 s | 42 s |
+| Check | 87 s (with Windows) | 51 s | 49 s |
+| Build | 45 s | 46 s | 35 s |
+| Windows cross-check | inside Check | 91 s | 95 s |
+| Verify | 4 s, after Check | 4 s, after Windows | 5 s, after Windows |
+| Run total | about 98 s | about 99 s | about 103 s |
+
+Moving the job off Check made the Test check the clear pull-request and push
+path at 46 to 60 seconds, under the one-minute target. The overall push run
+did not improve because the standalone Windows job spends most of its 91 to
+95 seconds in the bounded mingw install and a cold target compile, and Verify
+waits for it. The mingw package is not preinstalled on the runner image, and
+the cargo cache for the new job does not remove the apt cost.
+
+The next measured lever is the Windows job itself: test whether
+`cargo check --target x86_64-pc-windows-gnu` passes without mingw (check does
+not link, but a build script may still need a C compiler), or cache the mingw
+package set. Do not move it back into Check: that restores the 87-second Check
+critical path. Do not drop the target from push runs without an explicit,
+recorded decision.

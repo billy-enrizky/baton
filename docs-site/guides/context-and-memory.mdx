@@ -52,6 +52,8 @@ The memory picker lists user instructions, project instructions, imported files,
 
 An MCP server that Baton registers is available to the next harness you switch to, so you do not configure the same server twice. Keep keys in the environment and reference them from `mcp.json`; Baton expands the reference when it writes the harness config, so that config holds the expanded value.
 
+Antigravity also keeps its global MCP file available inside Baton's isolated profile. When `~/.gemini/config/mcp_config.json` exists and the profile has no MCP configuration of its own, Baton links the global file into the profile before starting the harness. A nonempty profile file is left unchanged. Windows uses a copy instead of a link.
+
 ## Next
 
 <CardGroup cols={2}>

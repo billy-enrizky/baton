@@ -565,6 +565,11 @@ pub fn build_adapters(
     let antigravity_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
             std::fs::create_dir_all(&antigravity_gemini)?;
+            if let Err(error) = crate::antigravity_profile::prepare(&antigravity_gemini) {
+                if std::env::var_os("BATON_DEBUG_ACP").is_some() {
+                    eprintln!("baton antigravity profile: {error}");
+                }
+            }
             // The agy CLI serves ACP itself. The explicit gemini dir and app
             // data dir keep baton's profile isolated from the user's IDE.
             let mut command = tokio::process::Command::new("agy");

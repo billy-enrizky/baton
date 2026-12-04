@@ -579,13 +579,14 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/test-output.log"
-          args=(${{ matrix.args }})
-          if [ -z "${args[*]:-}" ]; then
+          cargo_args=(${{ matrix.args }})
+          if [ -z "${cargo_args[*]:-}" ]; then
             for file in tests/*.rs; do
               target=${file#tests/}
-              args+=(--test "${target%.rs}")
+              cargo_args+=(--test "${target%.rs}")
             done
           fi
+          harness_args=()
           partition='${{ matrix.partition }}'
           if [ -n "$partition" ]; then
             shard=${partition%%/*}
@@ -598,11 +599,12 @@ jobs:
             fi
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
               --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+            harness_args=(--)
             while IFS= read -r name; do
-              args+=(--skip "$name")
+              harness_args+=(--skip "$name")
             done <"$RUNNER_TEMP/skips.txt"
           fi
-          if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "${args[@]}" >"$log" 2>&1; then
+          if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "${cargo_args[@]}" "${harness_args[@]}" >"$log" 2>&1; then
             status=0
           else
             status=$?

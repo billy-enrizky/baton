@@ -9,6 +9,7 @@ import json
 import os
 import pty
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,18 @@ from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 
 PROMPT = "hi"
 FINAL_MARKER = "FINAL_ONLY_OK"
+GIT_REPOSITORY_ENV = (
+    "GIT_ALT_OBJECT_DIRECTORIES",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_WORK_TREE",
+)
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
@@ -87,7 +100,16 @@ def git(repo: Path, *args: str) -> None:
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        env=fixture_env(),
     )
+
+
+def fixture_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in GIT_REPOSITORY_ENV
+    }
 
 
 def prepare_repo(root: Path, files: int) -> Path:
@@ -142,12 +164,15 @@ def main() -> int:
     agent.write_text(FAKE_CODEX)
     agent.chmod(0o755)
     codex = shim / "codex"
-    codex.write_text(f"#!/bin/sh\nexec {sys.executable} {agent} \"$@\"\n")
+    codex.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(agent))} \"$@\"\n"
+    )
     codex.chmod(0o755)
     evidence = Path(args.evidence_dir) / f"dirty-checkpoint-sync-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
+    env = fixture_env()
     env.update(
         {
             "BATON_HOME": str(home),
@@ -174,6 +199,7 @@ def main() -> int:
 
     def wait_for(needle: str, timeout: float) -> float | None:
         deadline = time.time() + timeout
+        needle_bytes = needle.encode()
         while time.time() < deadline:
             data = b""
             try:
@@ -185,7 +211,7 @@ def main() -> int:
             if data:
                 transcript.extend(data)
                 screen.feed(decoder.decode(data))
-            if needle.lower() in "\n".join(screen.lines()).lower():
+            if needle_bytes in transcript:
                 return time.time()
             time.sleep(0.01)
         return None

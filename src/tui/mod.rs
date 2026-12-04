@@ -48279,7 +48279,7 @@ exit 1
                     turn: 1,
                     thread_id: "acp-plan-thread".into(),
                     cwd: "/work".into(),
-                    model: "grok-build".into(),
+                    model: "gemini-3.7-flash".into(),
                     effort: None,
                     prompt: "plan this".into(),
                     permission_mode: PermissionMode::Default,

@@ -22389,20 +22389,21 @@ fn open_runs_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, includ
                 && run.owner_pid.is_none_or(|pid| {
                     !crate::process::process_identity_alive(pid, run.owner_start.as_deref())
                 });
+            let marker = if run.archived_at.is_some() {
+                "(archived)"
+            } else if stale {
+                "(stale)"
+            } else {
+                ""
+            };
             RunChoice {
                 id: run.id.clone(),
                 label: format!(
-                    "{}  {:<9}  {}{}",
+                    "{}  {:<9} {:<10}  {}",
                     &run.id[..8.min(run.id.len())],
                     run.status,
-                    run.summary.as_deref().unwrap_or(&run.goal),
-                    if run.archived_at.is_some() {
-                        " (archived)"
-                    } else if stale {
-                        " (stale)"
-                    } else {
-                        ""
-                    }
+                    marker,
+                    run.summary.as_deref().unwrap_or(&run.goal)
                 ),
             }
         })
@@ -28951,6 +28952,12 @@ mod tests {
         assert!(notice.contains("ownerles"), "{notice}");
 
         state.overlay = Overlay::None;
+        for prior in ["ownerless", "ownerless-after-picker"] {
+            let _ = store
+                .lock()
+                .unwrap()
+                .abandon_orchestration_run(prior, "test cleanup");
+        }
         seed_running_task(&store, "live-owner", &thread_id, Some(std::process::id()));
         handle_command(&mut state, &store, &engine_command_sender, "/retry 1");
         assert!(matches!(state.overlay, Overlay::None));

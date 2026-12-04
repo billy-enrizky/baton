@@ -13,7 +13,7 @@
 - `/auth` and `/auth <provider>` stay readable while work is running, but a write refuses until it ends. `/auth <provider> <mode> extra` is a usage error rather than a silent partial write.
 - `ProviderAuthFile` and `EffectiveProviderConfig` have a manual `Debug` that prints `api_key` and every `apiEnv` value as `[redacted]`. Serialization still writes the real values to `config.json`, where they belong. `BATON_DEBUG_KEYS` logs `<redacted secret field>` while a key field owns input.
 - Paste fills the focused field up to its limit and clears the validation error without submitting. `baton secret check` reports the saved recipe and its readiness, so a Bedrock entry reads `ready (Amazon Bedrock)` instead of a missing key. `/profile` edits an endpoint stored in `apiEnv` for a saved gateway recipe, not only the shared base-URL field.
-- When a provider has an active profile, `/auth` reads that profile's mode and key and writes the mode back to the same entry. The scoped header names the profile. Profiles themselves are selected by `/profile`; see `profile.md`.
+- When a provider has an active profile, `/auth` reads that profile's mode and key and writes the mode back to the same entry. The scoped header names the profile. `/profile` also opens the source picker on the selected row, so a recipe can be created for a named account without leaving the picker; see `profile.md`.
 
 ## Problem statement
 
@@ -66,7 +66,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/auth_api_probe.py
 
 `slash_probe.py` filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode | 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, opens `codex api` and requires the five source rows without a mode write, runs `/auth codex` and requires the scoped `codex billing` picker with an unchanged config, selects `grok api` without a key, and requires the source picker with the direct XAI row.
 
-`auth_login_probe.py` seeds a fake harness on `PATH`, types `/auth <provider> subscription`, and requires the login command or the Antigravity `authenticate` request, the finished notice, and the saved mode. `auth_api_probe.py` walks the real source picker for a direct key, the Vercel gateway, and Bedrock, requires masked input, and checks the stored `config.json`, including owner-only permissions and the absence of every raw key in the transcript.
+`auth_login_probe.py` seeds a fake harness on `PATH`, types `/auth <provider> subscription`, and requires the login command or the Antigravity `authenticate` request, the finished notice, and the saved mode. `auth_api_probe.py` walks the real source picker for a direct key, the Vercel gateway, and Bedrock, then opens `/profile codex`, edits the `work` profile, chooses api, and completes the same picker for that row. It requires masked input and checks the stored `config.json`, including owner-only permissions, the profile target, and the absence of every raw key in the transcript.
 
 ## Risks and mitigations
 

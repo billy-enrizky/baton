@@ -8,7 +8,7 @@
 - The completion list keeps an exact `/retry <turn>` first, so `/retry 1` does not become `/retry 10`; a highlighted row from bare `/retry ` is still honored.
 - Prompt and error previews replace terminal control characters before rendering.
 - Completed, interrupted, open, missing, or promptless turns are refused.
-- Retry reconciles an orchestration whose owner process is gone, then refuses while this TUI or the durable store reports running, queued, open, or pending-native-rewind work. An ownerless legacy run remains blocked because its liveness cannot be proven.
+- Retry reconciles an orchestration whose owner process is gone, then refuses while this TUI or the durable store reports running, queued, open, or pending-native-rewind work. The store's immediate write transaction serializes two processes, so exactly one racing submit is admitted; `store::tests::two_file_stores_race_a_submit_and_only_one_wins` proves it with two real file-store handles. An ownerless legacy run remains blocked because its liveness cannot be proven, and `/runs` marks it stale while `/retry` names the settle path.
 - A retry rejected by the engine is shown as a refusal and is never added to the durable queue.
 
 ## How to get to it (user POV)

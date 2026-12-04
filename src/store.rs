@@ -9205,6 +9205,129 @@ CREATE TABLE audit_events (
     }
 
     #[test]
+    fn two_file_stores_race_a_submit_and_only_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let thread_id = {
+            let store = BatonStore::open(&path).unwrap();
+            thread_for_archive(&store, "submit race").id
+        };
+        let first = BatonStore::open(&path).unwrap();
+        let second = BatonStore::open(&path).unwrap();
+        let first_thread_id = thread_id.clone();
+        let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        // Hold the first write transaction open across its open-work check and
+        // insert. The second submit has to wait at the same lock, so this is a
+        // deterministic contention test rather than a start-order race.
+        let first_handle = std::thread::spawn(move || {
+            let tx = first.write().unwrap();
+            BatonStore::insert_turn_on(
+                &tx,
+                &first_thread_id,
+                ProviderId::Codex,
+                None,
+                "first",
+                false,
+            )
+            .unwrap();
+            ready_sender.send(()).unwrap();
+            release_receiver.recv().unwrap();
+            tx.commit().unwrap();
+        });
+        ready_receiver.recv().unwrap();
+        let second_thread_id = thread_id.clone();
+        let (done_sender, done_receiver) = std::sync::mpsc::channel();
+        let second_handle = std::thread::spawn(move || {
+            done_sender
+                .send(second.submit_turn(
+                    &second_thread_id,
+                    ProviderId::Codex,
+                    None,
+                    "second",
+                    false,
+                ))
+                .unwrap();
+        });
+        assert!(
+            done_receiver
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "the second submit must wait for the first write transaction"
+        );
+        release_sender.send(()).unwrap();
+        let result = done_receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(
+            result
+                .as_ref()
+                .err()
+                .and_then(|error| error.downcast_ref::<SubmitRefused>()),
+            Some(&SubmitRefused(ThreadOpenWork::Turn))
+        );
+        first_handle.join().unwrap();
+        second_handle.join().unwrap();
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(store.list_messages(&thread_id).unwrap().len(), 1);
+        assert_eq!(store.list_turn_records(&thread_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_file_stores_race_the_audited_submit_and_only_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let thread_id = {
+            let store = BatonStore::open(&path).unwrap();
+            thread_for_archive(&store, "audited submit race").id
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut event = sample_audit_event("turn.submit");
+        event.thread_id = Some(thread_id.clone());
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            let thread_id = thread_id.clone();
+            let barrier = barrier.clone();
+            let event = event.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = BatonStore::open(&path).unwrap();
+                barrier.wait();
+                store.submit_turn_with_audit(
+                    &thread_id,
+                    ProviderId::Codex,
+                    None,
+                    "audited race",
+                    false,
+                    &event,
+                )
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| {
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| error.downcast_ref::<SubmitRefused>())
+                        == Some(&SubmitRefused(ThreadOpenWork::Turn))
+                })
+                .count(),
+            1
+        );
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(store.list_messages(&thread_id).unwrap().len(), 1);
+        assert_eq!(store.list_turn_records(&thread_id).unwrap().len(), 1);
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn submit_turn_writes_the_message_and_owner_in_one_transaction() {
         let store = BatonStore::memory().unwrap();
         let thread = store

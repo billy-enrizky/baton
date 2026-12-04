@@ -112,6 +112,22 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
     steps: list[str] = []
     drive: Drive | None = None
     try:
+        (home / "config.json").write_text(
+            json.dumps(
+                {
+                    "codex": {"apiKeyEnv": "BATON_PROBE_ABSENT_CODEX_KEY"},
+                    "profiles": {
+                        "codex": {
+                            "work": {
+                                "mode": "subscription",
+                                "apiKeyEnv": "BATON_PROBE_ABSENT_WORK_KEY",
+                            }
+                        }
+                    },
+                }
+            )
+            + "\n"
+        )
         drive = Drive(binary, home, cwd)
         if not probe.wait_for(drive.master, "Ask anything", timeout, drive.transcript):
             raise RuntimeError("TUI never became ready")
@@ -196,6 +212,33 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError(f"bedrock flag not stored: {entry}")
         steps.append("bedrock")
 
+        drive.write(b"/profile codex\r", 0.6)
+        if not drive.wait_for("codex profile", timeout):
+            raise RuntimeError("the profile picker did not open")
+        drive.select("work |")
+        drive.write(b"e", 0.3)
+        drive.write(b"\x1b[A", 0.2)
+        drive.write(b"\r", 0.3)
+        drive.write(b"\x1b[B", 0.2)
+        drive.write(b"\r", 0.4)
+        if not drive.wait_for("api credentials | codex", timeout):
+            raise RuntimeError("the profile API source picker did not open")
+        drive.select("direct API key")
+        drive.write(b"\r", 0.3)
+        drive.write(b"profile-probe-key", 0.3)
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (direct API key)", timeout):
+            raise RuntimeError("the profile recipe was not saved")
+        config = read_config(home)
+        work = config.get("profiles", {}).get("codex", {}).get("work", {})
+        if work.get("mode") != "api" or work.get("api_key") != "profile-probe-key":
+            raise RuntimeError(f"profile recipe not stored: {work}")
+        if work.get("apiSource") != "direct":
+            raise RuntimeError(f"profile source not stored: {work}")
+        if config.get("codex", {}).get("api_key") != gateway_key:
+            raise RuntimeError("the profile recipe touched the provider entry")
+        steps.append("profile")
+
         exit_code = drive.quit()
         (evidence / "auth-api-screen.txt").write_text(drive.screen() + "\n")
         (evidence / "transcript.raw").write_bytes(bytes(drive.transcript))
@@ -210,7 +253,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             "raw_key_on_screen": direct_key in raw or gateway_key in raw,
             "passed": (
                 exit_code == 0
-                and steps == ["picker", "direct", "vercel", "bedrock"]
+                and steps == ["picker", "direct", "vercel", "bedrock", "profile"]
                 and mode == 0o600
                 and direct_key not in raw
                 and gateway_key not in raw

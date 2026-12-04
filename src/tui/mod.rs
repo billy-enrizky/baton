@@ -1231,10 +1231,12 @@ enum Overlay {
     },
     AuthSourcePicker {
         provider: ProviderId,
+        target: AuthTarget,
         selected: usize,
     },
     AuthValue {
         provider: ProviderId,
+        target: AuthTarget,
         source: crate::config::ApiSource,
         field: AuthField,
         collected: Vec<String>,
@@ -2529,10 +2531,7 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         ..
     } = &mut state.overlay
     {
-        let pasted = text
-            .replace("\r\n", " ")
-            .replace('\r', " ")
-            .replace('\n', " ");
+        let pasted = text.lines().collect::<Vec<_>>().join(" ");
         let pasted = pasted.trim();
         if !pasted.is_empty() {
             let remaining = field.input_limit().saturating_sub(value.chars().count());
@@ -10843,23 +10842,49 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 let mode = PROFILE_MODES[choice % PROFILE_MODES.len()];
-                match set_profile_mode(state, provider, &name, mode) {
-                    Ok(()) => {
-                        state.overlay = Overlay::ProfileEdit {
-                            provider,
-                            name,
-                            field: ProfileField::Mode,
-                            selected,
-                        };
-                    }
-                    Err(message) => {
+                if mode == crate::config::AuthMode::Api {
+                    if profile_change_blocked(state) {
                         state.overlay = Overlay::ProfileModePicker {
                             provider,
                             name,
                             choice,
                             selected,
-                            error: Some(message),
+                            error: Some(
+                                "wait for the current work to finish before editing a profile"
+                                    .into(),
+                            ),
                         };
+                    } else {
+                        let target = AuthTarget::from_profile_name(&name);
+                        state.notice = Some(format!(
+                            "api credentials for {} {name} | choose a source",
+                            provider_label(provider)
+                        ));
+                        state.overlay = Overlay::AuthSourcePicker {
+                            provider,
+                            target,
+                            selected: 0,
+                        };
+                    }
+                } else {
+                    match set_profile_mode(state, provider, &name, mode) {
+                        Ok(()) => {
+                            state.overlay = Overlay::ProfileEdit {
+                                provider,
+                                name,
+                                field: ProfileField::Mode,
+                                selected,
+                            };
+                        }
+                        Err(message) => {
+                            state.overlay = Overlay::ProfileModePicker {
+                                provider,
+                                name,
+                                choice,
+                                selected,
+                                error: Some(message),
+                            };
+                        }
                     }
                 }
             }
@@ -10977,6 +11002,7 @@ fn handle_key(
         },
         Overlay::AuthSourcePicker {
             provider,
+            target,
             mut selected,
         } => match key.code {
             KeyCode::Esc => {
@@ -10987,41 +11013,62 @@ fn handle_key(
                 ));
             }
             KeyCode::Up => {
-                let count = auth_source_rows(state, provider).len().max(1);
+                let count = auth_source_rows(state, provider, &target).len().max(1);
                 selected = (selected + count - 1) % count;
-                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                state.overlay = Overlay::AuthSourcePicker {
+                    provider,
+                    target,
+                    selected,
+                };
             }
             KeyCode::Down => {
-                let count = auth_source_rows(state, provider).len().max(1);
+                let count = auth_source_rows(state, provider, &target).len().max(1);
                 selected = (selected + 1) % count;
-                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                state.overlay = Overlay::AuthSourcePicker {
+                    provider,
+                    target,
+                    selected,
+                };
             }
             KeyCode::Enter => {
-                let rows = auth_source_rows(state, provider);
+                let rows = auth_source_rows(state, provider, &target);
                 match rows.get(selected).copied() {
                     Some(AuthSourceRow::Saved) => {
-                        apply_saved_api_mode(state, provider);
+                        apply_saved_api_mode(state, provider, &target);
                     }
                     Some(AuthSourceRow::Source(source)) => {
                         match crate::config::api_source_available(provider, source) {
-                            Ok(()) => open_auth_value_form(state, provider, source),
+                            Ok(()) => open_auth_value_form(state, provider, target.clone(), source),
                             Err(reason) => {
                                 state.notice = Some(format!("{}: {reason}", source.label()));
-                                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                                state.overlay = Overlay::AuthSourcePicker {
+                                    provider,
+                                    target,
+                                    selected,
+                                };
                             }
                         }
                     }
                     None => {
-                        state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                        state.overlay = Overlay::AuthSourcePicker {
+                            provider,
+                            target,
+                            selected,
+                        };
                     }
                 }
             }
             _ => {
-                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                state.overlay = Overlay::AuthSourcePicker {
+                    provider,
+                    target,
+                    selected,
+                };
             }
         },
         Overlay::AuthValue {
             provider,
+            target,
             source,
             field,
             mut collected,
@@ -11031,6 +11078,7 @@ fn handle_key(
             KeyCode::Esc => {
                 state.overlay = Overlay::AuthSourcePicker {
                     provider,
+                    target,
                     selected: 0,
                 };
             }
@@ -11049,6 +11097,7 @@ fn handle_key(
                 if let Err(message) = validation {
                     state.overlay = Overlay::AuthValue {
                         provider,
+                        target,
                         source,
                         field,
                         collected,
@@ -11058,9 +11107,10 @@ fn handle_key(
                 } else if index + 1 < fields.len() {
                     collected.push(trimmed);
                     let next = fields[index + 1];
-                    let prefill = auth_field_prefill(state, provider, source, next);
+                    let prefill = auth_field_prefill(state, provider, &target, source, next);
                     state.overlay = Overlay::AuthValue {
                         provider,
+                        target,
                         source,
                         field: next,
                         collected,
@@ -11072,11 +11122,12 @@ fn handle_key(
                     // corrected retry replaces it instead of appending.
                     let mut candidate = collected.clone();
                     candidate.push(trimmed);
-                    match apply_api_source(state, provider, source, &candidate) {
+                    match apply_api_source(state, provider, &target, source, &candidate) {
                         Ok(()) => state.overlay = Overlay::None,
                         Err(message) => {
                             state.overlay = Overlay::AuthValue {
                                 provider,
+                                target,
                                 source,
                                 field,
                                 collected,
@@ -11091,6 +11142,7 @@ fn handle_key(
                 value.pop();
                 state.overlay = Overlay::AuthValue {
                     provider,
+                    target,
                     source,
                     field,
                     collected,
@@ -11102,6 +11154,7 @@ fn handle_key(
                 value.clear();
                 state.overlay = Overlay::AuthValue {
                     provider,
+                    target,
                     source,
                     field,
                     collected,
@@ -11116,6 +11169,7 @@ fn handle_key(
                 value.push(character);
                 state.overlay = Overlay::AuthValue {
                     provider,
+                    target,
                     source,
                     field,
                     collected,
@@ -11126,6 +11180,7 @@ fn handle_key(
             _ => {
                 state.overlay = Overlay::AuthValue {
                     provider,
+                    target,
                     source,
                     field,
                     collected,
@@ -18899,9 +18954,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
-            Overlay::AuthSourcePicker { provider, .. } => {
-                auth_source_rows(state, *provider).len() + 4
-            }
+            Overlay::AuthSourcePicker {
+                provider, target, ..
+            } => auth_source_rows(state, *provider, target).len() + 4,
             Overlay::AuthValue { .. } => 8,
             Overlay::ModelPicker { models, filter, .. } => {
                 model_filter_indices(models, filter).len().min(8) + 4
@@ -19267,11 +19322,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error.as_deref(),
             ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
-            Overlay::AuthSourcePicker { provider, selected } => {
-                draw_auth_source_picker(frame, chunks[2], state, *provider, *selected)
-            }
+            Overlay::AuthSourcePicker {
+                provider,
+                target,
+                selected,
+            } => draw_auth_source_picker(frame, chunks[2], state, *provider, target, *selected),
             Overlay::AuthValue {
                 provider,
+                target: _,
                 source,
                 field,
                 collected,
@@ -22063,11 +22121,12 @@ fn auth_change_blocked(state: &TuiState) -> bool {
     state.running || state.orchestration_pending
 }
 
-fn resolved_provider_config(
+fn resolved_provider_config_for_target(
     state: &TuiState,
     provider: ProviderId,
+    target: &AuthTarget,
 ) -> crate::config::EffectiveProviderConfig {
-    let profile = thread_profile(state, provider);
+    let profile = target.mode_target();
     crate::config::resolve_provider_config_pinned(
         provider,
         &state.home,
@@ -22079,6 +22138,15 @@ fn resolved_provider_config(
     )
 }
 
+fn resolved_provider_config(
+    state: &TuiState,
+    provider: ProviderId,
+) -> crate::config::EffectiveProviderConfig {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let target = auth_target(state, provider, &file);
+    resolved_provider_config_for_target(state, provider, &target)
+}
+
 /// Rows of the API source picker. Saved credentials lead the list only when
 /// the resolver already finds a key, so Enter stays a one-keystroke apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22087,9 +22155,15 @@ enum AuthSourceRow {
     Source(crate::config::ApiSource),
 }
 
-fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow> {
+fn auth_source_rows(
+    state: &TuiState,
+    provider: ProviderId,
+    target: &AuthTarget,
+) -> Vec<AuthSourceRow> {
     let mut rows = Vec::new();
-    if crate::config::api_recipe_ready(&resolved_provider_config(state, provider)) {
+    if crate::config::api_recipe_ready(&resolved_provider_config_for_target(
+        state, provider, target,
+    )) {
         rows.push(AuthSourceRow::Saved);
     }
     rows.extend(
@@ -22104,6 +22178,30 @@ fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow
 enum AuthTarget {
     Provider,
     Profile(String),
+}
+
+impl AuthTarget {
+    fn from_profile_name(name: &str) -> Self {
+        if name == "default" {
+            Self::Provider
+        } else {
+            Self::Profile(name.to_string())
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Provider => "default",
+            Self::Profile(name) => name,
+        }
+    }
+
+    fn mode_target(&self) -> Option<String> {
+        match self {
+            Self::Provider => Some(String::new()),
+            Self::Profile(name) => Some(name.clone()),
+        }
+    }
 }
 
 /// The entry a turn would use: the thread pin first, then the global active
@@ -22126,22 +22224,23 @@ fn auth_target(
     }
 }
 
-fn auth_entry(state: &TuiState, provider: ProviderId) -> Option<crate::config::ProviderAuthFile> {
+fn auth_entry_for_target(
+    state: &TuiState,
+    provider: ProviderId,
+    target: &AuthTarget,
+) -> Option<crate::config::ProviderAuthFile> {
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let name = match auth_target(state, provider, &file) {
-        AuthTarget::Provider => "default".to_string(),
-        AuthTarget::Profile(name) => name,
-    };
-    crate::config::scoped_auth_entry(&file, provider, &name).cloned()
+    crate::config::scoped_auth_entry(&file, provider, target.name()).cloned()
 }
 
 fn auth_field_prefill(
     state: &TuiState,
     provider: ProviderId,
+    target: &AuthTarget,
     source: crate::config::ApiSource,
     field: AuthField,
 ) -> String {
-    let entry = auth_entry(state, provider);
+    let entry = auth_entry_for_target(state, provider, target);
     let same_source = entry
         .as_ref()
         .and_then(|entry| entry.api_source.as_deref())
@@ -22180,13 +22279,15 @@ fn auth_field_prefill(
 fn open_auth_value_form(
     state: &mut TuiState,
     provider: ProviderId,
+    target: AuthTarget,
     source: crate::config::ApiSource,
 ) {
     let fields = auth_source_fields(source);
     let field = fields[0];
-    let value = auth_field_prefill(state, provider, source, field);
+    let value = auth_field_prefill(state, provider, &target, source, field);
     state.overlay = Overlay::AuthValue {
         provider,
+        target,
         source,
         field,
         collected: Vec::new(),
@@ -22197,7 +22298,7 @@ fn open_auth_value_form(
 
 /// Applies the saved API credentials without rewriting them. This is the
 /// first row of the source picker whenever a key already resolves.
-fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
+fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId, target: &AuthTarget) -> bool {
     if auth_change_blocked(state) {
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
@@ -22209,10 +22310,7 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
             return false;
         }
     };
-    let profile = match auth_target(state, provider, &file) {
-        AuthTarget::Provider => Some(String::new()),
-        AuthTarget::Profile(name) => Some(name),
-    };
+    let profile = target.mode_target();
     crate::config::set_provider_mode_for_profile(
         &mut file,
         provider,
@@ -22228,7 +22326,9 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
     state.notice = Some(format!(
         "{} {}",
         provider_label(provider),
-        crate::config::describe_auth(&resolved_provider_config(state, provider))
+        crate::config::describe_auth(&resolved_provider_config_for_target(
+            state, provider, target,
+        ))
     ));
     true
 }
@@ -22238,6 +22338,7 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
 fn apply_api_source(
     state: &mut TuiState,
     provider: ProviderId,
+    target: &AuthTarget,
     source: crate::config::ApiSource,
     values: &[String],
 ) -> Result<(), String> {
@@ -22283,10 +22384,7 @@ fn apply_api_source(
     let mut file = load_config_file_strict(&state.home)
         .map_err(|error| format!("cannot read config: {error}"))?
         .unwrap_or_default();
-    let (profile, name) = match auth_target(state, provider, &file) {
-        AuthTarget::Provider => (Some(String::new()), "default".to_string()),
-        AuthTarget::Profile(name) => (Some(name.clone()), name),
-    };
+    let (profile, name) = (target.mode_target(), target.name().to_string());
     {
         let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, &name)
             .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
@@ -22347,11 +22445,20 @@ fn apply_auth_mode(
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
+    let mut file = match load_config_file_strict(&state.home) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => {
+            state.notice = Some(format!("cannot read config: {error}"));
+            return false;
+        }
+    };
+    let target = auth_target(state, provider, &file);
     if mode == crate::config::AuthMode::Api {
         // API setup is interactive: choose where the credential lives, then
         // fill the fields that recipe needs. No mode is written until then.
         state.overlay = Overlay::AuthSourcePicker {
             provider,
+            target,
             selected: 0,
         };
         state.notice = Some(format!(
@@ -22360,17 +22467,7 @@ fn apply_auth_mode(
         ));
         return true;
     }
-    let mut file = match load_config_file_strict(&state.home) {
-        Ok(file) => file.unwrap_or_default(),
-        Err(error) => {
-            state.notice = Some(format!("cannot read config: {error}"));
-            return false;
-        }
-    };
-    let profile = match auth_target(state, provider, &file) {
-        AuthTarget::Provider => Some(String::new()),
-        AuthTarget::Profile(name) => Some(name),
-    };
+    let profile = target.mode_target();
     crate::config::set_provider_mode_for_profile(&mut file, provider, profile.as_deref(), mode);
     if let Err(error) = save_config_file(&state.home, &file) {
         state.notice = Some(format!("cannot save config: {error}"));
@@ -23072,12 +23169,13 @@ fn draw_auth_source_picker(
     area: Rect,
     state: &TuiState,
     provider: ProviderId,
+    target: &AuthTarget,
     selected: usize,
 ) {
     use crate::config::ApiSource;
-    let rows = auth_source_rows(state, provider);
+    let rows = auth_source_rows(state, provider, target);
     let selected = selected.min(rows.len().saturating_sub(1));
-    let entry = auth_entry(state, provider);
+    let entry = auth_entry_for_target(state, provider, target);
     let current = entry
         .as_ref()
         .and_then(|entry| entry.api_source.as_deref())
@@ -23096,7 +23194,9 @@ fn draw_auth_source_picker(
             AuthSourceRow::Saved => (
                 "●",
                 "use saved credentials".to_string(),
-                crate::config::describe_auth(&resolved_provider_config(state, provider)),
+                crate::config::describe_auth(&resolved_provider_config_for_target(
+                    state, provider, target,
+                )),
                 true,
             ),
             AuthSourceRow::Source(source) => {
@@ -44399,21 +44499,23 @@ mod tests {
         handle_key(&mut state, &store, &sender, key(KeyCode::Down));
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
-            Overlay::ProfileModePicker {
-                error: Some(error),
-                choice: 1,
-                ..
-            } => assert!(error.contains("no API key"), "{error}"),
-            _ => panic!("expected the mode picker to stay open"),
+            Overlay::AuthSourcePicker { target, .. } => {
+                assert_eq!(*target, AuthTarget::Profile("work".to_string()));
+            }
+            _ => panic!("expected the API source picker for the profile"),
         }
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("api credentials for grok work"), "{notice}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
 
-        let mut file = crate::config::load_config_file(home.path()).unwrap();
-        file.profiles
-            .get_mut("grok")
-            .and_then(|profiles| profiles.get_mut("work"))
-            .unwrap()
-            .api_key = Some("mode-test-key".into());
-        save_config_file(home.path(), &file).unwrap();
+        state.overlay = Overlay::ProfileModePicker {
+            provider: ProviderId::Grok,
+            name: "work".into(),
+            choice: 0,
+            selected: 1,
+            error: None,
+        };
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(
             &state.overlay,
@@ -44424,13 +44526,8 @@ mod tests {
         ));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
-            notice.contains("grok profile work mode set to api"),
+            notice.contains("grok profile work mode set to subscription"),
             "{notice}"
-        );
-        let file = crate::config::load_config_file(home.path()).unwrap();
-        assert_eq!(
-            file.profiles["grok"]["work"].mode,
-            Some(crate::config::AuthMode::Api)
         );
 
         state.running = true;
@@ -44954,6 +45051,7 @@ mod tests {
             state.overlay,
             Overlay::AuthSourcePicker {
                 provider: ProviderId::Codex,
+                target: _,
                 selected: 0
             }
         ));
@@ -45022,6 +45120,7 @@ mod tests {
             state.overlay,
             Overlay::AuthSourcePicker {
                 provider: ProviderId::Grok,
+                target: _,
                 selected: 0
             }
         ));
@@ -45066,6 +45165,7 @@ mod tests {
             state.overlay,
             Overlay::AuthSourcePicker {
                 provider: ProviderId::Grok,
+                target: _,
                 selected: 0
             }
         ));
@@ -45301,6 +45401,7 @@ mod tests {
             state.overlay,
             Overlay::AuthSourcePicker {
                 provider: ProviderId::Codex,
+                target: _,
                 selected: 0
             }
         ));
@@ -45519,6 +45620,7 @@ mod tests {
             state.overlay,
             Overlay::AuthSourcePicker {
                 provider: ProviderId::Cursor,
+                target: _,
                 selected: 1
             }
         ));
@@ -45696,6 +45798,7 @@ mod tests {
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
             source: crate::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
@@ -45710,6 +45813,7 @@ mod tests {
         assert!(error.is_none());
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
             source: crate::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
@@ -45732,7 +45836,7 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let mut state = test_state(home.path(), &store, Vec::new());
+        let state = test_state(home.path(), &store, Vec::new());
         let file = crate::config::load_config_file(home.path()).unwrap();
         state
             .store
@@ -45818,6 +45922,7 @@ mod tests {
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
             source: crate::config::ApiSource::Direct,
             field: AuthField::Key,
             collected: Vec::new(),
@@ -45827,6 +45932,7 @@ mod tests {
         assert!(input_owns_secret(&state));
         state.overlay = Overlay::AuthValue {
             provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
             source: crate::config::ApiSource::Vercel,
             field: AuthField::Endpoint,
             collected: Vec::new(),
@@ -46016,6 +46122,47 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("missing its endpoint"), "{error}");
+    }
+
+    #[test]
+    fn profile_mode_api_opens_the_source_picker_for_that_profile() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"},"profiles":{"codex":{"work":{"mode":"subscription","apiKeyEnv":"BATON_TEST_ABSENT_WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ProfileModePicker {
+            provider: ProviderId::Codex,
+            name: "work".to_string(),
+            choice: 1,
+            selected: 0,
+            error: None,
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthSourcePicker { target, .. } => {
+                assert_eq!(*target, AuthTarget::Profile("work".to_string()));
+            }
+            _ => panic!("expected the source picker for the selected profile"),
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "work-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let work = &file.profiles["codex"]["work"];
+        assert_eq!(work.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(work.api_key.as_deref(), Some("work-key"));
+        assert_eq!(work.api_source.as_deref(), Some("direct"));
+        assert!(file.providers["codex"].api_key.is_none());
+        assert_eq!(
+            AuthTarget::from_profile_name("default"),
+            AuthTarget::Provider
+        );
     }
 
     #[test]

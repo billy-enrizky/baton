@@ -1920,7 +1920,9 @@ async fn execute_turn(
         }
         let cwd_path = std::path::PathBuf::from(&cwd_for_checkpoint);
         if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
-            let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path).ok();
+            let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
+                .ok()
+                .or_else(|| crate::checkpoints::full_scan_snapshot(&cwd_path).ok());
             let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
             if !turn_unchanged(start_clean, start_head.as_deref(), end_state) {
                 let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);

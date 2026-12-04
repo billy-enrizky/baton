@@ -48217,7 +48217,11 @@ exit 1
             .filter(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
             .collect();
         assert_eq!(plan_lines.len(), 1, "updates replace the row");
-        assert!(plan_lines[0].label.contains("0/1 done"), "{}", plan_lines[0].label);
+        assert!(
+            plan_lines[0].label.contains("0/1 done"),
+            "{}",
+            plan_lines[0].label
+        );
         assert!(!plan_lines[0].label.contains("in progress"));
 
         apply_turn_event(

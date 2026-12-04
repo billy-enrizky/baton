@@ -17,7 +17,7 @@
 - JSONL progress with `--stream-json`, ending in the full report
 - Worker questions, `needs_input`, and integration/PR decision gates
 - Reviewer verdict per completed worker, with the `needs_review` run verdict
-- One orchestrator answer turn after a coordinator-planned run, stored as the run summary and shown first in the thread reply; plan-file, cancelled, and failed runs keep the planner summary
+- One read-only orchestrator answer turn after a coordinator-planned run, stored as the run summary and shown first in the thread reply; plan-file, cancelled, and failed runs keep the planner summary
 - Worker follow-ups from `baton exec -t`, with `worker_followup` in the JSON result
 - `/multi --worktrees` fan-out through a generated plan, one isolated worker per provider
 - `/worktree` conversation fork bound to a one-task orchestration run

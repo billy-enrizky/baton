@@ -538,7 +538,7 @@ After each completed worker with a commit, the reviewer reads the commit diff an
 
 Set `"review": false` in `roles.json` to skip the reviewer. The `before_review` and `after_review` hooks run around the turn.
 
-After a coordinator-planned run settles, the orchestrator role gets one turn to write the user-facing answer. The answer is stored as the run summary and shown as the thread reply, with the run id and status below it. This spends one extra coordinator turn per run. A `--plan-file` run skips the turn, and a cancelled run or a failed orchestrator turn keeps the planner summary. The answer never changes the run verdict.
+After a coordinator-planned run settles, the orchestrator role gets one read-only turn to write the user-facing answer. The answer is stored as the run summary and shown as the thread reply, with the run id and status below it. This spends one extra coordinator turn per run. A `--plan-file` run skips the turn, and a cancelled run or a failed orchestrator turn keeps the planner summary. The answer never changes the run verdict.
 
 ### 8.4 Integrate
 

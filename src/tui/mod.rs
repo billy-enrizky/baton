@@ -18697,9 +18697,17 @@ fn draw_orchestration_report(
     ));
     if let Some(summary) = &report.summary {
         lines.push(Line::styled(
-            truncate_chars(&format!("plan: {summary}"), width),
+            truncate_chars(&format!("summary: {summary}"), width),
             Style::default().fg(COLORS.secondary),
         ));
+    }
+    if let Some(plan_summary) = &report.plan.summary {
+        if report.summary.as_deref() != Some(plan_summary.as_str()) {
+            lines.push(Line::styled(
+                truncate_chars(&format!("plan: {plan_summary}"), width),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
     }
     for (index, task) in report.tasks.iter().enumerate() {
         task_starts.push(lines.len());
@@ -54407,6 +54415,19 @@ exit 1
             "notice: {:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn orchestration_report_labels_the_answer_and_the_plan_summary() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut report = sample_report(None);
+        report.summary = Some("the orchestrator answer".to_string());
+        state.orchestration_report = Some(report);
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("summary: the orchestrator answer"), "{text}");
+        assert!(text.contains("plan: two independent workers"), "{text}");
     }
 
     #[test]

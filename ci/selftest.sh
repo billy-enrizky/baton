@@ -408,6 +408,16 @@ if [[ "$(cat "$timings_out")" != "$expected_timings" ]]; then
   exit 1
 fi
 
+nextest_log=$(mktemp)
+printf '\033[1m        PASS [   0.038s] (   1/2) baton alpha::tests::one\033[0m\n        PASS [   1.250s] (   2/2) baton beta::tests::two\n' > "$nextest_log"
+nextest_out=$(mktemp)
+python3 "$root/nextest-timings.py" "$nextest_log" "$nextest_out" >/dev/null
+if [[ "$(cat "$nextest_out")" != "$(printf 'alpha::tests::one\t0.038\nbeta::tests::two\t1.250')" ]]; then
+  echo "nextest timings did not parse the sample log" >&2
+  cat "$nextest_out" >&2
+  exit 1
+fi
+
 reject_restated_sweep_counts() {
   # The slash sweep prints its own case count, so a number copied into a map of
   # current coverage goes stale when a case is added. Historical release proofs

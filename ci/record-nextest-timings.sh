@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Runs the library tests under nextest and writes a name<TAB>seconds map for
+# the shard planner. Main-only; pull requests read the cached map instead.
+set -euo pipefail
+
+output=${1:?usage: record-nextest-timings.sh <output.tsv>}
+here=$(cd -- "$(dirname -- "$0")" && pwd)
+budget="$here/budget.sh"
+log=$(mktemp)
+
+"$budget" 300 cargo nextest run --locked --lib --no-fail-fast >"$log" 2>&1
+cat "$log"
+"$budget" 60 python3 "$here/nextest-timings.py" "$log" "$output"

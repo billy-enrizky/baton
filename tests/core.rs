@@ -54,6 +54,25 @@ fn default_session_mode_is_orchestrate_and_config_can_opt_out() {
 }
 
 #[test]
+fn default_provider_refuses_a_malformed_config_without_rewriting_it() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config.json");
+    std::fs::write(&config, "{not json").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["default", "codex"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot parse"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), "{not json");
+}
+
+#[test]
 fn cli_reference_lists_exactly_the_registered_subcommands() {
     use clap::CommandFactory;
 

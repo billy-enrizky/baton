@@ -1726,7 +1726,9 @@ async fn execute_turn(
     // the tree build is skipped.
     let start_path = std::path::PathBuf::from(&cwd_for_checkpoint);
     let start_snapshot = if start_path.exists() && crate::worktree::has_git_marker(&start_path) {
-        crate::checkpoints::worktree_snapshot(&start_path).ok()
+        crate::checkpoints::worktree_snapshot(&start_path)
+            .ok()
+            .or_else(|| crate::checkpoints::full_scan_snapshot(&start_path).ok())
     } else {
         None
     };

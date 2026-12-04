@@ -582,6 +582,13 @@ jobs:
         with:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore recorded test timings
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/baton/test-timings-lib.tsv
+          key: test-timings-lib-${{ github.event_name }}
+          restore-keys: |
+            test-timings-lib-
       - name: Test
         run: |
           set -euo pipefail
@@ -601,8 +608,8 @@ jobs:
             list="$RUNNER_TEMP/lib-tests.txt"
             "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             timings=()
-            if [ -f "$RUNNER_TEMP/test-timings-lib.tsv" ]; then
-              timings=(--timings "$RUNNER_TEMP/test-timings-lib.tsv")
+            if [ -f "$HOME/.cache/baton/test-timings-lib.tsv" ]; then
+              timings=(--timings "$HOME/.cache/baton/test-timings-lib.tsv")
             fi
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
               --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
@@ -642,6 +649,23 @@ jobs:
           name: test-timings-${{ github.sha }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-timings.tsv
           retention-days: 30
+      - name: Install cargo-nextest
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.shard == 'lib-1'
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960
+        with:
+          tool: nextest
+      - name: Record per-test timings
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.shard == 'lib-1'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/baton"
+          "$RUNNER_TEMP/trusted-ci/record-nextest-timings.sh" "$HOME/.cache/baton/test-timings-lib.tsv"
+      - name: Save recorded test timings
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && matrix.shard == 'lib-1'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/baton/test-timings-lib.tsv
+          key: test-timings-lib-${{ github.run_id }}
 
   verify:
     name: Verify

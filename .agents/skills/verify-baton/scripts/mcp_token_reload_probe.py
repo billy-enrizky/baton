@@ -156,13 +156,13 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["first_session_present"]
                 and result["first_protocol"] == "2025-06-18"
                 and result["first_tools_status"] == 200
-                and result["first_tool_count"] == 19
+                and result["first_tool_count"] == 18
                 and result["old_status_after_reload"] == 401
                 and result["new_status_after_reload"] == 200
                 and result["new_session_present"]
                 and result["new_protocol"] == "2025-06-18"
                 and result["new_tools_status"] == 200
-                and result["new_tool_count"] == 19
+                and result["new_tool_count"] == 18
                 and result["new_start_hidden"]
                 and result["kept_status_after_invalid_reload"] == 200
                 and result["stderr_has_reload"]

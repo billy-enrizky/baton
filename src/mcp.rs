@@ -161,8 +161,9 @@ impl McpServer {
                     "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
                 if self.transport == McpTransport::Http {
-                    instructions
-                        .push_str(" baton_orchestration_start is available only over stdio.");
+                    instructions.push_str(
+                        " baton_orchestration_start and baton_orchestration_wait are available only over stdio.",
+                    );
                 } else if self.access == McpAccess::ReadOnly {
                     instructions
                         .push_str(" baton_orchestration_start is disabled on a read-only server.");
@@ -233,6 +234,9 @@ impl McpServer {
         if name == "baton_orchestration_start" && self.transport == McpTransport::Http {
             return Some("baton_orchestration_start is available only over stdio".to_string());
         }
+        if name == "baton_orchestration_wait" && self.transport == McpTransport::Http {
+            return Some("baton_orchestration_wait is available only over stdio".to_string());
+        }
         if self.access != McpAccess::ReadOnly {
             return None;
         }
@@ -263,7 +267,10 @@ impl McpServer {
     fn visible_tools(&self) -> Vec<Value> {
         let mut tools = tool_descriptors(self.access);
         if self.transport == McpTransport::Http {
-            tools.retain(|tool| tool["name"] != "baton_orchestration_start");
+            tools.retain(|tool| {
+                tool["name"] != "baton_orchestration_start"
+                    && tool["name"] != "baton_orchestration_wait"
+            });
         }
         if let Some(allowed) = &self.allowed_tools {
             tools.retain(|tool| {
@@ -291,16 +298,21 @@ impl McpServer {
     }
 
     fn orchestration_wait(&self, arguments: &Value) -> Result<Value> {
+        if self.transport == McpTransport::Http {
+            anyhow::bail!("baton_orchestration_wait is available only over stdio");
+        }
         let requested = arguments
             .get("run")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|run| !run.is_empty())
             .ok_or_else(|| anyhow::anyhow!("run is required"))?;
-        let timeout = arguments
-            .get("timeout_seconds")
-            .and_then(Value::as_f64)
-            .unwrap_or(60.0);
+        let timeout = match arguments.get("timeout_seconds") {
+            None | Some(Value::Null) => 60.0,
+            Some(value) => value
+                .as_f64()
+                .ok_or_else(|| anyhow::anyhow!("timeout_seconds must be a positive number"))?,
+        };
         if !timeout.is_finite() || timeout <= 0.0 {
             anyhow::bail!("timeout_seconds must be a positive number");
         }
@@ -1364,12 +1376,12 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_orchestration_wait",
-            "description": "Wait up to a bounded timeout until a durable orchestration run leaves running status, then return its status and, when settled, its report. Read-only. The stdio server handles one request at a time, so this call blocks other tools until it returns or times out.",
+            "description": "Wait up to a bounded timeout until a durable orchestration run leaves running status, then return its status and, when settled, its report. Read-only and available only over stdio, where one request runs at a time, so this call blocks other tools until it returns or times out.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "run": { "type": "string", "description": "Run id or unique prefix." },
-                    "timeout_seconds": { "type": "number", "description": "Maximum wait in seconds, 1 to 600. Defaults to 60." }
+                    "timeout_seconds": { "type": "number", "description": "Maximum wait in seconds, greater than 0, capped at 600. Defaults to 60." }
                 },
                 "required": ["run"],
                 "additionalProperties": false
@@ -2312,6 +2324,18 @@ mod tests {
                 .contains("positive number"),
             "{refused}"
         );
+        let mistyped = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "run-settle", "timeout_seconds": "soon" }),
+        );
+        assert!(
+            mistyped["error"]
+                .as_str()
+                .unwrap()
+                .contains("positive number"),
+            "{mistyped}"
+        );
         let unknown = tool_json(
             &server,
             "baton_orchestration_wait",
@@ -2467,6 +2491,28 @@ mod tests {
             seen.lock().unwrap().clone(),
             Some(target.canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn orchestration_wait_is_stdio_only() {
+        let (http_server, _root) = start_server();
+        let http = http_server.with_http();
+        let response = request(
+            &http,
+            1,
+            "tools/call",
+            json!({"name": "baton_orchestration_wait", "arguments": {"run": "run-1"}}),
+        );
+        assert_eq!(response["error"]["code"], -32003);
+        assert!(http
+            .visible_tools()
+            .iter()
+            .all(|tool| tool["name"] != "baton_orchestration_wait"));
+        let init = request(&http, 2, "initialize", json!({}));
+        assert!(init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("baton_orchestration_wait"));
     }
 
     #[test]

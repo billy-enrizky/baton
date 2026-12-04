@@ -183,7 +183,7 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["session_present"]
                 and result["protocol_version"] == "2025-06-18"
                 and result["tools_status"] == 200
-                and result["tool_count"] == 19
+                and result["tool_count"] == 18
                 and result["start_hidden"]
                 and result["required_tools_present"]
                 and result["status_status"] == 200

@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Prove the interactive `/auth` API credential flow in the real TUI.
+
+The probe drives `/auth <provider> api`, walks the source submenu, fills the
+guided form, and checks the stored `config.json`. It covers the direct key,
+Vercel AI Gateway, and Amazon Bedrock recipes. Keys are typed into masked
+fields and the probe fails if any raw key reaches the screen or the transcript.
+It spends no tokens and never touches the real store.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import pty
+import shutil
+import signal
+import stat
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("tui_probe", HERE / "tui_probe.py")
+probe = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(probe)
+
+
+class Drive:
+    def __init__(self, binary: str, home: Path, cwd: Path) -> None:
+        env = os.environ.copy()
+        env["BATON_HOME"] = str(home)
+        env["TERM"] = "xterm-256color"
+        self.home = home
+        self.transcript = bytearray()
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(cwd)
+            os.execvpe(binary, [binary], env)
+        self.pid = pid
+        self.master = master
+        probe.set_size(master, 120, 40)
+
+    def screen(self) -> str:
+        screen = probe.Screen(120, 40)
+        screen.feed(bytes(self.transcript).decode("utf-8", "replace"))
+        return "\n".join(screen.lines())
+
+    def pump(self, seconds: float) -> None:
+        probe.pump(self.master, seconds, self.transcript)
+
+    def write(self, data: bytes, seconds: float = 0.2) -> None:
+        os.write(self.master, data)
+        self.pump(seconds)
+
+    def selected_line(self) -> str:
+        for line in self.screen().splitlines():
+            if "❯" in line:
+                return line
+        return ""
+
+    def select(self, needle: str, steps: int = 10) -> None:
+        for _ in range(steps):
+            if needle in self.selected_line():
+                return
+            self.write(b"\x1b[B", 0.15)
+        raise RuntimeError(f"source row never selected: {needle}")
+
+    def wait_for(self, needle: str, timeout: float) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            data = probe.read_available(self.master)
+            if data:
+                self.transcript.extend(data)
+            if needle in self.screen():
+                return True
+            time.sleep(0.1)
+        return False
+
+    def quit(self) -> int:
+        self.write(b"/quit\r", 0.5)
+        return probe.reap(self.pid, 5)
+
+    def close(self) -> None:
+        try:
+            os.kill(self.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(self.pid, 0)
+        except OSError:
+            pass
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def read_config(home: Path) -> dict:
+    path = home / "config.json"
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def run(binary: str, evidence: Path, timeout: float) -> dict:
+    home = Path(tempfile.mkdtemp(prefix="baton-auth-api-home-"))
+    cwd = Path(tempfile.mkdtemp(prefix="baton-auth-api-cwd-"))
+    direct_key = "probe-direct-key-123"
+    gateway_key = "gw-probe-456"
+    steps: list[str] = []
+    drive: Drive | None = None
+    try:
+        drive = Drive(binary, home, cwd)
+        if not probe.wait_for(drive.master, "Ask anything", timeout, drive.transcript):
+            raise RuntimeError("TUI never became ready")
+        drive.pump(3.0)
+
+        drive.write(b"/auth codex api\r", 0.6)
+        if not drive.wait_for("api credentials | codex", timeout):
+            raise RuntimeError("the API source picker did not open")
+        picker = drive.screen()
+        for row in [
+            "direct API key",
+            "Amazon Bedrock | unavailable",
+            "Vercel AI Gateway",
+            "Azure OpenAI",
+            "third-party endpoint",
+        ]:
+            if row not in picker:
+                raise RuntimeError(f"source picker missing row: {row}")
+        steps.append("picker")
+
+        drive.select("direct API key")
+        drive.write(b"\r", 0.4)
+        if "api key" not in drive.screen():
+            raise RuntimeError("the direct key form did not open")
+        drive.write(direct_key.encode(), 0.4)
+        form = drive.screen()
+        if direct_key in bytes(drive.transcript).decode("utf-8", "replace"):
+            raise RuntimeError("the raw key reached the terminal")
+        if "*" not in form:
+            raise RuntimeError("the key field was not masked")
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (direct API key)", timeout):
+            raise RuntimeError("the direct key was not saved")
+        config = read_config(home)
+        entry = config.get("codex", {})
+        if entry.get("mode") != "api" or entry.get("api_key") != direct_key:
+            raise RuntimeError(f"direct key not stored: {entry}")
+        if entry.get("apiSource") != "direct":
+            raise RuntimeError(f"direct source not stored: {entry}")
+        steps.append("direct")
+
+        drive.write(b"/auth codex api\r", 0.6)
+        if not drive.wait_for("api credentials", timeout):
+            raise RuntimeError("the picker did not reopen")
+        drive.select("Vercel AI Gateway")
+        drive.write(b"\r", 0.4)
+        drive.write(gateway_key.encode(), 0.4)
+        gateway_form = drive.screen()
+        if gateway_key in gateway_form:
+            raise RuntimeError("the raw gateway key reached the terminal")
+        if "*" not in gateway_form:
+            raise RuntimeError("the gateway key field was not masked")
+        drive.write(b"\r", 0.4)
+        if "https://ai-gateway.vercel.sh/v1" not in drive.screen():
+            raise RuntimeError("the gateway endpoint was not prefilled")
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (Vercel AI Gateway)", timeout):
+            raise RuntimeError("the gateway recipe was not saved")
+        entry = read_config(home).get("codex", {})
+        if entry.get("api_key") != gateway_key:
+            raise RuntimeError(f"gateway key not stored: {entry}")
+        if entry.get("apiEnv", {}).get("OPENAI_BASE_URL") != "https://ai-gateway.vercel.sh/v1":
+            raise RuntimeError(f"gateway endpoint not stored: {entry}")
+        steps.append("vercel")
+
+        drive.write(b"/auth claude api\r", 0.6)
+        if not drive.wait_for("api credentials | claude", timeout):
+            raise RuntimeError("the claude picker did not open")
+        drive.select("Amazon Bedrock")
+        drive.write(b"\r", 0.4)
+        drive.write(b"us-east-1", 0.3)
+        drive.write(b"\r", 0.3)
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (Amazon Bedrock)", timeout):
+            raise RuntimeError("the bedrock recipe was not saved")
+        entry = read_config(home).get("claude", {})
+        if entry.get("mode") != "api" or entry.get("api_key"):
+            raise RuntimeError(f"bedrock entry is wrong: {entry}")
+        if entry.get("apiEnv", {}).get("AWS_REGION") != "us-east-1":
+            raise RuntimeError(f"bedrock region not stored: {entry}")
+        if entry.get("apiEnv", {}).get("CLAUDE_CODE_USE_BEDROCK") != "1":
+            raise RuntimeError(f"bedrock flag not stored: {entry}")
+        steps.append("bedrock")
+
+        exit_code = drive.quit()
+        (evidence / "auth-api-screen.txt").write_text(drive.screen() + "\n")
+        (evidence / "transcript.raw").write_bytes(bytes(drive.transcript))
+        drive = None
+
+        mode = stat.S_IMODE((home / "config.json").stat().st_mode)
+        raw = (evidence / "transcript.raw").read_text(errors="replace")
+        result = {
+            "steps": steps,
+            "exit_code": exit_code,
+            "config_mode": oct(mode),
+            "raw_key_on_screen": direct_key in raw or gateway_key in raw,
+            "passed": (
+                exit_code == 0
+                and steps == ["picker", "direct", "vercel", "bedrock"]
+                and mode == 0o600
+                and direct_key not in raw
+                and gateway_key not in raw
+            ),
+        }
+        return result
+    finally:
+        if drive is not None:
+            try:
+                (evidence / "failure-screen.txt").write_text(drive.screen() + "\n")
+                (evidence / "transcript.raw").write_bytes(bytes(drive.transcript))
+            except Exception:  # noqa: BLE001 - keep cleanup running
+                pass
+            drive.close()
+        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(cwd, ignore_errors=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default="target/debug/baton")
+    parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
+    parser.add_argument("--timeout", type=float, default=15.0)
+    args = parser.parse_args()
+    binary = str(Path(args.binary).resolve())
+    if not Path(binary).is_file():
+        print(f"missing binary: {binary}", file=sys.stderr)
+        return 2
+    evidence = Path(args.evidence_dir) / f"auth-api-{int(time.time())}"
+    evidence.mkdir(parents=True, exist_ok=True)
+    try:
+        result = run(binary, evidence, args.timeout)
+    except Exception as error:  # noqa: BLE001 - a probe reports, it does not raise
+        result = {"passed": False, "error": str(error)}
+    result["evidence"] = str(evidence)
+    (evidence / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("passed") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -2398,20 +2398,7 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Login { provider } => {
             let provider = ProviderId::parse(&provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
-            let Some(command) = cli::login_command(provider) else {
-                println!("Antigravity has no CLI login.");
-                println!("1. Install Antigravity and enable it in its settings.");
-                println!("2. Sign in with Google when prompted.");
-                println!("For API-rate billing set GEMINI_API_KEY and run: baton auth antigravity api");
-                return Ok(());
-            };
-            println!("running: {}", command.join(" "));
-            let status = std::process::Command::new(command[0])
-                .args(&command[1..])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("{} failed with {status}", command.join(" "));
-            }
+            run_provider_login(&home, provider)?;
             if provider == ProviderId::Cursor {
                 println!("cursor login complete");
             }
@@ -2435,6 +2422,8 @@ fn main_result(started: Instant) -> Result<()> {
                                 "key_variable": row.key_variable,
                                 "key_present": row.key_present,
                                 "base_url_present": row.base_url_present,
+                                "recipe": row.recipe.map(|source| source.as_str()),
+                                "recipe_ready": row.recipe_ready,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -2463,16 +2452,21 @@ fn main_result(started: Instant) -> Result<()> {
                                 row.provider.as_str(),
                             );
                         } else {
+                            let readiness = if row.recipe_ready {
+                                match row.recipe {
+                                    Some(source) => format!("ready ({})", source.label()),
+                                    None => "key set".to_string(),
+                                }
+                            } else if row.key_present {
+                                "endpoint missing".to_string()
+                            } else {
+                                "key missing".to_string()
+                            };
                             println!(
-                                "{:<12} api | {:<14} | {} | {}{profile}",
+                                "{:<12} api | {:<14} | {} | {readiness}{profile}",
                                 row.provider.as_str(),
                                 row.key_source.as_str(),
                                 row.key_variable,
-                                if row.key_present {
-                                    "key set"
-                                } else {
-                                    "key missing"
-                                }
                             );
                         }
                     }
@@ -3129,17 +3123,30 @@ fn main_result(started: Instant) -> Result<()> {
                     let mode = config::AuthMode::parse(&mode)
                         .ok_or_else(|| anyhow::anyhow!("unknown auth mode {mode}, expected subscription or api"))?;
                     let provider_config = resolved.for_provider(provider);
-                    if mode == config::AuthMode::Api && provider_config.api_key.is_none() {
+                    if mode == config::AuthMode::Api
+                        && !config::api_credentials_present(&provider_config)
+                    {
                         anyhow::bail!(
-                            "no API key configured for {provider}. Set {} in the environment, the harness config, or {}/config.json first.",
+                            "no API key configured for {provider}. Set {} in the environment, the harness config, or {}/config.json first, or run /auth {provider} api in the TUI.",
                             provider_config.api_key_env_name,
                             home.display()
+                        );
+                    }
+                    if mode == config::AuthMode::Api && !config::api_recipe_ready(&provider_config)
+                    {
+                        anyhow::bail!(
+                            "the saved recipe for {provider} is missing its endpoint. Run `/auth {provider} api` in the TUI and finish the form."
                         );
                     }
                     let mut file = config::load_config_file_strict(&home)?.unwrap_or_default();
                     config::set_provider_mode(&mut file, provider, mode);
                     save_config_file(&home, &file)?;
                     println!("{provider} billing set to {}", mode.as_str());
+                    if mode == config::AuthMode::Subscription {
+                        println!(
+                            "sign in from the TUI with /auth {provider} subscription, or run: baton login {provider}"
+                        );
+                    }
                 }
                 (Some(provider), None) => {
                     let parsed = ProviderId::parse(&provider)
@@ -3153,6 +3160,24 @@ fn main_result(started: Instant) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Runs the provider's own sign-in. Each harness opens its browser flow when
+/// the login needs one; Antigravity answers an ACP `authenticate` request.
+fn run_provider_login(home: &Path, provider: ProviderId) -> Result<()> {
+    let Some(command) = cli::login_command(provider) else {
+        println!("{}", baton::antigravity_profile::login(home)?);
+        return Ok(());
+    };
+    println!("running: {}", command.join(" "));
+    let status = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .status()
+        .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", command.join(" ")))?;
+    if !status.success() {
+        anyhow::bail!("{} failed with {status}", command.join(" "));
+    }
+    Ok(())
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {

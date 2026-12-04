@@ -2326,6 +2326,131 @@ mod tests {
         );
     }
 
+    struct ListModelsAdapter {
+        provider: ProviderId,
+        outcome: Result<Vec<String>, String>,
+    }
+
+    #[async_trait::async_trait]
+    impl BatonAdapter for ListModelsAdapter {
+        fn id(&self) -> crate::types::ProviderKey {
+            self.provider.into()
+        }
+
+        fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+            Arc::new(|| {})
+        }
+
+        async fn list_models(&mut self, _input: ModelListInput) -> Result<Vec<String>> {
+            match &self.outcome {
+                Ok(models) => Ok(models.clone()),
+                Err(error) => anyhow::bail!(error.clone()),
+            }
+        }
+
+        async fn start_turn(
+            &mut self,
+            _input: TurnStartInput,
+            _session: Option<crate::types::NativeSessionRef>,
+            _emit: TurnEventSender,
+        ) -> Result<()> {
+            anyhow::bail!("the model list adapter does not run turns")
+        }
+
+        async fn dispose(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    async fn picker_catalog_for_profile(
+        outcome: Result<Vec<String>, String>,
+    ) -> (tempfile::TempDir, crate::models::ModelCatalog) {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles": {"codex": {"work": {"mode": "api"}}}}"#,
+        )
+        .unwrap();
+        crate::models::write_cached_catalog(
+            home.path(),
+            ProviderId::Codex,
+            &["default-only".to_string()],
+        )
+        .unwrap();
+        crate::models::write_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work"),
+            &["work-only".to_string()],
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            ListModelsAdapter {
+                provider: ProviderId::Codex,
+                outcome,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let catalog = load_provider_models(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &thread.id,
+            ProviderId::Codex,
+        )
+        .await
+        .unwrap();
+        (home, catalog)
+    }
+
+    #[tokio::test]
+    async fn a_pinned_profile_loads_its_own_cache_on_the_picker_path() {
+        let (home, catalog) = picker_catalog_for_profile(Ok(vec!["live-one".to_string()])).await;
+        assert!(catalog.models.contains(&"live-one".to_string()));
+        assert!(catalog.models.contains(&"work-only".to_string()));
+        assert!(
+            !catalog.models.contains(&"default-only".to_string()),
+            "the default profile cache must not leak into a pinned profile"
+        );
+        assert!(catalog.error.is_none());
+        assert_eq!(
+            crate::models::read_cached_catalog(home.path(), ProviderId::Codex),
+            vec!["default-only".to_string()],
+            "the default cache is untouched"
+        );
+        assert!(crate::models::read_cached_catalog_for(
+            home.path(),
+            ProviderId::Codex,
+            Some("work")
+        )
+        .contains(&"live-one".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_busy_picker_probe_keeps_the_profile_cache() {
+        let (_home, catalog) = picker_catalog_for_profile(Err("adapter busy".to_string())).await;
+        assert_eq!(catalog.error.as_deref(), Some("adapter busy"));
+        assert!(catalog.models.contains(&"work-only".to_string()));
+        assert!(!catalog.models.contains(&"default-only".to_string()));
+    }
+
     #[test]
     fn a_failed_live_probe_still_offers_the_cached_and_known_models() {
         let home = tempfile::tempdir().unwrap();

@@ -161,7 +161,7 @@ jobs:
           head_floor=$(number ci/test-inventory-floor.txt)
           base_floor=$(number base/ci/test-inventory-floor.txt)
           [ "$head_floor" -ge "$base_floor" ] || fail "test inventory floor fell from $base_floor to $head_floor"
-          for floor_file in test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-integration.txt; do
+          for floor_file in test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-integration.txt; do
             if [ -f "base/ci/$floor_file" ]; then
               head_shard_floor=$(number "ci/$floor_file")
               base_shard_floor=$(number "base/ci/$floor_file")
@@ -501,12 +501,20 @@ jobs:
         include:
           - shard: lib-1
             args: --lib
-            partition: 1/2
+            partition: 1/4
             floor: test-inventory-floor-lib-1.txt
           - shard: lib-2
             args: --lib
-            partition: 2/2
+            partition: 2/4
             floor: test-inventory-floor-lib-2.txt
+          - shard: lib-3
+            args: --lib
+            partition: 3/4
+            floor: test-inventory-floor-lib-3.txt
+          - shard: lib-4
+            args: --lib
+            partition: 4/4
+            floor: test-inventory-floor-lib-4.txt
           - shard: integration
             args: ""
             partition: ""

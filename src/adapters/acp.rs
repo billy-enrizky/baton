@@ -1960,6 +1960,14 @@ mod tests {
         assert_eq!(response["outcome"]["outcome"], "selected");
         assert_eq!(response["outcome"]["optionId"], "opt-sqlite");
 
+        let by_id = vec![QuestionAnswer {
+            id: "interaction_1".into(),
+            answers: vec!["opt-sqlite".into()],
+        }];
+        let id_response = antigravity_question_response(&params, &questions, &by_id);
+        assert_eq!(id_response["outcome"]["outcome"], "selected");
+        assert_eq!(id_response["outcome"]["optionId"], "opt-sqlite");
+
         let unknown = vec![QuestionAnswer {
             id: "interaction_1".into(),
             answers: vec!["MySQL".into()],
@@ -2012,6 +2020,33 @@ mod tests {
         }];
         assert_eq!(
             antigravity_question_response(&params, &questions, &bare)["outcome"]["outcome"],
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn antigravity_shared_option_ids_stay_cancelled() {
+        let params = json!({
+            "options": [
+                { "optionId": "duplicate", "name": "First" },
+                { "optionId": "duplicate", "name": "Second" }
+            ]
+        });
+        let questions = vec![QuestionPrompt {
+            id: "interaction_1".into(),
+            header: "Question".into(),
+            question: "Pick".into(),
+            options: Vec::new(),
+            allow_custom: false,
+            multi_select: false,
+            secret: false,
+        }];
+        let answers = vec![QuestionAnswer {
+            id: "interaction_1".into(),
+            answers: vec!["duplicate".into()],
+        }];
+        assert_eq!(
+            antigravity_question_response(&params, &questions, &answers)["outcome"]["outcome"],
             "cancelled"
         );
     }

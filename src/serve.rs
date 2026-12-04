@@ -4780,7 +4780,7 @@ mod tests {
                 "run-host",
                 1,
                 "host task",
-                ProviderId::Codex,
+                &ProviderId::Codex.into(),
                 "model",
                 "do host",
                 Some("/tmp/host-worktree"),

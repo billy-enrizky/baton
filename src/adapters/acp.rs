@@ -605,15 +605,22 @@ fn antigravity_question_response(
     else {
         return cancelled;
     };
-    let mut matched = antigravity_question_choices(params)
-        .into_iter()
-        .filter_map(|(label, id)| (label == answer || id == answer).then_some(id));
-    let Some(option_id) = matched.next() else {
+    let choices = antigravity_question_choices(params);
+    let option_id = choices
+        .iter()
+        .find(|(label, _)| label.as_str() == answer)
+        .map(|(_, id)| id.clone())
+        .or_else(|| {
+            let mut ids = choices
+                .iter()
+                .filter(|(_, id)| id.as_str() == answer)
+                .map(|(_, id)| id.clone());
+            let id = ids.next()?;
+            ids.next().is_none().then_some(id)
+        });
+    let Some(option_id) = option_id else {
         return cancelled;
     };
-    if matched.next().is_some() {
-        return cancelled;
-    }
     json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
 }
 
@@ -2007,6 +2014,32 @@ mod tests {
             antigravity_question_response(&params, &questions, &bare)["outcome"]["outcome"],
             "cancelled"
         );
+    }
+
+    #[test]
+    fn antigravity_label_match_wins_over_an_unrelated_option_id() {
+        let params = json!({
+            "sessionId": "session-1",
+            "toolCall": {
+                "toolCallId": "interaction_collision",
+                "title": "Pick one"
+            },
+            "options": [
+                { "optionId": "opt-one", "name": "Same label" },
+                { "optionId": "Same label [opt-one]", "name": "Other" },
+                { "optionId": "opt-two", "name": "Same label" }
+            ]
+        });
+        let questions = antigravity_question_prompts(&params);
+        assert_eq!(questions[0].options[0].label, "Same label [opt-one]");
+
+        let answers = vec![QuestionAnswer {
+            id: "interaction_collision".into(),
+            answers: vec!["Same label [opt-one]".into()],
+        }];
+        let response = antigravity_question_response(&params, &questions, &answers);
+        assert_eq!(response["outcome"]["outcome"], "selected");
+        assert_eq!(response["outcome"]["optionId"], "opt-one");
     }
 
     #[test]

@@ -4,9 +4,9 @@
 
 The 2026-12-04 upstream refresh moved T3 to `74eaca7`, Orca to `de19736`, and Codex to `8e5955e`. All 168 cited upstream paths still resolve. The first adopted change is T3 `77480e69d`: ACP forms with colliding choice titles now get distinct labels.
 
-`antigravity_question_choices` suffixes only colliding labels with their option id, then adds a numeric suffix if that still collides. The prompt renderer and the response mapper use the same function, so the label the user selects maps back to exactly one option id. The unit test `antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option` covers two identical names plus a name that collides with the generated label.
+`antigravity_question_choices` suffixes only colliding labels with their option id, then adds a numeric suffix if that still collides. The prompt renderer and the response mapper use the same function, so the label the user selects maps back to exactly one option id. The response mapper prefers a unique rendered label and falls back to a unique option id, so an unrelated option id cannot cancel a label that was generated for another choice. The unit tests `antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option` and `antigravity_label_match_wins_over_an_unrelated_option_id` cover both cases.
 
-`approval_probe.py` now sends a fourth ACP interaction with two choices named `Same label`. The real TUI showed `Same label [opt-one]` and `Same label [opt-two]`, the probe selected the second row, the fake agent received `opt-two`, and the turn completed. The run recorded one approval event, three question events, and exit code 0. Evidence is `local_docs/verification/evidence/approval-probe-1796349799`.
+`approval_probe.py` now sends a fourth ACP interaction with two choices named `Same label`. The real TUI showed `Same label [opt-one]` and `Same label [opt-two]`, the probe selected the second row, the fake agent received `opt-two`, and the turn completed. The run recorded one approval event, three question events, and exit code 0. Evidence is `local_docs/verification/evidence/approval-probe-1796350399`.
 
 ## 2026-12-04 Post-incident CI and installed 0.4.27 proof
 

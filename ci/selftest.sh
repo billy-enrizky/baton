@@ -428,6 +428,8 @@ if reject_restated_sweep_counts "${current_maps[@]}" >/dev/null; then
   exit 1
 fi
 
+bash "$root/shard-tests-selftest.sh"
+
 bash "$root/installer-selftest.sh" "$repo_root"
 
 echo "ci selftest passed"

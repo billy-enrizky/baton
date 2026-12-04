@@ -61,6 +61,8 @@ pub enum AuditAction {
     ScheduleTrigger,
     ProjectTrust,
     ProjectUntrust,
+    ProjectTerminalTrust,
+    ProjectTerminalUntrust,
     ProjectSetup,
     SkillToggle,
 }
@@ -100,6 +102,8 @@ impl AuditAction {
             AuditAction::ScheduleTrigger => "schedule.trigger",
             AuditAction::ProjectTrust => "project.trust",
             AuditAction::ProjectUntrust => "project.untrust",
+            AuditAction::ProjectTerminalTrust => "project.terminal_trust",
+            AuditAction::ProjectTerminalUntrust => "project.terminal_untrust",
             AuditAction::ProjectSetup => "project.setup",
             AuditAction::SkillToggle => "skill.toggle",
         }
@@ -123,6 +127,8 @@ impl AuditAction {
             | AuditAction::SnippetRemove
             | AuditAction::ProjectTrust
             | AuditAction::ProjectUntrust
+            | AuditAction::ProjectTerminalTrust
+            | AuditAction::ProjectTerminalUntrust
             | AuditAction::ProjectSetup => ADMIN_SCOPE,
             AuditAction::TurnSubmit | AuditAction::ScheduleTrigger => OPERATE_SCOPE,
             AuditAction::ApprovalDecide | AuditAction::QuestionAnswer => APPROVE_SCOPE,
@@ -362,6 +368,16 @@ mod tests {
         assert_eq!(AuditAction::ScheduleRemove.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectTrust.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectUntrust.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::ProjectTerminalTrust.scope(), ADMIN_SCOPE);
+        assert_eq!(
+            AuditAction::ProjectTerminalTrust.as_str(),
+            "project.terminal_trust"
+        );
+        assert_eq!(AuditAction::ProjectTerminalUntrust.scope(), ADMIN_SCOPE);
+        assert_eq!(
+            AuditAction::ProjectTerminalUntrust.as_str(),
+            "project.terminal_untrust"
+        );
         assert_eq!(AuditAction::ProjectSetup.scope(), ADMIN_SCOPE);
     }
 

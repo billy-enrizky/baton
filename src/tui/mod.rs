@@ -1325,6 +1325,17 @@ enum Overlay {
         sha256: String,
         error: Option<String>,
     },
+    ProjectTerminalTrust {
+        root: String,
+        name: String,
+        program: String,
+        program_args: Vec<String>,
+        pane_cwd: std::path::PathBuf,
+        pane_env: Vec<(String, String)>,
+        sha256: String,
+        requested_split: bool,
+        error: Option<String>,
+    },
     ProjectSetup {
         scroll: usize,
     },
@@ -12327,6 +12338,66 @@ fn handle_key(
                 };
             }
         },
+        Overlay::ProjectTerminalTrust {
+            root,
+            name,
+            program,
+            program_args,
+            pane_cwd,
+            pane_env,
+            sha256,
+            requested_split,
+            error,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!(
+                    "project terminal for {} not trusted",
+                    crate::sanitize::sanitize_single_line(&name)
+                ));
+            }
+            KeyCode::Enter | KeyCode::Char('y') => {
+                match confirm_project_terminal_trust(state, store, &root, &name, &sha256) {
+                    Ok(notice) => {
+                        state.notice = Some(notice);
+                        open_terminal_pane(
+                            state,
+                            program,
+                            program_args,
+                            pane_cwd,
+                            pane_env,
+                            requested_split,
+                        );
+                    }
+                    Err(message) => {
+                        state.overlay = Overlay::ProjectTerminalTrust {
+                            root,
+                            name,
+                            program,
+                            program_args,
+                            pane_cwd,
+                            pane_env,
+                            sha256,
+                            requested_split,
+                            error: Some(message),
+                        };
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::ProjectTerminalTrust {
+                    root,
+                    name,
+                    program,
+                    program_args,
+                    pane_cwd,
+                    pane_env,
+                    sha256,
+                    requested_split,
+                    error,
+                };
+            }
+        },
         Overlay::ProjectSetup { mut scroll } => match key.code {
             KeyCode::Esc => {
                 if state.setup_run.as_ref().is_some_and(|run| run.running) {
@@ -16583,12 +16654,74 @@ fn handle_command(
             let cwd = std::path::PathBuf::from(&state.thread.cwd);
             let terminal = crate::config::load_terminal_config(&state.home);
             let requested_split = args.first().map(String::as_str) == Some("--split");
-            let split = requested_split && state.secondary_pane_fits.get();
             let args = if requested_split {
                 &args[1..]
             } else {
                 &args[..]
             };
+            if args.is_empty() {
+                let project_root = crate::worktree::repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
+                match crate::project_config::read_terminal(&project_root) {
+                    Ok(Some(project)) => {
+                        let (program, program_args) = project
+                            .config
+                            .configured_shell()
+                            .unwrap_or_else(terminal_shell);
+                        let directory = match project.config.working_directory(&project_root) {
+                            Ok(directory) => directory,
+                            Err(error) => {
+                                state.notice =
+                                    Some(format!("cannot open the project terminal: {error}"));
+                                return;
+                            }
+                        };
+                        let pane_env = project.config.environment();
+                        let root = project_root.to_string_lossy().to_string();
+                        let trusted = store
+                            .lock()
+                            .unwrap()
+                            .project_terminal_trust_digest(&root)
+                            .unwrap_or(None);
+                        if trusted.as_deref() == Some(project.sha256.as_str()) {
+                            open_terminal_pane(
+                                state,
+                                program,
+                                program_args,
+                                directory,
+                                pane_env,
+                                requested_split,
+                            );
+                        } else {
+                            let name = project_root
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("project")
+                                .to_string();
+                            state.notice = Some(format!(
+                                "project terminal in {name} needs trust before it runs"
+                            ));
+                            state.overlay = Overlay::ProjectTerminalTrust {
+                                root,
+                                name,
+                                program,
+                                program_args,
+                                pane_cwd: directory,
+                                pane_env,
+                                sha256: project.sha256,
+                                requested_split,
+                                error: None,
+                            };
+                        }
+                        return;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        state.notice =
+                            Some(format!("cannot read project terminal config: {error}"));
+                        return;
+                    }
+                }
+            }
             let (program, program_args, pane_cwd, pane_env) = if args.is_empty() {
                 let (program, program_args) =
                     terminal.configured_shell().unwrap_or_else(terminal_shell);
@@ -16617,38 +16750,14 @@ fn handle_command(
             } else {
                 (args[0].clone(), args[1..].to_vec(), cwd.clone(), Vec::new())
             };
-            match crate::terminal::TerminalPane::open_with_env(
-                &program,
-                &program_args,
-                &pane_cwd,
-                &pane_env,
-                80,
-                24,
-            ) {
-                Ok(pane) => {
-                    if split {
-                        state.secondary_terminal = Some(Box::new(pane));
-                        state.terminal_focus = true;
-                        state.notice = Some(format!(
-                            "terminal in the secondary pane | {program} | ctrl+g closes"
-                        ));
-                    } else {
-                        state.overlay = Overlay::Terminal {
-                            pane: Box::new(pane),
-                        };
-                        state.notice = Some(if requested_split {
-                            format!(
-                                "split needs 100 columns or 24 rows; terminal opened full screen | {program} | ctrl+g close"
-                            )
-                        } else {
-                            format!("terminal | {program} | ctrl+g close")
-                        });
-                    }
-                }
-                Err(error) => {
-                    state.notice = Some(format!("cannot open a terminal: {error}"));
-                }
-            }
+            open_terminal_pane(
+                state,
+                program,
+                program_args,
+                pane_cwd,
+                pane_env,
+                requested_split,
+            );
         }
         "/switch" => {
             let target = args.first().map(String::as_str);
@@ -19035,6 +19144,22 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
             Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
+            Overlay::ProjectTerminalTrust {
+                program,
+                program_args,
+                pane_env,
+                ..
+            } => {
+                let command_chars = program.chars().count()
+                    + program_args
+                        .iter()
+                        .map(|arg| arg.chars().count() + 1)
+                        .sum::<usize>()
+                    + 3;
+                let width = (area.width as usize).max(1);
+                let command_rows = ((command_chars + width - 1) / width).clamp(1, 12);
+                command_rows + pane_env.len().min(4) + 9
+            }
             Overlay::ProjectSetup { .. } => 10,
             Overlay::QuestionInboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::GrepPicker {
@@ -19436,6 +19561,24 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 name,
                 commands,
                 sha256,
+                error.as_deref(),
+            ),
+            Overlay::ProjectTerminalTrust {
+                name,
+                program,
+                program_args,
+                pane_cwd,
+                pane_env,
+                error,
+                ..
+            } => draw_project_terminal_trust(
+                frame,
+                chunks[2],
+                name,
+                program,
+                program_args,
+                pane_cwd,
+                pane_env,
                 error.as_deref(),
             ),
             Overlay::ProjectSetup { scroll } => {
@@ -25256,6 +25399,49 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn open_terminal_pane(
+    state: &mut TuiState,
+    program: String,
+    program_args: Vec<String>,
+    pane_cwd: std::path::PathBuf,
+    pane_env: Vec<(String, String)>,
+    requested_split: bool,
+) {
+    let split = requested_split && state.secondary_pane_fits.get();
+    match crate::terminal::TerminalPane::open_with_env(
+        &program,
+        &program_args,
+        &pane_cwd,
+        &pane_env,
+        80,
+        24,
+    ) {
+        Ok(pane) => {
+            if split {
+                state.secondary_terminal = Some(Box::new(pane));
+                state.terminal_focus = true;
+                state.notice = Some(format!(
+                    "terminal in the secondary pane | {program} | ctrl+g closes"
+                ));
+            } else {
+                state.overlay = Overlay::Terminal {
+                    pane: Box::new(pane),
+                };
+                state.notice = Some(if requested_split {
+                    format!(
+                        "split needs 100 columns or 24 rows; terminal opened full screen | {program} | ctrl+g close"
+                    )
+                } else {
+                    format!("terminal | {program} | ctrl+g close")
+                });
+            }
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot open a terminal: {error}"));
+        }
+    }
+}
+
 fn confirm_project_trust(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -25280,6 +25466,35 @@ fn confirm_project_trust(
         .map_err(|error| error.to_string())?;
     Ok(format!(
         "trusted {} | config {}",
+        crate::sanitize::sanitize_single_line(name),
+        &sha256[..12]
+    ))
+}
+
+fn confirm_project_terminal_trust(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    root: &str,
+    name: &str,
+    sha256: &str,
+) -> Result<String, String> {
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(root),
+        None,
+        crate::audit::AuditAction::ProjectTerminalTrust,
+        &serde_json::json!({ "config_sha256": sha256 }),
+    )
+    .map_err(|error| error.to_string())?;
+    let now = crate::store::now_iso();
+    store
+        .lock()
+        .unwrap()
+        .set_project_terminal_trust(root, Some(sha256), &now, &event)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "trusted terminal for {} | config {}",
         crate::sanitize::sanitize_single_line(name),
         &sha256[..12]
     ))
@@ -25624,6 +25839,73 @@ fn draw_project_setup_confirm(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_project_terminal_trust(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    name: &str,
+    program: &str,
+    program_args: &[String],
+    pane_cwd: &std::path::Path,
+    pane_env: &[(String, String)],
+    error: Option<&str>,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "trust project terminal | {}",
+            crate::sanitize::sanitize_single_line(name)
+        ),
+        Style::default()
+            .fg(COLORS.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let command = std::iter::once(program)
+        .chain(program_args.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    lines.push(Line::styled(
+        format!("  $ {}", crate::sanitize::sanitize_single_line(&command)),
+        Style::default().fg(COLORS.text),
+    ));
+    lines.push(Line::styled(
+        format!(
+            "  cwd: {}",
+            crate::sanitize::sanitize_single_line(&pane_cwd.display().to_string())
+        ),
+        Style::default().fg(COLORS.muted),
+    ));
+    for (name, _) in pane_env.iter().take(4) {
+        lines.push(Line::styled(
+            format!("  env: {name} = [set]"),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if pane_env.len() > 4 {
+        lines.push(Line::styled(
+            format!("  env: {} more", pane_env.len() - 4),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    lines.push(Line::styled(
+        "y or enter trust and open | esc cancel",
+        Style::default().fg(COLORS.muted),
+    ));
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_single_line(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 fn draw_project_setup(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scroll: usize) {
@@ -54943,6 +55225,64 @@ exit 1
             state.notice
         );
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn project_terminal_needs_trust_and_then_opens() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("baton.json"),
+            r#"{"terminal":{"shell":"/bin/sh","args":["-c","sleep 0.05"],"cwd":".","env":{"PROBE_ENV":"1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/term");
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProjectTerminalTrust { .. }
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("trust project terminal"), "{text}");
+        assert!(text.contains("$ /bin/sh -c sleep 0.05"), "{text}");
+        assert!(text.contains("PROBE_ENV = [set]"), "{text}");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::Terminal { .. }));
+        let root = project.path().to_string_lossy().to_string();
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .project_terminal_trust_digest(&root)
+                .unwrap()
+                .is_some(),
+            "the terminal trust decision is stored"
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .project_trust_digest(&root)
+                .unwrap()
+                .is_none(),
+            "terminal trust must not approve worktree.setup"
+        );
+        state.overlay = Overlay::None;
+        handle_command(&mut state, &store, &sender, "/term");
+        assert!(
+            matches!(state.overlay, Overlay::Terminal { .. }),
+            "a trusted project terminal opens without the prompt"
+        );
+        state.overlay = Overlay::None;
     }
 
     #[test]

@@ -3272,12 +3272,22 @@ fn apply_orchestration_event(
             state.orchestration_confirm_ship = false;
             state.orchestration_ship_report = None;
             state.orchestration_settle = None;
-            let mut summary = format!(
+            let mut summary = String::new();
+            if let Some(answer) = report
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|answer| !answer.is_empty())
+            {
+                summary.push_str(answer);
+                summary.push_str("\n\n");
+            }
+            summary.push_str(&format!(
                 "run {} | {}\n{}",
                 &report.run_id[..8.min(report.run_id.len())],
                 report.status,
                 report.goal
-            );
+            ));
             for (index, task) in report.tasks.iter().enumerate() {
                 summary.push_str(&format!(
                     "\n  [{}] {} | {} | {}",
@@ -53498,6 +53508,34 @@ exit 1
         assert!(!state.orchestration_pending);
         assert!(state.orchestration_report.is_none());
         assert!(state.notice.as_deref().unwrap_or("").contains("boom"));
+    }
+
+    #[test]
+    fn orchestration_done_records_the_orchestrator_answer_first() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        let mut report = sample_report(None);
+        report.summary = Some("The API work is done; the docs task needs input.".to_string());
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(report)),
+        );
+        let message = state.history.last().expect("orchestration message");
+        assert!(
+            message
+                .text
+                .starts_with("The API work is done; the docs task needs input."),
+            "{}",
+            message.text
+        );
+        assert!(
+            message.text.contains("run abcdef12 | completed"),
+            "{}",
+            message.text
+        );
     }
 
     #[test]

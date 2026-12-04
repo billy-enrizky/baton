@@ -5281,6 +5281,17 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Stores the orchestrator's user-facing answer without changing the run
+    /// status. A settled run keeps its verdict if this write fails or the
+    /// coordinator turn never runs.
+    pub fn set_orchestration_run_summary(&self, id: &str, summary: &str) -> Result<()> {
+        self.write_execute(
+            "UPDATE orchestration_runs SET summary = ? WHERE id = ?",
+            params![summary, id],
+        )?;
+        Ok(())
+    }
+
     pub fn finish_orchestration_run(&self, id: &str, status: &str) -> Result<()> {
         self.write_execute(
             "UPDATE orchestration_runs SET status = ?, finished_at = ? WHERE id = ?",

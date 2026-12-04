@@ -122,10 +122,12 @@ appear within one second, that the picker shows the worker thread, and that
 opening it shows the worker's own reply.
 
 ```sh
-.agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
+uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence
 ```
+
+The live probe writes `answer.txt` into the source repo and asks the worker to read it. The expected `42` is not in the prompt, so the worker must use the file and the echoed task cannot satisfy the final marker.
 
 `--fake-codex` puts a scripted app-server first on `PATH`, writes a two-task
 plan, and checks both dispatch rows plus the picker and thread row inside the

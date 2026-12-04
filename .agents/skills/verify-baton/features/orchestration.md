@@ -89,6 +89,8 @@ The worker text should contain the worktree path from `.tasks[0].worktree.path`,
 
 The zero-cost regression probe drives two scripted Codex workers. Each worker emits an `echo DEEP_TOOL` tool call, sends `WORKER_LIVE`, waits for the probe to open its thread and release it, then stores `WORKER_DONE`. The probe fails unless the tool row and live marker reach the open thread within 1,000 ms, the live marker arrives before the final text, and the stored `WORKER_DONE` transcript replaces the live text.
 
+In live mode the probe writes `answer.txt` into the source repo and asks the worker to read it and reply with only its contents. The expected marker `42` is not in the prompt, so the echoed task cannot satisfy the final check. A real Codex run measured `Orchestrating` at 226 ms, the coordinator row at 299 ms, the worker row at 365 ms, all worker rows at 437 ms, the picker at 71 ms, the opened thread row at 121 ms, and the worker at 143 ms. The final reply was present. Evidence is `local_docs/verification/evidence/orchestrate-worker-probe-1796346104`.
+
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton --fake-codex --max-dispatch-ms 1000 --max-deep-dive-ms 1000

@@ -2531,10 +2531,7 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         ..
     } = &mut state.overlay
     {
-        let pasted = text
-            .replace("\r\n", " ")
-            .replace('\r', " ")
-            .replace('\n', " ");
+        let pasted = text.lines().collect::<Vec<_>>().join(" ");
         let pasted = pasted.trim();
         if !pasted.is_empty() {
             let remaining = field.input_limit().saturating_sub(value.chars().count());
@@ -45839,7 +45836,7 @@ mod tests {
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let mut state = test_state(home.path(), &store, Vec::new());
+        let state = test_state(home.path(), &store, Vec::new());
         let file = crate::config::load_config_file(home.path()).unwrap();
         state
             .store

@@ -1,5 +1,16 @@
 # Baton CI acceptance record
 
+## 2026-12-04 v0.4.30 acceptance
+
+Release run [47427443021](https://github.com/billy-enrizky/baton/actions/runs/47427443021) published five archives plus `SHA256SUMS` from tag `v0.4.30` on merge commit `e33192a`. The release reports `isImmutable=true`.
+
+Both install paths carry 0.4.30. `curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh` placed `/Users/billy/.local/bin/baton` at `baton 0.4.30`; tap commit `b56f4d0` upgraded the Homebrew copy to `baton 0.4.30` at `/opt/homebrew/opt/baton/bin/baton`.
+
+The installed binary was driven in a real TUI with isolated homes. `/keymap` opened the rebind picker showing `enter rebind`, `esc close`, and the Ctrl+T diff binding. `/questions` reported no open worker questions. `/model` loaded 12 live Codex models and marked the current `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017`. `/switch` listed all six harnesses with their model and billing source. `/auth codex subscription` ran `codex login` and saved subscription mode; `/auth antigravity subscription` sent the ACP `authenticate` request named `oauth-personal` and saved subscription mode. `auth_api_probe.py` passed the source picker, direct key, Vercel, Bedrock, and profile scopes with `config.json` at 0600 and no raw key on screen.
+
+The release bump pull request, run 47427077540, passed in 83 seconds. The library shards ran 45 to 64 seconds, integration 34 seconds, Check 31 seconds, Build 41 seconds, and Verify 8 seconds. The 60-second pull-request median is still missed; the remaining lever is a larger paid runner, which stays a spend item and is not enabled.
+
+
 ## 2026-12-04 Recorded-time shards and the aggregate library floor
 
 The four library shards were hash-filled. Two design changes make them time-filled without weakening the test floor.

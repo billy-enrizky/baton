@@ -2133,7 +2133,8 @@ impl BatonStore {
     }
 
     /// Writes a trust decision and its audit row in one transaction.
-    /// `digest` None removes trust.
+    /// `digest` None revokes both setup and terminal trust; a removed terminal
+    /// approval writes its own `project.terminal_untrust` row.
     pub fn set_project_trust(
         &self,
         root: &str,
@@ -2152,12 +2153,33 @@ impl BatonStore {
                 true
             }
             None => {
+                let terminal_digest = tx
+                    .query_row(
+                        "SELECT config_sha256 FROM project_terminal_trust WHERE root = ?",
+                        params![root],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
                 let setup =
                     tx.execute("DELETE FROM project_trust WHERE root = ?", params![root])? == 1;
                 let terminal = tx.execute(
                     "DELETE FROM project_terminal_trust WHERE root = ?",
                     params![root],
                 )? == 1;
+                if let Some(digest) = terminal_digest {
+                    let mut terminal_event = event.clone();
+                    terminal_event.action = crate::audit::AuditAction::ProjectTerminalUntrust
+                        .as_str()
+                        .to_string();
+                    terminal_event.scope = crate::audit::AuditAction::ProjectTerminalUntrust
+                        .scope()
+                        .to_string();
+                    terminal_event.payload_digest = crate::audit::payload_digest(
+                        &serde_json::json!({ "config_sha256": digest }),
+                    )?;
+                    terminal_event.result = "ok".to_string();
+                    Self::insert_audit_event_in(&tx, &terminal_event, &now_iso())?;
+                }
                 setup || terminal
             }
         };
@@ -7171,6 +7193,20 @@ mod tests {
         );
         assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
         assert_eq!(store.project_terminal_trust_digest("/repo").unwrap(), None);
+        let actions: Vec<String> = store
+            .list_audit_events(10)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect();
+        assert!(
+            actions.contains(&"project.untrust".to_string()),
+            "{actions:?}"
+        );
+        assert!(
+            actions.contains(&"project.terminal_untrust".to_string()),
+            "{actions:?}"
+        );
     }
 
     #[test]

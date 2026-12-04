@@ -243,7 +243,10 @@ ALLOWED_ADDED_JOBS = {
 known_commands = {
   "changes" => ["classify-paths.sh"],
   "selection" => ["classify-paths.sh", "check-ci.sh", "--base", "selftest.sh", "gate-integrity.sh"],
-  "check" => ["cargo check --locked"],
+  # clippy-debt.sh runs cargo clippy --all-targets -- -D warnings, which
+  # compiles every target with the same compiler and fails on compiler errors,
+  # so the old cargo check command proved the same thing twice.
+  "check" => [],
   "build" => ["cargo build --locked"],
   "test" => ["cargo test --locked"],
   "debt" => DEBT_COMMANDS,

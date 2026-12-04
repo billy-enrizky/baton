@@ -144,6 +144,12 @@ if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --bootstrap "$root/fixtures/check-ci/check-without-cargo-check.yml" 2>&1); then
+  echo "a check job proved by clippy-debt was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-job-wiring.yml" --allow-change 2>&1)
 code=$?

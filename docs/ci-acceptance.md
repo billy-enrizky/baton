@@ -1,5 +1,16 @@
 # Baton CI acceptance record
 
+## 2026-12-04 v0.4.31 acceptance
+
+Release run [47448103521](https://github.com/billy-enrizky/baton/actions/runs/47448103521) published five archives plus `SHA256SUMS` from tag `v0.4.31` on merge commit `25439ee`. The release reports `isImmutable=true`.
+
+Both install paths carry 0.4.31. The curl installer placed `/Users/billy/.local/bin/baton` at `baton 0.4.31`; tap commit `c501d82` upgraded the Homebrew copy to `baton 0.4.31` at `/opt/homebrew/opt/baton/bin/baton`.
+
+The installed binary was driven through a real coordinator-planned run on Codex DeepSeek V4.1 Flash with the reviewer disabled. The worker created `answer.txt` with the two bytes `34 32` (`42`, no trailing newline) in commit `94409f39`. The stored run summary was the orchestrator answer, which named the exact bytes and commit, said the review was skipped rather than approved, listed the unfinished review, and gave the next action. The source checkout stayed at its initial commit, so the Plan-mode answer turn did not edit the source. `baton runs wait b556ac95 --timeout-seconds 5 --json` on the installed binary returned at once with `status: completed`, `timed_out: false`, and the same summary. Spend: three small DeepSeek Flash turns (planner, worker, orchestrator).
+
+The release bump pull request, run 47447836567, passed in 89 seconds. Check was 56 seconds, the library shards 42 to 57 seconds, integration 54 seconds, and Build 32 seconds. The 60-second pull-request median is still missed; the remaining lever is a larger paid runner, which stays a spend item and is not enabled.
+
+
 ## 2026-12-04 v0.4.30 acceptance
 
 Release run [47427443021](https://github.com/billy-enrizky/baton/actions/runs/47427443021) published five archives plus `SHA256SUMS` from tag `v0.4.30` on merge commit `e33192a`. The release reports `isImmutable=true`.

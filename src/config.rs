@@ -1247,12 +1247,10 @@ fn resolve_provider_config_with_source_and_profile(
         .as_ref()
         .and_then(|auth| auth.mode)
         .or(harness.auth_mode)
-        .or_else(|| {
-            if ambient_key {
-                Some(AuthMode::Api)
-            } else {
-                None
-            }
+        .or(if ambient_key {
+            Some(AuthMode::Api)
+        } else {
+            None
         })
         .unwrap_or(AuthMode::Subscription);
 
@@ -1688,8 +1686,7 @@ mod tests {
             file.default_provider = Some("codex".into());
             Ok(())
         })
-        .err()
-        .expect("malformed config");
+        .expect_err("malformed config");
         assert!(error.to_string().contains("cannot parse"), "{error}");
         assert_eq!(
             std::fs::read_to_string(config_path(home.path())).unwrap(),

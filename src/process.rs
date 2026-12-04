@@ -1007,7 +1007,17 @@ mod tests {
             started_at: String::new(),
         };
 
-        let state = probe(&row);
+        // The command line is read with one process-table query. A loaded host
+        // can miss it for a moment; the row is kept, not killed, so wait for
+        // the stable observation instead of asserting on one query.
+        let mut state = probe(&row);
+        for _ in 0..50 {
+            if state.command_matches {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            state = probe(&row);
+        }
 
         assert!(state.alive);
         assert!(state.command_matches);

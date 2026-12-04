@@ -48176,6 +48176,143 @@ exit 1
         assert_eq!(lines, &vec!["no usage yet".to_string()]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_live_acp_plan_event_reaches_the_transcript_row() {
+        use crate::adapters::BatonAdapter;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn send(write: &mut tokio::io::DuplexStream, value: serde_json::Value) {
+            let mut serialized = serde_json::to_string(&value).unwrap();
+            serialized.push('\n');
+            write.write_all(serialized.as_bytes()).await.unwrap();
+            write.flush().await.unwrap();
+        }
+
+        async fn fake_plan_server(
+            read: tokio::io::DuplexStream,
+            mut write: tokio::io::DuplexStream,
+        ) {
+            let mut lines = BufReader::new(read);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                    break;
+                }
+                let Ok(frame) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                    continue;
+                };
+                let method = frame
+                    .get("method")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("");
+                let id = frame.get("id").cloned();
+                match method {
+                    "initialize" => {
+                        send(
+                            &mut write,
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                        )
+                        .await;
+                    }
+                    "session/new" => {
+                        send(
+                            &mut write,
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-plan-live" } }),
+                        )
+                        .await;
+                    }
+                    "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                        send(
+                            &mut write,
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        )
+                        .await;
+                    }
+                    "session/prompt" => {
+                        send(
+                            &mut write,
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "acp-plan-live",
+                                    "update": {
+                                        "sessionUpdate": "plan_update",
+                                        "plan": {
+                                            "type": "items",
+                                            "planId": "live-plan",
+                                            "entries": [
+                                                { "content": "step one", "status": "completed" },
+                                                { "content": "step two", "status": "in_progress" }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                        send(
+                            &mut write,
+                            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                        )
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let spawner = Arc::new(
+            |_auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
+                let (halves, read, write) = crate::adapters::duplex_halves(64 * 1024);
+                tokio::spawn(fake_plan_server(read, write));
+                Ok(halves)
+            },
+        );
+        let mut adapter = crate::adapters::acp::AcpAdapter::new(ProviderId::Antigravity, spawner);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "acp-plan-thread".into(),
+                    cwd: "/work".into(),
+                    model: "grok-build".into(),
+                    effort: None,
+                    prompt: "plan this".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                sender,
+            ),
+        )
+        .await
+        .expect("turn completes within 10s")
+        .expect("turn should complete");
+        let events: Vec<crate::adapters::TurnEvent> = receiver.iter().collect();
+        let plan = events
+            .into_iter()
+            .find(|event| matches!(event, crate::adapters::TurnEvent::PlanUpdated { .. }))
+            .expect("the live ACP turn emitted a plan");
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(&mut state, plan);
+        let row = state
+            .tool_lines
+            .iter()
+            .find(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
+            .expect("the plan event draws a transcript row");
+        assert!(row.label.contains("1/2 done"), "{}", row.label);
+        let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(rendered.contains("plan · 1/2 done"), "{rendered}");
+    }
+
     #[test]
     fn plan_event_adds_one_live_transcript_row() {
         let home = tempfile::tempdir().unwrap();

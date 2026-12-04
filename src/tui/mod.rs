@@ -4556,6 +4556,9 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         let Some(run) = state.background_runs.get_mut(thread_id) else {
             return;
         };
+        if !run.running {
+            return;
+        }
         run
     } else {
         state
@@ -49615,6 +49618,17 @@ exit 1
         assert!(!run.running);
         assert!(run.streaming_text.is_empty());
         assert!(run.tool_lines.is_empty());
+        apply_turn_event_for_thread(
+            &mut state,
+            first.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "STALE_BACKGROUND_FINAL".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert!(state.background_runs[&first].streaming_text.is_empty());
         assert_eq!(state.thread.id, second);
         assert!(!state.running);
 

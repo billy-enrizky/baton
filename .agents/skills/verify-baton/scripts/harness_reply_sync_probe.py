@@ -21,6 +21,18 @@ from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 MARKER = "SYNC_OK"
 PROMPT = "Reply with a short confirmation. Do not use tools."
 CASES = ("codex", "claude", "acp", "opencode")
+GIT_REPOSITORY_ENV = (
+    "GIT_ALT_OBJECT_DIRECTORIES",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_DIR",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_WORK_TREE",
+)
 
 WRAPPER = """#!/bin/sh
 printf '%s\\n' "$*" >> {calls}
@@ -419,8 +431,26 @@ def write_fake(bin_dir: Path, name: str, source: str) -> None:
     wrapper.chmod(0o755)
 
 
+def fixture_env() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key not in GIT_REPOSITORY_ENV
+    }
+
+
+def run_git(workdir: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(workdir), *args],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=fixture_env(),
+    )
+
+
 def case_env(case: str, root: Path, home: Path, bin_dir: Path) -> tuple[list[str], dict[str, str]]:
-    env = os.environ.copy()
+    env = fixture_env()
     env["BATON_HOME"] = str(home)
     env["TERM"] = "xterm-256color"
     env["VISUAL"] = "/bin/true"
@@ -459,32 +489,12 @@ def run_case(
     for path in (home, workdir, bin_dir, gate_dir):
         path.mkdir()
     (workdir / "README.md").write_text("sync probe\n")
-    subprocess.run(
-        ["git", "-C", str(workdir), "init", "-q"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    subprocess.run(
-        ["git", "-C", str(workdir), "config", "user.email", "probe@example.com"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(workdir), "config", "user.name", "probe"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(workdir), "config", "commit.gpgsign", "false"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(workdir), "add", "README.md"],
-        check=True,
-    )
-    subprocess.run(
-        ["git", "-C", str(workdir), "commit", "-qm", "init"],
-        check=True,
-    )
+    run_git(workdir, "init", "-q")
+    run_git(workdir, "config", "user.email", "probe@example.com")
+    run_git(workdir, "config", "user.name", "probe")
+    run_git(workdir, "config", "commit.gpgsign", "false")
+    run_git(workdir, "add", "README.md")
+    run_git(workdir, "commit", "-qm", "init")
     (workdir / "dirty.txt").write_text("checkpointed before the turn\n")
     args, env = case_env(case, root, home, bin_dir)
     env["BATON_SYNC_GATE_DIR"] = str(gate_dir)

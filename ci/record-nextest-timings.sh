@@ -9,7 +9,9 @@ budget="$here/budget.sh"
 log=$(mktemp)
 
 status=0
-if ! "$budget" 300 cargo nextest run --locked --lib --no-fail-fast >"$log" 2>&1; then
+if "$budget" 240 cargo nextest run --locked --lib --no-fail-fast >"$log" 2>&1; then
+  :
+else
   status=$?
 fi
 cat "$log"
@@ -17,3 +19,9 @@ if [ "$status" -ne 0 ]; then
   exit "$status"
 fi
 "$budget" 60 python3 "$here/nextest-timings.py" "$log" "$output"
+expected=$("$budget" 60 cargo test --locked --lib -- --list 2>/dev/null | grep -c ': test$' || true)
+recorded=$(wc -l < "$output")
+if [ "$expected" -ne "$recorded" ]; then
+  echo "timing map has $recorded of $expected tests" >&2
+  exit 1
+fi

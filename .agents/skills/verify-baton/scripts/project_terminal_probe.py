@@ -78,13 +78,18 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         probe.pump(master, 0.5, transcript)
         exit_code = probe.reap(pid, 5)
         pid = None
-        (evidence / "transcript.raw").write_bytes(bytes(transcript))
         return {
             "exit_code": exit_code,
             "project_terminal_output": "PROJECT_TERM_OK" in final,
             "passed": exit_code == 0 and "PROJECT_TERM_OK" in final,
         }
     finally:
+        (evidence / "transcript.raw").write_bytes(bytes(transcript))
+        screen = probe.Screen(120, 34)
+        screen.feed(bytes(transcript).decode("utf-8", "replace"))
+        (evidence / "failure-screen.txt").write_text(
+            "\n".join(screen.lines()) + "\n"
+        )
         if pid is not None:
             try:
                 os.kill(pid, signal.SIGKILL)

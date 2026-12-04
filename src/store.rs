@@ -593,7 +593,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 19;
+pub const SCHEMA_VERSION: i64 = 20;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Upgrade Baton with `brew upgrade billy-enrizky/baton/baton` or the curl installer at ",
     "https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh",
@@ -763,6 +763,12 @@ CREATE TABLE IF NOT EXISTS projects (
   last_opened_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS project_trust (
+  root TEXT PRIMARY KEY,
+  config_sha256 TEXT NOT NULL,
+  trusted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_terminal_trust (
   root TEXT PRIMARY KEY,
   config_sha256 TEXT NOT NULL,
   trusted_at TEXT NOT NULL
@@ -995,6 +1001,7 @@ SELECT
     recent_files.seq,
     projects.root,
     project_trust.root,
+    project_terminal_trust.root,
     orchestration_tasks.commit_sha,
     orchestration_tasks.merged_at,
     orchestration_tasks.position,
@@ -1012,7 +1019,7 @@ SELECT
     provider_processes.owner_start,
     provider_processes.host_id,
     audit_events.target
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1045,6 +1052,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("recent_files", "seq"),
     ("projects", "root"),
     ("project_trust", "root"),
+    ("project_terminal_trust", "root"),
     ("orchestration_tasks", "commit_sha"),
     ("orchestration_tasks", "merged_at"),
     ("orchestration_tasks", "position"),
@@ -2229,6 +2237,50 @@ impl BatonStore {
         Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Writes a terminal-only trust decision and its audit row in one
+    /// transaction. The row is separate from `project_trust`, so approving a
+    /// terminal command never approves the repository setup commands.
+    pub fn set_project_terminal_trust(
+        &self,
+        root: &str,
+        digest: Option<&str>,
+        now: &str,
+        event: &NewAuditEvent,
+    ) -> Result<(bool, AuditEventRow)> {
+        let tx = self.write()?;
+        let changed = match digest {
+            Some(digest) => {
+                tx.execute(
+                    "INSERT INTO project_terminal_trust (root, config_sha256, trusted_at) VALUES (?, ?, ?)
+                     ON CONFLICT(root) DO UPDATE SET config_sha256 = excluded.config_sha256, trusted_at = excluded.trusted_at",
+                    params![root, digest, now],
+                )?;
+                true
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM project_terminal_trust WHERE root = ?",
+                    params![root],
+                )? == 1
+            }
+        };
+        let created_at = now_iso();
+        let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
+        tx.commit()?;
+        Ok((changed, Self::audit_event_row(event_id, created_at, event)))
+    }
+
+    pub fn project_terminal_trust_digest(&self, root: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT config_sha256 FROM project_terminal_trust WHERE root = ?",
+                params![root],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn list_project_trust(&self) -> Result<Vec<(String, String, String)>> {
@@ -7033,6 +7085,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(columns, 1, "the completeness probe adds the missing role");
+    }
+
+    #[test]
+    fn project_terminal_trust_is_separate_from_setup_trust() {
+        let store = BatonStore::memory().unwrap();
+        let event = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("/repo"),
+            None,
+            crate::audit::AuditAction::ProjectTerminalTrust,
+            &serde_json::json!({ "config_sha256": "abc" }),
+        )
+        .unwrap();
+        let (changed, written) = store
+            .set_project_terminal_trust("/repo", Some("abc"), &now_iso(), &event)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(written.action, "project.terminal_trust");
+        assert_eq!(
+            store
+                .project_terminal_trust_digest("/repo")
+                .unwrap()
+                .as_deref(),
+            Some("abc")
+        );
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
+        let (changed, _) = store
+            .set_project_terminal_trust("/repo", None, &now_iso(), &event)
+            .unwrap();
+        assert!(changed);
+        assert_eq!(store.project_terminal_trust_digest("/repo").unwrap(), None);
     }
 
     #[test]

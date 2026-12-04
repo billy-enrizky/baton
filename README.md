@@ -368,7 +368,7 @@ The top of the screen shows the Baton version, working directory, session mode, 
 
 An idle session does not repaint on a timer. Baton draws on input and background events, keeps 32 ms frames while a spinner or loading picker is active, and checks idle background work four times a second. An open terminal pane wakes the loop only when its child writes, so a quiet shell costs no frames and no 32 ms polling. This keeps an empty terminal near zero CPU and avoids unnecessary terminal and GPU work.
 
-`/term` opens a terminal in the thread directory. A repository can put a default command in its own `baton.json`: `terminal.shell`, `terminal.args`, `terminal.cwd`, and `terminal.env`. The first bare `/term` shows the command, directory, and environment names and asks for trust; `y` records the same project trust row and audit event as setup, and later runs open directly. `/term <command...>` always runs that command and does not read the project section. Environment values are never printed.
+`/term` opens a terminal in the thread directory by default. A repository can put a default command in its own `baton.json`: `terminal.shell`, `terminal.args`, `terminal.cwd`, and `terminal.env`; relative cwd values resolve against the repository root. The first bare `/term` shows the command, directory, and environment names and asks for terminal trust; `y` records a separate terminal trust row and audit event, and later runs open directly until `baton.json` changes. Setup trust is separate, so approving the terminal never approves `worktree.setup`. `/term <command...>` always runs that command and does not read the project section. Environment values are never printed.
 
 ### 6.2 Composer
 

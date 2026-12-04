@@ -73,16 +73,19 @@ A repository can supply a terminal command in its `baton.json`:
 ```
 
 A bare `/term` reads that section only after the whole file's SHA-256 matches the
-project trust row. The first use shows `trust project terminal` with the command,
-working directory, and environment names, never the values. `y` or Enter records
-the same `project_trust` row and audit event the setup flow uses, then opens the
-pane; Esc cancels. A second `/term` opens directly. An explicit
+separate terminal trust row. The first use shows `trust project terminal` with
+the command, working directory, and environment names, never the values. `y` or
+Enter records a `project_terminal_trust` row and a `project.terminal_trust`
+audit event, then opens the pane; Esc cancels. A second `/term` opens directly
+until `baton.json` changes. Setup trust is a different row, so approving the
+terminal never approves `worktree.setup`. An explicit
 `/term <command...>` always runs that command and does not read the project
 section.
 
 The file is read with the same symlink, regular-file, and 64 KiB checks as
 `worktree.setup`. `terminal.shell` is required, the argument list is capped at
-32 entries, and environment names must be safe POSIX names. A malformed section
+32 entries, the joined command is capped at 1,024 characters, and environment
+names must be safe POSIX names. The trust prompt wraps the command. A malformed section
 is reported instead of silently falling back, because a repository that asked
 for a terminal should not appear to have no request.
 

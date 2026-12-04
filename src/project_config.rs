@@ -17,13 +17,12 @@ pub const MAX_TERMINAL_ARGS: usize = 32;
 pub const MAX_TERMINAL_ENV: usize = 32;
 pub const MAX_TERMINAL_ARG_CHARS: usize = 4096;
 pub const MAX_TERMINAL_ENV_VALUE_CHARS: usize = 8192;
+pub const MAX_TERMINAL_COMMAND_CHARS: usize = 1024;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ProjectConfigFile {
     #[serde(default)]
     worktree: WorktreeSection,
-    #[serde(default)]
-    terminal: Option<TerminalSection>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -137,11 +136,16 @@ pub fn read_terminal(project_dir: &Path) -> Result<Option<ProjectTerminal>> {
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         bail!("{} is larger than {MAX_CONFIG_BYTES} bytes", path.display());
     }
-    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+    let file: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not valid project JSON", path.display()))?;
-    let Some(section) = file.terminal else {
+    let Some(value) = file.get("terminal") else {
         return Ok(None);
     };
+    if value.is_null() {
+        bail!("terminal must be an object, not null");
+    }
+    let section: TerminalSection = serde_json::from_value(value.clone())
+        .with_context(|| format!("{} has an invalid terminal section", path.display()))?;
     let shell = section
         .shell
         .as_deref()
@@ -190,6 +194,14 @@ pub fn read_terminal(project_dir: &Path) -> Result<Option<ProjectTerminal>> {
             bail!("terminal.env {name} must not contain a NUL");
         }
         env.insert(name, value);
+    }
+    let command_chars = shell.chars().count()
+        + args
+            .iter()
+            .map(|arg| arg.chars().count() + 1)
+            .sum::<usize>();
+    if command_chars > MAX_TERMINAL_COMMAND_CHARS {
+        bail!("terminal command is longer than {MAX_TERMINAL_COMMAND_CHARS} characters");
     }
     let sha256 = Sha256::digest(&bytes)
         .iter()
@@ -260,6 +272,28 @@ mod tests {
         );
         write(project.path(), r#"{"worktree":{"setup":["echo ok"]}}"#);
         assert!(read_terminal(project.path()).unwrap().is_none());
+        write(
+            project.path(),
+            r#"{"worktree":{"setup":["echo ok"]},"terminal":null}"#,
+        );
+        assert!(read_terminal(project.path()).is_err(), "null is malformed");
+        let setup = read(project.path());
+        assert!(
+            setup.is_ok(),
+            "a malformed terminal section must not break setup"
+        );
+    }
+
+    #[test]
+    fn a_malformed_terminal_section_does_not_break_setup() {
+        let project = tempfile::tempdir().unwrap();
+        write(
+            project.path(),
+            r#"{"worktree":{"setup":["echo ok"]},"terminal":{"shell":123}}"#,
+        );
+        let setup = read(project.path()).unwrap();
+        assert_eq!(setup.commands, vec!["echo ok"]);
+        assert!(read_terminal(project.path()).is_err());
     }
 
     #[test]

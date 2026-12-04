@@ -127,7 +127,7 @@ A repository can set its own terminal command in `baton.json`:
 {"terminal":{"shell":"npm","args":["run","dev"],"cwd":".","env":{"NODE_ENV":"development"}}}
 ```
 
-The first bare `/term` shows the command, directory, and environment names and asks for trust. `y` records the project trust digest and audit row, and later runs open directly. `/term <command...>` bypasses the project section. A malformed or unsafe section is reported instead of being ignored.
+The first bare `/term` shows the command, directory, and environment names and asks for terminal trust. `y` records a separate terminal trust digest and audit row, and later runs open directly until `baton.json` changes. Setup trust is separate, so approving the terminal never approves `worktree.setup`. `/term <command...>` bypasses the project section. A malformed or unsafe section is reported instead of being ignored.
 
 Useful top-level keys:
 

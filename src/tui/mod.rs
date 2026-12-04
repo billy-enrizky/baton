@@ -12357,7 +12357,7 @@ fn handle_key(
                 ));
             }
             KeyCode::Enter | KeyCode::Char('y') => {
-                match confirm_project_trust(state, store, &root, &name, &sha256) {
+                match confirm_project_terminal_trust(state, store, &root, &name, &sha256) {
                     Ok(notice) => {
                         state.notice = Some(notice);
                         open_terminal_pane(
@@ -16680,7 +16680,7 @@ fn handle_command(
                         let trusted = store
                             .lock()
                             .unwrap()
-                            .project_trust_digest(&root)
+                            .project_terminal_trust_digest(&root)
                             .unwrap_or(None);
                         if trusted.as_deref() == Some(project.sha256.as_str()) {
                             open_terminal_pane(
@@ -19144,7 +19144,22 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
             Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
-            Overlay::ProjectTerminalTrust { pane_env, .. } => pane_env.len().min(4) + 10,
+            Overlay::ProjectTerminalTrust {
+                program,
+                program_args,
+                pane_env,
+                ..
+            } => {
+                let command_chars = program.chars().count()
+                    + program_args
+                        .iter()
+                        .map(|arg| arg.chars().count() + 1)
+                        .sum::<usize>()
+                    + 3;
+                let width = (area.width as usize).max(1);
+                let command_rows = ((command_chars + width - 1) / width).clamp(1, 12);
+                command_rows + pane_env.len().min(4) + 9
+            }
             Overlay::ProjectSetup { .. } => 10,
             Overlay::QuestionInboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::GrepPicker {
@@ -25456,6 +25471,35 @@ fn confirm_project_trust(
     ))
 }
 
+fn confirm_project_terminal_trust(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    root: &str,
+    name: &str,
+    sha256: &str,
+) -> Result<String, String> {
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(root),
+        None,
+        crate::audit::AuditAction::ProjectTerminalTrust,
+        &serde_json::json!({ "config_sha256": sha256 }),
+    )
+    .map_err(|error| error.to_string())?;
+    let now = crate::store::now_iso();
+    store
+        .lock()
+        .unwrap()
+        .set_project_terminal_trust(root, Some(sha256), &now, &event)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "trusted terminal for {} | config {}",
+        crate::sanitize::sanitize_single_line(name),
+        &sha256[..12]
+    ))
+}
+
 fn untrust_project(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -25856,7 +25900,12 @@ fn draw_project_terminal_trust(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .block(block),
+        area,
+    );
 }
 
 fn draw_project_setup(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scroll: usize) {
@@ -55213,10 +55262,19 @@ exit 1
             store
                 .lock()
                 .unwrap()
-                .project_trust_digest(&root)
+                .project_terminal_trust_digest(&root)
                 .unwrap()
                 .is_some(),
-            "the trust decision is stored"
+            "the terminal trust decision is stored"
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .project_trust_digest(&root)
+                .unwrap()
+                .is_none(),
+            "terminal trust must not approve worktree.setup"
         );
         state.overlay = Overlay::None;
         handle_command(&mut state, &store, &sender, "/term");

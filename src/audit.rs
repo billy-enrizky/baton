@@ -61,6 +61,7 @@ pub enum AuditAction {
     ScheduleTrigger,
     ProjectTrust,
     ProjectUntrust,
+    ProjectTerminalTrust,
     ProjectSetup,
     SkillToggle,
 }
@@ -100,6 +101,7 @@ impl AuditAction {
             AuditAction::ScheduleTrigger => "schedule.trigger",
             AuditAction::ProjectTrust => "project.trust",
             AuditAction::ProjectUntrust => "project.untrust",
+            AuditAction::ProjectTerminalTrust => "project.terminal_trust",
             AuditAction::ProjectSetup => "project.setup",
             AuditAction::SkillToggle => "skill.toggle",
         }
@@ -123,6 +125,7 @@ impl AuditAction {
             | AuditAction::SnippetRemove
             | AuditAction::ProjectTrust
             | AuditAction::ProjectUntrust
+            | AuditAction::ProjectTerminalTrust
             | AuditAction::ProjectSetup => ADMIN_SCOPE,
             AuditAction::TurnSubmit | AuditAction::ScheduleTrigger => OPERATE_SCOPE,
             AuditAction::ApprovalDecide | AuditAction::QuestionAnswer => APPROVE_SCOPE,

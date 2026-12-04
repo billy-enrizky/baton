@@ -1,5 +1,11 @@
 # Baton CI acceptance record
 
+## 2026-12-04 Real orchestrator file-read reply
+
+The live `orchestrate_worker_probe.py` now writes `answer.txt` into the source repo and asks the worker to read it and reply with only its contents. The expected `42` is not in the prompt, so an echoed task cannot satisfy the final marker and a model arithmetic mistake does not blur the dispatch result.
+
+The real Codex run measured `Orchestrating` at 226 ms, the coordinator row at 299 ms, the worker row at 365 ms, all worker rows at 437 ms, the picker at 71 ms, the opened thread row at 121 ms, and the opened worker at 143 ms. The final reply was present. Evidence is `local_docs/verification/evidence/orchestrate-worker-probe-1796346104`. The zero-cost two-worker fake run also passed: all worker rows at 373 ms, picker 68 ms, thread row 139 ms, deep-dive tool 262 ms, and live marker 336 ms. Spend: one small Codex turn.
+
 ## 2026-12-03 Test thread-count and toolchain experiments rejected
 
 The current `Test (lib)` job is 66 seconds on main run 47201133221: about 4 seconds of setup, 6 seconds of checkout, 7 seconds of toolchain restore, 10 seconds of Cargo restore, a 31 second test step, and 8 seconds of tail. The test step is 18.09 seconds of compile and 12.79 seconds of execution.

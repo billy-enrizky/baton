@@ -22,7 +22,7 @@ from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 
 DEFAULT_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 FAKE_PROMPT = "Reply with a short confirmation. Do not use tools."
-REAL_PROMPT = "Reply with only the answer to nineteen plus twenty-three, as digits."
+REAL_PROMPT = "Read answer.txt in the current worktree and reply with only its contents."
 REAL_ANSWER = "42"
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
@@ -204,7 +204,8 @@ def main() -> int:
     git(repo, "config", "user.email", "probe@example.com")
     git(repo, "config", "user.name", "probe")
     (repo / "README.md").write_text("dispatch probe\n")
-    git(repo, "add", "README.md")
+    (repo / "answer.txt").write_text(REAL_ANSWER + "\n")
+    git(repo, "add", "README.md", "answer.txt")
     git(repo, "commit", "-qm", "init")
     plan = home / "plan.json"
     plan.write_text(json.dumps({"tasks": tasks}))

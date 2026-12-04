@@ -579,7 +579,13 @@ baton runs settle <run-id> --status cancelled
 baton runs settle <run-id> --status partial --json
 ```
 
-Inside the workspace, `/runs` opens a run report. Press `x`, choose a status with the arrow keys, and press Enter to settle the run without leaving the app.
+A run started by the TUI or another client can be watched without owning the store:
+
+```sh
+baton runs wait <run-id> [--timeout-seconds N] [--json]
+```
+
+It opens the store read-only, polls until the run leaves `running`, then prints the report. `--timeout-seconds` defaults to 600 and accepts 1 to 3600. A timeout exits 1; the JSON form carries `timed_out: true` and the current status, and the text form prints `running; timed out after Ns`. With `--json`, a readiness line goes to stderr so stdout stays one JSON object; a caller can use that line before it settles or inspects the run. Inside the workspace, `/runs` opens a run report. Press `x`, choose a status with the arrow keys, and press Enter to settle the run without leaving the app.
 
 Statuses are `completed`, `partial`, `failed`, `cancelled`, `needs_review`, and `needs_input`. `completed` is refused unless every task completed and no turn is open. Every other status closes queued and running tasks, marks their open turns unverified, and writes the final status in one transaction. A run whose recorded owner process is still alive is refused unless you pass `--force`. A short run id works when it is unambiguous.
 
@@ -910,6 +916,7 @@ baton orchestrate --review <run-id> [--task N] [--json]
 baton orchestrate --integrate <run-id> [--task N] [--json]
 baton orchestrate --open-prs <run-id> [--task N] [--json]
 baton orchestrate --archive <run-id> [--json]
+baton runs wait <run-id> [--timeout-seconds N] [--json]
 baton runs settle <run-id> --status <status> [--force] [--json]
 baton worktrees [--json] [--run <id>]
 baton worktrees --clean [--force] [--run <id>]

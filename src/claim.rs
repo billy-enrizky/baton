@@ -326,11 +326,22 @@ impl Drop for WriteLock {
 pub(crate) struct WriteLock;
 
 pub(crate) fn acquire_write_lock(home: &Path, timeout: Duration) -> Result<LockAttempt> {
+    acquire_named_lock(home, "write.lock", timeout)
+}
+
+/// Serializes read-modify-write of `config.json` across processes. It uses a
+/// separate file from the store write lock so a long store transaction cannot
+/// stall a settings or credential save.
+pub(crate) fn acquire_config_lock(home: &Path, timeout: Duration) -> Result<LockAttempt> {
+    acquire_named_lock(home, "config.lock", timeout)
+}
+
+fn acquire_named_lock(home: &Path, name: &str, timeout: Duration) -> Result<LockAttempt> {
     create_private_dir(home)?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
-        let path = home.join("write.lock");
+        let path = home.join(name);
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         use std::os::unix::fs::OpenOptionsExt;
@@ -358,7 +369,7 @@ pub(crate) fn acquire_write_lock(home: &Path, timeout: Duration) -> Result<LockA
     }
     #[cfg(not(unix))]
     {
-        let _ = (home, timeout);
+        let _ = (home, name, timeout);
         Ok(LockAttempt::Unsupported)
     }
 }

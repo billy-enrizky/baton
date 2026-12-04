@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use config::{load_config_file, resolve_config, save_config_file};
+use config::resolve_config;
 use runtime::{run_engine, EngineCommand, EngineEvent};
 use store::{BatonStore, NewThread};
 use types::{
@@ -2389,9 +2389,10 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Default { provider } => {
             let parsed = ProviderId::parse(&provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
-            let mut file = load_config_file(&home).unwrap_or_default();
-            file.default_provider = Some(parsed.as_str().to_string());
-            save_config_file(&home, &file)?;
+            crate::config::update_config_file(&home, false, |file| {
+                file.default_provider = Some(parsed.as_str().to_string());
+                Ok(())
+            })?;
             println!("default provider set to {provider}");
             Ok(())
         }
@@ -3138,9 +3139,10 @@ fn main_result(started: Instant) -> Result<()> {
                             "the saved recipe for {provider} is missing its endpoint. Run `/auth {provider} api` in the TUI and finish the form."
                         );
                     }
-                    let mut file = config::load_config_file_strict(&home)?.unwrap_or_default();
-                    config::set_provider_mode(&mut file, provider, mode);
-                    save_config_file(&home, &file)?;
+                    config::update_config_file(&home, true, |file| {
+                        config::set_provider_mode(file, provider, mode);
+                        Ok(())
+                    })?;
                     println!("{provider} billing set to {}", mode.as_str());
                     if mode == config::AuthMode::Subscription {
                         println!(

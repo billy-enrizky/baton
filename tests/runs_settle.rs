@@ -28,7 +28,7 @@ fn seed_run(home: &std::path::Path, run_id: &str, owner_pid: Option<u32>, task_s
             run_id,
             1,
             "task",
-            ProviderId::Codex,
+            &ProviderId::Codex.into(),
             "model",
             "prompt",
             None,

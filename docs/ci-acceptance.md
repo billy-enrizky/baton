@@ -1,5 +1,11 @@
 # Baton CI acceptance record
 
+## 2026-12-04 Post-incident CI and installed 0.4.27 proof
+
+Workflow dispatch 47246023608 on `80d064b` passed every job after the GitHub Actions incident. `Test (lib)` was 65 seconds: 18.49 seconds of compile, 12.55 seconds of execution, and the remaining setup and restore. `Check` was 44 seconds, `Test (integration)` 42 seconds, and `Build` 49 seconds. The immediate post-incident main push 47242484638 took 8 minutes because the backlog delayed job start and cache restore, so it is not used as a normal latency sample.
+
+The installed 0.4.27 binary measured `Thinking` at 75 ms, the tool row at 87 ms, and the reply at 277 ms from app-server stdout emit in `real-codex-sync-1796348214`. The fake two-worker orchestrate probe measured all worker rows at 428 ms, the picker at 70 ms, and the thread row at 142 ms in `orchestrate-worker-probe-1796348241`. The installed 66-command slash sweep passed in `slash-sweep-1796348263`. The release is `https://github.com/billy-enrizky/baton/releases/tag/v0.4.27`.
+
 ## 2026-12-04 Real orchestrator file-read reply
 
 The live `orchestrate_worker_probe.py` now writes `answer.txt` into the source repo and asks the worker to read it and reply with only its contents. The expected `42` is not in the prompt, so an echoed task cannot satisfy the final marker and a model arithmetic mistake does not blur the dispatch result.

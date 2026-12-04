@@ -16775,16 +16775,12 @@ fn handle_command(
                 return;
             }
             let resolved = resolve_config(&state.home, std::path::Path::new(&source_cwd));
-            let model = state
-                .thread
-                .current_model
-                .clone()
-                .unwrap_or_else(|| {
-                    resolved
-                        .for_provider(source_provider.builtin().unwrap_or(ProviderId::Codex))
-                        .model
-                        .clone()
-                });
+            let model = state.thread.current_model.clone().unwrap_or_else(|| {
+                resolved
+                    .for_provider(source_provider.builtin().unwrap_or(ProviderId::Codex))
+                    .model
+                    .clone()
+            });
             let audit = match crate::audit::event(
                 crate::audit::TUI_ACTOR,
                 &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
@@ -36636,7 +36632,11 @@ mod tests {
                 .set_thread_session_mode(&source_id, SessionMode::Orchestrate)
                 .unwrap();
             guard
-                .set_thread_provider(&source_id, "my-agent", None)
+                .set_thread_provider(
+                    &source_id,
+                    crate::types::ProviderKey::parse("my-agent").unwrap(),
+                    None,
+                )
                 .unwrap();
         }
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();

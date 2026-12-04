@@ -2126,8 +2126,13 @@ fn run_worker_inner(
     // Give the parent the deep-dive handle before the worker process starts.
     // The child attaches to this thread with `-t`, so the id cannot change
     // after a failure to start the harness.
-    let precreated_thread_id =
-        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd);
+    // `exec -t` refuses an agent name, so an agent worker creates its own
+    // thread and the relay reports it as a WorkerThread row.
+    let precreated_thread_id = if builtin.is_some() {
+        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd)
+    } else {
+        None
+    };
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         emit(
             progress,
@@ -3882,7 +3887,7 @@ fn run_with_worker_bin_and_progress(
             &run_id,
             (position + 1) as i64,
             &task.title,
-            task.provider.builtin().unwrap_or(ProviderId::Codex),
+            &task.provider,
             &task.model,
             &task.prompt,
             task.worktree.as_ref().map(|worktree| worktree.path.to_string_lossy().to_string()).as_deref(),
@@ -4261,7 +4266,7 @@ pub fn report_from_rows(store: &BatonStore, cwd: &Path, run_id: &str) -> Result<
                 reviewed_at: task.reviewed_at,
                 id: task.id,
                 title: task.title,
-                provider: task.provider.into(),
+                provider: task.provider,
                 model: task.model,
                 effort: task.reasoning_effort,
                 prompt: task.prompt,
@@ -5978,6 +5983,10 @@ printf worker > worker.txt"#,
         assert_eq!(lines.get(provider_index + 1), Some(&"my-agent"));
         let model_index = lines.iter().position(|line| *line == "-m").unwrap();
         assert_eq!(lines.get(model_index + 1), Some(&"agent-model"));
+        assert!(
+            !lines.contains(&"-t"),
+            "an agent worker must not pre-create a thread: {args}"
+        );
     }
 
     #[test]
@@ -6115,7 +6124,7 @@ printf worker > worker.txt"#,
                 run_id,
                 1,
                 "worker task",
-                ProviderId::Codex,
+                &ProviderId::Codex.into(),
                 "model",
                 "prompt",
                 Some(&worktree.path.to_string_lossy()),
@@ -6613,6 +6622,9 @@ exit 1
                 format!("{{\"agents\": {agents}}}"),
             )
             .unwrap();
+            // A file store would let a builtin worker pre-create its thread;
+            // an agent worker must skip that and let exec create its own.
+            let _ = BatonStore::open(&home.path().join("baton.sqlite"));
         }
         let worker = worker_script(home.path(), "fake-worker", worker_body);
         let plan_path = home.path().join("plan.json");

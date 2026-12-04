@@ -1,5 +1,17 @@
 # Baton CI acceptance record
 
+## 2026-12-03 Test thread-count and toolchain experiments rejected
+
+The current `Test (lib)` job is 66 seconds on main run 47201133221: about 4 seconds of setup, 6 seconds of checkout, 7 seconds of toolchain restore, 10 seconds of Cargo restore, a 31 second test step, and 8 seconds of tail. The test step is 18.09 seconds of compile and 12.79 seconds of execution.
+
+The thread-count experiment on PR #656, run 47236583442, ran the full library suite three times after one compile. Four threads took 14.76 seconds, eight threads took 12.40 seconds, and sixteen threads took 12.07 seconds but failed `terminal::tests::copy_selection_reads_in_document_order`. Eight threads saved 2.25 seconds in the test step, which is not enough to bring the 66 second job under 60 seconds, and sixteen threads is unsafe. No thread-count change was adopted.
+
+The preinstalled-toolchain experiment on PR #657 removed the toolchain cache and `Setup Rust` step from both Test shards and selected the image toolchain with `RUSTUP_TOOLCHAIN=1.100.0`. The image lists Rust 1.100.0, but the workflow dispatch run stayed in progress for more than three minutes without a Test (lib) result, so the uncached path did not show a win. The experiment was cancelled and no change was adopted.
+
+A split between the `tui::` tests and the rest was not adopted. The full suite is 12.79 seconds of execution, so compile and the setup and restore path remain the critical path. The subset diagnostic did not finish inside the useful measurement window, and no exact subset duration is claimed.
+
+The remaining no-spend candidates are a smaller test crate or a faster link step, and both need a measured CI win before adoption. A larger runner remains a spend item and is not enabled.
+
 ## 2026-12-03 Real Codex provider-to-screen sync
 
 A new local probe, `.agents/skills/verify-baton/scripts/real_codex_sync_probe.py`, drives a real Codex TUI turn through an isolated `CODEX_HOME` and the ICA key. A `codex` shim forwards the real app-server streams and timestamps every stdout line. The probe requires Baton's `Thinking` within 500 ms of submit and the commandExecution row and the assistant delta that completes the expected reply within 1,000 ms of their app-server stdout emit times. The tool and reply markers do not appear in the prompt, and the probe refuses a run where either marker is in the prompt.

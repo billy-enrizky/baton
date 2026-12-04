@@ -2428,9 +2428,6 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
     }
 }
 
-/// Bracketed paste delivers the whole selection as one event. Keep it in the
-/// composer, including newlines, and never submit it. Review notes stay one
-/// line because Enter saves them.
 /// A masked field owns the next keystroke, so debug logging must not record
 /// its character.
 fn input_owns_secret(state: &TuiState) -> bool {
@@ -2441,6 +2438,9 @@ fn input_owns_secret(state: &TuiState) -> bool {
     }
 }
 
+/// Bracketed paste delivers the whole selection as one event. Keep it in the
+/// composer, including newlines, and never submit it. Review notes stay one
+/// line because Enter saves them.
 fn handle_paste(state: &mut TuiState, text: &str) {
     if text.is_empty() {
         return;
@@ -2472,7 +2472,10 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         ..
     } = &mut state.overlay
     {
-        let pasted = text.replace("\r\n", "\n").replace('\r', "\n");
+        let pasted = text
+            .replace("\r\n", " ")
+            .replace('\r', " ")
+            .replace('\n', " ");
         let pasted = pasted.trim();
         if !pasted.is_empty() {
             let remaining = field.input_limit().saturating_sub(value.chars().count());
@@ -22024,7 +22027,7 @@ enum AuthSourceRow {
 
 fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow> {
     let mut rows = Vec::new();
-    if crate::config::api_credentials_present(&resolved_provider_config(state, provider)) {
+    if crate::config::api_recipe_ready(&resolved_provider_config(state, provider)) {
         rows.push(AuthSourceRow::Saved);
     }
     rows.extend(
@@ -22043,7 +22046,12 @@ fn auth_target_profile(
     provider: ProviderId,
     file: &crate::config::BatonConfigFile,
 ) -> Option<String> {
-    thread_profile(state, provider).or_else(|| crate::config::active_profile_name(file, provider))
+    match thread_profile(state, provider) {
+        Some(name) if name.is_empty() => None,
+        Some(name) if crate::config::profile_entry(file, provider, &name).is_some() => Some(name),
+        Some(_) => None,
+        None => crate::config::active_profile_name(file, provider),
+    }
 }
 
 fn auth_entry(state: &TuiState, provider: ProviderId) -> Option<crate::config::ProviderAuthFile> {
@@ -22660,10 +22668,22 @@ fn edit_profile_field(
         ProfileField::ApiKey => entry.api_key = stored,
         ProfileField::Endpoint => match (endpoint_env, stored) {
             (Some(env_name), Some(value)) => {
+                if entry.api_env.contains_key("AZURE_OPENAI_ENDPOINT")
+                    || entry
+                        .api_source
+                        .as_deref()
+                        .and_then(crate::config::ApiSource::parse)
+                        == Some(crate::config::ApiSource::Azure)
+                {
+                    entry
+                        .api_env
+                        .insert("AZURE_OPENAI_ENDPOINT".to_string(), value.clone());
+                }
                 entry.api_env.insert(env_name.to_string(), value);
             }
             (Some(env_name), None) => {
                 entry.api_env.remove(env_name);
+                entry.api_env.remove("AZURE_OPENAI_ENDPOINT");
             }
             (None, stored) => entry.api_base_url = stored,
         },
@@ -45507,6 +45527,101 @@ mod tests {
         };
         assert_eq!(value, "pasted-key");
         assert!(error.is_none());
+        state.overlay = Overlay::AuthValue {
+            provider: ProviderId::Codex,
+            source: crate::config::ApiSource::Direct,
+            field: AuthField::Key,
+            collected: Vec::new(),
+            value: String::new(),
+            error: None,
+        };
+        handle_paste(&mut state, "line one\nline two");
+        let Overlay::AuthValue { value, .. } = &state.overlay else {
+            panic!("paste must not submit the form");
+        };
+        assert_eq!(value, "line one line two");
+    }
+
+    #[test]
+    fn auth_target_profile_ignores_a_deleted_or_empty_pin() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "ghost")
+            .unwrap();
+        assert_eq!(auth_target_profile(&state, ProviderId::Codex, &file), None);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        assert_eq!(
+            auth_target_profile(&state, ProviderId::Codex, &file),
+            Some("work".to_string())
+        );
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "")
+            .unwrap();
+        assert_eq!(auth_target_profile(&state, ProviderId::Codex, &file), None);
+    }
+
+    #[test]
+    fn profile_picker_syncs_an_azure_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","apiSource":"azure","api_key":"az-key","apiEnv":{"OPENAI_BASE_URL":"https://old.openai.azure.com/openai/v1","AZURE_OPENAI_ENDPOINT":"https://old.openai.azure.com/openai/v1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::Endpoint,
+            "https://new.openai.azure.com/openai/v1",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        for name in ["OPENAI_BASE_URL", "AZURE_OPENAI_ENDPOINT"] {
+            assert_eq!(
+                file.providers["codex"]
+                    .api_env
+                    .get(name)
+                    .map(String::as_str),
+                Some("https://new.openai.azure.com/openai/v1")
+            );
+        }
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::Endpoint,
+            "",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(!file.providers["codex"]
+            .api_env
+            .contains_key("OPENAI_BASE_URL"));
+        assert!(!file.providers["codex"]
+            .api_env
+            .contains_key("AZURE_OPENAI_ENDPOINT"));
     }
 
     #[test]

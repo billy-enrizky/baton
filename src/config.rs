@@ -851,6 +851,8 @@ pub enum ApiKeySource {
     ConfigFile,
     HarnessConfig,
     Environment,
+    /// A key supplied by the saved API recipe's `apiEnv` map.
+    Recipe,
     Missing,
 }
 
@@ -860,6 +862,7 @@ impl ApiKeySource {
             ApiKeySource::ConfigFile => "config-file",
             ApiKeySource::HarnessConfig => "harness-config",
             ApiKeySource::Environment => "environment",
+            ApiKeySource::Recipe => "recipe",
             ApiKeySource::Missing => "missing",
         }
     }
@@ -1071,34 +1074,28 @@ pub fn resolve_provider_config_pinned(
 pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
     let (config, key_source) =
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
-    let env_key_present = [
-        crate::models::native_api_key_env(provider),
-        "AZURE_OPENAI_API_KEY",
-    ]
-    .iter()
-    .any(|name| {
-        config
-            .api_env
-            .get(*name)
-            .is_some_and(|value| !value.trim().is_empty())
-    });
+    let env_key_present = api_env_key_present(provider, &config.api_env);
     let env_endpoint_present = api_endpoint_env(provider)
         .into_iter()
         .chain(["AZURE_OPENAI_ENDPOINT"])
-        .any(|name| {
-            config
-                .api_env
-                .get(name)
-                .is_some_and(|value| !value.trim().is_empty())
-        });
-    let recipe_ready = api_credentials_present(&config);
+        .any(|name| api_env_value_present(&config.api_env, name));
+    let key_present = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
+    let key_source = if config.mode == AuthMode::Api
+        && env_key_present
+        && matches!(key_source, ApiKeySource::Missing)
+    {
+        ApiKeySource::Recipe
+    } else {
+        key_source
+    };
+    let recipe_ready = api_recipe_ready(&config);
     ProviderSecret {
         provider,
         profile: config.profile.clone(),
         mode: config.mode,
         key_source,
         key_variable: config.api_key_env_name,
-        key_present: config.api_key.is_some() || env_key_present,
+        key_present,
         base_url_present: config.api_base_url.is_some() || env_endpoint_present,
         recipe: config.api_source,
         recipe_ready,
@@ -1404,9 +1401,23 @@ pub fn api_source_default_endpoint(provider: ProviderId, source: ApiSource) -> &
 
 /// True when the API mode has something to run with: an inline key, a key in
 /// the resolved variable, or the Bedrock recipe that relies on the AWS chain.
+fn api_env_value_present(env: &BTreeMap<String, String>, name: &str) -> bool {
+    env.get(name).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// A key supplied by the recipe's `apiEnv` map. Azure names a second variable,
+/// and only Codex reads it.
+fn api_env_key_present(provider: ProviderId, env: &BTreeMap<String, String>) -> bool {
+    api_env_value_present(env, crate::models::native_api_key_env(provider))
+        || (provider == ProviderId::Codex && api_env_value_present(env, "AZURE_OPENAI_API_KEY"))
+}
+
+/// True when the API mode has something to run with: an inline key, a key in
+/// the resolved variable, a recipe key, or the Bedrock selector on Claude.
 pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
     if auth.api_source == Some(ApiSource::Bedrock)
         && api_source_available(auth.provider, ApiSource::Bedrock).is_ok()
+        && api_env_value_present(&auth.api_env, "CLAUDE_CODE_USE_BEDROCK")
         && auth
             .api_env
             .get("CLAUDE_CODE_USE_BEDROCK")
@@ -1421,16 +1432,26 @@ pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
     {
         return true;
     }
-    [
-        crate::models::native_api_key_env(auth.provider),
-        "AZURE_OPENAI_API_KEY",
-    ]
-    .iter()
-    .any(|name| {
-        auth.api_env
-            .get(*name)
-            .is_some_and(|value| !value.trim().is_empty())
-    })
+    api_env_key_present(auth.provider, &auth.api_env)
+}
+
+/// True when the saved recipe can start a turn: credentials exist and every
+/// endpoint-requiring source has an endpoint the harness will read.
+pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
+    if !api_credentials_present(auth) {
+        return false;
+    }
+    if !matches!(
+        auth.api_source,
+        Some(ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty)
+    ) {
+        return true;
+    }
+    auth.api_base_url
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || api_endpoint_env(auth.provider)
+            .is_some_and(|name| api_env_value_present(&auth.api_env, name))
 }
 
 pub fn auth_signature(env_additions: &[(String, String)]) -> String {
@@ -1455,10 +1476,15 @@ pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
         AuthMode::Subscription => "subscription (harness login)".to_string(),
         AuthMode::Api => {
             let has_key = api_credentials_present(auth);
-            match (has_key, auth.api_source) {
-                (true, Some(source)) => format!("api ({})", source.label()),
-                (true, None) => format!("api ({})", auth.api_key_env_name),
-                (false, _) => format!("api (MISSING {})", auth.api_key_env_name),
+            let ready = api_recipe_ready(auth);
+            match (has_key, ready, auth.api_source) {
+                (true, true, Some(source)) => format!("api ({})", source.label()),
+                (true, true, None) => format!("api ({})", auth.api_key_env_name),
+                (true, false, Some(source)) => {
+                    format!("api ({}, endpoint missing)", source.label())
+                }
+                (true, false, None) => format!("api ({})", auth.api_key_env_name),
+                (false, _, _) => format!("api (MISSING {})", auth.api_key_env_name),
             }
         }
     }
@@ -2258,6 +2284,7 @@ mod tests {
         assert!(!api_credentials_present(&auth));
         assert_eq!(describe_auth(&auth), "api (MISSING ANTHROPIC_API_KEY)");
         auth.provider = ProviderId::Codex;
+        auth.api_key_env_name = "BATON_TEST_ABSENT_CODEX_KEY".to_string();
         auth.api_source = Some(ApiSource::Bedrock);
         auth.api_env
             .insert("AWS_REGION".to_string(), "us-east-1".to_string());
@@ -2270,8 +2297,8 @@ mod tests {
         std::fs::write(
             home.path().join("config.json"),
             r#"{
-                "claude": {"mode":"api","apiSource":"bedrock","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}},
-                "codex": {"mode":"api","apiSource":"third-party","apiEnv":{"OPENAI_API_KEY":"env-key","OPENAI_BASE_URL":"https://gw.test/v1"}}
+                "claude": {"mode":"api","apiSource":"bedrock","apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}},
+                "codex": {"mode":"api","apiSource":"third-party","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","apiEnv":{"OPENAI_API_KEY":"env-key","OPENAI_BASE_URL":"https://gw.test/v1"}}
             }"#,
         )
         .unwrap();
@@ -2283,6 +2310,7 @@ mod tests {
         let codex = provider_secret(ProviderId::Codex, home.path(), home.path());
         assert!(codex.key_present);
         assert!(codex.base_url_present);
+        assert_eq!(codex.key_source, ApiKeySource::Recipe);
         assert_eq!(codex.recipe, Some(ApiSource::ThirdParty));
         assert!(codex.recipe_ready);
     }
@@ -2291,12 +2319,16 @@ mod tests {
     fn a_recipe_key_in_api_env_counts_as_configured() {
         let mut api_env = BTreeMap::new();
         api_env.insert("OPENAI_API_KEY".to_string(), "env-key".to_string());
+        api_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string(),
+        );
         let auth = EffectiveProviderConfig {
             provider: ProviderId::Codex,
             profile: None,
             mode: AuthMode::Api,
             api_key: None,
-            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
             api_base_url: None,
             api_source: Some(ApiSource::ThirdParty),
             api_env,
@@ -2305,6 +2337,30 @@ mod tests {
         };
         assert!(api_credentials_present(&auth));
         assert_eq!(describe_auth(&auth), "api (third-party endpoint)");
+    }
+
+    #[test]
+    fn an_endpoint_recipe_without_an_endpoint_is_not_ready() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("OPENAI_API_KEY".to_string(), "env-key".to_string());
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::Vercel),
+            api_env,
+            model: "gpt-6.2-sol".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(api_credentials_present(&auth));
+        assert!(!api_recipe_ready(&auth));
+        assert_eq!(
+            describe_auth(&auth),
+            "api (Vercel AI Gateway, endpoint missing)"
+        );
     }
 
     #[test]

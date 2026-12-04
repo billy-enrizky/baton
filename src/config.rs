@@ -1002,7 +1002,86 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Holds the config lease. A writer that loads, changes, and saves one file
+/// must keep this guard across all three steps, or another process can replace
+/// the file between the load and the save.
+pub struct ConfigLease {
+    _lock: Option<crate::claim::WriteLock>,
+}
+
+fn acquire_config_lease(home: &Path) -> Result<ConfigLease> {
+    match crate::claim::acquire_config_lock(home, crate::claim::LOCK_WAIT)? {
+        crate::claim::LockAttempt::Acquired(lock) => Ok(ConfigLease { _lock: Some(lock) }),
+        crate::claim::LockAttempt::Busy => {
+            anyhow::bail!("config_lock_busy: another Baton process is updating the config")
+        }
+        crate::claim::LockAttempt::Unsupported => Ok(ConfigLease { _lock: None }),
+    }
+}
+
+/// A leased read and write of `config.json` for a flow that must also change
+/// store rows between the load and the save. Call `commit` last.
+pub struct ConfigTransaction {
+    _lease: ConfigLease,
+    home: std::path::PathBuf,
+    file: BatonConfigFile,
+}
+
+impl ConfigTransaction {
+    pub fn begin(home: &Path, strict: bool) -> Result<ConfigTransaction> {
+        let lease = acquire_config_lease(home)?;
+        let file = if strict {
+            load_config_file_strict(home)?.unwrap_or_default()
+        } else {
+            load_config_file(home).unwrap_or_default()
+        };
+        Ok(ConfigTransaction {
+            _lease: lease,
+            home: home.to_path_buf(),
+            file,
+        })
+    }
+
+    pub fn file(&self) -> &BatonConfigFile {
+        &self.file
+    }
+
+    pub fn file_mut(&mut self) -> &mut BatonConfigFile {
+        &mut self.file
+    }
+
+    pub fn commit(self) -> Result<BatonConfigFile> {
+        let ConfigTransaction { _lease, home, file } = self;
+        save_config_file_unlocked(&home, &file)?;
+        Ok(file)
+    }
+}
+
+/// Runs one load, change, and save under the config lease. Prefer this over a
+/// separate load and `save_config_file` whenever the change depends on the
+/// loaded file. When `strict` is true, a malformed file is an error and is
+/// never overwritten.
+pub fn update_config_file<F>(home: &Path, strict: bool, mutate: F) -> Result<BatonConfigFile>
+where
+    F: FnOnce(&mut BatonConfigFile) -> Result<()>,
+{
+    let _lease = acquire_config_lease(home)?;
+    let mut file = if strict {
+        load_config_file_strict(home)?.unwrap_or_default()
+    } else {
+        load_config_file(home).unwrap_or_default()
+    };
+    mutate(&mut file)?;
+    save_config_file_unlocked(home, &file)?;
+    Ok(file)
+}
+
 pub fn save_config_file(home: &Path, file: &BatonConfigFile) -> Result<()> {
+    let _lease = acquire_config_lease(home)?;
+    save_config_file_unlocked(home, file)
+}
+
+fn save_config_file_unlocked(home: &Path, file: &BatonConfigFile) -> Result<()> {
     std::fs::create_dir_all(home).with_context(|| format!("cannot create {}", home.display()))?;
     #[cfg(unix)]
     {
@@ -1168,12 +1247,10 @@ fn resolve_provider_config_with_source_and_profile(
         .as_ref()
         .and_then(|auth| auth.mode)
         .or(harness.auth_mode)
-        .or_else(|| {
-            if ambient_key {
-                Some(AuthMode::Api)
-            } else {
-                None
-            }
+        .or(if ambient_key {
+            Some(AuthMode::Api)
+        } else {
+            None
         })
         .unwrap_or(AuthMode::Subscription);
 
@@ -1555,6 +1632,80 @@ mod tests {
             assert_eq!(file_mode, 0o600);
             assert_eq!(home_mode, 0o700);
         }
+    }
+
+    #[test]
+    fn concurrent_config_updates_keep_both_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().to_path_buf();
+        let second = home.path().to_path_buf();
+        let first = std::thread::spawn(move || {
+            update_config_file(&first, true, |file| {
+                file.default_provider = Some("codex".into());
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(())
+            })
+            .unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            update_config_file(&second, true, |file| {
+                file.notifications.bell = false;
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                Ok(())
+            })
+            .unwrap();
+        });
+        first.join().unwrap();
+        second.join().unwrap();
+
+        let file = load_config_file(home.path()).unwrap();
+        assert_eq!(file.default_provider.as_deref(), Some("codex"));
+        assert!(!file.notifications.bell);
+    }
+
+    #[test]
+    fn a_stale_save_still_loses_a_change_without_the_load_lease() {
+        let home = tempfile::tempdir().unwrap();
+        let mut first = load_config_file(home.path()).unwrap_or_default();
+        let mut second = load_config_file(home.path()).unwrap_or_default();
+        first.default_provider = Some("codex".into());
+        second.notifications.bell = false;
+        save_config_file(home.path(), &first).unwrap();
+        save_config_file(home.path(), &second).unwrap();
+
+        let file = load_config_file(home.path()).unwrap();
+        assert!(file.default_provider.is_none());
+        assert!(!file.notifications.bell);
+    }
+
+    #[test]
+    fn a_strict_update_refuses_a_malformed_config_without_overwriting_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(config_path(home.path()), "{not json").unwrap();
+        let error = update_config_file(home.path(), true, |file| {
+            file.default_provider = Some("codex".into());
+            Ok(())
+        })
+        .expect_err("malformed config");
+        assert!(error.to_string().contains("cannot parse"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(config_path(home.path())).unwrap(),
+            "{not json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_update_uses_a_private_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        update_config_file(home.path(), true, |_| Ok(())).unwrap();
+        let mode = std::fs::metadata(home.path().join("config.lock"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

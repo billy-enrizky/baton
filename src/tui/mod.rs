@@ -20,7 +20,6 @@ use crate::checkpoints::{
 };
 use crate::config::{
     describe_auth, describe_auth_with_profile, load_config_file_strict, resolve_config,
-    save_config_file,
 };
 use crate::handoff::git_branch_label;
 use crate::inbox::{self, InboxItem};
@@ -15523,30 +15522,43 @@ fn write_global_setting(
     action: SettingsAction,
     value: &str,
 ) -> std::result::Result<String, String> {
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot save config: {error}"))?
-        .unwrap_or_default();
+    if action == SettingsAction::ReadOnly {
+        return Err("setting is read-only".to_string());
+    }
     let notice = match action {
         SettingsAction::DefaultMode => {
             let mode = SessionMode::parse(value)
                 .ok_or_else(|| "invalid session mode choice".to_string())?;
-            file.default_mode = Some(mode.as_str().to_string());
             format!("default session mode set to {mode}; applies to new sessions")
         }
         SettingsAction::Bell => {
             let enabled = value == "on";
-            file.notifications.bell = enabled;
             format!("notifications bell {}", if enabled { "on" } else { "off" })
         }
         SettingsAction::ScheduleMissedRun => {
             let policy = crate::config::MissedRunPolicy::parse(value)
                 .ok_or_else(|| "invalid missed-run choice".to_string())?;
-            file.schedule.missed_run = Some(serde_json::Value::String(policy.as_str().to_string()));
             format!("schedule missed run set to {}", policy.as_str())
         }
-        SettingsAction::ReadOnly => return Err("setting is read-only".to_string()),
+        SettingsAction::ReadOnly => unreachable!(),
     };
-    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    crate::config::update_config_file(&state.home, true, |file| {
+        match action {
+            SettingsAction::DefaultMode => {
+                let mode = SessionMode::parse(value).expect("validated above");
+                file.default_mode = Some(mode.as_str().to_string());
+            }
+            SettingsAction::Bell => file.notifications.bell = value == "on",
+            SettingsAction::ScheduleMissedRun => {
+                let policy = crate::config::MissedRunPolicy::parse(value).expect("validated above");
+                file.schedule.missed_run =
+                    Some(serde_json::Value::String(policy.as_str().to_string()));
+            }
+            SettingsAction::ReadOnly => unreachable!(),
+        }
+        Ok(())
+    })
+    .map_err(|error| format!("cannot save config: {error}"))?;
     if action == SettingsAction::Bell {
         state.bell_enabled = value == "on";
     }
@@ -20544,13 +20556,12 @@ fn handle_keymap_capture(
             return;
         }
     };
-    let config_result = (|| -> std::result::Result<(), String> {
-        let mut file = load_config_file_strict(&state.home)
-            .map_err(|error| format!("cannot save keymap: {error}"))?
-            .unwrap_or_default();
+    let config_result = crate::config::update_config_file(&state.home, true, |file| {
         file.keymap.insert(action.to_string(), binding.spec());
-        save_config_file(&state.home, &file).map_err(|error| format!("cannot save keymap: {error}"))
-    })();
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|error| format!("cannot save keymap: {error}"));
     if let Err(error) = config_result {
         state.notice = Some(error);
         return;
@@ -22446,21 +22457,17 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId, target: &Aut
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
-    let mut file = match load_config_file_strict(&state.home) {
-        Ok(file) => file.unwrap_or_default(),
-        Err(error) => {
-            state.notice = Some(format!("cannot read config: {error}"));
-            return false;
-        }
-    };
     let profile = target.mode_target();
-    crate::config::set_provider_mode_for_profile(
-        &mut file,
-        provider,
-        profile.as_deref(),
-        crate::config::AuthMode::Api,
-    );
-    if let Err(error) = save_config_file(&state.home, &file) {
+    let saved = crate::config::update_config_file(&state.home, true, |file| {
+        crate::config::set_provider_mode_for_profile(
+            file,
+            provider,
+            profile.as_deref(),
+            crate::config::AuthMode::Api,
+        );
+        Ok(())
+    });
+    if let Err(error) = saved {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
@@ -22524,13 +22531,10 @@ fn apply_api_source(
             }
         }
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
     let (profile, name) = (target.mode_target(), target.name().to_string());
-    {
-        let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, &name)
-            .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
+    crate::config::update_config_file(&state.home, true, |file| {
+        let entry = crate::config::scoped_auth_entry_mut(file, provider, &name)
+            .ok_or_else(|| anyhow::anyhow!("{} has no profile {name}", provider_label(provider)))?;
         entry.api_key = key;
         entry.api_base_url = None;
         for name in recipe_env_names(provider) {
@@ -22549,7 +22553,7 @@ fn apply_api_source(
                 }
             }
             ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
-                let endpoint = endpoint.ok_or_else(|| "enter the endpoint".to_string())?;
+                let endpoint = endpoint.ok_or_else(|| anyhow::anyhow!("enter the endpoint"))?;
                 if let Some(env_name) = crate::config::api_endpoint_env(provider) {
                     entry.api_env.insert(env_name.to_string(), endpoint.clone());
                 } else {
@@ -22562,14 +22566,15 @@ fn apply_api_source(
                 }
             }
         }
-    }
-    crate::config::set_provider_mode_for_profile(
-        &mut file,
-        provider,
-        profile.as_deref(),
-        crate::config::AuthMode::Api,
-    );
-    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+        crate::config::set_provider_mode_for_profile(
+            file,
+            provider,
+            profile.as_deref(),
+            crate::config::AuthMode::Api,
+        );
+        Ok(())
+    })
+    .map_err(|error| format!("cannot save config: {error}"))?;
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!(
         "{} api credentials saved ({})",
@@ -22588,7 +22593,7 @@ fn apply_auth_mode(
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
-    let mut file = match load_config_file_strict(&state.home) {
+    let file = match load_config_file_strict(&state.home) {
         Ok(file) => file.unwrap_or_default(),
         Err(error) => {
             state.notice = Some(format!("cannot read config: {error}"));
@@ -22610,9 +22615,12 @@ fn apply_auth_mode(
         ));
         return true;
     }
-    let profile = target.mode_target();
-    crate::config::set_provider_mode_for_profile(&mut file, provider, profile.as_deref(), mode);
-    if let Err(error) = save_config_file(&state.home, &file) {
+    if let Err(error) = crate::config::update_config_file(&state.home, true, |file| {
+        let target = auth_target(state, provider, file);
+        let profile = target.mode_target();
+        crate::config::set_provider_mode_for_profile(file, provider, profile.as_deref(), mode);
+        Ok(())
+    }) {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
@@ -22701,16 +22709,18 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         state.notice = Some("wait for the current work to finish before switching profiles".into());
         return false;
     }
-    let mut file = match load_config_file_strict(&state.home) {
-        Ok(file) => file.unwrap_or_default(),
+    let selection = if name == "default" { None } else { Some(name) };
+    let mut transaction = match crate::config::ConfigTransaction::begin(&state.home, true) {
+        Ok(transaction) => transaction,
         Err(error) => {
             state.notice = Some(format!("cannot read config: {error}"));
             return false;
         }
     };
-    let selection = if name == "default" { None } else { Some(name) };
-    if let Err(error) = crate::config::set_active_profile(&mut file, provider, selection) {
-        let names = crate::config::profile_names(&file, provider);
+    if let Err(error) =
+        crate::config::set_active_profile(transaction.file_mut(), provider, selection)
+    {
+        let names = crate::config::profile_names(transaction.file(), provider);
         let choices = if names.is_empty() {
             format!(
                 "no profiles for {provider}; add profiles.{} in config.json",
@@ -22722,7 +22732,7 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         state.notice = Some(format!("{error}; {choices}"));
         return false;
     }
-    if let Err(error) = save_config_file(&state.home, &file) {
+    if let Err(error) = transaction.commit() {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
@@ -22785,22 +22795,26 @@ fn create_profile_from(
             "profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved".into(),
         );
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
     let entry = if template == "default" {
-        file.providers
+        transaction
+            .file()
+            .providers
             .get(provider.as_str())
             .cloned()
             .unwrap_or_default()
     } else {
-        file.profiles
+        transaction
+            .file()
+            .profiles
             .get(provider.as_str())
             .and_then(|profiles| profiles.get(template))
             .cloned()
             .ok_or_else(|| format!("source profile {template} no longer exists"))?
     };
-    let profiles = file
+    let profiles = transaction
+        .file_mut()
         .profiles
         .entry(provider.as_str().to_string())
         .or_default();
@@ -22808,7 +22822,9 @@ fn create_profile_from(
         return Err(format!("{provider} already has a profile named {name}"));
     }
     profiles.insert(name.to_string(), entry);
-    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot save config: {error}"))?;
     state.notice = Some(format!("{provider} profile {name} created from {template}"));
     Ok(name.to_string())
 }
@@ -22934,12 +22950,11 @@ fn edit_profile_field(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
     let endpoint_env = profile_entry_endpoint_env(
         provider,
-        crate::config::scoped_auth_entry(&file, provider, name),
+        crate::config::scoped_auth_entry(transaction.file(), provider, name),
     );
     let (stored, notice) = match field {
         ProfileField::Mode => {
@@ -22985,7 +23000,7 @@ fn edit_profile_field(
             (stored, notice)
         }
     };
-    let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, name)
+    let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
         .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
     match field {
         ProfileField::KeyVariable => entry.api_key_env = stored,
@@ -23013,7 +23028,9 @@ fn edit_profile_field(
         },
         ProfileField::Mode => {}
     }
-    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot save config: {error}"))?;
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{} {notice}", profile_target_label(provider, name)));
     Ok(())
@@ -23036,10 +23053,11 @@ fn set_profile_mode(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
-    if name != "default" && crate::config::scoped_auth_entry(&file, provider, name).is_none() {
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
+    if name != "default"
+        && crate::config::scoped_auth_entry(transaction.file(), provider, name).is_none()
+    {
         return Err(format!(
             "{} has no profile {name}",
             provider_label(provider)
@@ -23070,10 +23088,12 @@ fn set_profile_mode(
             ));
         }
     }
-    let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, name)
+    let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
         .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
     entry.mode = Some(mode);
-    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot save config: {error}"))?;
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!(
         "{} mode set to {}",
@@ -23087,20 +23107,32 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before deleting a profile".into());
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
-    let was_active = crate::config::remove_profile(&mut file, provider, name)
-        .map_err(|error| error.to_string())?;
-    let (pins, sessions) = state
-        .store
-        .lock()
-        .unwrap()
-        .clear_profile_references(provider, name)
-        .map_err(|error| format!("cannot clear threads that used this profile: {error}"))?;
-    save_config_file(&state.home, &file).map_err(|error| {
-        format!("thread references were cleared but the config was not saved: {error}")
-    })?;
+    let mut was_active = false;
+    let mut cleared = None;
+    let saved = crate::config::update_config_file(&state.home, true, |file| {
+        was_active = crate::config::remove_profile(file, provider, name)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let (pins, sessions) = state
+            .store
+            .lock()
+            .unwrap()
+            .clear_profile_references(provider, name)
+            .map_err(|error| {
+                anyhow::anyhow!("cannot clear threads that used this profile: {error}")
+            })?;
+        cleared = Some((pins, sessions));
+        Ok(())
+    });
+    let (pins, sessions) = match saved {
+        Ok(_) => cleared.unwrap_or((0, 0)),
+        Err(error) => {
+            return Err(if cleared.is_some() {
+                format!("thread references were cleared but the config was not saved: {error}")
+            } else {
+                format!("{error}")
+            });
+        }
+    };
     let cache_error = crate::models::remove_cached_catalog_for(&state.home, provider, name)
         .err()
         .map(|error| error.to_string());
@@ -23131,11 +23163,9 @@ fn rename_profile_action(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before renaming a profile".into());
     }
-    let file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
-    let mut next = file;
-    crate::config::rename_profile(&mut next, provider, from, to)
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
+    crate::config::rename_profile(transaction.file_mut(), provider, from, to)
         .map_err(|error| error.to_string())?;
     let (pins, sessions) = state
         .store
@@ -23143,7 +23173,7 @@ fn rename_profile_action(
         .unwrap()
         .rename_profile_references(provider, from, to)
         .map_err(|error| format!("cannot move threads that used this profile: {error}"))?;
-    if let Err(error) = save_config_file(&state.home, &next) {
+    if let Err(error) = transaction.commit() {
         let rollback = state
             .store
             .lock()

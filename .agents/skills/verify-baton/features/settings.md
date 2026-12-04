@@ -15,11 +15,11 @@ The old `/settings` picker showed harness values as if Enter applied them, but E
 
 Goals: make Baton-owned preferences writable, show their current value, list the selected category's complete choices, update the live bell, apply the schedule policy on the next host scan, preserve unrelated config keys, and refuse to overwrite a malformed config.
 
-Non-goals: writing harness-owned configuration from a generic picker, editing keymap or managed policy files, profile management, and synchronized edits from another process.
+Non-goals: writing harness-owned configuration from a generic picker, editing keymap or managed policy files, and profile management. Concurrent writers are serialized by the config lease on Unix and Windows.
 
 ## Approach
 
-The picker has global rows first and read-only harness rows after them. A global row applies to Baton's `config.json`; a harness row only reports an available option list. `write_global_setting` loads the current config, changes one field, and saves it. A strict load distinguishes a missing file from a malformed one, so a bad file cannot become an empty config. Unknown nested fields survive a save. The write goes to a mode-0600 temporary file, syncs, renames over `config.json`, and syncs the directory; a new Baton home is mode 0700.
+The picker has global rows first and read-only harness rows after them. A global row applies to Baton's `config.json`; a harness row only reports an available option list. `write_global_setting` calls `config::update_config_file`, which takes the per-home `config.lock` lease, loads, changes one field, saves, and releases. A strict load distinguishes a missing file from a malformed one, so a bad file cannot become an empty config. Unknown nested fields survive a save. The write goes to a mode-0600 temporary file, syncs, renames over `config.json`, and syncs the directory; a new Baton home is mode 0700.
 
 ## Alternatives considered
 
@@ -29,7 +29,7 @@ The picker has global rows first and read-only harness rows after them. A global
 
 ## Risks and mitigations
 
-- A concurrent external writer can race the save. Baton preserves unknown keys and replaces the file atomically, but a file lease is not implemented yet.
+- A concurrent external writer can race the save. Every settings, auth, profile, keymap, and CLI write takes the per-home `config.lock` lease across the load, change, and save, so the second writer waits and then applies to the first writer's file. A lease that stays busy for five seconds reports `config_lock_busy`. Unix uses `flock`; Windows uses an exclusive open; any other platform keeps the atomic replace without a lease.
 - Harness rows can look more authoritative than they are. They are labelled read-only, and this guide does not call them current provider state.
 - The bell rings on turn end, an approval request, and a provider question; a two-second limiter mutes a burst.
 - A malformed config blocks the write and leaves the file untouched, with an error notice. Unknown top-level types that cannot satisfy the typed schema also fail closed.
@@ -51,4 +51,5 @@ The slash probe opens `/settings`, requires the global and Claude rows, the sele
 - Harness rows are intentionally read-only until each harness has a writer that preserves that harness's own configuration. Their value column is a set of available choices, not the provider's live state.
 - The bell changes the current TUI immediately. It rings on turn end, an approval request, and a provider question, with a two-second limiter.
 - A malformed existing config refuses the write and stays byte-for-byte unchanged. Fix the JSON, then reopen `/settings`.
+- Two Baton processes can write settings at the same time. On Unix and Windows the second waits for `config.lock` (up to five seconds), then loads the first writer's file, so both changes survive. The Rust test `concurrent_config_updates_keep_both_changes` proves it with two threads, the settings picker test proves the TUI path, and `config_lease_probe.py` is a real-binary smoke test with two CLI writers. On a platform with no lease, only the atomic replace remains.
 - The read-only row itself does not show a live provider value. The options line shows the available choices with the cursor, and the notice calls the result an option, not the harness's current setting.

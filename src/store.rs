@@ -5568,6 +5568,21 @@ impl BatonStore {
         Ok(rows)
     }
 
+    /// The newest running orchestration that has a task on this thread. A
+    /// thread can carry tasks from older settled runs, so a single latest
+    /// task is not enough to name the run blocking a retry.
+    pub fn running_orchestration_for_thread(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<OrchestrationRunRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT r.id, r.goal, r.coordinator_provider, r.coordinator_model, r.summary, r.plan_json, r.status, r.dirty_source, r.created_at, r.finished_at, r.archived_at, r.owner_pid, r.owner_start FROM orchestration_runs r JOIN orchestration_tasks t ON t.run_id = r.id WHERE t.thread_id = ? AND r.status = 'running' ORDER BY r.created_at DESC LIMIT 1",
+        )?;
+        Ok(statement
+            .query_row(params![thread_id], map_orchestration_run)
+            .optional()?)
+    }
+
     pub fn list_running_orchestration_runs(&self) -> Result<Vec<OrchestrationRunRow>> {
         let mut statement = self.db.prepare(
             "SELECT id, goal, coordinator_provider, coordinator_model, summary, plan_json, status, dirty_source, created_at, finished_at, archived_at, owner_pid, owner_start FROM orchestration_runs WHERE status = 'running' ORDER BY created_at",

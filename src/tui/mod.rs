@@ -14739,28 +14739,17 @@ fn retry_blocked_reason(
             ));
         }
         Some(ThreadOpenWork::Orchestration) => {
-            let stale = {
-                let guard = store.lock().unwrap();
-                guard
-                    .orchestration_task_for_thread(&state.thread.id)
-                    .ok()
-                    .flatten()
-                    .and_then(|task| {
-                        guard
-                            .find_orchestration_runs(&task.run_id)
-                            .ok()
-                            .and_then(|rows| rows.into_iter().find(|run| run.id == task.run_id))
+            let stale = store
+                .lock()
+                .unwrap()
+                .running_orchestration_for_thread(&state.thread.id)
+                .ok()
+                .flatten()
+                .filter(|run| {
+                    run.owner_pid.is_none_or(|pid| {
+                        !crate::process::process_identity_alive(pid, run.owner_start.as_deref())
                     })
-                    .filter(|run| {
-                        run.status == "running"
-                            && run.owner_pid.is_none_or(|pid| {
-                                !crate::process::process_identity_alive(
-                                    pid,
-                                    run.owner_start.as_deref(),
-                                )
-                            })
-                    })
-            };
+                });
             return Ok(Some(match stale {
                 Some(run) => format!(
                     "run {} has no live owner; open /runs, open the run, and press x to settle it before retrying",
@@ -29025,10 +29014,9 @@ mod tests {
         seed_running_task(&store, "ownerless", &thread_id, None);
         handle_command(&mut state, &store, &engine_command_sender, "/retry 1");
         assert!(matches!(state.overlay, Overlay::None));
-        assert_eq!(
-            state.notice.as_deref(),
-            Some("this thread is part of a running orchestration; inspect /runs and wait for it to finish before retrying")
-        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("has no live owner"), "{notice}");
+        assert!(notice.contains("press x to settle it"), "{notice}");
     }
 
     #[test]

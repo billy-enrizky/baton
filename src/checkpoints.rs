@@ -153,6 +153,10 @@ fn changed_paths_and_head(cwd: &Path) -> Result<(String, Vec<Vec<u8>>)> {
     let output = git_bytes(
         cwd,
         &[
+            // The header is wanted for its oid only; ahead/behind counts cost
+            // a history walk on every turn.
+            "-c",
+            "status.aheadBehind=false",
             "status",
             "--porcelain=v2",
             "--branch",
@@ -163,6 +167,7 @@ fn changed_paths_and_head(cwd: &Path) -> Result<(String, Vec<Vec<u8>>)> {
         &[],
     )?;
     let mut head = None;
+    let mut saw_oid_header = false;
     let mut paths = Vec::new();
     for entry in output.split(|byte| *byte == 0) {
         let Some(kind) = entry.first() else {
@@ -171,7 +176,10 @@ fn changed_paths_and_head(cwd: &Path) -> Result<(String, Vec<Vec<u8>>)> {
         match kind {
             b'#' => {
                 if let Some(oid) = entry.strip_prefix(b"# branch.oid ") {
+                    saw_oid_header = true;
                     let oid = String::from_utf8_lossy(oid).trim().to_string();
+                    // `(initial)` means no commit exists; the empty tree is
+                    // the correct baseline and needs no second lookup.
                     if !oid.is_empty() && oid != "(initial)" {
                         head = Some(oid);
                     }
@@ -185,8 +193,9 @@ fn changed_paths_and_head(cwd: &Path) -> Result<(String, Vec<Vec<u8>>)> {
     }
     let head = match head {
         Some(head) => head,
-        // `--branch` always prints the oid, so this fallback only protects
-        // against a future git change that drops the header.
+        None if saw_oid_header => EMPTY_TREE.to_string(),
+        // The header is the only expected source; keep the direct lookup so a
+        // future git change cannot drop the start tree.
         None => resolve_head(cwd)?,
     };
     Ok((head, paths))

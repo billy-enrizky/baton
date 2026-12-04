@@ -84,12 +84,15 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             "passed": exit_code == 0 and "PROJECT_TERM_OK" in final,
         }
     finally:
-        (evidence / "transcript.raw").write_bytes(bytes(transcript))
-        screen = probe.Screen(120, 34)
-        screen.feed(bytes(transcript).decode("utf-8", "replace"))
-        (evidence / "failure-screen.txt").write_text(
-            "\n".join(screen.lines()) + "\n"
-        )
+        try:
+            (evidence / "transcript.raw").write_bytes(bytes(transcript))
+            screen = probe.Screen(120, 34)
+            screen.feed(bytes(transcript).decode("utf-8", "replace"))
+            (evidence / "failure-screen.txt").write_text(
+                "\n".join(screen.lines()) + "\n"
+            )
+        except Exception:  # noqa: BLE001 - keep cleanup running
+            pass
         if pid is not None:
             try:
                 os.kill(pid, signal.SIGKILL)

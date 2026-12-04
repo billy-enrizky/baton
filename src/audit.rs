@@ -365,6 +365,11 @@ mod tests {
         assert_eq!(AuditAction::ScheduleRemove.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectTrust.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ProjectUntrust.scope(), ADMIN_SCOPE);
+        assert_eq!(AuditAction::ProjectTerminalTrust.scope(), ADMIN_SCOPE);
+        assert_eq!(
+            AuditAction::ProjectTerminalTrust.as_str(),
+            "project.terminal_trust"
+        );
         assert_eq!(AuditAction::ProjectSetup.scope(), ADMIN_SCOPE);
     }
 

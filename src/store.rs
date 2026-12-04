@@ -2151,7 +2151,15 @@ impl BatonStore {
                 )?;
                 true
             }
-            None => tx.execute("DELETE FROM project_trust WHERE root = ?", params![root])? == 1,
+            None => {
+                let setup =
+                    tx.execute("DELETE FROM project_trust WHERE root = ?", params![root])? == 1;
+                let terminal = tx.execute(
+                    "DELETE FROM project_terminal_trust WHERE root = ?",
+                    params![root],
+                )? == 1;
+                setup || terminal
+            }
         };
         let created_at = now_iso();
         let event_id = Self::insert_audit_event_in(&tx, event, &created_at)?;
@@ -7116,6 +7124,52 @@ mod tests {
             .set_project_terminal_trust("/repo", None, &now_iso(), &event)
             .unwrap();
         assert!(changed);
+        assert_eq!(store.project_terminal_trust_digest("/repo").unwrap(), None);
+    }
+
+    #[test]
+    fn untrusting_a_project_revokes_terminal_trust() {
+        let store = BatonStore::memory().unwrap();
+        let trust = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("/repo"),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": "abc" }),
+        )
+        .unwrap();
+        store
+            .set_project_trust("/repo", Some("abc"), &now_iso(), &trust)
+            .unwrap();
+        let terminal = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("/repo"),
+            None,
+            crate::audit::AuditAction::ProjectTerminalTrust,
+            &serde_json::json!({ "config_sha256": "abc" }),
+        )
+        .unwrap();
+        store
+            .set_project_terminal_trust("/repo", Some("abc"), &now_iso(), &terminal)
+            .unwrap();
+        let untrust = crate::audit::event(
+            crate::audit::TUI_ACTOR,
+            "installation",
+            Some("/repo"),
+            None,
+            crate::audit::AuditAction::ProjectUntrust,
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        assert!(
+            store
+                .set_project_trust("/repo", None, &now_iso(), &untrust)
+                .unwrap()
+                .0
+        );
+        assert_eq!(store.project_trust_digest("/repo").unwrap(), None);
         assert_eq!(store.project_terminal_trust_digest("/repo").unwrap(), None);
     }
 

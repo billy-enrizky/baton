@@ -138,11 +138,14 @@ pub fn read_terminal(project_dir: &Path) -> Result<Option<ProjectTerminal>> {
     }
     let file: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    if !file.is_object() {
+        bail!("{} must contain a JSON object", path.display());
+    }
     let Some(value) = file.get("terminal") else {
         return Ok(None);
     };
-    if value.is_null() {
-        bail!("terminal must be an object, not null");
+    if !value.is_object() {
+        bail!("terminal must be an object");
     }
     let section: TerminalSection = serde_json::from_value(value.clone())
         .with_context(|| format!("{} has an invalid terminal section", path.display()))?;
@@ -269,6 +272,15 @@ mod tests {
         assert!(
             read_terminal(project.path()).is_err(),
             "unsafe env name is refused"
+        );
+        let long = "x".repeat(MAX_TERMINAL_COMMAND_CHARS + 1);
+        write(
+            project.path(),
+            &format!(r#"{{"terminal":{{"shell":"sh","args":["{long}"]}}}}"#),
+        );
+        assert!(
+            read_terminal(project.path()).is_err(),
+            "an oversized command is refused"
         );
         write(project.path(), r#"{"worktree":{"setup":["echo ok"]}}"#);
         assert!(read_terminal(project.path()).unwrap().is_none());

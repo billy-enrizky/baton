@@ -1,5 +1,20 @@
 # Baton CI acceptance record
 
+## 2026-12-04 Test shards and the clippy type gate
+
+Measured before: over the last 100 CI runs, pull requests had a 76s p50 and a 272s p95, with the Actions incident inflating the tail; steady-state p95 was about 85s. Test (lib) was the longest job at a 63s p50 over 31 runs, with a 19.5s test compile and 13.4s of test execution.
+
+Changes:
+- `ci/shard-tests.py` assigns tests longest-first from a timing map or by hash before a map exists. It co-locates every substring-connected name group, because cargo test skip filters are substrings, and refuses malformed maps. Its selftest proves exact coverage at 1, 2, 3, and 5 shards and the hash bootstrap.
+- The test matrix now has four library shards plus integration, and every event runs the full union. Per-shard floors are 363, 346, 361, and 382, summing to the old 1,452 ratchet.
+- The trusted checker accepts `clippy-debt.sh` as the type-checking gate, and the duplicate `cargo check --all-targets` is gone. The Check step fell from 27s to 14s.
+
+Measured after: warm shards run 39 to 55s against 63s before; Check is 31 to 47s against 42 to 57s; integration is 37 to 54s; Build is 36 to 47s. Whole runs measured 64s (run 47301589676) and 75s (dispatch 47304189216). The 60s pull-request p50 is not yet proven over a window; the remaining levers are a CI-recorded per-test map for shard balance and the classification offset. Steady-state p95 remains under two minutes; incident outliers are retained, not deleted.
+
+The four-shard PRs were workflow command changes, so the Selection guard reported CI013 and the owner merged with the local `--allow-change` proof recorded in each PR. No gate was removed: the clippy gate compiles every target and fails on compiler errors without a clippy diagnostic.
+
+Local proof: `ci/selftest.sh`, the shard selftest, and `ci/check-ci.sh --base <main> --allow-change` pass. Spend: none.
+
 ## 2026-12-04 Pre-turn git process consolidation
 
 The dirty-checkout fix left four git processes on the pre-turn path: an `--is-inside-work-tree` check, `rev-parse --show-toplevel`, a status scan, and `rev-parse --verify HEAD`. The snapshot now runs two: `worktree_root` skips the inside check because the caller already confirmed a worktree, and one `status --porcelain=v2 --branch -z` scan returns the head commit and the changed paths together. The scan sets `status.aheadBehind=false`, because the header's ahead/behind counts are discarded and computing them walks history; on the real checkout that cut status itself from 340 ms to 220 ms. A repository without commits maps its `(initial)` header straight to the empty tree.

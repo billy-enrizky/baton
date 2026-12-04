@@ -4371,17 +4371,29 @@ fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
 /// the stored snapshot.
 fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntry]) {
     let label = plan_transcript_label(entries);
+    let done = entries
+        .iter()
+        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "completed")
+        .count();
+    let status = if !entries.is_empty() && done == entries.len() {
+        ToolStatus::Done
+    } else {
+        // A live plan is active work, not a finished tool: show its accent
+        // marker instead of a green check until every step is complete.
+        ToolStatus::Running
+    };
     if let Some(line) = lines
         .iter_mut()
         .find(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
     {
         line.label = label;
+        line.status = status;
         return;
     }
     lines.push(ToolLine {
         id: Some(PLAN_LINE_ID.to_string()),
         label,
-        status: ToolStatus::Done,
+        status,
     });
 }
 
@@ -4687,6 +4699,9 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
             entries,
             explanation,
         } => {
+            if let Some(run) = state.background_runs.get_mut(&thread_id) {
+                upsert_plan_line(&mut run.tool_lines, &entries);
+            }
             state.plans.entry(thread_id.clone()).or_default().insert(
                 provider.clone(),
                 PlanSnapshot {
@@ -4705,6 +4720,10 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                 .and_then(|plans| plans.get(&provider))
                 .is_some_and(|plan| plan.plan_id.as_deref() == Some(plan_id.as_str()));
             if remove {
+                if let Some(run) = state.background_runs.get_mut(&thread_id) {
+                    run.tool_lines
+                        .retain(|line| line.id.as_deref() != Some(PLAN_LINE_ID));
+                }
                 if let Some(plans) = state.plans.get_mut(&thread_id) {
                     plans.remove(&provider);
                 }
@@ -48197,6 +48216,7 @@ exit 1
             plan_lines[0].label
         );
         assert!(plan_lines[0].label.contains("/plan to view"));
+        assert!(matches!(plan_lines[0].status, ToolStatus::Running));
         state.running = true;
         let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(rendered.contains("plan · 1/2 done"), "{rendered}");
@@ -48443,12 +48463,62 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         let worker_id = "thread-worker".to_string();
         let provider = crate::types::ProviderId::Codex;
+        state.background_runs.insert(
+            worker_id.clone(),
+            ThreadRunState {
+                running: true,
+                provider_finished: false,
+                submit_pending: false,
+                queued_provider: None,
+                streaming_text: String::new(),
+                tool_lines: Vec::new(),
+                live_subagents: Vec::new(),
+            },
+        );
         apply_turn_event_for_thread(
             &mut state,
             worker_id.clone(),
             TurnEvent::PlanUpdated {
                 provider: provider.into(),
-                plan_id: None,
+                plan_id: Some("worker-plan".into()),
+                turn_id: None,
+                entries: vec![crate::types::PlanEntry {
+                    content: "worker step".into(),
+                    status: "pending".into(),
+                    priority: None,
+                    kind: crate::types::PlanKind::Items,
+                    uri: None,
+                }],
+                explanation: None,
+            },
+        );
+        let run = &state.background_runs[&worker_id];
+        assert!(
+            run.tool_lines
+                .iter()
+                .any(|line| line.id.as_deref() == Some(PLAN_LINE_ID)
+                    && line.label.contains("0/1 done")),
+            "{:?}",
+            run.tool_lines
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            worker_id.clone(),
+            TurnEvent::PlanRemoved {
+                provider: provider.into(),
+                plan_id: "worker-plan".into(),
+            },
+        );
+        assert!(state.background_runs[&worker_id]
+            .tool_lines
+            .iter()
+            .all(|line| line.id.as_deref() != Some(PLAN_LINE_ID)));
+        apply_turn_event_for_thread(
+            &mut state,
+            worker_id.clone(),
+            TurnEvent::PlanUpdated {
+                provider: provider.into(),
+                plan_id: Some("worker-plan".into()),
                 turn_id: None,
                 entries: vec![crate::types::PlanEntry {
                     content: "worker step".into(),

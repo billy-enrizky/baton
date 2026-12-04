@@ -1,9 +1,11 @@
 //! Repository-owned project setup actions. The file is read only for an
 //! explicit trust or setup command; nothing here runs automatically.
 
+use crate::config::TerminalConfig;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "baton.json";
@@ -11,11 +13,37 @@ pub const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 pub const MAX_SETUP_COMMANDS: usize = 20;
 pub const MAX_SETUP_COMMAND_CHARS: usize = 4096;
 pub const SETUP_TIMEOUT_SECS: u64 = 300;
+pub const MAX_TERMINAL_ARGS: usize = 32;
+pub const MAX_TERMINAL_ENV: usize = 32;
+pub const MAX_TERMINAL_ARG_CHARS: usize = 4096;
+pub const MAX_TERMINAL_ENV_VALUE_CHARS: usize = 8192;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ProjectConfigFile {
     #[serde(default)]
     worktree: WorktreeSection,
+    #[serde(default)]
+    terminal: Option<TerminalSection>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct TerminalSection {
+    shell: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+/// A repository-owned terminal command, read only after the project trust
+/// digest matches. The command is spawned directly, never through a shell
+/// unless the repository asks for one in `shell`.
+#[derive(Debug, Clone)]
+pub struct ProjectTerminal {
+    pub path: PathBuf,
+    pub config: TerminalConfig,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -86,6 +114,101 @@ pub fn read(project_dir: &Path) -> Result<ProjectSetup> {
     })
 }
 
+/// Reads the `terminal` section of `baton.json`. A missing file or section
+/// returns None. The caller must compare `sha256` with the project trust row
+/// before using the command.
+pub fn read_terminal(project_dir: &Path) -> Result<Option<ProjectTerminal>> {
+    let path = config_path(project_dir);
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context(format!("read {}", path.display())),
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("{} must not be a symlink", path.display());
+    }
+    if !metadata.file_type().is_file() {
+        bail!("{} is not a regular file", path.display());
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        bail!("{} is larger than {MAX_CONFIG_BYTES} bytes", path.display());
+    }
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        bail!("{} is larger than {MAX_CONFIG_BYTES} bytes", path.display());
+    }
+    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    let Some(section) = file.terminal else {
+        return Ok(None);
+    };
+    let shell = section
+        .shell
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("terminal.shell is required"))?
+        .to_string();
+    if shell.chars().count() > MAX_TERMINAL_ARG_CHARS {
+        bail!("terminal.shell is longer than {MAX_TERMINAL_ARG_CHARS} characters");
+    }
+    if shell.contains('\0') {
+        bail!("terminal.shell must not contain a NUL");
+    }
+    if section.args.len() > MAX_TERMINAL_ARGS {
+        bail!("terminal.args has more than {MAX_TERMINAL_ARGS} entries");
+    }
+    let mut args = Vec::new();
+    for raw in section.args {
+        if raw.chars().count() > MAX_TERMINAL_ARG_CHARS {
+            bail!("a terminal argument is longer than {MAX_TERMINAL_ARG_CHARS} characters");
+        }
+        if raw.contains('\0') {
+            bail!("a terminal argument must not contain a NUL");
+        }
+        args.push(raw);
+    }
+    let cwd = section.cwd.as_deref().map(str::trim).map(str::to_string);
+    if cwd
+        .as_deref()
+        .is_some_and(|value| value.chars().count() > MAX_SETUP_COMMAND_CHARS)
+    {
+        bail!("terminal.cwd is too long");
+    }
+    if section.env.len() > MAX_TERMINAL_ENV {
+        bail!("terminal.env has more than {MAX_TERMINAL_ENV} entries");
+    }
+    let mut env = BTreeMap::new();
+    for (name, value) in section.env {
+        if !crate::config::is_safe_environment_name(&name) {
+            bail!("terminal.env name {name} is not a safe environment name");
+        }
+        if value.chars().count() > MAX_TERMINAL_ENV_VALUE_CHARS {
+            bail!("terminal.env {name} is too long");
+        }
+        if value.contains('\0') {
+            bail!("terminal.env {name} must not contain a NUL");
+        }
+        env.insert(name, value);
+    }
+    let sha256 = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(Some(ProjectTerminal {
+        path,
+        config: TerminalConfig {
+            shell: Some(shell),
+            args,
+            cwd,
+            env,
+            agents: Vec::new(),
+            extra: BTreeMap::new(),
+        },
+        sha256,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +228,38 @@ mod tests {
         assert_eq!(setup.commands, vec!["cargo fetch", "cargo test"]);
         assert_eq!(setup.sha256.len(), 64);
         assert!(setup.path.ends_with("baton.json"));
+    }
+
+    #[test]
+    fn reads_a_terminal_command_and_rejects_bad_shapes() {
+        let project = tempfile::tempdir().unwrap();
+        write(
+            project.path(),
+            r#"{"worktree":{"setup":["echo ok"]},"terminal":{"shell":"npm","args":["run","dev"],"cwd":".","env":{"NODE_ENV":"development"}}}"#,
+        );
+        let terminal = read_terminal(project.path()).unwrap().unwrap();
+        assert_eq!(terminal.config.shell.as_deref(), Some("npm"));
+        assert_eq!(terminal.config.args, vec!["run", "dev"]);
+        assert_eq!(terminal.config.cwd.as_deref(), Some("."));
+        assert_eq!(
+            terminal.config.env.get("NODE_ENV").map(String::as_str),
+            Some("development")
+        );
+        assert_eq!(terminal.sha256.len(), 64);
+        assert!(terminal.path.ends_with(CONFIG_FILE));
+
+        write(project.path(), r#"{"terminal":{"args":["run"]}}"#);
+        assert!(read_terminal(project.path()).is_err(), "shell is required");
+        write(
+            project.path(),
+            r#"{"terminal":{"shell":"npm","env":{"BAD-NAME":"x"}}}"#,
+        );
+        assert!(
+            read_terminal(project.path()).is_err(),
+            "unsafe env name is refused"
+        );
+        write(project.path(), r#"{"worktree":{"setup":["echo ok"]}}"#);
+        assert!(read_terminal(project.path()).unwrap().is_none());
     }
 
     #[test]

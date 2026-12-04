@@ -121,6 +121,14 @@ OpenCode reads its own `opencode.json` for a custom provider. Baton does not map
 
 `~/.baton/config.json` stores Baton overrides. Set `BATON_HOME` to use a different directory. The file is written with owner-only permissions on Unix. `/auth` and `/settings` refuse a malformed file instead of replacing it, so a hand-edit error never deletes your keys.
 
+A repository can set its own terminal command in `baton.json`:
+
+```json
+{"terminal":{"shell":"npm","args":["run","dev"],"cwd":".","env":{"NODE_ENV":"development"}}}
+```
+
+The first bare `/term` shows the command, directory, and environment names and asks for trust. `y` records the project trust digest and audit row, and later runs open directly. `/term <command...>` bypasses the project section. A malformed or unsafe section is reported instead of being ignored.
+
 Useful top-level keys:
 
 ```json

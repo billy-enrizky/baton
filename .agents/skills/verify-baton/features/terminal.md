@@ -57,6 +57,48 @@ terminal full screen when neither fits and names the reason in the notice. A
 resize that leaves no room drops terminal focus and says the pane is hidden;
 widen the window and press Ctrl+B to return to it.
 
+## Project terminal
+
+A repository can supply a terminal command in its `baton.json`:
+
+```json
+{
+  "terminal": {
+    "shell": "npm",
+    "args": ["run", "dev"],
+    "cwd": ".",
+    "env": { "NODE_ENV": "development" }
+  }
+}
+```
+
+A bare `/term` reads that section only after the whole file's SHA-256 matches the
+project trust row. The first use shows `trust project terminal` with the command,
+working directory, and environment names, never the values. `y` or Enter records
+the same `project_trust` row and audit event the setup flow uses, then opens the
+pane; Esc cancels. A second `/term` opens directly. An explicit
+`/term <command...>` always runs that command and does not read the project
+section.
+
+The file is read with the same symlink, regular-file, and 64 KiB checks as
+`worktree.setup`. `terminal.shell` is required, the argument list is capped at
+32 entries, and environment names must be safe POSIX names. A malformed section
+is reported instead of silently falling back, because a repository that asked
+for a terminal should not appear to have no request.
+
+### Verification
+
+```sh
+cargo test --locked --lib reads_a_terminal_command_and_rejects_bad_shapes
+cargo test --locked --lib project_terminal_needs_trust_and_then_opens
+uv run --no-project python .agents/skills/verify-baton/scripts/project_terminal_probe.py \
+  --binary target/debug/baton
+```
+
+The probe writes a project `baton.json`, types `/term`, requires the trust
+prompt and the command line, presses `y`, and requires `PROJECT_TERM_OK` from the
+child before closing the pane.
+
 ## Configuration
 
 The user config (`config.json` under the Baton home) can change what `/term`

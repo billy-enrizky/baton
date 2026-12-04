@@ -71,6 +71,14 @@ for shard in (1, 2):
     skips = set(run(shard, 2).splitlines())
     assert not ("alpha::tests::sync_probe" in skips and "alpha::tests::sync" not in skips), "skip would hide a test"
 
+# A map that would underfill a floored shard falls back to the hash split.
+floored = subprocess.run(
+    [sys.executable, script, "--tests", f"{tmp}/tests.txt", "--timings", f"{tmp}/timings.tsv", "--shard", "1", "--of", "2", "--mode", "counts", "--floors", "3,3"],
+    capture_output=True, text=True, check=True,
+)
+assert "using the hash split" in floored.stderr, floored.stderr
+assert int(floored.stdout.split()[0].split("=")[1]) >= 3, floored.stdout
+
 # The hash bootstrap (no timing map) must also cover every test exactly once.
 owners(2, timings=False)
 owners(3, timings=False)

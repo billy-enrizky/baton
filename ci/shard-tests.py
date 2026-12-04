@@ -160,6 +160,10 @@ def main() -> int:
     parser.add_argument("--shard", type=int, required=True, help="1-based shard number")
     parser.add_argument("--of", type=int, required=True, dest="shards")
     parser.add_argument("--mode", choices=("skip", "counts"), default="skip")
+    parser.add_argument(
+        "--floors",
+        help="comma-separated minimum test counts per shard; a map that would underfill one falls back to the hash split",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="shard-tests: %(message)s")
 
@@ -167,11 +171,41 @@ def main() -> int:
         parser.error("--shard must be between 1 and --of")
     tests = read_tests(args.tests)
     timings = read_timings(args.timings)
+    floors = None
+    if args.floors:
+        try:
+            floors = [int(value) for value in args.floors.split(",")]
+        except ValueError:
+            parser.error("--floors must be comma-separated integers")
+        if len(floors) != args.shards:
+            parser.error("--floors must list one value per shard")
+        if sum(floors) > len(tests):
+            LOGGER.error("floors need %d tests but only %d exist", sum(floors), len(tests))
+            sys.exit(1)
     if timings:
         missing = [name for name in tests if name not in timings]
         if missing:
             LOGGER.info("%d tests have no timing yet", len(missing))
+    if floors and timings:
+        counts = [0] * args.shards
+        for owner in resolve_filters(tests, assign(tests, timings, args.shards), timings, args.shards):
+            counts[owner] += 1
+        if any(count < floor for count, floor in zip(counts, floors)):
+            LOGGER.warning(
+                "recorded map would underfill a shard (%s against floors %s); using the hash split",
+                counts,
+                floors,
+            )
+            timings = {}
     allow, skips, seconds = plan(tests, timings, args.shards, args.shard - 1)
+    if floors:
+        owners = resolve_filters(tests, assign(tests, timings, args.shards), timings, args.shards)
+        counts = [0] * args.shards
+        for owner in owners:
+            counts[owner] += 1
+        if any(count < floor for count, floor in zip(counts, floors)):
+            LOGGER.error("shard counts %s do not meet floors %s", counts, floors)
+            sys.exit(1)
     if args.mode == "counts":
         print(f"tests={len(allow)} skips={len(skips)} seconds={seconds:.3f}")
         return 0

@@ -8,6 +8,12 @@ here=$(cd -- "$(dirname -- "$0")" && pwd)
 budget="$here/budget.sh"
 log=$(mktemp)
 
-"$budget" 300 cargo nextest run --locked --lib --no-fail-fast >"$log" 2>&1
+status=0
+if ! "$budget" 300 cargo nextest run --locked --lib --no-fail-fast >"$log" 2>&1; then
+  status=$?
+fi
 cat "$log"
+if [ "$status" -ne 0 ]; then
+  exit "$status"
+fi
 "$budget" 60 python3 "$here/nextest-timings.py" "$log" "$output"

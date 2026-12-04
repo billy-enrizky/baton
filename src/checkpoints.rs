@@ -129,29 +129,67 @@ pub fn worktree_state(cwd: &Path) -> Result<WorktreeState> {
     Ok(state)
 }
 
-/// Lists every path whose working-tree content differs from HEAD. A normal
+/// Returns the path after `fields` space-separated fields of a porcelain v2
+/// entry. The path is the last field, so a space inside it belongs to the path.
+fn v2_path(entry: &[u8], fields: usize) -> Option<Vec<u8>> {
+    let mut seen = 0;
+    for (index, byte) in entry.iter().enumerate() {
+        if *byte == b' ' {
+            seen += 1;
+            if seen == fields {
+                return (index + 1 < entry.len()).then(|| entry[index + 1..].to_vec());
+            }
+        }
+    }
+    None
+}
+
+/// Lists every path whose working-tree content differs from HEAD and reads the
+/// head commit from the same scan. Porcelain v2 with `--branch` prints the
+/// head as a header entry, so one git process supplies both values. A normal
 /// untracked scan collapses a new directory to one path, so staging those
 /// paths keeps Git from walking the entire tracked tree for every checkpoint.
-fn changed_paths(cwd: &Path) -> Result<Vec<Vec<u8>>> {
+fn changed_paths_and_head(cwd: &Path) -> Result<(String, Vec<Vec<u8>>)> {
     let output = git_bytes(
         cwd,
         &[
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
+            "--branch",
             "-z",
             "--untracked-files=normal",
             "--no-renames",
         ],
         &[],
     )?;
+    let mut head = None;
     let mut paths = Vec::new();
     for entry in output.split(|byte| *byte == 0) {
-        if entry.len() < 4 || entry.get(2) != Some(&b' ') {
+        let Some(kind) = entry.first() else {
             continue;
+        };
+        match kind {
+            b'#' => {
+                if let Some(oid) = entry.strip_prefix(b"# branch.oid ") {
+                    let oid = String::from_utf8_lossy(oid).trim().to_string();
+                    if !oid.is_empty() && oid != "(initial)" {
+                        head = Some(oid);
+                    }
+                }
+            }
+            b'1' => paths.extend(v2_path(entry, 8)),
+            b'u' => paths.extend(v2_path(entry, 10)),
+            b'?' if entry.len() > 2 => paths.push(entry[2..].to_vec()),
+            _ => {}
         }
-        paths.push(entry[3..].to_vec());
     }
-    Ok(paths)
+    let head = match head {
+        Some(head) => head,
+        // `--branch` always prints the oid, so this fallback only protects
+        // against a future git change that drops the header.
+        None => resolve_head(cwd)?,
+    };
+    Ok((head, paths))
 }
 
 fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> Result<()> {
@@ -184,9 +222,8 @@ fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> R
 }
 
 pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
-    let root = crate::git_workflow::repository_root(cwd)?;
-    let paths = changed_paths(cwd)?;
-    let head = resolve_head(cwd)?;
+    let root = crate::git_workflow::worktree_root(cwd)?;
+    let (head, paths) = changed_paths_and_head(&root)?;
     Ok(WorktreeSnapshot {
         state: WorktreeState {
             clean: paths.is_empty(),
@@ -201,7 +238,7 @@ pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
 /// Builds a full-scan snapshot when status inspection is unavailable. The
 /// single `.` path stages every tracked and untracked file from the root.
 pub fn full_scan_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
-    let root = crate::git_workflow::repository_root(cwd)?;
+    let root = crate::git_workflow::worktree_root(cwd)?;
     let head = resolve_head(&root)?;
     Ok(WorktreeSnapshot {
         state: WorktreeState {
@@ -517,6 +554,20 @@ mod tests {
         let mut paths = dirty.paths.clone();
         paths.sort();
         assert_eq!(paths, vec![b"a.txt".to_vec(), b"new file.txt".to_vec()]);
+    }
+
+    #[test]
+    fn a_snapshot_in_a_repository_without_commits_keeps_untracked_paths() {
+        let root = repo();
+        std::fs::write(root.path().join("only file.txt"), "content\n").unwrap();
+
+        let snapshot = worktree_snapshot(root.path()).unwrap();
+        assert!(!snapshot.state.clean);
+        assert_eq!(snapshot.state.head, None);
+        assert_eq!(snapshot.paths, vec![b"only file.txt".to_vec()]);
+        let tree = capture_checkpoint_tree_from_snapshot(root.path(), &snapshot).unwrap();
+        let names = git(root.path(), &["ls-tree", "-r", "--name-only", &tree], &[]).unwrap();
+        assert!(names.contains("only file.txt"), "{names}");
     }
 
     #[test]

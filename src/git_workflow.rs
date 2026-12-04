@@ -1618,6 +1618,20 @@ fn sanitize_message(value: &str) -> String {
         .collect()
 }
 
+/// The repository root for a path the caller has already confirmed lies in a
+/// worktree. This skips the extra `--is-inside-work-tree` process that
+/// `repository_root` runs for an explicit error message.
+pub fn worktree_root(cwd: &Path) -> Result<PathBuf> {
+    let output = git_bytes(cwd, &["rev-parse", "--show-toplevel"])?;
+    let text = std::str::from_utf8(&output)
+        .context("git reported a repository root that is not valid UTF-8")?;
+    let root = text.strip_suffix('\n').unwrap_or(text);
+    if root.is_empty() {
+        bail!("not inside a git repository: {}", cwd.display());
+    }
+    Ok(PathBuf::from(root))
+}
+
 fn repo_root(cwd: &Path) -> Result<PathBuf> {
     let inside = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -1627,14 +1641,7 @@ fn repo_root(cwd: &Path) -> Result<PathBuf> {
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
         bail!("not inside a git repository: {}", cwd.display());
     }
-    let output = git_bytes(cwd, &["rev-parse", "--show-toplevel"])?;
-    let text = std::str::from_utf8(&output)
-        .context("git reported a repository root that is not valid UTF-8")?;
-    let root = text.strip_suffix('\n').unwrap_or(text);
-    if root.is_empty() {
-        bail!("not inside a git repository: {}", cwd.display());
-    }
-    Ok(PathBuf::from(root))
+    worktree_root(cwd)
 }
 
 /// The repository root for a path, including a linked worktree.

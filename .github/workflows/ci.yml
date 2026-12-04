@@ -582,6 +582,20 @@ jobs:
         with:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Resolve timing map key
+        id: timing-key
+        run: |
+          set -euo pipefail
+          ref='${{ github.event.pull_request.base.sha }}'
+          if [ -z "$ref" ]; then ref='${{ github.event.merge_group.base_sha }}'; fi
+          if [ -z "$ref" ]; then ref='${{ github.sha }}'; fi
+          echo "key=test-timings-lib-$ref" >> "$GITHUB_OUTPUT"
+      - name: Restore recorded test timings
+        id: timing-map
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/baton/test-timings-lib.tsv
+          key: ${{ steps.timing-key.outputs.key }}
       - name: Test
         run: |
           set -euo pipefail
@@ -601,11 +615,16 @@ jobs:
             list="$RUNNER_TEMP/lib-tests.txt"
             "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             timings=()
-            if [ -f "$RUNNER_TEMP/test-timings-lib.tsv" ]; then
-              timings=(--timings "$RUNNER_TEMP/test-timings-lib.tsv")
+            if [ -f "$HOME/.cache/baton/test-timings-lib.tsv" ]; then
+              timings=(--timings "$HOME/.cache/baton/test-timings-lib.tsv")
             fi
+            floors=""
+            for n in $(seq 1 "$of"); do
+              floors="$floors$(tr -dc '0-9' < "$RUNNER_TEMP/trusted-ci/test-inventory-floor-lib-$n-of$of.txt"),"
+            done
+            floors=${floors%,}
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
-              --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+              --tests "$list" "${timings[@]}" --floors "$floors" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
             harness_args=(--)
             while IFS= read -r name; do
               harness_args+=(--skip "$name")
@@ -642,6 +661,23 @@ jobs:
           name: test-timings-${{ github.sha }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-timings.tsv
           retention-days: 30
+      - name: Install cargo-nextest
+        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1' && steps.timing-map.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960
+        with:
+          tool: nextest@0.9.152
+      - name: Record per-test timings
+        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1' && steps.timing-map.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/baton"
+          "$RUNNER_TEMP/trusted-ci/record-nextest-timings.sh" "$HOME/.cache/baton/test-timings-lib.tsv"
+      - name: Save recorded test timings
+        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1' && steps.timing-map.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/baton/test-timings-lib.tsv
+          key: ${{ steps.timing-key.outputs.key }}
 
   verify:
     name: Verify

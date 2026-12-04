@@ -22615,8 +22615,9 @@ fn apply_auth_mode(
         ));
         return true;
     }
-    let profile = target.mode_target();
     if let Err(error) = crate::config::update_config_file(&state.home, true, |file| {
+        let target = auth_target(state, provider, file);
+        let profile = target.mode_target();
         crate::config::set_provider_mode_for_profile(file, provider, profile.as_deref(), mode);
         Ok(())
     }) {
@@ -23039,41 +23040,35 @@ fn set_profile_mode(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    let mut file = load_config_file_strict(&state.home)
-        .map_err(|error| format!("cannot read config: {error}"))?
-        .unwrap_or_default();
-    if name != "default" && crate::config::scoped_auth_entry(&file, provider, name).is_none() {
-        return Err(format!(
-            "{} has no profile {name}",
-            provider_label(provider)
-        ));
-    }
-    if mode == crate::config::AuthMode::Api {
-        let profile = if name == "default" { None } else { Some(name) };
-        let config = crate::config::resolve_provider_config_pinned(
-            provider,
-            &state.home,
-            std::path::Path::new(&state.thread.cwd),
-            None,
-            None,
-            None,
-            profile,
-        );
-        if !crate::config::api_credentials_present(&config) {
-            return Err(format!(
-                "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
-                provider_label(provider),
-                config.api_key_env_name
-            ));
-        }
-        if !crate::config::api_recipe_ready(&config) {
-            return Err(format!(
-                "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
-                provider_label(provider)
-            ));
-        }
-    }
     crate::config::update_config_file(&state.home, true, |file| {
+        if name != "default" && crate::config::scoped_auth_entry(file, provider, name).is_none() {
+            anyhow::bail!("{} has no profile {name}", provider_label(provider));
+        }
+        if mode == crate::config::AuthMode::Api {
+            let profile = if name == "default" { None } else { Some(name) };
+            let config = crate::config::resolve_provider_config_pinned(
+                provider,
+                &state.home,
+                std::path::Path::new(&state.thread.cwd),
+                None,
+                None,
+                None,
+                profile,
+            );
+            if !crate::config::api_credentials_present(&config) {
+                anyhow::bail!(
+                    "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
+                    provider_label(provider),
+                    config.api_key_env_name
+                );
+            }
+            if !crate::config::api_recipe_ready(&config) {
+                anyhow::bail!(
+                    "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
+                    provider_label(provider)
+                );
+            }
+        }
         let entry = crate::config::scoped_auth_entry_mut(file, provider, name)
             .ok_or_else(|| anyhow::anyhow!("{} has no profile {name}", provider_label(provider)))?;
         entry.mode = Some(mode);

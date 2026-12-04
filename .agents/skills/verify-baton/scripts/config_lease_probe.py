@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""Prove two real config writers keep both changes.
+"""Smoke-test two real config writers against one home.
 
 Each iteration writes a large valid config, starts `baton default codex` and
 `baton auth claude subscription` at the same time, then checks that both keys
-and the untouched keymap survived. A stale load would drop one writer's key.
+and the exact untouched keymap survived. Starting two processes at once does
+not force both to reach the load phase together, so this is a real-binary smoke
+test, not the deterministic race proof. The deterministic proof is
+`config::tests::concurrent_config_updates_keep_both_changes`, which pauses
+inside each change while holding the lease.
 """
 
 import argparse
@@ -21,8 +25,10 @@ ENTRIES = 20_000
 
 def run_once(binary: str) -> dict:
     home = Path(tempfile.mkdtemp(prefix="baton-config-lease-"))
+    config = {"keymap": {f"action-{n}": "ctrl+x" for n in range(ENTRIES)}}
+    first = None
+    second = None
     try:
-        config = {"keymap": {f"action-{n}": "ctrl+x" for n in range(ENTRIES)}}
         (home / "config.json").write_text(json.dumps(config))
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
@@ -48,7 +54,7 @@ def run_once(binary: str) -> dict:
             "second_exit": second.returncode == 0,
             "default_provider": after.get("defaultProvider") == "codex",
             "claude_mode": (after.get("claude") or {}).get("mode") == "subscription",
-            "keymap_preserved": len(after.get("keymap") or {}) == ENTRIES,
+            "keymap_preserved": after.get("keymap") == config["keymap"],
         }
         return {
             "checks": checks,
@@ -57,6 +63,13 @@ def run_once(binary: str) -> dict:
             "second_stderr": second_err[-300:],
         }
     finally:
+        for child in (first, second):
+            if child is not None and child.poll() is None:
+                child.kill()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
         shutil.rmtree(home, ignore_errors=True)
 
 
@@ -66,6 +79,9 @@ def main() -> int:
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
+    if args.iterations < 1:
+        print("--iterations must be at least 1", file=__import__("sys").stderr)
+        return 2
     binary = str(Path(args.binary).resolve())
     if not Path(binary).is_file():
         print(f"missing binary: {binary}", file=__import__("sys").stderr)

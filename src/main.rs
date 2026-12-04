@@ -2389,7 +2389,7 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Default { provider } => {
             let parsed = ProviderId::parse(&provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
-            crate::config::update_config_file(&home, false, |file| {
+            crate::config::update_config_file(&home, true, |file| {
                 file.default_provider = Some(parsed.as_str().to_string());
                 Ok(())
             })?;

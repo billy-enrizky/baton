@@ -322,7 +322,12 @@ impl Drop for WriteLock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) struct WriteLock {
+    _file: File,
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) struct WriteLock;
 
 pub(crate) fn acquire_write_lock(home: &Path, timeout: Duration) -> Result<LockAttempt> {
@@ -367,7 +372,36 @@ fn acquire_named_lock(home: &Path, name: &str, timeout: Duration) -> Result<Lock
             std::thread::sleep(LOCK_RETRY);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = home.join(name);
+        let mut options = OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0);
+        let started = Instant::now();
+        loop {
+            match options.open(&path) {
+                Ok(file) => {
+                    return Ok(LockAttempt::Acquired(WriteLock { _file: file }));
+                }
+                Err(error) if error.raw_os_error() == Some(32) => {
+                    if started.elapsed() >= timeout {
+                        return Ok(LockAttempt::Busy);
+                    }
+                    std::thread::sleep(LOCK_RETRY);
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("open {}", path.display()));
+                }
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (home, name, timeout);
         Ok(LockAttempt::Unsupported)

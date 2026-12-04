@@ -48,7 +48,8 @@ Run a Codex turn that asks a clarifying question, for example from Plan mode or 
 - `antigravity_interactions_become_question_prompts`
 - `antigravity_question_response_maps_a_unique_label_to_its_option_id`
 - `antigravity_question_response_refuses_an_ambiguous_label`
+- `antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option`
 - `xai_multi_select_response_keeps_every_choice`
 - `acp_adapter_routes_antigravity_interactions_to_the_tui_surface`
 - `question_probe.py` runs a fake Codex app-server, answers an option and a custom note through the real TUI, and checks the answers map the server received.
-- `approval_probe.py` runs a fake Antigravity ACP agent, answers an approval request, then answers an `interaction_` question, and checks both native responses.
+- `approval_probe.py` runs a fake Antigravity ACP agent, answers an approval request, answers an `interaction_` question, and answers a duplicate-label question by selecting `Same label [opt-two]`. It checks all native responses.

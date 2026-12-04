@@ -96,6 +96,7 @@ pub struct WorktreeSnapshot {
     pub state: WorktreeState,
     head: String,
     paths: Vec<Vec<u8>>,
+    root: std::path::PathBuf,
 }
 
 pub fn worktree_state(cwd: &Path) -> Result<WorktreeState> {
@@ -153,6 +154,13 @@ fn changed_paths(cwd: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(paths)
 }
 
+fn repository_root(cwd: &Path) -> Result<std::path::PathBuf> {
+    let root = git(cwd, &["rev-parse", "--show-toplevel"], &[])?;
+    Ok(std::path::PathBuf::from(
+        root.trim_end_matches(['\r', '\n']),
+    ))
+}
+
 fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -183,6 +191,7 @@ fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> R
 }
 
 pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
+    let root = repository_root(cwd)?;
     let paths = changed_paths(cwd)?;
     let head = resolve_head(cwd)?;
     Ok(WorktreeSnapshot {
@@ -192,6 +201,23 @@ pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
         },
         head,
         paths,
+        root,
+    })
+}
+
+/// Builds a full-scan snapshot when status inspection is unavailable. The
+/// single `.` path stages every tracked and untracked file from the root.
+pub fn full_scan_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
+    let root = repository_root(cwd)?;
+    let head = resolve_head(&root)?;
+    Ok(WorktreeSnapshot {
+        state: WorktreeState {
+            clean: false,
+            head: (head != EMPTY_TREE).then(|| head.clone()),
+        },
+        head,
+        paths: vec![b".".to_vec()],
+        root,
     })
 }
 
@@ -212,16 +238,18 @@ pub fn capture_checkpoint_at(cwd: &Path, reference: &str, message: &str) -> Resu
     capture_checkpoint_from_snapshot(cwd, reference, message, &snapshot)
 }
 
-fn write_tree_from_snapshot(cwd: &Path, snapshot: &WorktreeSnapshot) -> Result<String> {
+fn write_tree_from_snapshot(snapshot: &WorktreeSnapshot) -> Result<String> {
     let index_dir = std::env::temp_dir().join(format!("baton-index-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&index_dir)?;
     let index_path = index_dir.join("index");
     let index_file = index_path.to_string_lossy().to_string();
     let index_env: Vec<(&str, &str)> = vec![("GIT_INDEX_FILE", index_file.as_str())];
     let result = (|| -> Result<String> {
-        git(cwd, &["read-tree", &snapshot.head], &index_env)?;
-        stage_changed_paths(cwd, &index_env, &snapshot.paths)?;
-        Ok(git(cwd, &["write-tree"], &index_env)?.trim().to_string())
+        git(&snapshot.root, &["read-tree", &snapshot.head], &index_env)?;
+        stage_changed_paths(&snapshot.root, &index_env, &snapshot.paths)?;
+        Ok(git(&snapshot.root, &["write-tree"], &index_env)?
+            .trim()
+            .to_string())
     })();
     let _ = std::fs::remove_dir_all(&index_dir);
     result
@@ -230,20 +258,20 @@ fn write_tree_from_snapshot(cwd: &Path, snapshot: &WorktreeSnapshot) -> Result<S
 /// Builds the snapshot tree without creating a commit or ref. The returned
 /// tree id is enough to diff the turn's changes against.
 pub fn capture_checkpoint_tree_from_snapshot(
-    cwd: &Path,
+    _cwd: &Path,
     snapshot: &WorktreeSnapshot,
 ) -> Result<String> {
-    write_tree_from_snapshot(cwd, snapshot)
+    write_tree_from_snapshot(snapshot)
 }
 
 pub fn capture_checkpoint_from_snapshot(
-    cwd: &Path,
+    _cwd: &Path,
     reference: &str,
     message: &str,
     snapshot: &WorktreeSnapshot,
 ) -> Result<()> {
     let head = &snapshot.head;
-    let tree = write_tree_from_snapshot(cwd, snapshot)?;
+    let tree = write_tree_from_snapshot(snapshot)?;
     (|| -> Result<()> {
         let mut commit_args = vec!["commit-tree", &tree, "-m", message];
         if head != EMPTY_TREE {
@@ -260,8 +288,10 @@ pub fn capture_checkpoint_from_snapshot(
             .iter()
             .map(|(key, value)| (*key, value.as_str()))
             .collect();
-        let commit = git(cwd, &commit_args, &commit_env_refs)?.trim().to_string();
-        git(cwd, &["update-ref", reference, &commit], &[])?;
+        let commit = git(&snapshot.root, &commit_args, &commit_env_refs)?
+            .trim()
+            .to_string();
+        git(&snapshot.root, &["update-ref", reference, &commit], &[])?;
         Ok(())
     })()
 }
@@ -517,6 +547,53 @@ mod tests {
         .trim()
         .to_string();
         assert_eq!(tree, committed);
+    }
+
+    #[test]
+    fn a_checkpoint_from_a_subdirectory_keeps_root_relative_changes() {
+        let root = repo();
+        let subdir = root.path().join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(root.path().join("top.txt"), "one\n").unwrap();
+        std::fs::write(subdir.join("inside.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+        std::fs::write(root.path().join("top.txt"), "two\n").unwrap();
+        std::fs::write(subdir.join("inside.txt"), "two\n").unwrap();
+
+        let reference = capture_checkpoint(&subdir, "subdir", 1).unwrap();
+        let names = git(
+            root.path(),
+            &["ls-tree", "-r", "--name-only", &reference],
+            &[],
+        )
+        .unwrap();
+        assert!(names.contains("top.txt"), "{names}");
+        assert!(names.contains("sub/inside.txt"), "{names}");
+    }
+
+    #[test]
+    fn a_full_scan_snapshot_stages_the_repository_from_a_subdirectory() {
+        let root = repo();
+        let subdir = root.path().join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(root.path().join("top.txt"), "one\n").unwrap();
+        std::fs::write(subdir.join("inside.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+        std::fs::write(root.path().join("top.txt"), "two\n").unwrap();
+
+        let snapshot = full_scan_snapshot(&subdir).unwrap();
+        let reference = "refs/baton/tests/full-scan";
+        capture_checkpoint_from_snapshot(&subdir, reference, "full-scan", &snapshot).unwrap();
+        let names = git(
+            root.path(),
+            &["ls-tree", "-r", "--name-only", reference],
+            &[],
+        )
+        .unwrap();
+        assert!(names.contains("top.txt"), "{names}");
+        assert!(names.contains("sub/inside.txt"), "{names}");
     }
 
     #[test]

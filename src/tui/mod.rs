@@ -28031,7 +28031,7 @@ mod tests {
     }
 
     fn state_with_prior_turn(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> TuiState {
-        let mut state = test_state(home, store, Vec::new());
+        let state = test_state(home, store, Vec::new());
         {
             let guard = store.lock().unwrap();
             guard
@@ -33265,7 +33265,6 @@ mod tests {
 
     #[test]
     fn multi_records_the_prompt_in_its_own_transcript() {
-        let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         git_repo(repo.path());
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

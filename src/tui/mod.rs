@@ -16775,19 +16775,20 @@ fn handle_command(
                 return;
             }
             let resolved = resolve_config(&state.home, std::path::Path::new(&source_cwd));
-            let model = state.thread.current_model.clone().unwrap_or_else(|| {
-                match source_provider.builtin() {
-                    Some(builtin) => resolved.for_provider(builtin).model.clone(),
-                    None => crate::config::configured_agents(&state.home)
-                        .ok()
-                        .and_then(|agents| {
-                            agents
-                                .get(&source_provider)
-                                .and_then(|agent| agent.model.clone())
-                        })
-                        .unwrap_or_default(),
-                }
-            });
+            let model =
+                state.thread.current_model.clone().unwrap_or_else(|| {
+                    match source_provider.builtin() {
+                        Some(builtin) => resolved.for_provider(builtin).model.clone(),
+                        None => crate::config::configured_agents(&state.home)
+                            .ok()
+                            .and_then(|agents| {
+                                agents
+                                    .get(&source_provider)
+                                    .and_then(|agent| agent.model.clone())
+                            })
+                            .unwrap_or_default(),
+                    }
+                });
             let audit = match crate::audit::event(
                 crate::audit::TUI_ACTOR,
                 &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
+use std::io::Write;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::store::{BatonStore, ThreadRow};
 
@@ -32,6 +33,49 @@ fn git(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn git_bytes(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(cwd);
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let output = command
+        .output()
+        .with_context(|| format!("git {:?}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git {:?} failed: {}", args, stderr.trim());
+    }
+    Ok(output.stdout)
+}
+
+fn git_with_input(cwd: &Path, args: &[&str], env: &[(&str, &str)], input: &[u8]) -> Result<()> {
+    let mut command = Command::new("git");
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().with_context(|| format!("git {:?}", args))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(input)
+            .with_context(|| format!("git {:?} stdin", args))?;
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("git {:?}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("git {:?} failed: {}", args, stderr.trim());
+    }
+    Ok(())
+}
+
 fn resolve_head(cwd: &Path) -> Result<String> {
     match git(cwd, &["rev-parse", "--verify", "HEAD"], &[]) {
         Ok(head) => Ok(head.trim().to_string()),
@@ -46,6 +90,12 @@ fn resolve_head(cwd: &Path) -> Result<String> {
 pub struct WorktreeState {
     pub clean: bool,
     pub head: Option<String>,
+}
+
+pub struct WorktreeSnapshot {
+    pub state: WorktreeState,
+    head: String,
+    paths: Vec<Vec<u8>>,
 }
 
 pub fn worktree_state(cwd: &Path) -> Result<WorktreeState> {
@@ -78,6 +128,73 @@ pub fn worktree_state(cwd: &Path) -> Result<WorktreeState> {
     Ok(state)
 }
 
+/// Lists every path whose working-tree content differs from HEAD. A normal
+/// untracked scan collapses a new directory to one path, so staging those
+/// paths keeps Git from walking the entire tracked tree for every checkpoint.
+fn changed_paths(cwd: &Path) -> Result<Vec<Vec<u8>>> {
+    let output = git_bytes(
+        cwd,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--no-renames",
+        ],
+        &[],
+    )?;
+    let mut paths = Vec::new();
+    for entry in output.split(|byte| *byte == 0) {
+        if entry.len() < 4 || entry.get(2) != Some(&b' ') {
+            continue;
+        }
+        paths.push(entry[3..].to_vec());
+    }
+    Ok(paths)
+}
+
+fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path);
+        input.push(0);
+    }
+    let targeted = git_with_input(
+        cwd,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "-A",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ],
+        env,
+        &input,
+    );
+    if targeted.is_err() {
+        // A path can disappear between status and add. Fall back to the full
+        // scan so the checkpoint still records the worktree as it is now.
+        git(cwd, &["add", "-A", "--", "."], env)?;
+    }
+    Ok(())
+}
+
+pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
+    let paths = changed_paths(cwd)?;
+    let head = resolve_head(cwd)?;
+    Ok(WorktreeSnapshot {
+        state: WorktreeState {
+            clean: paths.is_empty(),
+            head: (head != EMPTY_TREE).then(|| head.clone()),
+        },
+        head,
+        paths,
+    })
+}
+
 pub fn capture_checkpoint(cwd: &Path, thread_id: &str, turn: i64) -> Result<String> {
     let reference = checkpoint_ref(thread_id, turn);
     capture_checkpoint_at(
@@ -91,20 +208,47 @@ pub fn capture_checkpoint(cwd: &Path, thread_id: &str, turn: i64) -> Result<Stri
 /// Captures the current worktree state (tracked + untracked files) under the
 /// given reference without touching HEAD, the index, or the working tree.
 pub fn capture_checkpoint_at(cwd: &Path, reference: &str, message: &str) -> Result<()> {
-    let head = resolve_head(cwd)?;
+    let snapshot = worktree_snapshot(cwd)?;
+    capture_checkpoint_from_snapshot(cwd, reference, message, &snapshot)
+}
+
+fn write_tree_from_snapshot(cwd: &Path, snapshot: &WorktreeSnapshot) -> Result<String> {
     let index_dir = std::env::temp_dir().join(format!("baton-index-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&index_dir)?;
     let index_path = index_dir.join("index");
     let index_file = index_path.to_string_lossy().to_string();
     let index_env: Vec<(&str, &str)> = vec![("GIT_INDEX_FILE", index_file.as_str())];
-    let result = (|| -> Result<()> {
-        git(cwd, &["read-tree", &head], &index_env)?;
-        git(cwd, &["add", "-A", "--", "."], &index_env)?;
-        let tree = git(cwd, &["write-tree"], &index_env)?.trim().to_string();
+    let result = (|| -> Result<String> {
+        git(cwd, &["read-tree", &snapshot.head], &index_env)?;
+        stage_changed_paths(cwd, &index_env, &snapshot.paths)?;
+        Ok(git(cwd, &["write-tree"], &index_env)?.trim().to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&index_dir);
+    result
+}
+
+/// Builds the snapshot tree without creating a commit or ref. The returned
+/// tree id is enough to diff the turn's changes against.
+pub fn capture_checkpoint_tree_from_snapshot(
+    cwd: &Path,
+    snapshot: &WorktreeSnapshot,
+) -> Result<String> {
+    write_tree_from_snapshot(cwd, snapshot)
+}
+
+pub fn capture_checkpoint_from_snapshot(
+    cwd: &Path,
+    reference: &str,
+    message: &str,
+    snapshot: &WorktreeSnapshot,
+) -> Result<()> {
+    let head = &snapshot.head;
+    let tree = write_tree_from_snapshot(cwd, snapshot)?;
+    (|| -> Result<()> {
         let mut commit_args = vec!["commit-tree", &tree, "-m", message];
         if head != EMPTY_TREE {
             commit_args.push("-p");
-            commit_args.push(&head);
+            commit_args.push(head);
         }
         let commit_env = [
             ("GIT_AUTHOR_NAME", "baton".to_string()),
@@ -119,9 +263,7 @@ pub fn capture_checkpoint_at(cwd: &Path, reference: &str, message: &str) -> Resu
         let commit = git(cwd, &commit_args, &commit_env_refs)?.trim().to_string();
         git(cwd, &["update-ref", reference, &commit], &[])?;
         Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&index_dir);
-    result
+    })()
 }
 
 /// A plain `git diff <ref>` ignores untracked files, so a new file that is
@@ -266,6 +408,115 @@ mod tests {
         let state = worktree_state(root.path()).unwrap();
         assert!(!state.clean);
         assert_eq!(state.head, None);
+    }
+
+    #[test]
+    fn a_checkpoint_stages_changed_and_untracked_paths_by_name() {
+        let root = repo();
+        std::fs::write(root.path().join("keep file.txt"), "one\n").unwrap();
+        std::fs::write(root.path().join("gone file.txt"), "gone\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+
+        std::fs::write(root.path().join("keep file.txt"), "two\n").unwrap();
+        std::fs::remove_file(root.path().join("gone file.txt")).unwrap();
+        let new_dir = root.path().join("new dir");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("one.txt"), "untracked one\n").unwrap();
+        std::fs::write(new_dir.join("two.txt"), "untracked two\n").unwrap();
+        std::fs::write(new_dir.join("literal[1].txt"), "literal\n").unwrap();
+
+        let reference = capture_checkpoint(root.path(), "named-paths", 1).unwrap();
+        let names = git(
+            root.path(),
+            &["ls-tree", "-r", "--name-only", &reference],
+            &[],
+        )
+        .unwrap();
+        assert!(names.contains("keep file.txt"), "{names}");
+        assert!(names.contains("new dir/one.txt"), "{names}");
+        assert!(names.contains("new dir/two.txt"), "{names}");
+        assert!(names.contains("new dir/literal[1].txt"), "{names}");
+        assert!(!names.contains("gone file.txt"), "{names}");
+
+        let changed = git(
+            root.path(),
+            &["show", &format!("{reference}:keep file.txt")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(changed, "two\n");
+        let added = git(
+            root.path(),
+            &["show", &format!("{reference}:new dir/two.txt")],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(added, "untracked two\n");
+    }
+
+    #[test]
+    fn a_clean_checkpoint_reuses_the_head_tree() {
+        let root = repo();
+        std::fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+
+        let reference = capture_checkpoint(root.path(), "clean-tree", 1).unwrap();
+        let checkpoint_tree = git(
+            root.path(),
+            &["rev-parse", &format!("{reference}^{{tree}}")],
+            &[],
+        )
+        .unwrap();
+        let head_tree = git(root.path(), &["rev-parse", "HEAD^{tree}"], &[]).unwrap();
+        assert_eq!(checkpoint_tree, head_tree);
+    }
+
+    #[test]
+    fn a_worktree_snapshot_reports_clean_dirty_paths_and_head_together() {
+        let root = repo();
+        std::fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+        let committed = head(root.path());
+
+        let clean = worktree_snapshot(root.path()).unwrap();
+        assert!(clean.state.clean);
+        assert!(clean.paths.is_empty());
+        assert_eq!(clean.state.head.as_deref(), Some(committed.as_str()));
+
+        std::fs::write(root.path().join("a.txt"), "two\n").unwrap();
+        std::fs::write(root.path().join("new file.txt"), "new\n").unwrap();
+        let dirty = worktree_snapshot(root.path()).unwrap();
+        assert!(!dirty.state.clean);
+        assert_eq!(dirty.state.head.as_deref(), Some(committed.as_str()));
+        let mut paths = dirty.paths.clone();
+        paths.sort();
+        assert_eq!(paths, vec![b"a.txt".to_vec(), b"new file.txt".to_vec()]);
+    }
+
+    #[test]
+    fn a_tree_only_start_matches_the_committed_checkpoint_tree() {
+        let root = repo();
+        std::fs::write(root.path().join("a.txt"), "one\n").unwrap();
+        git(root.path(), &["add", "."], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "init"], &[]).unwrap();
+        std::fs::write(root.path().join("a.txt"), "two\n").unwrap();
+
+        let snapshot = worktree_snapshot(root.path()).unwrap();
+        let tree = capture_checkpoint_tree_from_snapshot(root.path(), &snapshot).unwrap();
+        let reference = "refs/baton/tests/tree-only";
+        capture_checkpoint_from_snapshot(root.path(), reference, "tree-only", &snapshot).unwrap();
+        let committed = git(
+            root.path(),
+            &["rev-parse", &format!("{reference}^{{tree}}")],
+            &[],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        assert_eq!(tree, committed);
     }
 
     #[test]

@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::adapters::{BatonAdapter, ModelListInput, SteerHandle, SteerOutcome, SteerRequest, TurnEvent, TurnStartInput};
-use crate::checkpoints::capture_checkpoint;
+use crate::checkpoints::{
+    capture_checkpoint_from_snapshot, capture_checkpoint_tree_from_snapshot,
+};
 use crate::config::{provider_auth_env, resolve_config};
 use crate::handoff::{derive_title, git_status_summary, HandoffMessage};
 use crate::store::{BatonStore, NewThread, SubmitRefused, ThreadRow};
@@ -1720,32 +1722,29 @@ async fn execute_turn(
     let _ = engine_event_sender.send(EngineEvent::TurnStarted { thread_id: thread_id.to_string() });
 
     // Snapshot the worktree before the turn so its own edits can be diffed.
-    // A clean tree is exactly HEAD, so its commit id is the snapshot and the
-    // five git processes a snapshot needs are skipped.
+    // A clean tree is exactly HEAD, so its commit id is the start snapshot and
+    // the tree build is skipped.
     let start_path = std::path::PathBuf::from(&cwd_for_checkpoint);
-    let start_state = if start_path.exists() && crate::worktree::has_git_marker(&start_path) {
-        crate::checkpoints::worktree_state(&start_path).ok()
+    let start_snapshot = if start_path.exists() && crate::worktree::has_git_marker(&start_path) {
+        crate::checkpoints::worktree_snapshot(&start_path).ok()
     } else {
         None
     };
-    let start_clean = start_state
+    let start_clean = start_snapshot
         .as_ref()
-        .map(|state| state.clean)
+        .map(|snapshot| snapshot.state.clean)
         .unwrap_or(false);
-    let start_head = start_state.as_ref().and_then(|state| state.head.clone());
-    let start_reference = match (start_clean, start_head.clone()) {
-        (true, Some(head)) => Some(head),
+    let start_head = start_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.state.head.clone());
+    let start_reference = match start_snapshot.as_ref() {
+        Some(snapshot) if snapshot.state.clean && snapshot.state.head.is_some() => {
+            snapshot.state.head.clone()
+        }
         // A path that is not a git worktree has no diff to checkpoint; creating
         // one would spend a git init and commit on a turn that cannot use it.
-        _ if start_state.is_some() && start_path.exists() => {
-            let start_ref = crate::checkpoints::checkpoint_start_ref(thread_id, turn);
-            crate::checkpoints::capture_checkpoint_at(
-                &start_path,
-                &start_ref,
-                &format!("baton checkpoint {thread_id} turn {turn} start"),
-            )
-            .ok()
-            .map(|()| start_ref)
+        Some(snapshot) if start_path.exists() => {
+            capture_checkpoint_tree_from_snapshot(&start_path, snapshot).ok()
         }
         _ => None,
     };
@@ -1921,24 +1920,35 @@ async fn execute_turn(
         }
         let cwd_path = std::path::PathBuf::from(&cwd_for_checkpoint);
         if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
-            let end_state = crate::checkpoints::worktree_state(&cwd_path).ok();
-            if !turn_unchanged(start_clean, start_head.as_deref(), end_state.as_ref()) {
-                if let Ok(reference) = capture_checkpoint(&cwd_path, thread_id, turn) {
-                    store
-                        .lock()
-                        .unwrap()
-                        .add_checkpoint(thread_id, turn, &reference)?;
-                    // The turn's own changes, kept in the conversation as a diff.
-                    if let Some(start) = start_reference.as_deref() {
-                        if let Ok(diff) =
-                            crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference)
-                        {
-                            if !diff.trim().is_empty() {
-                                let capped = cap_diff(&diff);
-                                let _ = store
-                                    .lock()
-                                    .unwrap()
-                                    .add_message(thread_id, turn, "diff", None, None, &capped);
+            let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path).ok();
+            let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
+            if !turn_unchanged(start_clean, start_head.as_deref(), end_state) {
+                let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);
+                if let Some(snapshot) = end_snapshot.as_ref() {
+                    if capture_checkpoint_from_snapshot(
+                        &cwd_path,
+                        &reference,
+                        &format!("baton checkpoint {thread_id} turn {turn}"),
+                        snapshot,
+                    )
+                    .is_ok()
+                    {
+                        store
+                            .lock()
+                            .unwrap()
+                            .add_checkpoint(thread_id, turn, &reference)?;
+                        // The turn's own changes, kept in the conversation as a diff.
+                        if let Some(start) = start_reference.as_deref() {
+                            if let Ok(diff) =
+                                crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference)
+                            {
+                                if !diff.trim().is_empty() {
+                                    let capped = cap_diff(&diff);
+                                    let _ = store
+                                        .lock()
+                                        .unwrap()
+                                        .add_message(thread_id, turn, "diff", None, None, &capped);
+                                }
                             }
                         }
                     }

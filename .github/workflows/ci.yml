@@ -580,9 +580,7 @@ jobs:
             echo "=== $label" | tee -a "$log"
             /usr/bin/time -p cargo test --locked --lib "$@" 2>&1 | tee -a "$log"
           }
-          run_case threads4 -- --test-threads=4
           run_case threads8 -- --test-threads=8
-          run_case threads16 -- --test-threads=16
           run_case tui_only tui::
           run_case rest -- --skip tui::
       - name: Test

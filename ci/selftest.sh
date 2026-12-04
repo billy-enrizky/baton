@@ -408,6 +408,12 @@ if [[ "$(cat "$timings_out")" != "$expected_timings" ]]; then
   exit 1
 fi
 
+clippy_a=$(printf 'error: same warning\n  --> src/lib.rs:1:2\nerror: same warning\n  --> src/lib.rs:1:2\nerror: other\n  --> src/x.rs:3:4\n' | "$root/clippy-count.sh")
+if [[ "$clippy_a" != "2" ]]; then
+  echo "clippy debt counter did not deduplicate repeated diagnostics: $clippy_a" >&2
+  exit 1
+fi
+
 nextest_log=$(mktemp)
 printf '\033[1m        PASS [   0.038s] (   1/2) baton alpha::tests::one\033[0m\n        PASS [   1.250s] (   2/2) baton beta::tests::two\n' > "$nextest_log"
 nextest_out=$(mktemp)

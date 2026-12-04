@@ -13,6 +13,7 @@ it contains, then refuses to print a plan that would hide a test.
 
 import argparse
 import logging
+import math
 import sys
 
 
@@ -58,10 +59,14 @@ def read_timings(path) -> dict[str, float]:
                 LOGGER.error("bad timing row: %r", line)
                 sys.exit(1)
             try:
-                timings[parts[0]] = float(parts[1])
+                seconds = float(parts[1])
             except ValueError:
                 LOGGER.error("bad timing value: %r", line)
                 sys.exit(1)
+            if not math.isfinite(seconds) or seconds < 0:
+                LOGGER.error("timing must be a finite non-negative number: %r", line)
+                sys.exit(1)
+            timings[parts[0]] = seconds
     return timings
 
 
@@ -79,7 +84,9 @@ def assign(tests: list[str], timings: dict[str, float], shards: int) -> list[int
     if unknown:
         if timings:
             weights = sorted(timings[name] for name in known) or [1.0]
-            default_weight = weights[len(weights) // 2]
+            # A map of all-zero durations must not make every new test win the
+            # shard-0 tie and pile onto one shard.
+            default_weight = max(weights[len(weights) // 2], 0.001)
         else:
             default_weight = 1.0
         unknown.sort(key=lambda name: (fnv1a(name), name))
@@ -93,24 +100,48 @@ def assign(tests: list[str], timings: dict[str, float], shards: int) -> list[int
     return [owners[name] for name in tests]
 
 
-def resolve_filters(tests: list[str], owners: list[int]) -> list[int]:
-    by_name = {name: owners[index] for index, name in enumerate(tests)}
-    for _ in range(len(tests) + 1):
-        moved = False
-        for longer in tests:
-            owner = by_name[longer]
-            for shorter_owner in {by_name[shorter] for shorter in tests if shorter != longer and by_name[shorter] != owner and shorter in longer}:
-                by_name[longer] = shorter_owner
-                moved = True
-                break
-        if not moved:
-            return [by_name[name] for name in tests]
-    LOGGER.error("shard filter assignment did not settle")
-    sys.exit(1)
+def resolve_filters(tests: list[str], owners: list[int], timings: dict[str, float], shards: int) -> list[int]:
+    # cargo test filters are substrings, so two names where one contains the
+    # other must share a shard. Co-locate every connected component of the
+    # containment graph, choosing the shard that already holds most of the
+    # component's recorded weight.
+    parent = list(range(len(tests)))
+
+    def find(index: int) -> int:
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root, right_root = find(left), find(right)
+        if left_root != right_root:
+            parent[right_root] = left_root
+
+    for longer_index, longer in enumerate(tests):
+        for shorter_index, shorter in enumerate(tests):
+            if shorter_index != longer_index and shorter in longer:
+                union(longer_index, shorter_index)
+
+    members: dict[int, list[int]] = {}
+    for index in range(len(tests)):
+        members.setdefault(find(index), []).append(index)
+
+    resolved = list(owners)
+    for indexes in members.values():
+        if len({owners[index] for index in indexes}) == 1:
+            continue
+        weights = [0.0] * shards
+        for index in indexes:
+            weights[owners[index]] += max(timings.get(tests[index], 0.001), 0.001)
+        target = max(range(shards), key=lambda shard: (weights[shard], -shard))
+        for index in indexes:
+            resolved[index] = target
+    return resolved
 
 
 def plan(tests: list[str], timings: dict[str, float], shards: int, shard: int) -> tuple[list[str], list[str], float]:
-    owners = resolve_filters(tests, assign(tests, timings, shards))
+    owners = resolve_filters(tests, assign(tests, timings, shards), timings, shards)
     allow = [name for name, owner in zip(tests, owners) if owner == shard]
     skips = [name for name, owner in zip(tests, owners) if owner != shard]
     for skip in skips:

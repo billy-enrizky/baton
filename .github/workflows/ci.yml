@@ -569,6 +569,22 @@ jobs:
         with:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Measure lib test partitions
+        if: matrix.shard == 'lib'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/test-partitions.log"
+          run_case() {
+            local label=$1
+            shift
+            echo "=== $label" | tee -a "$log"
+            /usr/bin/time -p cargo test --locked --lib "$@" 2>&1 | tee -a "$log"
+          }
+          run_case threads4 -- --test-threads=4
+          run_case threads8 -- --test-threads=8
+          run_case threads16 -- --test-threads=16
+          run_case tui_only tui::
+          run_case rest -- --skip tui::
       - name: Test
         run: |
           set -euo pipefail

@@ -3272,12 +3272,22 @@ fn apply_orchestration_event(
             state.orchestration_confirm_ship = false;
             state.orchestration_ship_report = None;
             state.orchestration_settle = None;
-            let mut summary = format!(
+            let mut summary = String::new();
+            if let Some(answer) = report
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|answer| !answer.is_empty())
+            {
+                summary.push_str(answer);
+                summary.push_str("\n\n");
+            }
+            summary.push_str(&format!(
                 "run {} | {}\n{}",
                 &report.run_id[..8.min(report.run_id.len())],
                 report.status,
                 report.goal
-            );
+            ));
             for (index, task) in report.tasks.iter().enumerate() {
                 summary.push_str(&format!(
                     "\n  [{}] {} | {} | {}",
@@ -18687,9 +18697,17 @@ fn draw_orchestration_report(
     ));
     if let Some(summary) = &report.summary {
         lines.push(Line::styled(
-            truncate_chars(&format!("plan: {summary}"), width),
+            truncate_chars(&format!("summary: {summary}"), width),
             Style::default().fg(COLORS.secondary),
         ));
+    }
+    if let Some(plan_summary) = &report.plan.summary {
+        if report.summary.as_deref() != Some(plan_summary.as_str()) {
+            lines.push(Line::styled(
+                truncate_chars(&format!("plan: {plan_summary}"), width),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
     }
     for (index, task) in report.tasks.iter().enumerate() {
         task_starts.push(lines.len());
@@ -53501,6 +53519,34 @@ exit 1
     }
 
     #[test]
+    fn orchestration_done_records_the_orchestrator_answer_first() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        let mut report = sample_report(None);
+        report.summary = Some("The API work is done; the docs task needs input.".to_string());
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(report)),
+        );
+        let message = state.history.last().expect("orchestration message");
+        assert!(
+            message
+                .text
+                .starts_with("The API work is done; the docs task needs input."),
+            "{}",
+            message.text
+        );
+        assert!(
+            message.text.contains("run abcdef12 | completed"),
+            "{}",
+            message.text
+        );
+    }
+
+    #[test]
     fn orchestration_report_keys_scroll_select_and_close() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -54369,6 +54415,19 @@ exit 1
             "notice: {:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn orchestration_report_labels_the_answer_and_the_plan_summary() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut report = sample_report(None);
+        report.summary = Some("the orchestrator answer".to_string());
+        state.orchestration_report = Some(report);
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("summary: the orchestrator answer"), "{text}");
+        assert!(text.contains("plan: two independent workers"), "{text}");
     }
 
     #[test]

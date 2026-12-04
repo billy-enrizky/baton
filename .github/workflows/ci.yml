@@ -161,7 +161,7 @@ jobs:
           head_floor=$(number ci/test-inventory-floor.txt)
           base_floor=$(number base/ci/test-inventory-floor.txt)
           [ "$head_floor" -ge "$base_floor" ] || fail "test inventory floor fell from $base_floor to $head_floor"
-          for floor_file in test-inventory-floor-lib-1-of4.txt test-inventory-floor-lib-2-of4.txt test-inventory-floor-lib-3-of4.txt test-inventory-floor-lib-4-of4.txt test-inventory-floor-integration.txt; do
+          for floor_file in test-inventory-floor-lib.txt test-inventory-floor-integration.txt; do
             if [ -f "base/ci/$floor_file" ]; then
               head_shard_floor=$(number "ci/$floor_file")
               base_shard_floor=$(number "base/ci/$floor_file")
@@ -502,19 +502,19 @@ jobs:
           - shard: lib-1
             args: --lib
             partition: 1/4
-            floor: test-inventory-floor-lib-1-of4.txt
+            floor: ""
           - shard: lib-2
             args: --lib
             partition: 2/4
-            floor: test-inventory-floor-lib-2-of4.txt
+            floor: ""
           - shard: lib-3
             args: --lib
             partition: 3/4
-            floor: test-inventory-floor-lib-3-of4.txt
+            floor: ""
           - shard: lib-4
             args: --lib
             partition: 4/4
-            floor: test-inventory-floor-lib-4-of4.txt
+            floor: ""
           - shard: integration
             args: ""
             partition: ""
@@ -604,13 +604,8 @@ jobs:
             if [ -f "ci/test-timings-lib.tsv" ]; then
               timings=(--timings "ci/test-timings-lib.tsv")
             fi
-            floors=""
-            for n in $(seq 1 "$of"); do
-              floors="$floors$(tr -dc '0-9' < "$RUNNER_TEMP/trusted-ci/test-inventory-floor-lib-$n-of$of.txt"),"
-            done
-            floors=${floors%,}
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
-              --tests "$list" "${timings[@]}" --floors "$floors" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+              --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
             harness_args=(--)
             while IFS= read -r name; do
               harness_args+=(--skip "$name")
@@ -635,7 +630,15 @@ jobs:
           if [ -n "$floor" ]; then
             floor="$RUNNER_TEMP/trusted-ci/$floor"
           fi
-          "$RUNNER_TEMP/trusted-ci/budget.sh" 120 "$RUNNER_TEMP/trusted-ci/test-inventory.sh" . "$floor" "$RUNNER_TEMP/test-output.log"
+          output=$("$RUNNER_TEMP/trusted-ci/budget.sh" 120 "$RUNNER_TEMP/trusted-ci/test-inventory.sh" . "$floor" "$RUNNER_TEMP/test-output.log")
+          printf '%s\n' "$output"
+          printf '%s\n' "${output##*test_count=}" > "$RUNNER_TEMP/test-count.txt"
+      - name: Upload the test count
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: test-count-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-count.txt
+          retention-days: 7
       - name: Record test timings
         run: |
           set -euo pipefail
@@ -672,6 +675,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
+      - name: Download the library test counts
+        if: needs.changes.outputs.test_needed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: test-count-lib-*
+          path: ${{ runner.temp }}/test-counts
+      - name: Require the aggregate library floor
+        if: needs.changes.outputs.test_needed == 'true'
+        run: |
+          set -euo pipefail
+          files=$(find "$RUNNER_TEMP/test-counts" -type f -name '*.txt' | wc -l)
+          floor=$(tr -dc '0-9' < ci/test-inventory-floor-lib.txt)
+          total=$(cat "$RUNNER_TEMP"/test-counts/*/*.txt | awk '{s+=$1} END {print s+0}')
+          echo "library shards: $files, tests: $total, floor: $floor"
+          [ "$files" -eq 4 ] || { echo "expected 4 library shard counts, got $files" >&2; exit 1; }
+          [ "$total" -ge "$floor" ] || { echo "library tests $total are below the floor $floor" >&2; exit 1; }
       - name: Require selected jobs to pass
         run: |
           set -euo pipefail

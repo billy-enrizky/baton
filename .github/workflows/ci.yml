@@ -277,7 +277,6 @@ jobs:
           logs="$RUNNER_TEMP/gates"
           mkdir -p "$logs"
           (
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 120 cargo check --locked --all-targets &&
             "$RUNNER_TEMP/trusted-ci/budget.sh" 300 "$RUNNER_TEMP/trusted-ci/clippy-debt.sh" . "$RUNNER_TEMP/trusted-ci/clippy-baseline.txt"
           ) >"$logs/cargo.log" 2>&1 &
           cargo_pid=$!

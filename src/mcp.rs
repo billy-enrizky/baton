@@ -156,9 +156,9 @@ impl McpServer {
         let result = match method {
             "initialize" => {
                 let mut instructions = if self.access == McpAccess::ReadOnly {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, baton_orchestration_settle, baton_orchestration_start, and queue clearing are disabled.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. This server is read-only; baton_fork, baton_send, baton_orchestration_settle, baton_orchestration_start, and queue clearing are disabled.".to_string()
                 } else {
-                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
+                    "Use baton_doctor, baton_status, baton_threads, baton_turns, baton_queue, baton_messages, baton_search, baton_processes, baton_latest_diff, baton_agents, baton_orchestration_runs, baton_orchestration_wait, and baton_orchestration_report to inspect the local baton store, provider readiness, and durable orchestration runs. baton_fork creates a new thread from an existing conversation; set native=true for a Codex or OpenCode native fork. baton_send queues a follow-up for a thread through the same durable queue the TUI drains after the current turn.".to_string()
                 };
                 if self.transport == McpTransport::Http {
                     instructions
@@ -287,6 +287,54 @@ impl McpServer {
         match self.tool_value(name, &arguments) {
             Ok(value) => Ok(tool_content(&value, false)),
             Err(error) => Ok(tool_content(&json!({ "error": error.to_string() }), true)),
+        }
+    }
+
+    fn orchestration_wait(&self, arguments: &Value) -> Result<Value> {
+        let requested = arguments
+            .get("run")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|run| !run.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("run is required"))?;
+        let timeout = arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(60.0);
+        if !timeout.is_finite() || timeout <= 0.0 {
+            anyhow::bail!("timeout_seconds must be a positive number");
+        }
+        let timeout = Duration::from_secs_f64(timeout.min(600.0));
+        let run_id = orchestrate::resolve_run_id(&self.store, requested)?;
+        let started = Instant::now();
+        loop {
+            let run = self
+                .store
+                .find_orchestration_runs(&run_id)?
+                .into_iter()
+                .find(|run| run.id == run_id)
+                .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
+            let status = run.status.clone();
+            let settled = status != "running";
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if settled || remaining.is_zero() {
+                let mut value = json!({
+                    "schema_version": orchestrate::SCHEMA_VERSION,
+                    "run_id": run_id,
+                    "settled": settled,
+                    "timed_out": !settled,
+                    "waited_ms": started.elapsed().as_millis() as u64,
+                    "status": status,
+                });
+                if settled {
+                    match orchestrate::report_from_rows(&self.store, &self.cwd, &run_id) {
+                        Ok(report) => value["report"] = orchestrate::to_json(&report),
+                        Err(error) => value["report_error"] = json!(error.to_string()),
+                    }
+                }
+                return Ok(value);
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(200)));
         }
     }
 
@@ -856,6 +904,7 @@ impl McpServer {
                 let report = orchestrate::report_from_rows(&self.store, &self.cwd, run)?;
                 Ok(orchestrate::to_json(&report))
             }
+            "baton_orchestration_wait" => self.orchestration_wait(arguments),
             "baton_orchestration_start" => self.orchestration_start(arguments),
             "baton_orchestration_settle" => {
                 let run = arguments
@@ -1307,6 +1356,20 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "run": { "type": "string", "description": "Run id or unique prefix." }
+                },
+                "required": ["run"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "baton_orchestration_wait",
+            "description": "Wait up to a bounded timeout until a durable orchestration run leaves running status, then return its status and, when settled, its report. Read-only. The stdio server handles one request at a time, so this call blocks other tools until it returns or times out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run": { "type": "string", "description": "Run id or unique prefix." },
+                    "timeout_seconds": { "type": "number", "description": "Maximum wait in seconds, 1 to 600. Defaults to 60." }
                 },
                 "required": ["run"],
                 "additionalProperties": false
@@ -2190,6 +2253,77 @@ mod tests {
             archived_at: None,
             tasks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn orchestration_wait_returns_when_the_run_settles_or_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let server = McpServer::new(BatonStore::open(&path).unwrap(), dir.path().to_path_buf(), cwd);
+        seed_running_orchestration(&server);
+
+        let timed = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "run-settle", "timeout_seconds": 0.6 }),
+        );
+        assert_eq!(timed["settled"], false, "{timed}");
+        assert_eq!(timed["timed_out"], true, "{timed}");
+        assert_eq!(timed["status"], "running", "{timed}");
+        assert!(timed["waited_ms"].as_u64().unwrap() >= 500, "{timed}");
+        assert!(timed["report"].is_null(), "{timed}");
+
+        let writer = BatonStore::open(&path).unwrap();
+        let finish = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            writer
+                .update_orchestration_task_success("task-settle-1", Some("done"), None, true)
+                .unwrap();
+            writer
+                .finish_orchestration_run("run-settle-1", "completed")
+                .unwrap();
+        });
+        let settled = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "run-settle", "timeout_seconds": 5 }),
+        );
+        finish.join().unwrap();
+        assert_eq!(settled["settled"], true, "{settled}");
+        assert_eq!(settled["timed_out"], false, "{settled}");
+        assert_eq!(settled["status"], "completed", "{settled}");
+        assert!(settled["waited_ms"].as_u64().unwrap() >= 100, "{settled}");
+        assert!(settled["waited_ms"].as_u64().unwrap() < 4_000, "{settled}");
+        assert_eq!(settled["report"]["status"], "completed", "{settled}");
+        assert_eq!(settled["report"]["tasks"][0]["status"], "completed");
+        assert_eq!(settled["report"]["tasks"][0]["text"], "done");
+
+        let refused = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "run-settle", "timeout_seconds": 0 }),
+        );
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("positive number"),
+            "{refused}"
+        );
+        let unknown = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "not-a-run" }),
+        );
+        assert!(
+            unknown["error"]
+                .as_str()
+                .unwrap()
+                .contains("no orchestration run matches"),
+            "{unknown}"
+        );
     }
 
     #[test]
@@ -3662,11 +3796,12 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
         assert_eq!(names, descriptors);
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 20);
         assert!(names.contains(&"baton_fork".to_string()));
         assert!(names.contains(&"baton_send".to_string()));
         assert!(names.contains(&"baton_orchestration_settle".to_string()));
         assert!(names.contains(&"baton_orchestration_start".to_string()));
+        assert!(names.contains(&"baton_orchestration_wait".to_string()));
     }
 
     #[test]

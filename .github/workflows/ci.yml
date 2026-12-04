@@ -639,6 +639,7 @@ jobs:
           name: test-count-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-count.txt
           retention-days: 7
+          overwrite: true
       - name: Record test timings
         run: |
           set -euo pipefail

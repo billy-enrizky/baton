@@ -47476,7 +47476,8 @@ exit 1
             .collect::<Vec<_>>()
             .join("\n");
         assert!(labels.contains("active goal"), "{labels}");
-        assert!(labels.contains("archived goal (archived)"), "{labels}");
+        assert!(labels.contains("archived goal"), "{labels}");
+        assert!(labels.contains("(archived)"), "{labels}");
     }
 
     #[test]

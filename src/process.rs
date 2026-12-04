@@ -486,13 +486,56 @@ pub fn process_start(_pid: u32) -> Option<String> {
 /// whose orchestrator is still active in another Baton process.
 #[cfg(unix)]
 pub fn process_identity_alive(pid: u32, expected_start: Option<&str>) -> bool {
-    if !pid_alive(pid) {
+    if pid == 0 {
+        return false;
+    }
+    // One process-table query, so a process that dies between two calls cannot
+    // look alive: an unreadable or missing identity means this is not our
+    // recorded owner.
+    let Some((state, start)) = process_state_and_start(pid) else {
+        return false;
+    };
+    if !state_is_live(&state) {
         return false;
     }
     match expected_start {
-        Some(expected) => process_start(pid).map_or(true, |actual| actual == expected),
+        Some(expected) => start.as_deref() == Some(expected),
         None => true,
     }
+}
+
+/// macOS reports a process that is being torn down as `?Es` before it becomes
+/// a zombie, so an exiting or unknown state counts as gone. An exiting owner
+/// cannot be the live owner of a turn or a run.
+#[cfg(unix)]
+fn state_is_live(state: &str) -> bool {
+    let Some(first) = state.chars().next() else {
+        return false;
+    };
+    !matches!(first, 'Z' | '?') && !state.contains('E')
+}
+
+#[cfg(unix)]
+fn process_state_and_start(pid: u32) -> Option<(String, Option<String>)> {
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "stat=,lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let mut parts = line.splitn(2, char::is_whitespace);
+    let state = parts.next().unwrap_or("").to_string();
+    let start = parts
+        .next()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    Some((state, start))
 }
 
 /// Without a process identity API, assume the owner is live so a running run
@@ -516,7 +559,7 @@ fn pid_alive(pid: u32) -> bool {
     match output {
         Ok(output) if output.status.success() => {
             let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            !state.is_empty() && !state.starts_with('Z')
+            state_is_live(&state)
         }
         Ok(_) => false,
         Err(_) => std::process::Command::new("kill")
@@ -761,6 +804,26 @@ mod tests {
         assert_eq!(report.reaped.len(), 1, "{report:?}");
         assert!(store.list_provider_processes().unwrap().is_empty());
         assert!(!process_identity_alive(pid, start.as_deref()));
+    }
+
+    #[test]
+    fn an_exiting_process_is_not_live() {
+        assert!(state_is_live("S+"));
+        assert!(!state_is_live("Z"));
+        assert!(!state_is_live("Z+"));
+        assert!(!state_is_live("?Es"));
+        assert!(!state_is_live(""));
+    }
+
+    #[test]
+    fn process_identity_alive_requires_a_matching_start() {
+        let (mut child, pid, _command, start) = sleeper();
+        assert!(process_identity_alive(pid, Some(&start)));
+        assert!(!process_identity_alive(pid, Some("not the recorded start")));
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!process_identity_alive(pid, Some(&start)));
+        assert!(!process_identity_alive(pid, None));
     }
 
     struct ChildGuard(std::process::Child);

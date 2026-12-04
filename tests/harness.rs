@@ -349,6 +349,8 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
         api_key: Some("ica-key".into()),
         api_key_env_name: "CODEX_ICA_API_KEY".into(),
         api_base_url: Some("https://api.servicesessentials.ibm.com".into()),
+        api_source: None,
+        api_env: Default::default(),
         model: "gemini-3.7-flash".into(),
         permission_mode: baton::types::PermissionMode::Default,
     };

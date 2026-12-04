@@ -2398,20 +2398,7 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Login { provider } => {
             let provider = ProviderId::parse(&provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
-            let Some(command) = cli::login_command(provider) else {
-                println!("Antigravity has no CLI login.");
-                println!("1. Install Antigravity and enable it in its settings.");
-                println!("2. Sign in with Google when prompted.");
-                println!("For API-rate billing set GEMINI_API_KEY and run: baton auth antigravity api");
-                return Ok(());
-            };
-            println!("running: {}", command.join(" "));
-            let status = std::process::Command::new(command[0])
-                .args(&command[1..])
-                .status()?;
-            if !status.success() {
-                anyhow::bail!("{} failed with {status}", command.join(" "));
-            }
+            run_provider_login(&home, provider)?;
             if provider == ProviderId::Cursor {
                 println!("cursor login complete");
             }
@@ -3140,6 +3127,11 @@ fn main_result(started: Instant) -> Result<()> {
                     config::set_provider_mode(&mut file, provider, mode);
                     save_config_file(&home, &file)?;
                     println!("{provider} billing set to {}", mode.as_str());
+                    if mode == config::AuthMode::Subscription {
+                        println!(
+                            "sign in from the TUI with /auth {provider} subscription, or run: baton login {provider}"
+                        );
+                    }
                 }
                 (Some(provider), None) => {
                     let parsed = ProviderId::parse(&provider)
@@ -3153,6 +3145,24 @@ fn main_result(started: Instant) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Runs the provider's own sign-in. Each harness opens its browser flow when
+/// the login needs one; Antigravity answers an ACP `authenticate` request.
+fn run_provider_login(home: &Path, provider: ProviderId) -> Result<()> {
+    let Some(command) = cli::login_command(provider) else {
+        println!("{}", baton::antigravity_profile::login(home)?);
+        return Ok(());
+    };
+    println!("running: {}", command.join(" "));
+    let status = std::process::Command::new(command[0])
+        .args(&command[1..])
+        .status()
+        .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", command.join(" ")))?;
+    if !status.success() {
+        anyhow::bail!("{} failed with {status}", command.join(" "));
+    }
+    Ok(())
 }
 
 fn print_json(value: &serde_json::Value) -> Result<()> {

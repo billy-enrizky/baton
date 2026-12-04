@@ -520,22 +520,32 @@ def main() -> int:
         os.write(master, b"/auth codex api\r")
         pump(master, 0.6, transcript)
         auth_set = screen_text(transcript, args.width, args.height)
-        if "codex billing set to api" not in auth_set:
-            missing.append("auth codex api notice")
+        for value in [
+            "api credentials | codex",
+            "direct API key",
+            "Amazon Bedrock | unavailable",
+            "Vercel AI Gateway",
+            "Azure OpenAI",
+            "third-party endpoint",
+        ]:
+            if value not in auth_set:
+                missing.append(f"auth api source picker: {value}")
         config_path = Path(home) / "config.json"
         config = json.loads(config_path.read_text())
-        if config.get("codex", {}).get("mode") != "api":
-            missing.append("auth persisted codex api mode")
-        (evidence / "auth-set-screen.txt").write_text(auth_set + "\n")
+        if config.get("codex", {}).get("mode") == "api":
+            missing.append("opening the api source picker wrote the mode")
+        (evidence / "auth-api-source-screen.txt").write_text(auth_set + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
 
         os.write(master, b"/auth codex\r")
         pump(master, 0.6, transcript)
         auth_query = screen_text(transcript, args.width, args.height)
-        for value in ["codex billing", "● api", "subscription"]:
+        for value in ["codex billing", "subscription"]:
             if value not in auth_query:
                 missing.append(f"auth scoped picker: {value}")
         queried = json.loads(config_path.read_text())
-        if queried.get("codex", {}).get("mode") != "api":
+        if queried.get("codex", {}).get("mode") is not None:
             missing.append("auth query mutated the codex billing mode")
         (evidence / "auth-query-screen.txt").write_text(auth_query + "\n")
         os.write(master, b"\x1b")
@@ -554,19 +564,12 @@ def main() -> int:
         os.write(master, b"\r")
         pump(master, 0.5, transcript)
         auth_missing = screen_text(transcript, args.width, args.height)
-        for value in ["no API key for grok", "billing mode | 8/12"]:
+        for value in ["api credentials | grok", "direct API key | key XAI_API_KEY"]:
             if value not in auth_missing:
                 missing.append(f"auth missing key result: {value}")
         (evidence / "auth-missing-key-screen.txt").write_text(auth_missing + "\n")
         os.write(master, b"\x1b")
         pump(master, 0.2, transcript)
-
-        os.write(master, b"/auth codex subscription\r")
-        pump(master, 0.6, transcript)
-        if "codex billing set to subscription" not in screen_text(
-            transcript, args.width, args.height
-        ):
-            missing.append("auth codex subscription notice")
 
         os.write(master, b"/profile ")
         pump(master, 0.8, transcript)
@@ -595,7 +598,7 @@ def main() -> int:
         profile_picker = screen_text(transcript, args.width, args.height)
         for value in [
             "codex profile | 1/2",
-            "default | mode subscription",
+            "default | mode auto | key CODEX_ICA_API_KEY",
             "work | mode api | key PROBE_PROFILE_KEY",
             "enter apply",
         ]:
@@ -823,7 +826,7 @@ def main() -> int:
             "sign in |",
             "claude | run claude auth login",
             "codex | run codex login",
-            "antigravity | no CLI login",
+            "antigravity | Google sign-in in browser or API key",
             "enter run",
         ]:
             if value not in login_picker:

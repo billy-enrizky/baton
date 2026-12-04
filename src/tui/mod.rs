@@ -941,6 +941,52 @@ impl ProfileField {
     }
 }
 
+/// One field of an API credential recipe. The source picker collects these
+/// before it writes the mode, so API setup is a guided form, not a bare
+/// "set this variable" notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthField {
+    Key,
+    Region,
+    Profile,
+    Endpoint,
+}
+
+impl AuthField {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Key => "api key",
+            Self::Region => "aws region",
+            Self::Profile => "aws profile (optional)",
+            Self::Endpoint => "endpoint",
+        }
+    }
+
+    fn secret(self) -> bool {
+        matches!(self, Self::Key)
+    }
+
+    fn input_limit(self) -> usize {
+        match self {
+            Self::Key => 4096,
+            Self::Region => 64,
+            Self::Profile => 128,
+            Self::Endpoint => 2048,
+        }
+    }
+}
+
+fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
+    use crate::config::ApiSource;
+    match source {
+        ApiSource::Direct => vec![AuthField::Key],
+        ApiSource::Bedrock => vec![AuthField::Region, AuthField::Profile],
+        ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
+            vec![AuthField::Key, AuthField::Endpoint]
+        }
+    }
+}
+
 enum Overlay {
     None,
     Terminal {
@@ -1133,6 +1179,18 @@ enum Overlay {
     },
     LoginPicker {
         selected: usize,
+    },
+    AuthSourcePicker {
+        provider: ProviderId,
+        selected: usize,
+    },
+    AuthValue {
+        provider: ProviderId,
+        source: crate::config::ApiSource,
+        field: AuthField,
+        collected: Vec<String>,
+        value: String,
+        error: Option<String>,
     },
     OrchestratePicker {
         selected: usize,
@@ -1384,10 +1442,15 @@ struct PendingEditorOpen {
 }
 
 /// A provider sign-in that needs the terminal back. The event loop suspends
-/// the TUI, runs the harness login command with inherited stdio, then resumes.
-struct PendingLogin {
-    provider: ProviderId,
-    command: Vec<&'static str>,
+/// the TUI, runs the harness login flow, then resumes.
+enum PendingLogin {
+    Command {
+        provider: ProviderId,
+        command: Vec<&'static str>,
+    },
+    /// Antigravity's sign-in is an ACP `authenticate` request; the server opens
+    /// the browser and answers when the login completes.
+    Antigravity,
 }
 
 struct ShellEvent {
@@ -2062,24 +2125,37 @@ pub fn run_tui(
         }
         if let Some(login) = state.pending_login.take() {
             redraw = true;
-            let PendingLogin { provider, command } = login;
             match suspend_tui(&mut terminal) {
                 Ok(()) => {
-                    println!("running: {}", command.join(" "));
-                    let run_result = std::process::Command::new(command[0])
-                        .args(&command[1..])
-                        .status();
+                    let notice = match login {
+                        PendingLogin::Command { provider, command } => {
+                            println!("running: {}", command.join(" "));
+                            let run_result = std::process::Command::new(command[0])
+                                .args(&command[1..])
+                                .status();
+                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                                Ok(status) if status.success() => {
+                                    format!("{provider} login finished")
+                                }
+                                Ok(status) => format!("{provider} login exited with {status}"),
+                                Err(error) => format!("cannot run {}: {error}", command.join(" ")),
+                            })
+                            .into_owned()
+                        }
+                        PendingLogin::Antigravity => {
+                            println!("opening Antigravity Google sign-in...");
+                            match crate::antigravity_profile::login(&state.home) {
+                                Ok(summary) => summary,
+                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                    "Antigravity login failed: {error}"
+                                ))
+                                .into_owned(),
+                            }
+                        }
+                    };
                     resume_tui(&mut terminal)?;
                     state.banner_cache.borrow_mut().take();
-                    state.notice = Some(match run_result {
-                        Ok(status) if status.success() => format!("{provider} login finished"),
-                        Ok(status) => format!("{provider} login exited with {status}"),
-                        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
-                            "cannot run {}: {error}",
-                            command.join(" ")
-                        ))
-                        .into_owned(),
-                    });
+                    state.notice = Some(notice);
                 }
                 Err(error) => {
                     let _ = resume_tui(&mut terminal);
@@ -10809,6 +10885,158 @@ fn handle_key(
                 state.overlay = Overlay::LoginPicker { selected };
             }
         },
+        Overlay::AuthSourcePicker {
+            provider,
+            mut selected,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!(
+                    "api setup for {} canceled",
+                    provider_label(provider)
+                ));
+            }
+            KeyCode::Up => {
+                let count = auth_source_rows(state, provider).len().max(1);
+                selected = (selected + count - 1) % count;
+                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+            }
+            KeyCode::Down => {
+                let count = auth_source_rows(state, provider).len().max(1);
+                selected = (selected + 1) % count;
+                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+            }
+            KeyCode::Enter => {
+                let rows = auth_source_rows(state, provider);
+                match rows.get(selected).copied() {
+                    Some(AuthSourceRow::Saved) => {
+                        apply_saved_api_mode(state, provider);
+                    }
+                    Some(AuthSourceRow::Source(source)) => {
+                        match crate::config::api_source_available(provider, source) {
+                            Ok(()) => open_auth_value_form(state, provider, source),
+                            Err(reason) => {
+                                state.notice = Some(format!("{}: {reason}", source.label()));
+                                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                            }
+                        }
+                    }
+                    None => {
+                        state.overlay = Overlay::AuthSourcePicker { provider, selected };
+                    }
+                }
+            }
+            _ => {
+                state.overlay = Overlay::AuthSourcePicker { provider, selected };
+            }
+        },
+        Overlay::AuthValue {
+            provider,
+            source,
+            field,
+            mut collected,
+            mut value,
+            error,
+        } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::AuthSourcePicker {
+                    provider,
+                    selected: 0,
+                };
+            }
+            KeyCode::Enter => {
+                let fields = auth_source_fields(source);
+                let index = fields
+                    .iter()
+                    .position(|candidate| *candidate == field)
+                    .unwrap_or(0);
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() && field != AuthField::Profile {
+                    state.overlay = Overlay::AuthValue {
+                        provider,
+                        source,
+                        field,
+                        collected,
+                        value,
+                        error: Some(format!("{} is required", field.label())),
+                    };
+                } else {
+                    collected.push(trimmed);
+                    if index + 1 < fields.len() {
+                        let next = fields[index + 1];
+                        let prefill = auth_field_prefill(state, provider, source, next);
+                        state.overlay = Overlay::AuthValue {
+                            provider,
+                            source,
+                            field: next,
+                            collected,
+                            value: prefill,
+                            error: None,
+                        };
+                    } else {
+                        match apply_api_source(state, provider, source, &collected) {
+                            Ok(()) => state.overlay = Overlay::None,
+                            Err(message) => {
+                                state.overlay = Overlay::AuthValue {
+                                    provider,
+                                    source,
+                                    field,
+                                    collected,
+                                    value,
+                                    error: Some(message),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                value.pop();
+                state.overlay = Overlay::AuthValue {
+                    provider,
+                    source,
+                    field,
+                    collected,
+                    value,
+                    error: None,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                value.clear();
+                state.overlay = Overlay::AuthValue {
+                    provider,
+                    source,
+                    field,
+                    collected,
+                    value,
+                    error: None,
+                };
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && value.chars().count() < field.input_limit() =>
+            {
+                value.push(character);
+                state.overlay = Overlay::AuthValue {
+                    provider,
+                    source,
+                    field,
+                    collected,
+                    value,
+                    error: None,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::AuthValue {
+                    provider,
+                    source,
+                    field,
+                    collected,
+                    value,
+                    error,
+                };
+            }
+        },
         Overlay::OrchestratePicker { mut selected } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -18574,6 +18802,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::AuthSourcePicker { provider, .. } => {
+                auth_source_rows(state, *provider).len() + 4
+            }
+            Overlay::AuthValue { .. } => 8,
             Overlay::ModelPicker { models, filter, .. } => {
                 model_filter_indices(models, filter).len().min(8) + 4
             }
@@ -18938,6 +19170,26 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error.as_deref(),
             ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
+            Overlay::AuthSourcePicker { provider, selected } => {
+                draw_auth_source_picker(frame, chunks[2], state, *provider, *selected)
+            }
+            Overlay::AuthValue {
+                provider,
+                source,
+                field,
+                collected,
+                value,
+                error,
+            } => draw_auth_value(
+                frame,
+                chunks[2],
+                *provider,
+                *source,
+                *field,
+                collected,
+                value,
+                error.as_deref(),
+            ),
             Overlay::OrchestratePicker { selected } => {
                 draw_orchestrate_picker(frame, chunks[2], state, *selected)
             }
@@ -21696,7 +21948,8 @@ fn login_usage() -> String {
 }
 
 /// Queues the harness sign-in for the event loop, which owns the terminal
-/// handle. Antigravity has no CLI login and states its two supported paths.
+/// handle. Each harness runs its own login; Antigravity answers an ACP
+/// `authenticate` request named `oauth-personal`, which opens the browser.
 fn start_login(state: &mut TuiState, provider: ProviderId) {
     state.overlay = Overlay::None;
     if state.running {
@@ -21704,27 +21957,21 @@ fn start_login(state: &mut TuiState, provider: ProviderId) {
         return;
     }
     match crate::cli::login_command(provider) {
-        Some(command) => state.pending_login = Some(PendingLogin { provider, command }),
-        None => {
-            state.notice = Some(
-                "Antigravity has no CLI login: use Google sign-in inside Antigravity, or set GEMINI_API_KEY and run /auth antigravity api"
-                    .into(),
-            );
-        }
+        Some(command) => state.pending_login = Some(PendingLogin::Command { provider, command }),
+        None => state.pending_login = Some(PendingLogin::Antigravity),
     }
 }
 
-fn apply_auth_mode(
-    state: &mut TuiState,
+fn auth_change_blocked(state: &TuiState) -> bool {
+    state.running || state.orchestration_pending
+}
+
+fn resolved_provider_config(
+    state: &TuiState,
     provider: ProviderId,
-    mode: crate::config::AuthMode,
-) -> bool {
-    if state.running || state.orchestration_pending {
-        state.notice = Some("wait for the current work to finish before changing billing".into());
-        return false;
-    }
+) -> crate::config::EffectiveProviderConfig {
     let profile = thread_profile(state, provider);
-    let provider_config = crate::config::resolve_provider_config_pinned(
+    crate::config::resolve_provider_config_pinned(
         provider,
         &state.home,
         std::path::Path::new(&state.thread.cwd),
@@ -21732,14 +21979,256 @@ fn apply_auth_mode(
         None,
         None,
         profile.as_deref(),
+    )
+}
+
+/// Rows of the API source picker. Saved credentials lead the list only when
+/// the resolver already finds a key, so Enter stays a one-keystroke apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthSourceRow {
+    Saved,
+    Source(crate::config::ApiSource),
+}
+
+fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow> {
+    let mut rows = Vec::new();
+    if crate::config::api_credentials_present(&resolved_provider_config(state, provider)) {
+        rows.push(AuthSourceRow::Saved);
+    }
+    rows.extend(
+        crate::config::API_SOURCES
+            .into_iter()
+            .map(AuthSourceRow::Source),
     );
-    if mode == crate::config::AuthMode::Api && provider_config.api_key.is_none() {
-        state.notice = Some(format!(
-            "no API key for {provider}. Set {} in the environment, the harness config, or config.json.",
-            provider_config.api_key_env_name
-        ));
+    rows
+}
+
+fn auth_entry(state: &TuiState, provider: ProviderId) -> Option<crate::config::ProviderAuthFile> {
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let profile = thread_profile(state, provider);
+    crate::config::scoped_auth_entry(&file, provider, profile.as_deref().unwrap_or("default"))
+        .cloned()
+}
+
+fn auth_field_prefill(
+    state: &TuiState,
+    provider: ProviderId,
+    source: crate::config::ApiSource,
+    field: AuthField,
+) -> String {
+    let entry = auth_entry(state, provider);
+    let same_source = entry
+        .as_ref()
+        .and_then(|entry| entry.api_source.as_deref())
+        .and_then(crate::config::ApiSource::parse)
+        == Some(source);
+    match field {
+        AuthField::Key => String::new(),
+        AuthField::Region if same_source => entry
+            .as_ref()
+            .and_then(|entry| entry.api_env.get("AWS_REGION"))
+            .cloned()
+            .unwrap_or_default(),
+        AuthField::Profile if same_source => entry
+            .as_ref()
+            .and_then(|entry| entry.api_env.get("AWS_PROFILE"))
+            .cloned()
+            .unwrap_or_default(),
+        AuthField::Endpoint if same_source => entry
+            .as_ref()
+            .and_then(|entry| {
+                entry.api_base_url.clone().or_else(|| {
+                    crate::config::api_endpoint_env(provider)
+                        .and_then(|name| entry.api_env.get(name).cloned())
+                })
+            })
+            .unwrap_or_else(|| {
+                crate::config::api_source_default_endpoint(provider, source).to_string()
+            }),
+        AuthField::Endpoint => {
+            crate::config::api_source_default_endpoint(provider, source).to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+fn open_auth_value_form(
+    state: &mut TuiState,
+    provider: ProviderId,
+    source: crate::config::ApiSource,
+) {
+    let fields = auth_source_fields(source);
+    let field = fields[0];
+    let value = auth_field_prefill(state, provider, source, field);
+    state.overlay = Overlay::AuthValue {
+        provider,
+        source,
+        field,
+        collected: Vec::new(),
+        value,
+        error: None,
+    };
+}
+
+/// Applies the saved API credentials without rewriting them. This is the
+/// first row of the source picker whenever a key already resolves.
+fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
+    if auth_change_blocked(state) {
+        state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
+    let profile = thread_profile(state, provider);
+    let mut file = match load_config_file_strict(&state.home) {
+        Ok(file) => file.unwrap_or_default(),
+        Err(error) => {
+            state.notice = Some(format!("cannot read config: {error}"));
+            return false;
+        }
+    };
+    crate::config::set_provider_mode_for_profile(
+        &mut file,
+        provider,
+        profile.as_deref(),
+        crate::config::AuthMode::Api,
+    );
+    if let Err(error) = save_config_file(&state.home, &file) {
+        state.notice = Some(format!("cannot save config: {error}"));
+        return false;
+    }
+    state.banner_cache.borrow_mut().take();
+    state.overlay = Overlay::None;
+    state.notice = Some(format!(
+        "{} {}",
+        provider_label(provider),
+        crate::config::describe_auth(&resolved_provider_config(state, provider))
+    ));
+    true
+}
+
+/// Writes the chosen recipe and the API mode together. Nothing is written
+/// until every required field validates, and the key never reaches a notice.
+fn apply_api_source(
+    state: &mut TuiState,
+    provider: ProviderId,
+    source: crate::config::ApiSource,
+    values: &[String],
+) -> Result<(), String> {
+    use crate::config::ApiSource;
+    if auth_change_blocked(state) {
+        return Err("wait for the current work to finish before changing billing".into());
+    }
+    let fields = auth_source_fields(source);
+    let field_value = |wanted: AuthField| -> String {
+        fields
+            .iter()
+            .position(|field| *field == wanted)
+            .and_then(|index| values.get(index))
+            .map(|value| value.trim().to_string())
+            .unwrap_or_default()
+    };
+    let key = crate::config::normalize_inline_api_key(&field_value(AuthField::Key))
+        .map_err(|error| error.to_string())?;
+    let endpoint = crate::config::normalize_custom_endpoint(&field_value(AuthField::Endpoint))
+        .map_err(|error| error.to_string())?;
+    let region = field_value(AuthField::Region);
+    let aws_profile = field_value(AuthField::Profile);
+    match source {
+        ApiSource::Direct => {
+            if key.is_none() {
+                return Err("enter the api key".into());
+            }
+        }
+        ApiSource::Bedrock => {
+            if region.is_empty() {
+                return Err("enter the aws region".into());
+            }
+        }
+        _ => {
+            if key.is_none() {
+                return Err("enter the api key".into());
+            }
+            if endpoint.is_none() {
+                return Err("enter the endpoint".into());
+            }
+        }
+    }
+    let profile = thread_profile(state, provider);
+    let name = profile.clone().unwrap_or_else(|| "default".to_string());
+    let mut file = load_config_file_strict(&state.home)
+        .map_err(|error| format!("cannot read config: {error}"))?
+        .unwrap_or_default();
+    {
+        let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, &name)
+            .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
+        entry.api_key = key;
+        entry.api_base_url = None;
+        entry.api_env.clear();
+        entry.api_source = Some(source.as_str().to_string());
+        match source {
+            ApiSource::Direct => {}
+            ApiSource::Bedrock => {
+                entry
+                    .api_env
+                    .insert("CLAUDE_CODE_USE_BEDROCK".into(), "1".into());
+                entry.api_env.insert("AWS_REGION".into(), region);
+                if !aws_profile.is_empty() {
+                    entry.api_env.insert("AWS_PROFILE".into(), aws_profile);
+                }
+            }
+            ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty => {
+                let endpoint = endpoint.ok_or_else(|| "enter the endpoint".to_string())?;
+                if let Some(env_name) = crate::config::api_endpoint_env(provider) {
+                    entry.api_env.insert(env_name.to_string(), endpoint.clone());
+                } else {
+                    entry.api_base_url = Some(endpoint.clone());
+                }
+                if source == ApiSource::Azure {
+                    entry
+                        .api_env
+                        .insert("AZURE_OPENAI_ENDPOINT".into(), endpoint);
+                }
+            }
+        }
+    }
+    crate::config::set_provider_mode_for_profile(
+        &mut file,
+        provider,
+        profile.as_deref(),
+        crate::config::AuthMode::Api,
+    );
+    save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
+    state.banner_cache.borrow_mut().take();
+    state.notice = Some(format!(
+        "{} api credentials saved ({})",
+        provider_label(provider),
+        source.label()
+    ));
+    Ok(())
+}
+
+fn apply_auth_mode(
+    state: &mut TuiState,
+    provider: ProviderId,
+    mode: crate::config::AuthMode,
+) -> bool {
+    if auth_change_blocked(state) {
+        state.notice = Some("wait for the current work to finish before changing billing".into());
+        return false;
+    }
+    if mode == crate::config::AuthMode::Api {
+        // API setup is interactive: choose where the credential lives, then
+        // fill the fields that recipe needs. No mode is written until then.
+        state.overlay = Overlay::AuthSourcePicker {
+            provider,
+            selected: 0,
+        };
+        state.notice = Some(format!(
+            "api credentials for {} | choose a source",
+            provider_label(provider)
+        ));
+        return true;
+    }
+    let profile = thread_profile(state, provider);
     let mut file = match load_config_file_strict(&state.home) {
         Ok(file) => file.unwrap_or_default(),
         Err(error) => {
@@ -21754,6 +22243,9 @@ fn apply_auth_mode(
     }
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{provider} billing set to {}", mode.as_str()));
+    // Each harness owns its subscription sign-in and opens the browser
+    // itself; switching to the mode starts that flow.
+    start_login(state, provider);
     true
 }
 
@@ -22126,7 +22618,7 @@ fn set_profile_mode(
             None,
             profile,
         );
-        if config.api_key.is_none() {
+        if !crate::config::api_credentials_present(&config) {
             return Err(format!(
                 "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
                 provider_label(provider),
@@ -22336,7 +22828,7 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let detail = match crate::cli::login_command(*provider) {
             Some(command) => format!("run {}", command.join(" ")),
-            None => "no CLI login; Google sign-in or API key".to_string(),
+            None => "Google sign-in in browser or API key".to_string(),
         };
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -22349,6 +22841,159 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         lines.push(Line::styled(
             format!("{cursor} {} | {detail}", provider_label(*provider)),
             style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn api_source_detail(provider: ProviderId, source: crate::config::ApiSource) -> String {
+    use crate::config::ApiSource;
+    match source {
+        ApiSource::Direct => format!("key {} or inline", crate::models::api_key_env(provider)),
+        ApiSource::Bedrock => "AWS credential chain, region required".to_string(),
+        ApiSource::Vercel => format!(
+            "key + endpoint ({}), enter key first",
+            crate::config::api_source_default_endpoint(provider, source)
+        ),
+        ApiSource::Azure => "key + OpenAI-compatible endpoint, enter key first".to_string(),
+        ApiSource::ThirdParty => "key + endpoint, enter key first".to_string(),
+    }
+}
+
+fn draw_auth_source_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    provider: ProviderId,
+    selected: usize,
+) {
+    use crate::config::ApiSource;
+    let rows = auth_source_rows(state, provider);
+    let selected = selected.min(rows.len().saturating_sub(1));
+    let entry = auth_entry(state, provider);
+    let current = entry
+        .as_ref()
+        .and_then(|entry| entry.api_source.as_deref())
+        .and_then(ApiSource::parse);
+    let mut lines = vec![Line::styled(
+        format!(
+            "api credentials | {} | ↑↓ select | enter choose | esc close | {}/{}",
+            provider_label(provider),
+            selected + 1,
+            rows.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, row) in rows.iter().enumerate() {
+        let (marker, label, detail, enabled) = match row {
+            AuthSourceRow::Saved => (
+                "●",
+                "use saved credentials".to_string(),
+                crate::config::describe_auth(&resolved_provider_config(state, provider)),
+                true,
+            ),
+            AuthSourceRow::Source(source) => {
+                let availability = crate::config::api_source_available(provider, *source);
+                let marker = if current == Some(*source) { "●" } else { " " };
+                let detail = match availability {
+                    Ok(()) => api_source_detail(provider, *source),
+                    Err(reason) => format!("unavailable: {reason}"),
+                };
+                (
+                    marker,
+                    source.label().to_string(),
+                    detail,
+                    availability.is_ok(),
+                )
+            }
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if enabled {
+            Style::default().fg(COLORS.muted)
+        } else {
+            Style::default().fg(COLORS.warning)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {marker} {label} | {detail}"),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn auth_value_display(field: AuthField, value: &str) -> String {
+    if field.secret() {
+        if value.is_empty() {
+            String::new()
+        } else {
+            "*".repeat(value.chars().count().min(64))
+        }
+    } else {
+        crate::sanitize::sanitize_terminal_text(value).into_owned()
+    }
+}
+
+fn draw_auth_value(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    provider: ProviderId,
+    source: crate::config::ApiSource,
+    field: AuthField,
+    collected: &[String],
+    value: &str,
+    error: Option<&str>,
+) {
+    let fields = auth_source_fields(source);
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "{} | {} | {}",
+                provider_label(provider),
+                source.label(),
+                field.label()
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "type a value | enter next or save | esc back",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    for (index, spec) in fields.iter().enumerate() {
+        let text = if index < collected.len() {
+            auth_value_display(*spec, &collected[index])
+        } else if *spec == field {
+            format!("{}█", auth_value_display(*spec, value))
+        } else {
+            "(pending)".to_string()
+        };
+        let marker = if *spec == field { ">" } else { " " };
+        let style = if *spec == field {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.text)
+        };
+        lines.push(Line::styled(
+            format!("{marker} {}: {text}", spec.label()),
+            style,
+        ));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
         ));
     }
     let block = Block::default()
@@ -44101,10 +44746,23 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthSourcePicker {
+                provider: ProviderId::Codex,
+                selected: 0
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
         std::env::remove_var("BATON_TEST_CODEX_KEY");
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(notice.contains("codex billing set to api"), "{notice}");
+        assert!(notice.contains("codex api"), "{notice}");
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["codex"].mode,
@@ -44156,10 +44814,23 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthSourcePicker {
+                provider: ProviderId::Grok,
+                selected: 0
+            }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
         std::env::remove_var("BATON_TEST_GROK_KEY");
         assert!(matches!(state.overlay, Overlay::None));
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(notice.contains("grok billing set to api"), "{notice}");
+        assert!(notice.contains("grok api"), "{notice}");
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert_eq!(
             file.providers["grok"].mode,
@@ -44187,10 +44858,21 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
-        assert!(matches!(state.overlay, Overlay::AuthPicker { selected: 7 }));
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthSourcePicker {
+                provider: ProviderId::Grok,
+                selected: 0
+            }
+        ));
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(notice.contains("no API key for grok"), "{notice}");
-        assert!(notice.contains("BATON_TEST_MISSING_GROK_KEY"), "{notice}");
+        assert!(notice.contains("choose a source"), "{notice}");
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("direct API key | key XAI_API_KEY"), "{text}");
+        assert!(
+            text.contains("unavailable: Vercel needs Claude Code or Codex"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -44237,7 +44919,10 @@ mod tests {
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
-        assert!(text.contains("antigravity | no CLI login"), "{text}");
+        assert!(
+            text.contains("antigravity | Google sign-in in browser or API key"),
+            "{text}"
+        );
         assert!(text.contains("enter run"), "{text}");
     }
 
@@ -44255,9 +44940,13 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
         assert!(matches!(state.overlay, Overlay::None));
-        let pending = state.pending_login.as_ref().expect("queued login");
-        assert_eq!(pending.provider, ProviderId::Codex);
-        assert_eq!(pending.command, ["codex", "login"]);
+        match state.pending_login.as_ref().expect("queued login") {
+            PendingLogin::Command { provider, command } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(*command, ["codex", "login"]);
+            }
+            PendingLogin::Antigravity => panic!("expected a CLI login"),
+        }
     }
 
     #[test]
@@ -44274,13 +44963,17 @@ mod tests {
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
         assert!(state.input.is_empty(), "Enter must run the command");
-        let pending = state.pending_login.as_ref().expect("queued login");
-        assert_eq!(pending.provider, ProviderId::Cursor);
-        assert_eq!(pending.command, ["cursor-agent", "login"]);
+        match state.pending_login.as_ref().expect("queued login") {
+            PendingLogin::Command { provider, command } => {
+                assert_eq!(*provider, ProviderId::Cursor);
+                assert_eq!(*command, ["cursor-agent", "login"]);
+            }
+            PendingLogin::Antigravity => panic!("expected a CLI login"),
+        }
     }
 
     #[test]
-    fn login_antigravity_states_both_supported_paths() {
+    fn login_antigravity_queues_the_acp_sign_in() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -44292,11 +44985,337 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
         );
-        assert!(state.pending_login.is_none());
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Antigravity)
+        ));
+    }
+
+    #[test]
+    fn auth_subscription_queues_the_harness_login() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex subscription".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        match state.pending_login.as_ref().expect("queued login") {
+            PendingLogin::Command { provider, command } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(*command, ["codex", "login"]);
+            }
+            PendingLogin::Antigravity => panic!("expected a CLI login"),
+        }
+        assert_eq!(
+            crate::config::resolve_provider_config_pinned(
+                ProviderId::Codex,
+                home.path(),
+                home.path(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .mode,
+            crate::config::AuthMode::Subscription
+        );
+    }
+
+    #[test]
+    fn auth_antigravity_subscription_queues_the_acp_sign_in() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth antigravity subscription".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::Antigravity)
+        ));
+    }
+
+    #[test]
+    fn auth_api_starts_no_login() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(
+            state.pending_login.is_none(),
+            "api mode must not open a login"
+        );
+    }
+
+    fn type_text(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        text: &str,
+    ) {
+        for character in text.chars() {
+            handle_key(
+                state,
+                store,
+                sender,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::empty()),
+            );
+        }
+    }
+
+    #[test]
+    fn auth_api_direct_form_saves_the_key_and_mode() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthSourcePicker {
+                provider: ProviderId::Codex,
+                selected: 0
+            }
+        ));
+        let picker = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(picker.contains("api credentials | codex"), "{picker}");
+        assert!(picker.contains("1/5"), "{picker}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Key,
+                source,
+                ..
+            } => assert_eq!(*source, crate::config::ApiSource::Direct),
+            _ => panic!("expected the key form"),
+        }
+        type_text(&mut state, &store, &sender, "probe-direct-key");
+        let form = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(!form.contains("probe-direct-key"), "{form}");
+        assert!(form.contains("****************"), "{form}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "notice={:?}",
+            state.notice
+        );
         let notice = state.notice.as_deref().unwrap_or("");
-        assert!(notice.contains("Google sign-in"), "{notice}");
-        assert!(notice.contains("GEMINI_API_KEY"), "{notice}");
-        assert!(notice.contains("/auth antigravity api"), "{notice}");
+        assert!(
+            notice.contains("api credentials saved (direct API key)"),
+            "{notice}"
+        );
+        assert!(!notice.contains("probe-direct-key"), "{notice}");
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.api_key.as_deref(), Some("probe-direct-key"));
+        assert_eq!(entry.api_source.as_deref(), Some("direct"));
+        assert!(entry.api_env.is_empty());
+    }
+
+    #[test]
+    fn auth_api_vercel_writes_the_gateway_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "gateway-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Endpoint,
+                value,
+                ..
+            } => assert_eq!(value, "https://ai-gateway.vercel.sh/v1"),
+            other => panic!(
+                "expected the endpoint field, got {other:?}",
+                other = std::any::type_name_of_val(other)
+            ),
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.api_source.as_deref(), Some("vercel"));
+        assert_eq!(entry.api_key.as_deref(), Some("gateway-key"));
+        assert_eq!(
+            entry.api_env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://ai-gateway.vercel.sh/v1")
+        );
+        let effective = crate::config::resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let env = crate::config::provider_auth_env(&effective);
+        assert!(env.contains(&(
+            "OPENAI_BASE_URL".to_string(),
+            "https://ai-gateway.vercel.sh/v1".to_string()
+        )));
+        assert!(env.contains(&("OPENAI_API_KEY".to_string(), "gateway-key".to_string())));
+    }
+
+    #[test]
+    fn auth_api_bedrock_uses_the_aws_chain_without_a_key() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth claude api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Region,
+                ..
+            } => {}
+            _ => panic!("expected the region field"),
+        }
+        type_text(&mut state, &store, &sender, "us-east-1");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Profile,
+                ..
+            } => {}
+            _ => panic!("expected the optional profile field"),
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["claude"];
+        assert_eq!(entry.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(entry.api_source.as_deref(), Some("bedrock"));
+        assert!(entry.api_key.is_none());
+        assert_eq!(
+            entry
+                .api_env
+                .get("CLAUDE_CODE_USE_BEDROCK")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            entry.api_env.get("AWS_REGION").map(String::as_str),
+            Some("us-east-1")
+        );
+        assert!(!entry.api_env.contains_key("AWS_PROFILE"));
+        let effective = crate::config::resolve_provider_config_pinned(
+            ProviderId::Claude,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(crate::config::api_credentials_present(&effective));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("api credentials saved (Amazon Bedrock)"),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn auth_api_form_refuses_an_unsupported_source() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth cursor api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthSourcePicker {
+                provider: ProviderId::Cursor,
+                selected: 1
+            }
+        ));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("Bedrock is a Claude deployment only"),
+            "{notice}"
+        );
+        assert!(!home.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn auth_api_form_requires_a_key() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::AuthValue { error, .. } = &state.overlay else {
+            panic!("expected the key form to stay open");
+        };
+        assert_eq!(error.as_deref(), Some("api key is required"));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file.providers["codex"].mode.is_none());
+        assert!(file.providers["codex"].api_key.is_none());
+    }
+
+    #[test]
+    fn auth_api_setup_waits_for_a_running_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("wait for the current work"), "{notice}");
     }
 
     #[test]

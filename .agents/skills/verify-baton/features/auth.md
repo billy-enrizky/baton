@@ -4,7 +4,10 @@
 - `/auth` opens a scrollable picker with a subscription row and an API row for every harness in `PROVIDERS`.
 - An API row names the configured key variable and whether it resolves, for example `key CODEX_ICA_API_KEY` or `missing XAI_API_KEY`.
 - The current mode carries a `●` marker, only the selected row carries `❯`, and the header always shows the selected position and the total, for example `1/12`.
-- Enter applies a valid choice and closes the picker. A missing API key or a malformed `config.json` keeps the picker open and names the exact variable or parse error.
+- Enter on a subscription row saves the mode and starts that harness's own sign-in. Codex runs `codex login`, Claude Code runs `claude auth login`, Cursor runs `cursor-agent login`, Grok runs `grok login`, OpenCode runs `opencode auth login`, and Antigravity answers the ACP `authenticate` request named `oauth-personal`. Each harness opens its browser when its login needs one.
+- Enter on an API row opens the API source picker instead of writing a mode: `use saved credentials` when a key already resolves, then `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`. A source that the harness cannot use stays visible with its reason, for example `Amazon Bedrock | unavailable: Bedrock is a Claude deployment only`.
+- Every source opens a masked form. Direct collects the key. Bedrock collects the AWS region and an optional profile. Vercel, Azure, and third-party collect the key and an endpoint, with the Vercel endpoint prefilled. Nothing is written until every required field validates, and a submitted recipe writes `apiKey` or `apiEnv`, `apiSource`, and the API mode together.
+- A malformed `config.json` keeps the picker open and names the parse error.
 - `/auth <provider>` opens a two-row picker for that provider with the current mode marked. `/auth <provider> subscription|api` writes the same mode without opening the picker. Completion lists all twelve choices.
 - The completion list paints one cursor. On an untouched `/auth ` list, Enter opens the bare picker; after Up or Down, Enter completes the highlighted row instead of running the bare command.
 - `/auth` and `/auth <provider>` stay readable while work is running, but a write refuses until it ends. `/auth <provider> <mode> extra` is a usage error rather than a silent partial write.
@@ -17,13 +20,13 @@ The picker had twelve rows but a fixed nine-line box. Grok, OpenCode, and Antigr
 
 ## Goals and non-goals
 
-Goals: one view that lists every provider and mode, names the key variable, refuses unavailable API mode without losing the picker, and never overwrites a malformed config. The selected row must stay visible for all twelve choices. The route into the picker must honor both an explicit completion selection and the bare command, and it must not silently change the billing source while a turn or orchestration is live. The CLI and TUI must share the strict read-modify-write behavior and the same provider list.
+Goals: one view that lists every provider and mode, names the key variable, turns subscription into the harness sign-in, turns API into a guided credential recipe, keeps an unavailable source explainable without losing the picker, and never overwrites a malformed config. The selected row must stay visible for all twelve choices. The route into the picker must honor both an explicit completion selection and the bare command, and it must not silently change the billing source while a turn or orchestration is live. The CLI and TUI must share the strict read-modify-write behavior and the same provider list.
 
-Non-goals: provider login, endpoint editing, key entry, keychain integration, cost estimation, or changing the harness-native environment variable. Named profiles are in scope for selection through `/profile`, not for creation or editing here.
+Non-goals: keychain integration, cost estimation, or changing the harness-native environment variable outside the recipe. Named profiles are in scope for selection through `/profile`, not for creation or editing here; the recipe writes to the active entry.
 
 ## Proposed architecture
 
-`auth_choices` yields the twelve `(provider, mode)` pairs from `PROVIDERS`. The overlay height is `min(12 + 3, terminal height - transcript minimum - composer - notice - status)`, and `draw_auth_picker` windows that many rows around the selection. A terminal with room shows every choice; a short one scrolls with the selected row visible. `apply_auth_mode` is the TUI write path. It refuses while a turn or orchestration is live, resolves the effective config, refuses API mode when no key resolves, loads `config.json` with `load_config_file_strict`, writes the mode, and invalidates the banner cache. The command and the picker Enter both call it. The `/auth` handler rejects more than two arguments, and the composer completes the arrow-selected row before considering the bare command complete. The CLI `baton auth <provider> <mode>` uses the same strict loader, and its unknown-provider error names every built-in.
+`auth_choices` yields the twelve `(provider, mode)` pairs from `PROVIDERS`. A subscription choice writes the mode with `set_provider_mode_for_profile` and then calls `start_login`, which queues either the harness command or the Antigravity ACP login for the event loop. An API choice opens `AuthSourcePicker`; `api_source_available` decides whether a row applies, `AuthValue` collects one field at a time, and `apply_api_source` validates the whole recipe before it writes `apiKey`, `apiBaseUrl`, `apiEnv`, `apiSource`, and the API mode in one strict save. `provider_auth_env` passes `apiEnv` first and then the resolved key and endpoint, so explicit fields win. The overlay height is `min(12 + 3, terminal height - transcript minimum - composer - notice - status)`, and `draw_auth_picker` windows that many rows around the selection. A terminal with room shows every choice; a short one scrolls with the selected row visible. `apply_auth_mode` is the TUI write path. It refuses while a turn or orchestration is live, resolves the effective config, refuses API mode when no key resolves, loads `config.json` with `load_config_file_strict`, writes the mode, and invalidates the banner cache. The command and the picker Enter both call it. The `/auth` handler rejects more than two arguments, and the composer completes the arrow-selected row before considering the bare command complete. The CLI `baton auth <provider> <mode>` uses the same strict loader, and its unknown-provider error names every built-in.
 
 `/auth <provider>` opens the scoped picker and writes nothing until a row is chosen. Completion derives its choices from the same provider list, and the usage notice names every provider.
 
@@ -54,13 +57,21 @@ The tests prove that a tall terminal shows every provider and a short one scroll
 uv run --no-project python .agents/skills/verify-baton/scripts/slash_probe.py \
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence/auth-probe
+uv run --no-project python .agents/skills/verify-baton/scripts/auth_login_probe.py \
+  --binary target/debug/baton --provider antigravity
+uv run --no-project python .agents/skills/verify-baton/scripts/auth_api_probe.py \
+  --binary target/debug/baton
 ```
 
-The probe filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode | 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, applies `codex api`, checks the persisted mode, runs `/auth codex` and requires the scoped `codex billing` picker with the api row marked and an unchanged config, selects `grok api` without a key, and requires the picker to stay open with `no API key for grok` and the missing XAI key row.
+`slash_probe.py` filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode | 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, opens `codex api` and requires the five source rows without a mode write, runs `/auth codex` and requires the scoped `codex billing` picker with an unchanged config, selects `grok api` without a key, and requires the source picker with the direct XAI row.
+
+`auth_login_probe.py` seeds a fake harness on `PATH`, types `/auth <provider> subscription`, and requires the login command or the Antigravity `authenticate` request, the finished notice, and the saved mode. `auth_api_probe.py` walks the real source picker for a direct key, the Vercel gateway, and Bedrock, requires masked input, and checks the stored `config.json`, including owner-only permissions and the absence of every raw key in the transcript.
 
 ## Risks and mitigations
 
 - A key can be set in `config.json`, the harness config, or the environment. The picker reads the resolved value and names the configured source variable, so it does not guess where a missing key should live.
+- Bedrock has no API key of its own. `api_credentials_present` treats the Bedrock recipe as configured, and the AWS credential chain decides whether the turn succeeds.
+- A gateway can reject the harness's auth header even when the endpoint resolves. The recipe stores what the user confirmed; a failed turn names the harness error instead of hiding it.
 - A live turn already resolved its auth environment. The write helper refuses until the turn and any orchestration end, so the banner and the child process cannot disagree. Read-only `/auth` queries still work.
 - A profile switch is refused under the same guard. The switch applies to the next turn; a running turn keeps the credential it resolved.
 - `load_config_file_strict` rejects malformed JSON. The picker stays open so the user can fix the file instead of losing its contents.

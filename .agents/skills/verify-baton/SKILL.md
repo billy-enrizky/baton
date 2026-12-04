@@ -92,6 +92,8 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
+| Subscription sign-in from `/auth` | `scripts/auth_login_probe.py` | zero, uses a fake harness binary |
+| Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |
 | Codex user-input questions | `scripts/question_probe.py` | zero, fake Codex app-server |

@@ -236,4 +236,148 @@ mod tests {
             fs::canonicalize(user).unwrap()
         );
     }
+
+    #[cfg(unix)]
+    fn fake_agy(script: &str) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let binary = dir.path().join("agy");
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        (dir, binary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_answers_the_acp_authenticate_request() {
+        let home = tempdir().unwrap();
+        let (_bin_home, binary) = fake_agy(
+            "#!/bin/sh\nread -r init\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r auth\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"_meta\":{\"antigravity\":{\"tier\":{\"name\":\"Google AI Pro\"}}}}}'\n",
+        );
+
+        let summary = login_with_binary(home.path(), &binary).unwrap();
+
+        assert_eq!(summary, "Antigravity login finished (Google AI Pro)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_reports_an_acp_error() {
+        let home = tempdir().unwrap();
+        let (_bin_home, binary) = fake_agy(
+            "#!/bin/sh\nread -r init\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r auth\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"canceled\"}}'\n",
+        );
+
+        let error = login_with_binary(home.path(), &binary).unwrap_err();
+
+        assert!(error.to_string().contains("canceled"), "{error}");
+    }
+}
+
+/// Runs Antigravity's own Google sign-in through its ACP `authenticate`
+/// request. The ACP server opens the browser; the call returns when the login
+/// completes, with the reported tier when the server names one.
+pub fn login(home: &Path) -> Result<String> {
+    login_with_binary(home, Path::new("agy"))
+}
+
+pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
+    let profile = home.join("antigravity").join("gemini");
+    fs::create_dir_all(&profile).context("create Antigravity profile")?;
+    let _ = prepare(&profile);
+    let mut command = std::process::Command::new(binary);
+    command
+        .args(["acp", "--gemini-dir"])
+        .arg(&profile)
+        .args(["--app-data-dir", "antigravity-acp"]);
+    command
+        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("GEMINI_HOME", &profile)
+        // A subscription sign-in must not borrow an API key from the shell.
+        .env_remove("GEMINI_API_KEY")
+        .env_remove("GOOGLE_API_KEY")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().context("start Antigravity login")?;
+    let stdout = child.stdout.take().context("Antigravity stdout")?;
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stdout).lines() {
+            match line {
+                Ok(line) => {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let mut stdin = child.stdin.take().context("Antigravity stdin")?;
+    let mut send = |value: serde_json::Value| -> Result<()> {
+        use std::io::Write;
+        writeln!(stdin, "{value}").context("write Antigravity request")?;
+        stdin.flush().context("flush Antigravity request")?;
+        Ok(())
+    };
+    let initialized = send(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 2,
+            "clientCapabilities": { "fs": { "readTextFile": true, "writeTextFile": false }, "terminal": false },
+            "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
+        }
+    }));
+    let result = (|| -> Result<String> {
+        initialized?;
+        wait_for_response(&receiver, 1, std::time::Duration::from_secs(20))?;
+        send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": { "methodId": "oauth-personal" }
+        }))?;
+        let response = wait_for_response(&receiver, 2, std::time::Duration::from_secs(300))?;
+        let tier = response
+            .pointer("/result/_meta/antigravity/tier/name")
+            .and_then(|value| value.as_str());
+        Ok(match tier {
+            Some(name) => format!("Antigravity login finished ({name})"),
+            None => "Antigravity login finished".to_string(),
+        })
+    })();
+    let _ = child.kill();
+    let _ = child.wait();
+    result
+}
+
+fn wait_for_response(
+    receiver: &std::sync::mpsc::Receiver<String>,
+    id: i64,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("Antigravity did not answer the login request in time");
+        }
+        let Ok(line) = receiver.recv_timeout(remaining) else {
+            anyhow::bail!("Antigravity closed before answering the login request");
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if value.get("id").and_then(|value| value.as_i64()) != Some(id) {
+            continue;
+        }
+        if let Some(error) = value.get("error") {
+            anyhow::bail!("Antigravity login failed: {error}");
+        }
+        return Ok(value);
+    }
 }

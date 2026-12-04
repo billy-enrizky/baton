@@ -259,7 +259,7 @@ baton worktrees --clean [--force] [--run <id>]
 
 `--max-tasks` accepts 1 to 16. `--integrate` merges approved worker branches. `--open-prs` pushes each approved branch and opens one pull request.
 
-`baton runs wait` opens the store read-only and polls until the run leaves `running`, then prints the report. A timeout exits 1; `--json` carries `timed_out: true` and the current status. `baton runs settle` records a final status for a run that nothing is driving. Statuses are `completed`, `partial`, `failed`, `cancelled`, `needs_review`, and `needs_input`. `completed` is refused unless every task completed and no turn is open. Any other status closes open tasks and turns first. A run whose recorded owner is still alive needs `--force`.
+`baton runs wait` opens the store read-only and polls until the run leaves `running`, then prints the report. `--timeout-seconds` defaults to 600 and accepts 1 to 3600. A timeout exits 1; `--json` carries `timed_out: true` and the current status, and writes a readiness line to stderr so stdout stays one JSON object. `baton runs settle` records a final status for a run that nothing is driving. Statuses are `completed`, `partial`, `failed`, `cancelled`, `needs_review`, and `needs_input`. `completed` is refused unless every task completed and no turn is open. Any other status closes open tasks and turns first. A run whose recorded owner is still alive needs `--force`.
 
 ## Files, memory, and data
 

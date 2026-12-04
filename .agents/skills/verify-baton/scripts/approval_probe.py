@@ -118,7 +118,7 @@ for line in sys.stdin:
                     ],
                 },
             })
-        else:
+        elif turn_count == 3:
             send({
                 "jsonrpc": "2.0",
                 "id": 9003,
@@ -139,12 +139,30 @@ for line in sys.stdin:
                     }],
                 },
             })
-    elif request_id in {9001, 9002, 9003}:
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": 9004,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "acp-approval-1",
+                    "toolCall": {
+                        "toolCallId": "interaction_duplicate",
+                        "title": "Pick one",
+                    },
+                    "options": [
+                        {"optionId": "opt-one", "name": "Same label", "kind": "allow_once"},
+                        {"optionId": "opt-two", "name": "Same label", "kind": "allow_once"},
+                    ],
+                },
+            })
+    elif request_id in {9001, 9002, 9003, 9004}:
         record(frame)
         text = {
             9001: "approval handled",
             9002: "question handled",
             9003: "multi question handled",
+            9004: "duplicate question handled",
         }[request_id]
         send({
             "jsonrpc": "2.0",
@@ -251,6 +269,7 @@ def main() -> int:
     selected = None
     question_selected = None
     multi_answers = None
+    duplicate_selected = None
     approval_events = None
     question_events = None
     try:
@@ -366,6 +385,44 @@ def main() -> int:
             multi_after_text + "\n"
         )
 
+        os.write(master, b"ask duplicate labels\r")
+        if not wait_for_screen(
+            master,
+            "Pick one",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("TUI did not show the duplicate-label question")
+        if not wait_for_screen(
+            master, "Same label [opt-two]", 8.0, args.width, args.height, transcript
+        ):
+            raise RuntimeError("duplicate-label question did not list distinct labels")
+        pump(master, 0.3, transcript)
+        duplicate = Screen(args.width, args.height)
+        duplicate.feed(bytes(transcript).decode("utf-8", "replace"))
+        duplicate_text = "\n".join(duplicate.lines())
+        (evidence / "screen-duplicate-question.txt").write_text(duplicate_text + "\n")
+
+        os.write(master, b"\x1b[B\r")
+        if not wait_for_screen(
+            master,
+            "duplicate question handled",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the fake ACP agent did not receive the duplicate-label answer")
+        pump(master, 0.5, transcript)
+        duplicate_after = Screen(args.width, args.height)
+        duplicate_after.feed(bytes(transcript).decode("utf-8", "replace"))
+        duplicate_after_text = "\n".join(duplicate_after.lines())
+        (evidence / "screen-duplicate-after.txt").write_text(
+            duplicate_after_text + "\n"
+        )
+
         audit = subprocess.run(
             [str(binary), "audit", "list", "--json"],
             env=env,
@@ -402,9 +459,9 @@ def main() -> int:
         question_events = [
             event for event in events if event["action"] == "question.answer"
         ]
-        if len(question_events) != 2:
+        if len(question_events) != 3:
             raise RuntimeError(
-                f"expected two question.answer rows, found {len(question_events)}"
+                f"expected three question.answer rows, found {len(question_events)}"
             )
         for event in question_events:
             if event["actor"] != "tui" or event["scope"] != "approve":
@@ -434,11 +491,21 @@ def main() -> int:
                         .get("answers", {})
                         .get("Which release features?")
                     )
+                if frame.get("id") == 9004 and outcome.get("outcome") == "selected":
+                    duplicate_selected = outcome.get("optionId")
         choices = ["Allow once", "Always allow", "Reject"]
         missing = [choice for choice in choices if choice not in before_text]
         question_choices = ["Which database should the service use?", "Postgres", "SQLite"]
         missing.extend(
             choice for choice in question_choices if choice not in question_text
+        )
+        duplicate_choices = [
+            "Pick one",
+            "Same label [opt-one]",
+            "Same label [opt-two]",
+        ]
+        missing.extend(
+            choice for choice in duplicate_choices if choice not in duplicate_text
         )
         multi_choices = [
             "[x] CI",
@@ -455,13 +522,15 @@ def main() -> int:
             and approval_events is not None
             and len(approval_events) == 1
             and question_events is not None
-            and len(question_events) == 2
+            and len(question_events) == 3
             and selected == "opt-reject"
             and question_selected == "opt-sqlite"
             and multi_answers == ["CI", "Installer"]
+            and duplicate_selected == "opt-two"
             and "approval handled" in after_text
             and "question handled" in question_after_text
             and "multi question handled" in multi_after_text
+            and "duplicate question handled" in duplicate_after_text
         )
         if missing:
             error = f"missing choices: {missing}"
@@ -473,12 +542,18 @@ def main() -> int:
             )
         elif multi_answers != ["CI", "Installer"]:
             error = f"multi-select answers were {multi_answers!r}"
+        elif duplicate_selected != "opt-two":
+            error = (
+                f"duplicate-label option was {duplicate_selected!r}, expected 'opt-two'"
+            )
         elif "approval handled" not in after_text:
             error = "the completed turn is missing from the final screen"
         elif "question handled" not in question_after_text:
             error = "the answered question is missing from the final screen"
         elif "multi question handled" not in multi_after_text:
             error = "the answered multi-select question is missing from the final screen"
+        elif "duplicate question handled" not in duplicate_after_text:
+            error = "the answered duplicate-label question is missing from the final screen"
     except Exception as caught:  # noqa: BLE001
         error = str(caught)
     finally:
@@ -497,6 +572,7 @@ def main() -> int:
             "selected": selected,
             "question_selected": question_selected,
             "multi_answers": multi_answers,
+            "duplicate_selected": duplicate_selected,
             "approval_events": len(approval_events or []),
             "question_events": len(question_events or []),
             "error": error,

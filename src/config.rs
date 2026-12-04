@@ -1077,10 +1077,7 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
     let env_key_present = api_env_key_present(provider, &config.api_env);
     let env_endpoint_present = api_endpoint_present(&config);
     let key_present = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
-    let key_source = if config.mode == AuthMode::Api
-        && env_key_present
-        && matches!(key_source, ApiKeySource::Missing)
-    {
+    let key_source = if config.mode == AuthMode::Api && env_key_present {
         ApiKeySource::Recipe
     } else {
         key_source
@@ -2316,6 +2313,35 @@ mod tests {
         auth.api_env
             .insert("AWS_REGION".to_string(), "us-east-1".to_string());
         assert!(!api_credentials_present(&auth));
+    }
+
+    #[test]
+    fn a_recipe_key_source_wins_an_inline_key() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","api_key":"inline-key","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","apiEnv":{"OPENAI_API_KEY":"recipe-key"}}}"#,
+        )
+        .unwrap();
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Recipe);
+        assert!(secret.key_present);
+        let config = resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let env = provider_auth_env(&config);
+        let key = env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "OPENAI_API_KEY")
+            .unwrap();
+        assert_eq!(key.1, "recipe-key");
     }
 
     #[test]

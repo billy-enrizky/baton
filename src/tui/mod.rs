@@ -987,8 +987,15 @@ fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|error| error.to_string()),
         AuthField::Region => {
-            if value.trim().is_empty() {
+            let value = value.trim();
+            if value.is_empty() {
                 return Err("aws region is required".into());
+            }
+            if value
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err("the aws region must not contain spaces or control characters".into());
             }
             Ok(())
         }
@@ -1002,6 +1009,20 @@ fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Variables a recipe owns. Rotating a key removes only these, so unrelated
+/// gateway settings such as custom headers survive.
+fn recipe_env_names(provider: ProviderId) -> Vec<&'static str> {
+    let mut names = vec![
+        "CLAUDE_CODE_USE_BEDROCK",
+        "AWS_REGION",
+        "AWS_PROFILE",
+        "AZURE_OPENAI_ENDPOINT",
+    ];
+    names.extend(crate::config::api_endpoint_env(provider));
+    names.extend(crate::models::base_url_envs(provider));
+    names
 }
 
 fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
@@ -2246,7 +2267,15 @@ pub fn run_tui(
                     Event::Key(key) => {
                         if key.kind == KeyEventKind::Press {
                             if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
-                                if input_owns_secret(&state) {
+                                if input_owns_secret(&state)
+                                    || matches!(
+                                        &state.overlay,
+                                        Overlay::AuthValue {
+                                            field: AuthField::Endpoint,
+                                            ..
+                                        }
+                                    )
+                                {
                                     eprintln!("baton key: <redacted secret field>");
                                 } else {
                                     eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
@@ -22071,27 +22100,39 @@ fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow
     rows
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuthTarget {
+    Provider,
+    Profile(String),
+}
+
 /// The entry a turn would use: the thread pin first, then the global active
-/// profile, then the provider entry. Recipes must write the same entry the
-/// resolver reads.
-fn auth_target_profile(
+/// profile, then the provider entry. An empty or deleted pin selects the
+/// provider entry explicitly, so it never falls back to a named profile.
+fn auth_target(
     state: &TuiState,
     provider: ProviderId,
     file: &crate::config::BatonConfigFile,
-) -> Option<String> {
+) -> AuthTarget {
     match thread_profile(state, provider) {
-        Some(name) if name.is_empty() => None,
-        Some(name) if crate::config::profile_entry(file, provider, &name).is_some() => Some(name),
-        Some(_) => None,
-        None => crate::config::active_profile_name(file, provider),
+        Some(name) if name.is_empty() => AuthTarget::Provider,
+        Some(name) if crate::config::profile_entry(file, provider, &name).is_some() => {
+            AuthTarget::Profile(name)
+        }
+        Some(_) => AuthTarget::Provider,
+        None => crate::config::active_profile_name(file, provider)
+            .map(AuthTarget::Profile)
+            .unwrap_or(AuthTarget::Provider),
     }
 }
 
 fn auth_entry(state: &TuiState, provider: ProviderId) -> Option<crate::config::ProviderAuthFile> {
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let profile = auth_target_profile(state, provider, &file);
-    crate::config::scoped_auth_entry(&file, provider, profile.as_deref().unwrap_or("default"))
-        .cloned()
+    let name = match auth_target(state, provider, &file) {
+        AuthTarget::Provider => "default".to_string(),
+        AuthTarget::Profile(name) => name,
+    };
+    crate::config::scoped_auth_entry(&file, provider, &name).cloned()
 }
 
 fn auth_field_prefill(
@@ -22168,7 +22209,10 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
             return false;
         }
     };
-    let profile = auth_target_profile(state, provider, &file);
+    let profile = match auth_target(state, provider, &file) {
+        AuthTarget::Provider => Some(String::new()),
+        AuthTarget::Profile(name) => Some(name),
+    };
     crate::config::set_provider_mode_for_profile(
         &mut file,
         provider,
@@ -22239,14 +22283,18 @@ fn apply_api_source(
     let mut file = load_config_file_strict(&state.home)
         .map_err(|error| format!("cannot read config: {error}"))?
         .unwrap_or_default();
-    let profile = auth_target_profile(state, provider, &file);
-    let name = profile.clone().unwrap_or_else(|| "default".to_string());
+    let (profile, name) = match auth_target(state, provider, &file) {
+        AuthTarget::Provider => (Some(String::new()), "default".to_string()),
+        AuthTarget::Profile(name) => (Some(name.clone()), name),
+    };
     {
         let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, &name)
             .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
         entry.api_key = key;
         entry.api_base_url = None;
-        entry.api_env.clear();
+        for name in recipe_env_names(provider) {
+            entry.api_env.remove(name);
+        }
         entry.api_source = Some(source.as_str().to_string());
         match source {
             ApiSource::Direct => {}
@@ -22319,7 +22367,10 @@ fn apply_auth_mode(
             return false;
         }
     };
-    let profile = auth_target_profile(state, provider, &file);
+    let profile = match auth_target(state, provider, &file) {
+        AuthTarget::Provider => Some(String::new()),
+        AuthTarget::Profile(name) => Some(name),
+    };
     crate::config::set_provider_mode_for_profile(&mut file, provider, profile.as_deref(), mode);
     if let Err(error) = save_config_file(&state.home, &file) {
         state.notice = Some(format!("cannot save config: {error}"));
@@ -22770,6 +22821,12 @@ fn set_profile_mode(
                 "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
                 provider_label(provider),
                 config.api_key_env_name
+            ));
+        }
+        if !crate::config::api_recipe_ready(&config) {
+            return Err(format!(
+                "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
+                provider_label(provider)
             ));
         }
     }
@@ -45343,6 +45400,11 @@ mod tests {
     #[test]
     fn auth_api_bedrock_uses_the_aws_chain_without_a_key() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"claude":{"apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY"}}"#,
+        )
+        .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -45405,6 +45467,11 @@ mod tests {
     #[test]
     fn auth_api_form_rejects_a_profile_with_spaces() {
         let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"claude":{"apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY"}}"#,
+        )
+        .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -45673,7 +45740,10 @@ mod tests {
             .unwrap()
             .set_thread_profile(&state.thread.id, ProviderId::Codex, "ghost")
             .unwrap();
-        assert_eq!(auth_target_profile(&state, ProviderId::Codex, &file), None);
+        assert_eq!(
+            auth_target(&state, ProviderId::Codex, &file),
+            AuthTarget::Provider
+        );
         state
             .store
             .lock()
@@ -45681,8 +45751,8 @@ mod tests {
             .set_thread_profile(&state.thread.id, ProviderId::Codex, "work")
             .unwrap();
         assert_eq!(
-            auth_target_profile(&state, ProviderId::Codex, &file),
-            Some("work".to_string())
+            auth_target(&state, ProviderId::Codex, &file),
+            AuthTarget::Profile("work".to_string())
         );
         state
             .store
@@ -45690,7 +45760,10 @@ mod tests {
             .unwrap()
             .set_thread_profile(&state.thread.id, ProviderId::Codex, "")
             .unwrap();
-        assert_eq!(auth_target_profile(&state, ProviderId::Codex, &file), None);
+        assert_eq!(
+            auth_target(&state, ProviderId::Codex, &file),
+            AuthTarget::Provider
+        );
     }
 
     #[test]
@@ -45827,6 +45900,122 @@ mod tests {
         assert!(!file.providers["codex"]
             .api_env
             .contains_key("OPENAI_BASE_URL"));
+    }
+
+    #[test]
+    fn auth_api_form_rejects_a_region_with_spaces() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"claude":{"apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth claude api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "us east 1");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue { field, error, .. } => {
+                assert_eq!(*field, AuthField::Region);
+                assert!(
+                    error.as_deref().unwrap_or("").contains("spaces"),
+                    "{error:?}"
+                );
+            }
+            _ => panic!("expected the region field to stay open"),
+        }
+    }
+
+    #[test]
+    fn auth_api_recipe_honors_an_explicit_default_pin() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"},"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription","apiKeyEnv":"BATON_TEST_ABSENT_WORK_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state
+            .store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&state.thread.id, ProviderId::Codex, "")
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "default-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["codex"].api_key.as_deref(),
+            Some("default-key")
+        );
+        assert!(file.profiles["codex"]["work"].api_key.is_none());
+    }
+
+    #[test]
+    fn auth_api_recipe_preserves_unrelated_api_env() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","apiSource":"vercel","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","api_env":{"OPENAI_BASE_URL":"https://old.test/v1","CUSTOM_HEADERS":"x-demo: 1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "new-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["codex"]
+                .api_env
+                .get("CUSTOM_HEADERS")
+                .map(String::as_str),
+            Some("x-demo: 1")
+        );
+        assert_eq!(file.providers["codex"].api_key.as_deref(), Some("new-key"));
+    }
+
+    #[test]
+    fn profile_api_mode_requires_a_ready_recipe() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"subscription","apiSource":"vercel","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","api_env":{"OPENAI_API_KEY":"gateway-key"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        for name in ["OPENAI_BASE_URL", "AZURE_OPENAI_ENDPOINT"] {
+            if std::env::var(name).is_ok() {
+                return; // the ambient endpoint would make the recipe ready
+            }
+        }
+        let error = set_profile_mode(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            crate::config::AuthMode::Api,
+        )
+        .unwrap_err();
+        assert!(error.contains("missing its endpoint"), "{error}");
     }
 
     #[test]

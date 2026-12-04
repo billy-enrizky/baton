@@ -2457,6 +2457,8 @@ fn main_result(started: Instant) -> Result<()> {
                                     Some(source) => format!("ready ({})", source.label()),
                                     None => "key set".to_string(),
                                 }
+                            } else if row.key_present {
+                                "endpoint missing".to_string()
                             } else {
                                 "key missing".to_string()
                             };

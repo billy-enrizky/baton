@@ -515,6 +515,8 @@ fn auth_cli_reads_recipe_readiness() {
     .unwrap();
     let refused = Command::new(env!("CARGO_BIN_EXE_baton"))
         .env("BATON_HOME", endpoint_home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("AZURE_OPENAI_ENDPOINT")
         .args(["auth", "codex", "api"])
         .output()
         .unwrap();

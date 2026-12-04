@@ -14739,10 +14739,36 @@ fn retry_blocked_reason(
             ));
         }
         Some(ThreadOpenWork::Orchestration) => {
-            return Ok(Some(
-                "this thread is part of a running orchestration; inspect /runs and wait for it to finish before retrying"
+            let stale = {
+                let guard = store.lock().unwrap();
+                guard
+                    .orchestration_task_for_thread(&state.thread.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|task| {
+                        guard
+                            .find_orchestration_runs(&task.run_id)
+                            .ok()
+                            .and_then(|rows| rows.into_iter().find(|run| run.id == task.run_id))
+                    })
+                    .filter(|run| {
+                        run.status == "running"
+                            && run.owner_pid.is_none_or(|pid| {
+                                !crate::process::process_identity_alive(
+                                    pid,
+                                    run.owner_start.as_deref(),
+                                )
+                            })
+                    })
+            };
+            return Ok(Some(match stale {
+                Some(run) => format!(
+                    "run {} has no live owner; open /runs, open the run, and press x to settle it before retrying",
+                    &run.id[..8.min(run.id.len())]
+                ),
+                None => "this thread is part of a running orchestration; inspect /runs and wait for it to finish before retrying"
                     .into(),
-            ));
+            }));
         }
         None => {}
     }
@@ -22358,19 +22384,27 @@ fn open_runs_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, includ
     }
     let choices: Vec<RunChoice> = runs
         .iter()
-        .map(|run| RunChoice {
-            id: run.id.clone(),
-            label: format!(
-                "{}  {:<9}  {}{}",
-                &run.id[..8.min(run.id.len())],
-                run.status,
-                run.summary.as_deref().unwrap_or(&run.goal),
-                if run.archived_at.is_some() {
-                    " (archived)"
-                } else {
-                    ""
-                }
-            ),
+        .map(|run| {
+            let stale = run.status == "running"
+                && run.owner_pid.is_none_or(|pid| {
+                    !crate::process::process_identity_alive(pid, run.owner_start.as_deref())
+                });
+            RunChoice {
+                id: run.id.clone(),
+                label: format!(
+                    "{}  {:<9}  {}{}",
+                    &run.id[..8.min(run.id.len())],
+                    run.status,
+                    run.summary.as_deref().unwrap_or(&run.goal),
+                    if run.archived_at.is_some() {
+                        " (archived)"
+                    } else if stale {
+                        " (stale)"
+                    } else {
+                        ""
+                    }
+                ),
+            }
         })
         .collect();
     state.overlay = Overlay::RunPicker {
@@ -28911,10 +28945,39 @@ mod tests {
             key(KeyCode::Enter),
         );
         assert!(engine_command_receiver.try_recv().is_err());
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("has no live owner"), "{notice}");
+        assert!(notice.contains("press x to settle it"), "{notice}");
+        assert!(notice.contains("ownerles"), "{notice}");
+
+        state.overlay = Overlay::None;
+        seed_running_task(&store, "live-owner", &thread_id, Some(std::process::id()));
+        handle_command(&mut state, &store, &engine_command_sender, "/retry 1");
+        assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(
             state.notice.as_deref(),
             Some("this thread is part of a running orchestration; inspect /runs and wait for it to finish before retrying")
         );
+    }
+
+    #[test]
+    fn runs_picker_marks_a_run_without_a_live_owner_as_stale() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        seed_running_task(&store, "stale-run", &thread_id, None);
+        open_runs_picker(&mut state, &store, true);
+        let Overlay::RunPicker { runs, .. } = &state.overlay else {
+            panic!("expected the runs picker");
+        };
+        assert!(
+            runs.iter().any(|run| run.label.contains("(stale)")),
+            "{:?}",
+            runs.iter().map(|run| &run.label).collect::<Vec<_>>()
+        );
+        let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(rendered.contains("(stale)"), "{rendered}");
     }
 
     #[test]

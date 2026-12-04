@@ -219,6 +219,13 @@ pub fn active_profile_entry(
     Some((name.as_str(), auth))
 }
 
+/// The named profile the global choice selects for a provider. A missing,
+/// unsafe, or deleted name returns None so callers fall back to the provider
+/// entry, the same way the resolver does.
+pub fn active_profile_name(file: &BatonConfigFile, provider: ProviderId) -> Option<String> {
+    active_profile_entry(file, provider).map(|(name, _)| name.to_string())
+}
+
 /// A profile entry addressed by name, independent of the global active choice.
 /// Used by a thread pin; a deleted or unsafe name returns None and the caller
 /// falls back to the provider entry.
@@ -870,6 +877,10 @@ pub struct ProviderSecret {
     pub key_variable: String,
     pub key_present: bool,
     pub base_url_present: bool,
+    /// The saved recipe, when the config names one.
+    pub recipe: Option<ApiSource>,
+    /// True when the recipe or a literal key can start an API turn.
+    pub recipe_ready: bool,
 }
 
 pub fn default_models() -> BTreeMap<String, String> {
@@ -1060,14 +1071,37 @@ pub fn resolve_provider_config_pinned(
 pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
     let (config, key_source) =
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
+    let env_key_present = [
+        crate::models::native_api_key_env(provider),
+        "AZURE_OPENAI_API_KEY",
+    ]
+    .iter()
+    .any(|name| {
+        config
+            .api_env
+            .get(*name)
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    let env_endpoint_present = api_endpoint_env(provider)
+        .into_iter()
+        .chain(["AZURE_OPENAI_ENDPOINT"])
+        .any(|name| {
+            config
+                .api_env
+                .get(name)
+                .is_some_and(|value| !value.trim().is_empty())
+        });
+    let recipe_ready = api_credentials_present(&config);
     ProviderSecret {
         provider,
         profile: config.profile.clone(),
         mode: config.mode,
         key_source,
         key_variable: config.api_key_env_name,
-        key_present: config.api_key.is_some(),
-        base_url_present: config.api_base_url.is_some(),
+        key_present: config.api_key.is_some() || env_key_present,
+        base_url_present: config.api_base_url.is_some() || env_endpoint_present,
+        recipe: config.api_source,
+        recipe_ready,
     }
 }
 
@@ -1373,13 +1407,30 @@ pub fn api_source_default_endpoint(provider: ProviderId, source: ApiSource) -> &
 pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
     if auth.api_source == Some(ApiSource::Bedrock)
         && api_source_available(auth.provider, ApiSource::Bedrock).is_ok()
+        && auth
+            .api_env
+            .get("CLAUDE_CODE_USE_BEDROCK")
+            .is_some_and(|value| value.trim() == "1")
     {
         return true;
     }
-    auth.api_key.is_some()
+    if auth.api_key.is_some()
         || std::env::var(&auth.api_key_env_name)
             .map(|value| !value.trim().is_empty())
             .unwrap_or(false)
+    {
+        return true;
+    }
+    [
+        crate::models::native_api_key_env(auth.provider),
+        "AZURE_OPENAI_API_KEY",
+    ]
+    .iter()
+    .any(|name| {
+        auth.api_env
+            .get(*name)
+            .is_some_and(|value| !value.trim().is_empty())
+    })
 }
 
 pub fn auth_signature(env_additions: &[(String, String)]) -> String {
@@ -2187,6 +2238,7 @@ mod tests {
     fn bedrock_counts_as_a_configured_api_source() {
         let mut api_env = BTreeMap::new();
         api_env.insert("AWS_REGION".to_string(), "us-east-1".to_string());
+        api_env.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
         let mut auth = EffectiveProviderConfig {
             provider: ProviderId::Claude,
             profile: None,
@@ -2210,6 +2262,49 @@ mod tests {
         auth.api_env
             .insert("AWS_REGION".to_string(), "us-east-1".to_string());
         assert!(!api_credentials_present(&auth));
+    }
+
+    #[test]
+    fn secret_check_reports_recipe_readiness() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{
+                "claude": {"mode":"api","apiSource":"bedrock","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}},
+                "codex": {"mode":"api","apiSource":"third-party","apiEnv":{"OPENAI_API_KEY":"env-key","OPENAI_BASE_URL":"https://gw.test/v1"}}
+            }"#,
+        )
+        .unwrap();
+        let claude = provider_secret(ProviderId::Claude, home.path(), home.path());
+        assert!(!claude.key_present);
+        assert!(!claude.base_url_present);
+        assert_eq!(claude.recipe, Some(ApiSource::Bedrock));
+        assert!(claude.recipe_ready);
+        let codex = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert!(codex.key_present);
+        assert!(codex.base_url_present);
+        assert_eq!(codex.recipe, Some(ApiSource::ThirdParty));
+        assert!(codex.recipe_ready);
+    }
+
+    #[test]
+    fn a_recipe_key_in_api_env_counts_as_configured() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("OPENAI_API_KEY".to_string(), "env-key".to_string());
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::ThirdParty),
+            api_env,
+            model: "gpt-6.2-sol".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(api_credentials_present(&auth));
+        assert_eq!(describe_auth(&auth), "api (third-party endpoint)");
     }
 
     #[test]

@@ -2422,6 +2422,8 @@ fn main_result(started: Instant) -> Result<()> {
                                 "key_variable": row.key_variable,
                                 "key_present": row.key_present,
                                 "base_url_present": row.base_url_present,
+                                "recipe": row.recipe.map(|source| source.as_str()),
+                                "recipe_ready": row.recipe_ready,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -2450,16 +2452,19 @@ fn main_result(started: Instant) -> Result<()> {
                                 row.provider.as_str(),
                             );
                         } else {
+                            let readiness = if row.recipe_ready {
+                                match row.recipe {
+                                    Some(source) => format!("ready ({})", source.label()),
+                                    None => "key set".to_string(),
+                                }
+                            } else {
+                                "key missing".to_string()
+                            };
                             println!(
-                                "{:<12} api | {:<14} | {} | {}{profile}",
+                                "{:<12} api | {:<14} | {} | {readiness}{profile}",
                                 row.provider.as_str(),
                                 row.key_source.as_str(),
                                 row.key_variable,
-                                if row.key_present {
-                                    "key set"
-                                } else {
-                                    "key missing"
-                                }
                             );
                         }
                     }

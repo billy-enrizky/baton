@@ -2218,7 +2218,11 @@ pub fn run_tui(
                     Event::Key(key) => {
                         if key.kind == KeyEventKind::Press {
                             if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
-                                eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
+                                if input_owns_secret(&state) {
+                                    eprintln!("baton key: <redacted secret field>");
+                                } else {
+                                    eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
+                                }
                             }
                             handle_key(&mut state, &store, &engine_command_sender, key);
                         }
@@ -2427,6 +2431,16 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
 /// Bracketed paste delivers the whole selection as one event. Keep it in the
 /// composer, including newlines, and never submit it. Review notes stay one
 /// line because Enter saves them.
+/// A masked field owns the next keystroke, so debug logging must not record
+/// its character.
+fn input_owns_secret(state: &TuiState) -> bool {
+    match &state.overlay {
+        Overlay::AuthValue { field, .. } => field.secret(),
+        Overlay::ProfileEditValue { field, .. } => *field == ProfileField::ApiKey,
+        _ => false,
+    }
+}
+
 fn handle_paste(state: &mut TuiState, text: &str) {
     if text.is_empty() {
         return;
@@ -2449,6 +2463,22 @@ fn handle_paste(state: &mut TuiState, text: &str) {
         if let Err(error) = pane.write_text(text) {
             state.notice = Some(format!("cannot paste into the terminal: {error}"));
         }
+        return;
+    }
+    if let Overlay::AuthValue {
+        field,
+        value,
+        error,
+        ..
+    } = &mut state.overlay
+    {
+        let pasted = text.replace("\r\n", "\n").replace('\r', "\n");
+        let pasted = pasted.trim();
+        if !pasted.is_empty() {
+            let remaining = field.input_limit().saturating_sub(value.chars().count());
+            value.extend(pasted.chars().take(remaining));
+        }
+        *error = None;
         return;
     }
     if let Overlay::ProfileEditValue {
@@ -22005,9 +22035,20 @@ fn auth_source_rows(state: &TuiState, provider: ProviderId) -> Vec<AuthSourceRow
     rows
 }
 
+/// The entry a turn would use: the thread pin first, then the global active
+/// profile, then the provider entry. Recipes must write the same entry the
+/// resolver reads.
+fn auth_target_profile(
+    state: &TuiState,
+    provider: ProviderId,
+    file: &crate::config::BatonConfigFile,
+) -> Option<String> {
+    thread_profile(state, provider).or_else(|| crate::config::active_profile_name(file, provider))
+}
+
 fn auth_entry(state: &TuiState, provider: ProviderId) -> Option<crate::config::ProviderAuthFile> {
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let profile = thread_profile(state, provider);
+    let profile = auth_target_profile(state, provider, &file);
     crate::config::scoped_auth_entry(&file, provider, profile.as_deref().unwrap_or("default"))
         .cloned()
 }
@@ -22079,7 +22120,6 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
         state.notice = Some("wait for the current work to finish before changing billing".into());
         return false;
     }
-    let profile = thread_profile(state, provider);
     let mut file = match load_config_file_strict(&state.home) {
         Ok(file) => file.unwrap_or_default(),
         Err(error) => {
@@ -22087,6 +22127,7 @@ fn apply_saved_api_mode(state: &mut TuiState, provider: ProviderId) -> bool {
             return false;
         }
     };
+    let profile = auth_target_profile(state, provider, &file);
     crate::config::set_provider_mode_for_profile(
         &mut file,
         provider,
@@ -22154,11 +22195,11 @@ fn apply_api_source(
             }
         }
     }
-    let profile = thread_profile(state, provider);
-    let name = profile.clone().unwrap_or_else(|| "default".to_string());
     let mut file = load_config_file_strict(&state.home)
         .map_err(|error| format!("cannot read config: {error}"))?
         .unwrap_or_default();
+    let profile = auth_target_profile(state, provider, &file);
+    let name = profile.clone().unwrap_or_else(|| "default".to_string());
     {
         let entry = crate::config::scoped_auth_entry_mut(&mut file, provider, &name)
             .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
@@ -22230,7 +22271,6 @@ fn apply_auth_mode(
         ));
         return true;
     }
-    let profile = thread_profile(state, provider);
     let mut file = match load_config_file_strict(&state.home) {
         Ok(file) => file.unwrap_or_default(),
         Err(error) => {
@@ -22238,6 +22278,7 @@ fn apply_auth_mode(
             return false;
         }
     };
+    let profile = auth_target_profile(state, provider, &file);
     crate::config::set_provider_mode_for_profile(&mut file, provider, profile.as_deref(), mode);
     if let Err(error) = save_config_file(&state.home, &file) {
         state.notice = Some(format!("cannot save config: {error}"));
@@ -22455,6 +22496,38 @@ fn profile_target_label(provider: ProviderId, name: &str) -> String {
     }
 }
 
+/// The endpoint stored for an entry: the shared base URL, or the recipe env
+/// variable when the harness takes its endpoint there.
+fn profile_entry_endpoint(
+    provider: ProviderId,
+    entry: Option<&crate::config::ProviderAuthFile>,
+) -> Option<String> {
+    entry.and_then(|entry| {
+        entry.api_base_url.clone().or_else(|| {
+            crate::config::api_endpoint_env(provider)
+                .and_then(|name| entry.api_env.get(name).cloned())
+        })
+    })
+}
+
+/// The `apiEnv` variable that owns an endpoint recipe, when the entry names a
+/// gateway source and the harness reads a base-URL variable.
+fn profile_entry_endpoint_env(
+    provider: ProviderId,
+    entry: Option<&crate::config::ProviderAuthFile>,
+) -> Option<&'static str> {
+    use crate::config::ApiSource;
+    let entry = entry?;
+    let source = entry.api_source.as_deref().and_then(ApiSource::parse)?;
+    if !matches!(
+        source,
+        ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty
+    ) {
+        return None;
+    }
+    crate::config::api_endpoint_env(provider)
+}
+
 fn profile_field_value(
     home: &std::path::Path,
     provider: ProviderId,
@@ -22466,7 +22539,7 @@ fn profile_field_value(
     match field {
         ProfileField::KeyVariable => entry.and_then(|auth| auth.api_key_env.clone()),
         ProfileField::ApiKey => entry.and_then(|auth| auth.api_key.clone()),
-        ProfileField::Endpoint => entry.and_then(|auth| auth.api_base_url.clone()),
+        ProfileField::Endpoint => profile_entry_endpoint(provider, entry),
         ProfileField::Mode => entry
             .and_then(|auth| auth.mode)
             .map(|mode| mode.as_str().to_string()),
@@ -22497,15 +22570,19 @@ fn profile_field_detail(
             }
         }
         ProfileField::Endpoint => {
-            if !crate::models::capabilities(provider).custom_base_url {
-                format!("not supported by {}", provider_label(provider))
+            if let Some(value) = profile_entry_endpoint(provider, entry) {
+                let value = value.trim();
+                if value.is_empty() {
+                    "none".to_string()
+                } else {
+                    crate::sanitize::sanitize_terminal_text(value).into_owned()
+                }
+            } else if crate::models::capabilities(provider).custom_base_url
+                || profile_entry_endpoint_env(provider, entry).is_some()
+            {
+                "none".to_string()
             } else {
-                entry
-                    .and_then(|auth| auth.api_base_url.as_deref())
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(|value| crate::sanitize::sanitize_terminal_text(value).into_owned())
-                    .unwrap_or_else(|| "none".to_string())
+                format!("not supported by {}", provider_label(provider))
             }
         }
         ProfileField::Mode => entry
@@ -22528,6 +22605,10 @@ fn edit_profile_field(
     let mut file = load_config_file_strict(&state.home)
         .map_err(|error| format!("cannot read config: {error}"))?
         .unwrap_or_default();
+    let endpoint_env = profile_entry_endpoint_env(
+        provider,
+        crate::config::scoped_auth_entry(&file, provider, name),
+    );
     let (stored, notice) = match field {
         ProfileField::Mode => {
             return Err("edit the mode with the auth mode picker".into());
@@ -22551,7 +22632,10 @@ fn edit_profile_field(
             (stored, notice)
         }
         ProfileField::Endpoint => {
-            if !raw.trim().is_empty() && !crate::models::capabilities(provider).custom_base_url {
+            if !raw.trim().is_empty()
+                && endpoint_env.is_none()
+                && !crate::models::capabilities(provider).custom_base_url
+            {
                 return Err(format!(
                     "{} does not support a custom endpoint",
                     provider_label(provider)
@@ -22574,7 +22658,15 @@ fn edit_profile_field(
     match field {
         ProfileField::KeyVariable => entry.api_key_env = stored,
         ProfileField::ApiKey => entry.api_key = stored,
-        ProfileField::Endpoint => entry.api_base_url = stored,
+        ProfileField::Endpoint => match (endpoint_env, stored) {
+            (Some(env_name), Some(value)) => {
+                entry.api_env.insert(env_name.to_string(), value);
+            }
+            (Some(env_name), None) => {
+                entry.api_env.remove(env_name);
+            }
+            (None, stored) => entry.api_base_url = stored,
+        },
         ProfileField::Mode => {}
     }
     save_config_file(&state.home, &file).map_err(|error| format!("cannot save config: {error}"))?;
@@ -45363,6 +45455,149 @@ mod tests {
             entry.api_env.get("OPENAI_BASE_URL").map(String::as_str),
             Some("https://gw.test/v1")
         );
+    }
+
+    #[test]
+    fn auth_api_recipe_writes_the_active_profile_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"activeProfiles":{"codex":"work"},"profiles":{"codex":{"work":{"mode":"subscription","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "profile-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let work = &file.profiles["codex"]["work"];
+        assert_eq!(work.mode, Some(crate::config::AuthMode::Api));
+        assert_eq!(work.api_key.as_deref(), Some("profile-key"));
+        assert_eq!(work.api_source.as_deref(), Some("direct"));
+        assert!(
+            file.providers
+                .get("codex")
+                .map(|entry| entry.api_key.is_none())
+                .unwrap_or(true),
+            "the provider entry must stay untouched"
+        );
+    }
+
+    #[test]
+    fn paste_fills_an_auth_value_without_submitting() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::AuthValue {
+            provider: ProviderId::Codex,
+            source: crate::config::ApiSource::Direct,
+            field: AuthField::Key,
+            collected: Vec::new(),
+            value: String::new(),
+            error: Some("old error".into()),
+        };
+        handle_paste(&mut state, "pasted-key\r\n");
+        let Overlay::AuthValue { value, error, .. } = &state.overlay else {
+            panic!("paste must not submit the form");
+        };
+        assert_eq!(value, "pasted-key");
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn input_owns_secret_only_for_key_fields() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::AuthValue {
+            provider: ProviderId::Codex,
+            source: crate::config::ApiSource::Direct,
+            field: AuthField::Key,
+            collected: Vec::new(),
+            value: String::new(),
+            error: None,
+        };
+        assert!(input_owns_secret(&state));
+        state.overlay = Overlay::AuthValue {
+            provider: ProviderId::Codex,
+            source: crate::config::ApiSource::Vercel,
+            field: AuthField::Endpoint,
+            collected: Vec::new(),
+            value: String::new(),
+            error: None,
+        };
+        assert!(!input_owns_secret(&state));
+        state.overlay = Overlay::ProfileEditValue {
+            provider: ProviderId::Codex,
+            name: "default".into(),
+            field: ProfileField::ApiKey,
+            value: String::new(),
+            error: None,
+            selected: 0,
+        };
+        assert!(input_owns_secret(&state));
+    }
+
+    #[test]
+    fn profile_picker_edits_a_saved_gateway_endpoint() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","apiSource":"vercel","api_key":"gw-key","apiEnv":{"OPENAI_BASE_URL":"https://old.test/v1"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        assert_eq!(
+            profile_field_value(
+                home.path(),
+                ProviderId::Codex,
+                "default",
+                ProfileField::Endpoint
+            ),
+            "https://old.test/v1"
+        );
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let detail = profile_field_detail(
+            crate::config::scoped_auth_entry(&file, ProviderId::Codex, "default"),
+            ProviderId::Codex,
+            ProfileField::Endpoint,
+        );
+        assert!(detail.contains("https://old.test/v1"), "{detail}");
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::Endpoint,
+            "https://new.test/v1",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["codex"]
+                .api_env
+                .get("OPENAI_BASE_URL")
+                .map(String::as_str),
+            Some("https://new.test/v1")
+        );
+        assert!(file.providers["codex"].api_base_url.is_none());
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::Endpoint,
+            "",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(!file.providers["codex"]
+            .api_env
+            .contains_key("OPENAI_BASE_URL"));
     }
 
     #[test]

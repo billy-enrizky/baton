@@ -159,6 +159,11 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         drive.select("Vercel AI Gateway")
         drive.write(b"\r", 0.4)
         drive.write(gateway_key.encode(), 0.4)
+        gateway_form = drive.screen()
+        if gateway_key in gateway_form:
+            raise RuntimeError("the raw gateway key reached the terminal")
+        if "*" not in gateway_form:
+            raise RuntimeError("the gateway key field was not masked")
         drive.write(b"\r", 0.4)
         if "https://ai-gateway.vercel.sh/v1" not in drive.screen():
             raise RuntimeError("the gateway endpoint was not prefilled")
@@ -191,9 +196,9 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError(f"bedrock flag not stored: {entry}")
         steps.append("bedrock")
 
+        exit_code = drive.quit()
         (evidence / "auth-api-screen.txt").write_text(drive.screen() + "\n")
         (evidence / "transcript.raw").write_bytes(bytes(drive.transcript))
-        exit_code = drive.quit()
         drive = None
 
         mode = stat.S_IMODE((home / "config.json").stat().st_mode)
@@ -214,6 +219,11 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         return result
     finally:
         if drive is not None:
+            try:
+                (evidence / "failure-screen.txt").write_text(drive.screen() + "\n")
+                (evidence / "transcript.raw").write_bytes(bytes(drive.transcript))
+            except Exception:  # noqa: BLE001 - keep cleanup running
+                pass
             drive.close()
         shutil.rmtree(home, ignore_errors=True)
         shutil.rmtree(cwd, ignore_errors=True)

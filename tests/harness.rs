@@ -484,6 +484,46 @@ fn auth_cli_keeps_a_malformed_config_and_names_every_provider() {
 }
 
 #[test]
+fn auth_cli_reads_recipe_readiness() {
+    let bedrock_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bedrock_home.path().join("config.json"),
+        r#"{"claude":{"mode":"subscription","apiKeyEnv":"BATON_ABSENT_CLAUDE","apiSource":"bedrock","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}}}"#,
+    )
+    .unwrap();
+    let written = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", bedrock_home.path())
+        .args(["auth", "claude", "api"])
+        .output()
+        .unwrap();
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(bedrock_home.path().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["claude"]["mode"], "api");
+
+    let endpoint_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        endpoint_home.path().join("config.json"),
+        r#"{"codex":{"mode":"subscription","apiKeyEnv":"BATON_ABSENT_CODEX","apiSource":"vercel","api_key":"gateway-key","apiEnv":{"OPENAI_API_KEY":"gateway-key"}}}"#,
+    )
+    .unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", endpoint_home.path())
+        .args(["auth", "codex", "api"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("missing its endpoint"), "{stderr}");
+}
+
+#[test]
 fn auth_cli_writes_the_active_profile_entry_and_reports_it() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.json");

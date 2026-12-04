@@ -3121,11 +3121,19 @@ fn main_result(started: Instant) -> Result<()> {
                     let mode = config::AuthMode::parse(&mode)
                         .ok_or_else(|| anyhow::anyhow!("unknown auth mode {mode}, expected subscription or api"))?;
                     let provider_config = resolved.for_provider(provider);
-                    if mode == config::AuthMode::Api && provider_config.api_key.is_none() {
+                    if mode == config::AuthMode::Api
+                        && !config::api_credentials_present(&provider_config)
+                    {
                         anyhow::bail!(
-                            "no API key configured for {provider}. Set {} in the environment, the harness config, or {}/config.json first.",
+                            "no API key configured for {provider}. Set {} in the environment, the harness config, or {}/config.json first, or run /auth {provider} api in the TUI.",
                             provider_config.api_key_env_name,
                             home.display()
+                        );
+                    }
+                    if mode == config::AuthMode::Api && !config::api_recipe_ready(&provider_config)
+                    {
+                        anyhow::bail!(
+                            "the saved recipe for {provider} is missing its endpoint. Run `/auth {provider} api` in the TUI and finish the form."
                         );
                     }
                     let mut file = config::load_config_file_strict(&home)?.unwrap_or_default();

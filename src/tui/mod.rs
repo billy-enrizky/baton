@@ -16708,7 +16708,7 @@ fn handle_command(
             let source_id = state.thread.id.clone();
             let source_title = state.thread.title.clone();
             let source_cwd = state.thread.cwd.clone();
-            let source_provider = state.thread.current_provider;
+            let source_provider = state.thread.provider_key.clone();
             let source_session_mode = state.thread.session_mode;
             let repo_root = match crate::worktree::repo_root(std::path::Path::new(&source_cwd)) {
                 Ok(root) => root,
@@ -16779,7 +16779,12 @@ fn handle_command(
                 .thread
                 .current_model
                 .clone()
-                .unwrap_or_else(|| resolved.for_provider(source_provider).model.clone());
+                .unwrap_or_else(|| {
+                    resolved
+                        .for_provider(source_provider.builtin().unwrap_or(ProviderId::Codex))
+                        .model
+                        .clone()
+                });
             let audit = match crate::audit::event(
                 crate::audit::TUI_ACTOR,
                 &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
@@ -16823,7 +16828,7 @@ fn handle_command(
                         guard.create_orchestration_run_owned_with_audit(
                             &run_id,
                             &title,
-                            source_provider,
+                            source_provider.builtin().unwrap_or(ProviderId::Codex),
                             &model,
                             Some("thread worktree"),
                             &plan_json,
@@ -16839,7 +16844,7 @@ fn handle_command(
                             &run_id,
                             1,
                             "thread worktree",
-                            &source_provider.into(),
+                            &source_provider,
                             &model,
                             &title,
                             Some(worktree_path.as_str()),
@@ -36623,11 +36628,15 @@ mod tests {
         let source_id = state.thread.id.clone();
         state.thread.cwd = repo.path().to_string_lossy().to_string();
         state.thread.session_mode = SessionMode::Orchestrate;
+        state.thread.provider_key = crate::types::ProviderKey::parse("my-agent").unwrap();
         {
             let guard = store.lock().unwrap();
             guard.set_thread_cwd(&source_id, &state.thread.cwd).unwrap();
             guard
                 .set_thread_session_mode(&source_id, SessionMode::Orchestrate)
+                .unwrap();
+            guard
+                .set_thread_provider(&source_id, "my-agent", None)
                 .unwrap();
         }
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -36671,6 +36680,11 @@ mod tests {
         );
         assert_eq!(tasks[0].status, "completed");
         assert!(tasks[0].commit_sha.is_none());
+        assert_eq!(
+            tasks[0].provider.as_str(),
+            "my-agent",
+            "the fork keeps the source thread's stored provider name"
+        );
 
         let source_messages = store.lock().unwrap().list_messages(&source_id).unwrap();
         assert!(

@@ -119,7 +119,7 @@ OpenCode reads its own `opencode.json` for a custom provider. Baton does not map
 
 ## Config file
 
-`~/.baton/config.json` stores Baton overrides. Set `BATON_HOME` to use a different directory. The file is written with owner-only permissions on Unix. `/auth` and `/settings` refuse a malformed file instead of replacing it, so a hand-edit error never deletes your keys.
+`~/.baton/config.json` stores Baton overrides. Set `BATON_HOME` to use a different directory. The file is written with owner-only permissions on Unix. Settings, auth, profile, keymap, and CLI writes take a per-home `config.lock` lease across the load, change, and save on Unix and Windows, so two Baton processes cannot drop each other's change; a lease that stays busy for five seconds reports `config_lock_busy`. Reads stay unlocked. `/auth` and `/settings` refuse a malformed file instead of replacing it, so a hand-edit error never deletes your keys.
 
 A repository can set its own terminal command in `baton.json`:
 

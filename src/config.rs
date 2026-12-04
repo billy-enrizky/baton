@@ -1434,7 +1434,10 @@ pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
 
 /// True when an endpoint resolves from the entry, the recipe, or the
 /// environment the harness inherits.
-pub fn api_endpoint_present(auth: &EffectiveProviderConfig) -> bool {
+fn api_endpoint_present_with(
+    auth: &EffectiveProviderConfig,
+    ambient: impl Fn(&str) -> Option<String>,
+) -> bool {
     if auth
         .api_base_url
         .as_deref()
@@ -1448,15 +1451,20 @@ pub fn api_endpoint_present(auth: &EffectiveProviderConfig) -> bool {
         .chain((auth.provider == ProviderId::Codex).then_some("AZURE_OPENAI_ENDPOINT"));
     names.into_iter().any(|name| {
         api_env_value_present(&auth.api_env, name)
-            || std::env::var(name)
-                .ok()
-                .is_some_and(|value| !value.trim().is_empty())
+            || ambient(name).is_some_and(|value| !value.trim().is_empty())
     })
+}
+
+pub fn api_endpoint_present(auth: &EffectiveProviderConfig) -> bool {
+    api_endpoint_present_with(auth, |name| std::env::var(name).ok())
 }
 
 /// True when the saved recipe can start a turn: credentials exist and every
 /// endpoint-requiring source has an endpoint the harness will read.
-pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
+fn api_recipe_ready_with(
+    auth: &EffectiveProviderConfig,
+    ambient: impl Fn(&str) -> Option<String>,
+) -> bool {
     if !api_credentials_present(auth) {
         return false;
     }
@@ -1466,7 +1474,11 @@ pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
     ) {
         return true;
     }
-    api_endpoint_present(auth)
+    api_endpoint_present_with(auth, ambient)
+}
+
+pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
+    api_recipe_ready_with(auth, |name| std::env::var(name).ok())
 }
 
 pub fn auth_signature(env_additions: &[(String, String)]) -> String {
@@ -2319,7 +2331,12 @@ mod tests {
         .unwrap();
         let claude = provider_secret(ProviderId::Claude, home.path(), home.path());
         assert!(!claude.key_present);
-        assert!(!claude.base_url_present);
+        if std::env::var("ANTHROPIC_BASE_URL")
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert!(!claude.base_url_present);
+        }
         assert_eq!(claude.recipe, Some(ApiSource::Bedrock));
         assert!(claude.recipe_ready);
         let codex = provider_secret(ProviderId::Codex, home.path(), home.path());
@@ -2371,21 +2388,8 @@ mod tests {
             permission_mode: PermissionMode::Default,
         };
         assert!(api_credentials_present(&auth));
-        let ambient = ["OPENAI_BASE_URL", "AZURE_OPENAI_ENDPOINT"]
-            .iter()
-            .any(|name| {
-                std::env::var(name)
-                    .ok()
-                    .is_some_and(|value| !value.trim().is_empty())
-            });
-        if !ambient {
-            assert!(!api_endpoint_present(&auth));
-            assert!(!api_recipe_ready(&auth));
-            assert_eq!(
-                describe_auth(&auth),
-                "api (Vercel AI Gateway, endpoint missing)"
-            );
-        }
+        assert!(!api_endpoint_present_with(&auth, |_| None));
+        assert!(!api_recipe_ready_with(&auth, |_| None));
     }
 
     #[test]

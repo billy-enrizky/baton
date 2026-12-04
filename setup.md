@@ -38,11 +38,25 @@ Inside the workspace, `/login` opens the same choice as a picker. It runs the se
 | Cursor | `baton login cursor` | Runs `cursor-agent login`. Cursor validates its own keys. |
 | Grok | `baton login grok` | Runs `grok login`. |
 | OpenCode | `baton login opencode` | Runs `opencode auth login`. |
-| Antigravity | `baton login antigravity` | Prints the Google sign-in steps for `agy`. |
+| Antigravity | `baton login antigravity` | Answers `agy`'s ACP Google sign-in. The harness opens the browser. |
 
 ## API billing
 
 Each provider can run on its harness login or an API key. `/auth` opens a scrollable picker with a subscription row and an API row for every harness. The API row names the key variable and says `key` or `missing`, so you can see what Baton will read before you switch.
+
+Choosing subscription saves the mode and then starts that harness's own sign-in. Codex runs `codex login`, Claude Code runs `claude auth login`, and Antigravity answers its ACP `authenticate` request for Google sign-in. Each harness opens its browser when its login needs one.
+
+Choosing API opens a source picker. Every row is a guided form, so you never have to remember a variable name:
+
+| Source | Applies to | What Baton stores |
+|---|---|---|
+| Direct API key | every harness | the key in the provider entry |
+| Amazon Bedrock | Claude Code | `CLAUDE_CODE_USE_BEDROCK=1`, `AWS_REGION`, and an optional `AWS_PROFILE`; the AWS credential chain supplies the credential |
+| Vercel AI Gateway | Claude Code, Codex | the gateway key and an endpoint, prefilled with the gateway URL |
+| Azure OpenAI | Codex | the key and an OpenAI-compatible endpoint |
+| Third-party endpoint | Claude Code, Codex, Grok, Antigravity | the key and an endpoint |
+
+A source that a harness cannot use stays visible with the reason, for example `Amazon Bedrock | unavailable: Bedrock is a Claude deployment only`. Baton writes nothing until every required field validates. Keys are typed into a masked field, never printed in a notice, and stored in `config.json` with owner-only permissions on Unix. The entry also records `apiSource` and, for gateways, an `apiEnv` map, so `/status`, `baton doctor`, and the picker agree on the recipe.
 
 | Provider | Key variable |
 |---|---|
@@ -53,7 +67,7 @@ Each provider can run on its harness login or an API key. `/auth` opens a scroll
 | OpenCode | `OPENCODE_API_KEY` |
 | Antigravity | `GEMINI_API_KEY` |
 
-Set the key in the environment or `~/.baton/config.json`; Baton also reads Claude and Codex settings. A config-file key wins over a harness key, which wins over the environment variable. Run `baton secret check` to see which source supplied each key without printing it; `--json` emits one row per provider. Then choose the API row. A missing key keeps the picker open with the exact variable name. The CLI form is `baton auth <provider> api`; `/auth <provider>` opens a two-row picker for that harness with the current mode marked, and it writes nothing until you choose a row. `/auth` and `/auth <provider>` remain readable while work is running; changing a mode waits until the turn or orchestration ends.
+Set the key in the environment or `~/.baton/config.json`; Baton also reads Claude and Codex settings. A config-file key wins over a harness key, which wins over the environment variable. Run `baton secret check` to see which source supplied each key without printing it; `--json` emits one row per provider, including the saved recipe and whether it can start a turn. A Bedrock entry reports `ready (Amazon Bedrock)` instead of a missing key. Then choose the API row and fill the source form. The CLI form is `baton auth <provider> api`, which writes the mode only after a key or a supported Bedrock recipe resolves, and after an endpoint resolves for endpoint-based recipes; `/auth <provider>` opens a two-row picker for that harness with the current mode marked, and it writes nothing until you choose a row. `/auth` and `/auth <provider>` remain readable while work is running; changing a mode waits until the turn or orchestration ends.
 
 To keep more than one account or gateway for the same harness, define named profiles and switch with `/profile`. The provider entry stays the default:
 
@@ -201,7 +215,7 @@ The probe needs an API key in the variable named by `--key-env`, and Python 3.10
 ## Troubleshooting
 
 - `baton doctor` names a missing harness binary and the next step. Install the CLI or put it on `PATH`.
-- `/auth` says `missing <VARIABLE>`. Set that variable in the environment or `config.json`; Claude and Codex settings also work. Then reopen `/auth`.
+- `/auth` says `missing <VARIABLE>`. Run `/auth <provider> api` and choose a source to store a credential, or set that variable in the environment or `config.json`; Claude and Codex settings also work.
 - `/auth` says `cannot read config`. Fix `~/.baton/config.json`; the picker did not overwrite it.
 - Cursor rejects a custom endpoint. Remove the cursor `apiBaseUrl` and use `cursor-agent login`.
 - A turn fails auth after the banner looks ready. The harness can still reject an unentitled model or expired login. Run the provider's login command again.

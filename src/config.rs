@@ -9,6 +9,50 @@ use crate::types::{PermissionMode, ProviderId};
 
 pub use crate::types::AuthMode;
 
+/// Where an API-mode credential comes from. The `/auth` source picker writes
+/// one of these so the banner, doctor, and the picker agree on the recipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiSource {
+    Direct,
+    Bedrock,
+    Vercel,
+    Azure,
+    ThirdParty,
+}
+
+impl ApiSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Bedrock => "bedrock",
+            Self::Vercel => "vercel",
+            Self::Azure => "azure",
+            Self::ThirdParty => "third-party",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "direct API key",
+            Self::Bedrock => "Amazon Bedrock",
+            Self::Vercel => "Vercel AI Gateway",
+            Self::Azure => "Azure OpenAI",
+            Self::ThirdParty => "third-party endpoint",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "direct" => Some(Self::Direct),
+            "bedrock" => Some(Self::Bedrock),
+            "vercel" => Some(Self::Vercel),
+            "azure" => Some(Self::Azure),
+            "third-party" | "third_party" | "thirdparty" => Some(Self::ThirdParty),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ProviderAuthFile {
     pub mode: Option<AuthMode>,
@@ -20,6 +64,19 @@ pub struct ProviderAuthFile {
     /// Endpoint root for harnesses that accept a custom base URL.
     #[serde(default, alias = "apiBaseUrl", alias = "api_base_url")]
     pub api_base_url: Option<String>,
+    /// Where the API-mode credential comes from. Unknown values are ignored so
+    /// an older binary can read a newer file.
+    #[serde(default, rename = "apiSource", alias = "api_source")]
+    pub api_source: Option<String>,
+    /// Extra environment variables the harness receives in API mode. Gateway
+    /// recipes such as Bedrock and Azure fill this.
+    #[serde(
+        default,
+        rename = "apiEnv",
+        alias = "api_env",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub api_env: BTreeMap<String, String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -31,9 +88,17 @@ impl std::fmt::Debug for ProviderAuthFile {
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("api_key_env", &self.api_key_env)
             .field("api_base_url", &self.api_base_url)
+            .field("api_source", &self.api_source)
+            .field("api_env", &redacted_env(&self.api_env))
             .field("extra", &self.extra)
             .finish()
     }
+}
+
+/// Debug output for a variable map that may hold gateway secrets. The names
+/// stay readable; every value is masked.
+fn redacted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, &'static str> {
+    env.keys().map(|key| (key.clone(), "[redacted]")).collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -152,6 +217,13 @@ pub fn active_profile_entry(
     }
     let auth = file.profiles.get(provider.as_str())?.get(name)?;
     Some((name.as_str(), auth))
+}
+
+/// The named profile the global choice selects for a provider. A missing,
+/// unsafe, or deleted name returns None so callers fall back to the provider
+/// entry, the same way the resolver does.
+pub fn active_profile_name(file: &BatonConfigFile, provider: ProviderId) -> Option<String> {
+    active_profile_entry(file, provider).map(|(name, _)| name.to_string())
 }
 
 /// A profile entry addressed by name, independent of the global active choice.
@@ -741,6 +813,10 @@ pub struct EffectiveProviderConfig {
     /// such as `CODEX_ICA_API_KEY`.
     pub api_key_env_name: String,
     pub api_base_url: Option<String>,
+    /// The recipe the source picker stored, when one was chosen.
+    pub api_source: Option<ApiSource>,
+    /// Extra environment variables passed to the harness in API mode.
+    pub api_env: BTreeMap<String, String>,
     pub model: String,
     pub permission_mode: PermissionMode,
 }
@@ -754,6 +830,8 @@ impl std::fmt::Debug for EffectiveProviderConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
             .field("api_key_env_name", &self.api_key_env_name)
             .field("api_base_url", &self.api_base_url)
+            .field("api_source", &self.api_source)
+            .field("api_env", &redacted_env(&self.api_env))
             .field("model", &self.model)
             .field("permission_mode", &self.permission_mode)
             .finish()
@@ -773,6 +851,8 @@ pub enum ApiKeySource {
     ConfigFile,
     HarnessConfig,
     Environment,
+    /// A key supplied by the saved API recipe's `apiEnv` map.
+    Recipe,
     Missing,
 }
 
@@ -782,6 +862,7 @@ impl ApiKeySource {
             ApiKeySource::ConfigFile => "config-file",
             ApiKeySource::HarnessConfig => "harness-config",
             ApiKeySource::Environment => "environment",
+            ApiKeySource::Recipe => "recipe",
             ApiKeySource::Missing => "missing",
         }
     }
@@ -799,6 +880,10 @@ pub struct ProviderSecret {
     pub key_variable: String,
     pub key_present: bool,
     pub base_url_present: bool,
+    /// The saved recipe, when the config names one.
+    pub recipe: Option<ApiSource>,
+    /// True when the recipe or a literal key can start an API turn.
+    pub recipe_ready: bool,
 }
 
 pub fn default_models() -> BTreeMap<String, String> {
@@ -989,14 +1074,25 @@ pub fn resolve_provider_config_pinned(
 pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> ProviderSecret {
     let (config, key_source) =
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
+    let env_key_present = api_env_key_present(provider, &config.api_env);
+    let env_endpoint_present = api_endpoint_present(&config);
+    let key_present = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
+    let key_source = if config.mode == AuthMode::Api && env_key_present {
+        ApiKeySource::Recipe
+    } else {
+        key_source
+    };
+    let recipe_ready = api_recipe_ready(&config);
     ProviderSecret {
         provider,
         profile: config.profile.clone(),
         mode: config.mode,
         key_source,
         key_variable: config.api_key_env_name,
-        key_present: config.api_key.is_some(),
-        base_url_present: config.api_base_url.is_some(),
+        key_present,
+        base_url_present: config.api_base_url.is_some() || env_endpoint_present,
+        recipe: config.api_source,
+        recipe_ready,
     }
 }
 
@@ -1117,6 +1213,14 @@ fn resolve_provider_config_with_source_and_profile(
             .as_ref()
             .and_then(|auth| auth.api_base_url.clone())
             .filter(|base| !base.trim().is_empty()),
+        api_source: file_provider
+            .as_ref()
+            .and_then(|auth| auth.api_source.as_deref())
+            .and_then(ApiSource::parse),
+        api_env: file_provider
+            .as_ref()
+            .map(|auth| auth.api_env.clone())
+            .unwrap_or_default(),
         model: file_model.or(harness.model).unwrap_or(fallback_model),
         permission_mode: harness.permission_mode.unwrap_or(PermissionMode::Default),
     };
@@ -1226,7 +1330,152 @@ pub fn provider_auth_env(auth: &EffectiveProviderConfig) -> Vec<(String, String)
             env.push((name.to_string(), base.to_string()));
         }
     }
+    // A recipe is the most specific override, so it is applied last and wins a
+    // collision with the resolved key or endpoint.
+    for (name, value) in &auth.api_env {
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = env.iter_mut().find(|(existing, _)| existing == name) {
+            existing.1 = value.to_string();
+        } else {
+            env.push((name.to_string(), value.to_string()));
+        }
+    }
     env
+}
+
+/// The sources the API picker offers, in display order.
+pub const API_SOURCES: [ApiSource; 5] = [
+    ApiSource::Direct,
+    ApiSource::Bedrock,
+    ApiSource::Vercel,
+    ApiSource::Azure,
+    ApiSource::ThirdParty,
+];
+
+/// Whether a source applies to a harness. An error names the reason so the
+/// picker can explain a disabled row instead of hiding it.
+pub fn api_source_available(provider: ProviderId, source: ApiSource) -> Result<(), &'static str> {
+    match (source, provider) {
+        (ApiSource::Direct, _) => Ok(()),
+        (ApiSource::Bedrock, ProviderId::Claude) => Ok(()),
+        (ApiSource::Bedrock, _) => Err("Bedrock is a Claude deployment only"),
+        (ApiSource::Vercel, ProviderId::Claude | ProviderId::Codex) => Ok(()),
+        (ApiSource::Vercel, _) => Err("Vercel needs Claude Code or Codex"),
+        (ApiSource::Azure, ProviderId::Codex) => Ok(()),
+        (ApiSource::Azure, _) => Err("Azure OpenAI is wired for Codex only"),
+        (ApiSource::ThirdParty, ProviderId::Cursor | ProviderId::OpenCode) => {
+            Err("this harness has no custom endpoint mode")
+        }
+        (ApiSource::ThirdParty, _) => Ok(()),
+    }
+}
+
+/// The variable a harness reads for an OpenAI or Anthropic compatible
+/// endpoint when Baton cannot use the shared base-URL field.
+pub fn api_endpoint_env(provider: ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::Claude => Some("ANTHROPIC_BASE_URL"),
+        ProviderId::Codex => Some("OPENAI_BASE_URL"),
+        _ => None,
+    }
+}
+
+/// The endpoint a gateway recipe proposes. The user may edit it before saving.
+pub fn api_source_default_endpoint(provider: ProviderId, source: ApiSource) -> &'static str {
+    match (source, provider) {
+        (ApiSource::Vercel, ProviderId::Claude) => "https://ai-gateway.vercel.sh",
+        (ApiSource::Vercel, _) => "https://ai-gateway.vercel.sh/v1",
+        _ => "",
+    }
+}
+
+/// True when the API mode has something to run with: an inline key, a key in
+/// the resolved variable, or the Bedrock recipe that relies on the AWS chain.
+fn api_env_value_present(env: &BTreeMap<String, String>, name: &str) -> bool {
+    env.get(name).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// A key supplied by the recipe's `apiEnv` map. Azure names a second variable,
+/// and only Codex reads it.
+fn api_env_key_present(provider: ProviderId, env: &BTreeMap<String, String>) -> bool {
+    api_env_value_present(env, crate::models::native_api_key_env(provider))
+        || (provider == ProviderId::Codex && api_env_value_present(env, "AZURE_OPENAI_API_KEY"))
+}
+
+/// True when the API mode has something to run with: an inline key, a key in
+/// the resolved variable, a recipe key, or the Bedrock selector on Claude.
+pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
+    if auth.api_source == Some(ApiSource::Bedrock)
+        && api_source_available(auth.provider, ApiSource::Bedrock).is_ok()
+        && api_env_value_present(&auth.api_env, "CLAUDE_CODE_USE_BEDROCK")
+        && auth
+            .api_env
+            .get("CLAUDE_CODE_USE_BEDROCK")
+            .is_some_and(|value| value.trim() == "1")
+    {
+        return true;
+    }
+    if auth.api_key.is_some()
+        || std::env::var(&auth.api_key_env_name)
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    api_env_key_present(auth.provider, &auth.api_env)
+}
+
+/// True when an endpoint resolves from the entry, the recipe, or the
+/// environment the harness inherits.
+fn api_endpoint_present_with(
+    auth: &EffectiveProviderConfig,
+    ambient: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if auth
+        .api_base_url
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return true;
+    }
+    let names = api_endpoint_env(auth.provider)
+        .into_iter()
+        .chain(crate::models::base_url_envs(auth.provider).iter().copied())
+        .chain((auth.provider == ProviderId::Codex).then_some("AZURE_OPENAI_ENDPOINT"));
+    names.into_iter().any(|name| {
+        api_env_value_present(&auth.api_env, name)
+            || ambient(name).is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+pub fn api_endpoint_present(auth: &EffectiveProviderConfig) -> bool {
+    api_endpoint_present_with(auth, |name| std::env::var(name).ok())
+}
+
+/// True when the saved recipe can start a turn: credentials exist and every
+/// endpoint-requiring source has an endpoint the harness will read.
+fn api_recipe_ready_with(
+    auth: &EffectiveProviderConfig,
+    ambient: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if !api_credentials_present(auth) {
+        return false;
+    }
+    if !matches!(
+        auth.api_source,
+        Some(ApiSource::Vercel | ApiSource::Azure | ApiSource::ThirdParty)
+    ) {
+        return true;
+    }
+    api_endpoint_present_with(auth, ambient)
+}
+
+pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
+    api_recipe_ready_with(auth, |name| std::env::var(name).ok())
 }
 
 pub fn auth_signature(env_additions: &[(String, String)]) -> String {
@@ -1250,14 +1499,16 @@ pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
     match auth.mode {
         AuthMode::Subscription => "subscription (harness login)".to_string(),
         AuthMode::Api => {
-            let has_key = auth.api_key.is_some()
-                || std::env::var(&auth.api_key_env_name)
-                    .map(|value| !value.trim().is_empty())
-                    .unwrap_or(false);
-            if has_key {
-                format!("api ({})", auth.api_key_env_name)
-            } else {
-                format!("api (MISSING {})", auth.api_key_env_name)
+            let has_key = api_credentials_present(auth);
+            let ready = api_recipe_ready(auth);
+            match (has_key, ready, auth.api_source) {
+                (true, true, Some(source)) => format!("api ({})", source.label()),
+                (true, true, None) => format!("api ({})", auth.api_key_env_name),
+                (true, false, Some(source)) => {
+                    format!("api ({}, endpoint missing)", source.label())
+                }
+                (true, false, None) => format!("api ({})", auth.api_key_env_name),
+                (false, _, _) => format!("api (MISSING {})", auth.api_key_env_name),
             }
         }
     }
@@ -1945,12 +2196,243 @@ mod tests {
             api_key: Some("sk-debug-secret-123456".to_string()),
             api_key_env_name: "OPENAI_API_KEY".to_string(),
             api_base_url: None,
+            api_source: None,
+            api_env: Default::default(),
             model: "gpt-6.1-sol".to_string(),
             permission_mode: PermissionMode::Default,
         };
         let text = format!("{effective:?}");
         assert!(!text.contains("sk-debug-secret-123456"), "{text}");
         assert!(text.contains("[redacted]"), "{text}");
+    }
+
+    #[test]
+    fn api_env_round_trips_and_debug_masks_every_value() {
+        let file: BatonConfigFile = serde_json::from_str(
+            r#"{"claude":{"mode":"api","apiSource":"bedrock","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}}}"#,
+        )
+        .unwrap();
+        let entry = &file.providers["claude"];
+        assert_eq!(entry.api_source.as_deref(), Some("bedrock"));
+        assert_eq!(
+            entry.api_env.get("AWS_REGION").map(String::as_str),
+            Some("us-east-1")
+        );
+        let text = format!("{entry:?}");
+        assert!(!text.contains("us-east-1"), "{text}");
+        assert!(text.contains("AWS_REGION"), "{text}");
+        let written = serde_json::to_string(&file).unwrap();
+        assert!(written.contains("\"apiEnv\""), "{written}");
+        assert!(written.contains("us-east-1"), "{written}");
+    }
+
+    #[test]
+    fn api_env_reaches_the_child_and_wins_a_collision() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string(),
+        );
+        api_env.insert("OPENAI_API_KEY".to_string(), "gateway-key".to_string());
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: Some("inline-key".to_string()),
+            api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::ThirdParty),
+            api_env,
+            model: "gpt-6.2-sol".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        let env = provider_auth_env(&auth);
+        assert!(env.contains(&(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string()
+        )));
+        let key = env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "OPENAI_API_KEY")
+            .unwrap();
+        assert_eq!(key.1, "gateway-key");
+        assert_eq!(
+            env.iter()
+                .filter(|(name, _)| name == "OPENAI_API_KEY")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn api_env_is_absent_in_subscription_mode() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Claude,
+            profile: None,
+            mode: AuthMode::Subscription,
+            api_key: None,
+            api_key_env_name: "ANTHROPIC_API_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::Bedrock),
+            api_env,
+            model: "claude-sonnet-5-5".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(provider_auth_env(&auth).is_empty());
+    }
+
+    #[test]
+    fn bedrock_counts_as_a_configured_api_source() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("AWS_REGION".to_string(), "us-east-1".to_string());
+        api_env.insert("CLAUDE_CODE_USE_BEDROCK".to_string(), "1".to_string());
+        let mut auth = EffectiveProviderConfig {
+            provider: ProviderId::Claude,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "ANTHROPIC_API_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::Bedrock),
+            api_env,
+            model: "claude-sonnet-5-5".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(api_credentials_present(&auth));
+        assert_eq!(describe_auth(&auth), "api (Amazon Bedrock)");
+        auth.api_source = Some(ApiSource::Direct);
+        auth.api_env.clear();
+        assert!(!api_credentials_present(&auth));
+        assert_eq!(describe_auth(&auth), "api (MISSING ANTHROPIC_API_KEY)");
+        auth.provider = ProviderId::Codex;
+        auth.api_key_env_name = "BATON_TEST_ABSENT_CODEX_KEY".to_string();
+        auth.api_source = Some(ApiSource::Bedrock);
+        auth.api_env
+            .insert("AWS_REGION".to_string(), "us-east-1".to_string());
+        assert!(!api_credentials_present(&auth));
+    }
+
+    #[test]
+    fn a_recipe_key_source_wins_an_inline_key() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"mode":"api","api_key":"inline-key","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","apiEnv":{"OPENAI_API_KEY":"recipe-key"}}}"#,
+        )
+        .unwrap();
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Recipe);
+        assert!(secret.key_present);
+        let config = resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        let env = provider_auth_env(&config);
+        let key = env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "OPENAI_API_KEY")
+            .unwrap();
+        assert_eq!(key.1, "recipe-key");
+    }
+
+    #[test]
+    fn secret_check_reports_recipe_readiness() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{
+                "claude": {"mode":"api","apiSource":"bedrock","apiKeyEnv":"BATON_TEST_ABSENT_CLAUDE_KEY","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}},
+                "codex": {"mode":"api","apiSource":"third-party","apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY","apiEnv":{"OPENAI_API_KEY":"env-key","OPENAI_BASE_URL":"https://gw.test/v1"}}
+            }"#,
+        )
+        .unwrap();
+        let claude = provider_secret(ProviderId::Claude, home.path(), home.path());
+        assert!(!claude.key_present);
+        if std::env::var("ANTHROPIC_BASE_URL")
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert!(!claude.base_url_present);
+        }
+        assert_eq!(claude.recipe, Some(ApiSource::Bedrock));
+        assert!(claude.recipe_ready);
+        let codex = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert!(codex.key_present);
+        assert!(codex.base_url_present);
+        assert_eq!(codex.key_source, ApiKeySource::Recipe);
+        assert_eq!(codex.recipe, Some(ApiSource::ThirdParty));
+        assert!(codex.recipe_ready);
+    }
+
+    #[test]
+    fn a_recipe_key_in_api_env_counts_as_configured() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("OPENAI_API_KEY".to_string(), "env-key".to_string());
+        api_env.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://gw.test/v1".to_string(),
+        );
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::ThirdParty),
+            api_env,
+            model: "gpt-6.2-sol".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(api_credentials_present(&auth));
+        assert_eq!(describe_auth(&auth), "api (third-party endpoint)");
+    }
+
+    #[test]
+    fn an_endpoint_recipe_without_an_endpoint_is_not_ready() {
+        let mut api_env = BTreeMap::new();
+        api_env.insert("OPENAI_API_KEY".to_string(), "env-key".to_string());
+        let auth = EffectiveProviderConfig {
+            provider: ProviderId::Codex,
+            profile: None,
+            mode: AuthMode::Api,
+            api_key: None,
+            api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
+            api_base_url: None,
+            api_source: Some(ApiSource::Vercel),
+            api_env,
+            model: "gpt-6.2-sol".to_string(),
+            permission_mode: PermissionMode::Default,
+        };
+        assert!(api_credentials_present(&auth));
+        assert!(!api_endpoint_present_with(&auth, |_| None));
+        assert!(!api_recipe_ready_with(&auth, |_| None));
+    }
+
+    #[test]
+    fn api_sources_name_the_harnesses_they_cannot_serve() {
+        assert!(api_source_available(ProviderId::Claude, ApiSource::Bedrock).is_ok());
+        assert!(api_source_available(ProviderId::Codex, ApiSource::Bedrock).is_err());
+        assert!(api_source_available(ProviderId::Codex, ApiSource::Azure).is_ok());
+        assert!(api_source_available(ProviderId::Cursor, ApiSource::Azure).is_err());
+        assert!(api_source_available(ProviderId::Cursor, ApiSource::ThirdParty).is_err());
+        assert!(api_source_available(ProviderId::Grok, ApiSource::ThirdParty).is_ok());
+        assert!(api_source_available(ProviderId::Codex, ApiSource::Vercel).is_ok());
+        assert!(api_source_available(ProviderId::Antigravity, ApiSource::Vercel).is_err());
+        assert_eq!(api_endpoint_env(ProviderId::Codex), Some("OPENAI_BASE_URL"));
+        assert_eq!(
+            api_source_default_endpoint(ProviderId::Claude, ApiSource::Vercel),
+            "https://ai-gateway.vercel.sh"
+        );
     }
 
     #[test]

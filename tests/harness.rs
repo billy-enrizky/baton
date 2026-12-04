@@ -349,6 +349,8 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
         api_key: Some("ica-key".into()),
         api_key_env_name: "CODEX_ICA_API_KEY".into(),
         api_base_url: Some("https://api.servicesessentials.ibm.com".into()),
+        api_source: None,
+        api_env: Default::default(),
         model: "gemini-3.7-flash".into(),
         permission_mode: baton::types::PermissionMode::Default,
     };
@@ -479,6 +481,48 @@ fn auth_cli_keeps_a_malformed_config_and_names_every_provider() {
     for provider in ["claude", "codex", "cursor", "grok", "opencode", "antigravity"] {
         assert!(stderr.contains(provider), "{provider} missing: {stderr}");
     }
+}
+
+#[test]
+fn auth_cli_reads_recipe_readiness() {
+    let bedrock_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        bedrock_home.path().join("config.json"),
+        r#"{"claude":{"mode":"subscription","apiKeyEnv":"BATON_ABSENT_CLAUDE","apiSource":"bedrock","apiEnv":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}}}"#,
+    )
+    .unwrap();
+    let written = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", bedrock_home.path())
+        .args(["auth", "claude", "api"])
+        .output()
+        .unwrap();
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(bedrock_home.path().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(value["claude"]["mode"], "api");
+
+    let endpoint_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        endpoint_home.path().join("config.json"),
+        r#"{"codex":{"mode":"subscription","apiKeyEnv":"BATON_ABSENT_CODEX","apiSource":"vercel","api_key":"gateway-key","apiEnv":{"OPENAI_API_KEY":"gateway-key"}}}"#,
+    )
+    .unwrap();
+    let refused = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", endpoint_home.path())
+        .env_remove("OPENAI_BASE_URL")
+        .env_remove("AZURE_OPENAI_ENDPOINT")
+        .args(["auth", "codex", "api"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("missing its endpoint"), "{stderr}");
 }
 
 #[test]

@@ -592,7 +592,7 @@ jobs:
             shard=${partition%%/*}
             of=${partition##*/}
             list="$RUNNER_TEMP/lib-tests.txt"
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 60 cargo test --locked --lib -- --list >"$list" 2>/dev/null
+            "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             timings=()
             if [ -f "$RUNNER_TEMP/test-timings-lib.tsv" ]; then
               timings=(--timings "$RUNNER_TEMP/test-timings-lib.tsv")

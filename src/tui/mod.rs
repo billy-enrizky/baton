@@ -992,7 +992,15 @@ fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        AuthField::Profile => Ok(()),
+        AuthField::Profile => {
+            if value
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+            {
+                return Err("the aws profile must not contain spaces or control characters".into());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -45392,6 +45400,42 @@ mod tests {
             notice.contains("api credentials saved (Amazon Bedrock)"),
             "{notice}"
         );
+    }
+
+    #[test]
+    fn auth_api_form_rejects_a_profile_with_spaces() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth claude api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "us-east-1");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "bad profile");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue { field, error, .. } => {
+                assert_eq!(*field, AuthField::Profile);
+                assert!(
+                    error.as_deref().unwrap_or("").contains("spaces"),
+                    "{error:?}"
+                );
+            }
+            _ => panic!("expected the profile field to stay open"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(!file.providers["claude"].api_env.contains_key("AWS_PROFILE"));
     }
 
     #[test]

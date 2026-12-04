@@ -1075,10 +1075,7 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
     let (config, key_source) =
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
     let env_key_present = api_env_key_present(provider, &config.api_env);
-    let env_endpoint_present = api_endpoint_env(provider)
-        .into_iter()
-        .chain(["AZURE_OPENAI_ENDPOINT"])
-        .any(|name| api_env_value_present(&config.api_env, name));
+    let env_endpoint_present = api_endpoint_present(&config);
     let key_present = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
     let key_source = if config.mode == AuthMode::Api
         && env_key_present
@@ -1435,6 +1432,28 @@ pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
     api_env_key_present(auth.provider, &auth.api_env)
 }
 
+/// True when an endpoint resolves from the entry, the recipe, or the
+/// environment the harness inherits.
+pub fn api_endpoint_present(auth: &EffectiveProviderConfig) -> bool {
+    if auth
+        .api_base_url
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+    {
+        return true;
+    }
+    let names = api_endpoint_env(auth.provider)
+        .into_iter()
+        .chain(crate::models::base_url_envs(auth.provider).iter().copied())
+        .chain((auth.provider == ProviderId::Codex).then_some("AZURE_OPENAI_ENDPOINT"));
+    names.into_iter().any(|name| {
+        api_env_value_present(&auth.api_env, name)
+            || std::env::var(name)
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
 /// True when the saved recipe can start a turn: credentials exist and every
 /// endpoint-requiring source has an endpoint the harness will read.
 pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
@@ -1447,11 +1466,7 @@ pub fn api_recipe_ready(auth: &EffectiveProviderConfig) -> bool {
     ) {
         return true;
     }
-    auth.api_base_url
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || api_endpoint_env(auth.provider)
-            .is_some_and(|name| api_env_value_present(&auth.api_env, name))
+    api_endpoint_present(auth)
 }
 
 pub fn auth_signature(env_additions: &[(String, String)]) -> String {
@@ -2356,11 +2371,21 @@ mod tests {
             permission_mode: PermissionMode::Default,
         };
         assert!(api_credentials_present(&auth));
-        assert!(!api_recipe_ready(&auth));
-        assert_eq!(
-            describe_auth(&auth),
-            "api (Vercel AI Gateway, endpoint missing)"
-        );
+        let ambient = ["OPENAI_BASE_URL", "AZURE_OPENAI_ENDPOINT"]
+            .iter()
+            .any(|name| {
+                std::env::var(name)
+                    .ok()
+                    .is_some_and(|value| !value.trim().is_empty())
+            });
+        if !ambient {
+            assert!(!api_endpoint_present(&auth));
+            assert!(!api_recipe_ready(&auth));
+            assert_eq!(
+                describe_auth(&auth),
+                "api (Vercel AI Gateway, endpoint missing)"
+            );
+        }
     }
 
     #[test]

@@ -4002,6 +4002,8 @@ fn exec_runs_a_configured_agent_end_to_end() {
         &server,
         r#"#!/usr/bin/env python3
 import json, sys
+sys.stderr.write("AGENT_API_KEY=sk-agent-secret\n")
+sys.stderr.flush()
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -4022,6 +4024,8 @@ for line in sys.stdin:
     elif method in ("session/set_model", "session/set_mode", "session/set_config_option"):
         send({"jsonrpc": "2.0", "id": ident, "result": {}})
     elif method == "session/prompt":
+        sys.stderr.write("AGENT_API_KEY=sk-agent-secret\n")
+        sys.stderr.flush()
         send({"jsonrpc": "2.0", "method": "session/update", "params": {
             "sessionId": "fake-session",
             "update": {"sessionUpdate": "agent_message_chunk",
@@ -4059,6 +4063,14 @@ for line in sys.stdin:
     assert_eq!(value["ok"], true, "{stdout}");
     assert_eq!(value["phase"], "completed", "{stdout}");
     assert_eq!(value["text"], "fake agent says hi", "{stdout}");
+    assert!(
+        !stdout.contains("sk-agent-secret"),
+        "a provider's stderr never reaches stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains("sk-agent-secret"),
+        "a provider's stderr never reaches Baton's stderr: {stderr}"
+    );
 }
 
 #[test]

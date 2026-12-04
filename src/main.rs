@@ -3510,12 +3510,84 @@ fn resolve_schedule(store: &BatonStore, id: &str) -> Result<store::ScheduleRow> 
 
 fn run_runs(command: cli::RunCommand) -> Result<()> {
     match command {
+        cli::RunCommand::Wait {
+            run_id,
+            timeout_seconds,
+            json,
+        } => wait_run(&run_id, timeout_seconds, json),
         cli::RunCommand::Settle {
             run_id,
             status,
             force,
             json,
         } => settle_run(&run_id, status, force, json),
+    }
+}
+
+fn wait_run(run_id: &str, timeout_seconds: u64, json: bool) -> Result<()> {
+    if !(1..=3600).contains(&timeout_seconds) {
+        anyhow::bail!("timeout_seconds must be between 1 and 3600");
+    }
+    // A waiter must not claim the store. Opening it read-only lets the run's
+    // owner keep writing while this process polls, and avoids blocking a TUI
+    // or host for the whole timeout.
+    let store = BatonStore::open_read_only(&paths::baton_db_path())?;
+    let run_id = orchestrate::resolve_run_id(&store, run_id)?;
+    let timeout = std::time::Duration::from_secs(timeout_seconds);
+    let started = std::time::Instant::now();
+    loop {
+        let run = store
+            .find_orchestration_runs(&run_id)?
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
+        let settled = run.status != "running";
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if settled || remaining.is_zero() {
+            let cwd = std::env::current_dir()?;
+            let report = if settled {
+                Some(orchestrate::report_from_rows(&store, &cwd, &run_id)?)
+            } else {
+                None
+            };
+            if json {
+                let mut value = match &report {
+                    Some(report) => orchestrate::to_json(report),
+                    None => serde_json::json!({
+                        "schema_version": orchestrate::SCHEMA_VERSION,
+                        "run_id": run_id,
+                        "status": run.status,
+                        "timed_out": true,
+                    }),
+                };
+                if settled {
+                    value["timed_out"] = serde_json::json!(false);
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else if let Some(report) = &report {
+                println!("run {}  {}", &run_id[..8.min(run_id.len())], report.status);
+                println!("goal: {}", report.goal);
+                if let Some(summary) = report.summary.as_deref() {
+                    println!("summary: {summary}");
+                }
+                for task in &report.tasks {
+                    println!(
+                        "  {}  {:<9}  {}/{}  {}",
+                        task.id, task.status, task.provider, task.model, task.title
+                    );
+                }
+            } else {
+                println!(
+                    "run {}  running; timed out after {timeout_seconds}s",
+                    &run_id[..8.min(run_id.len())]
+                );
+            }
+            if !settled {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(200)));
     }
 }
 

@@ -761,6 +761,17 @@ pub enum AuditCommand {
 
 #[derive(Subcommand, Clone)]
 pub enum RunCommand {
+    /// Wait for a running orchestration to leave running status
+    Wait {
+        /// Run id or an unambiguous prefix
+        run_id: String,
+        /// Maximum wait in seconds, 1 to 3600
+        #[arg(long, default_value_t = 600, value_name = "SECONDS")]
+        timeout_seconds: u64,
+        /// Emit the settled report as JSON instead of lines
+        #[arg(long)]
+        json: bool,
+    },
     /// Settle a running orchestration with an explicit final status
     Settle {
         /// Run id or an unambiguous prefix

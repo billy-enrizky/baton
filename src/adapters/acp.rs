@@ -500,6 +500,56 @@ async fn handle_xai_question(runtime: &Arc<AcpRuntime>, id: Value, params: &Valu
     handle_question_request(runtime, id, request_id, questions, xai_question_response).await;
 }
 
+fn antigravity_question_choices(params: &Value) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| {
+                    let id = option.get("optionId").and_then(Value::as_str)?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = option
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(id);
+                    Some((label.to_string(), id.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (label, _) in &choices {
+        *counts.entry(label.clone()).or_default() += 1;
+    }
+    let mut used = HashSet::new();
+    for (label, id) in choices.iter_mut() {
+        let mut candidate = if counts.get(label).copied().unwrap_or(0) > 1 {
+            format!("{label} [{id}]")
+        } else {
+            label.clone()
+        };
+        if !used.insert(candidate.clone()) {
+            let base = candidate;
+            let mut suffix = 2;
+            loop {
+                candidate = format!("{base} #{suffix}");
+                if used.insert(candidate.clone()) {
+                    break;
+                }
+                suffix += 1;
+            }
+        }
+        *label = candidate;
+    }
+    choices
+}
+
 fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
     let Some(tool_call_id) = params
         .get("toolCall")
@@ -517,31 +567,13 @@ fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
         .map(str::trim)
         .filter(|title| !title.is_empty())
         .unwrap_or("Choose an option.");
-    let options: Vec<QuestionOption> = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|options| {
-            options
-                .iter()
-                .filter_map(|option| {
-                    let id = option.get("optionId").and_then(Value::as_str)?.trim();
-                    if id.is_empty() {
-                        return None;
-                    }
-                    let label = option
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(id);
-                    Some(QuestionOption {
-                        label: label.to_string(),
-                        description: label.to_string(),
-                    })
-                })
-                .collect()
+    let options: Vec<QuestionOption> = antigravity_question_choices(params)
+        .into_iter()
+        .map(|(label, _)| QuestionOption {
+            description: label.clone(),
+            label,
         })
-        .unwrap_or_default();
+        .collect();
     if options.is_empty() {
         return Vec::new();
     }
@@ -573,22 +605,9 @@ fn antigravity_question_response(
     else {
         return cancelled;
     };
-    let Some(options) = params.get("options").and_then(Value::as_array) else {
-        return cancelled;
-    };
-    let mut matched = options.iter().filter_map(|option| {
-        let id = option.get("optionId").and_then(Value::as_str)?.trim();
-        if id.is_empty() {
-            return None;
-        }
-        let label = option
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .unwrap_or(id);
-        (label == answer || id == answer).then(|| id.to_string())
-    });
+    let mut matched = antigravity_question_choices(params)
+        .into_iter()
+        .filter_map(|(label, id)| (label == answer || id == answer).then_some(id));
     let Some(option_id) = matched.next() else {
         return cancelled;
     };
@@ -1940,6 +1959,52 @@ mod tests {
         }];
         assert_eq!(
             antigravity_question_response(&params, &questions, &unknown)["outcome"]["outcome"],
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option() {
+        let params = json!({
+            "sessionId": "session-1",
+            "toolCall": {
+                "toolCallId": "interaction_dup",
+                "title": "Pick one"
+            },
+            "options": [
+                { "optionId": "opt-one", "name": "Same label" },
+                { "optionId": "opt-two", "name": "Same label" },
+                { "optionId": "opt-three", "name": "Same label [opt-one]" }
+            ]
+        });
+        let questions = antigravity_question_prompts(&params);
+        assert_eq!(
+            questions[0]
+                .options
+                .iter()
+                .map(|option| option.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "Same label [opt-one]",
+                "Same label [opt-two]",
+                "Same label [opt-one] #2"
+            ]
+        );
+
+        let answers = vec![QuestionAnswer {
+            id: "interaction_dup".into(),
+            answers: vec!["Same label [opt-two]".into()],
+        }];
+        let response = antigravity_question_response(&params, &questions, &answers);
+        assert_eq!(response["outcome"]["outcome"], "selected");
+        assert_eq!(response["outcome"]["optionId"], "opt-two");
+
+        let bare = vec![QuestionAnswer {
+            id: "interaction_dup".into(),
+            answers: vec!["Same label".into()],
+        }];
+        assert_eq!(
+            antigravity_question_response(&params, &questions, &bare)["outcome"]["outcome"],
             "cancelled"
         );
     }

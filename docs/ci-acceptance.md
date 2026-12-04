@@ -1,5 +1,17 @@
 # Baton CI acceptance record
 
+## 2026-12-04 Recorded-time shards and the aggregate library floor
+
+The four library shards were hash-filled. Two design changes make them time-filled without weakening the test floor.
+
+The map: on a main push, the lib-1 shard runs the suite under pinned cargo-nextest after the normal cargo test gate, records every PASS duration, refuses a map that does not cover the full discovered list, and uploads it as an artifact. A data commit puts the map at `ci/test-timings-lib.tsv`, and every shard reads that one immutable file, so a run can never see a map changing underneath it. The committed map from run 47313134735 holds 1,475 tests and splits 368/368/367/368 with 11.455 seconds of recorded work per shard.
+
+The floor: per-shard floors cannot coexist with swappable layouts. The hash split measured 371/349/364/387 and the time split 368/368/367/368, and their component-wise minimum sums below the 1,452 ratchet. Each library shard now uploads its passed count, and Verify requires four counts whose sum meets `ci/test-inventory-floor-lib.txt`, restored to 1,452. The first live check reported 4 shards, 1,475 tests, floor 1,452. Per-shard inventory checks still fail on zero tests, ignored tests, or an announced/executed mismatch.
+
+Measurements: the first map-driven pull request, run 47315323743, ran 369 tests per shard in 42, 39, 49, and 47 seconds and passed in 77 seconds. Main run 47315607474 passed in 77 seconds, with lib-1 at 63 seconds because it also records the map and the other shards at 46 to 53 seconds. The one-minute pull-request p50 is still unproven over a window; the remaining offsets are the classification gate and runner variance, not the library test run.
+
+Spend: none.
+
 ## 2026-12-04 Test shards and the clippy type gate
 
 Measured before: over the last 100 CI runs, pull requests had a 76s p50 and a 272s p95, with the Actions incident inflating the tail; steady-state p95 was about 85s. Test (lib) was the longest job at a 63s p50 over 31 runs, with a 19.5s test compile and 13.4s of test execution.

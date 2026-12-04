@@ -107,6 +107,14 @@ pub fn model_cache_path_for(home: &Path, provider: ProviderId, profile: Option<&
     home.join("model-cache").join(format!("{stem}.json"))
 }
 
+/// A symlinked `model-cache` directory could redirect a write outside the
+/// home directory, so only a real directory under the home is used.
+fn real_cache_directory(home: &Path) -> bool {
+    std::fs::symlink_metadata(home.join("model-cache"))
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+}
+
 /// The last full live listing for this provider. A symlink, a directory, an
 /// oversized file, or invalid JSON yields an empty cache instead of an error:
 /// the picker still opens with the static catalog.
@@ -119,6 +127,9 @@ pub fn read_cached_catalog_for(
     provider: ProviderId,
     profile: Option<&str>,
 ) -> Vec<String> {
+    if !real_cache_directory(home) {
+        return Vec::new();
+    }
     let path = model_cache_path_for(home, provider, profile);
     let Ok(metadata) = std::fs::symlink_metadata(&path) else {
         return Vec::new();
@@ -152,6 +163,9 @@ pub fn read_cached_catalog_age_for(
     provider: ProviderId,
     profile: Option<&str>,
 ) -> Option<std::time::Duration> {
+    if !real_cache_directory(home) {
+        return None;
+    }
     let path = model_cache_path_for(home, provider, profile);
     let metadata = std::fs::symlink_metadata(&path).ok()?;
     if !metadata.file_type().is_file() || metadata.len() > MAX_MODEL_CACHE_BYTES {
@@ -189,6 +203,14 @@ pub fn write_cached_catalog_for(
     let directory = home.join("model-cache");
     std::fs::create_dir_all(&directory)
         .with_context(|| format!("cannot create {}", directory.display()))?;
+    let metadata = std::fs::symlink_metadata(&directory)
+        .with_context(|| format!("cannot inspect {}", directory.display()))?;
+    if !metadata.file_type().is_dir() {
+        anyhow::bail!(
+            "refusing to write the model cache through {}",
+            directory.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -451,6 +473,24 @@ mod tests {
                 "a symlink is ignored"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_model_cache_directory_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(target.path(), home.path().join("model-cache")).unwrap();
+
+        let result = write_cached_catalog(home.path(), ProviderId::Codex, &["m".to_string()]);
+        assert!(result.is_err(), "a symlinked cache directory is refused");
+        assert_eq!(
+            std::fs::read_dir(target.path()).unwrap().count(),
+            0,
+            "nothing is written through the symlink"
+        );
+        assert!(read_cached_catalog(home.path(), ProviderId::Codex).is_empty());
+        assert!(read_cached_catalog_age_for(home.path(), ProviderId::Codex, None).is_none());
     }
 
     #[test]

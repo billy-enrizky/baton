@@ -39,4 +39,4 @@ Run a turn that asks for permission. The overlay appears above the composer with
 - `a_typed_choice_must_be_one_of_the_offered_options`
 - `approval_events_do_not_leak_the_responder`
 - `claude_adapter_answers_the_control_request_id_the_frame_carried`
-- `approval_probe.py` runs a fake `agy` ACP agent, selects `opt-reject` with two Down presses and Enter, answers an `interaction_` question with `opt-sqlite`, then checks two xAI multi-select options with Space and Enter, and verifies all three native responses.
+- `approval_probe.py` runs a fake `agy` ACP agent, selects `opt-reject` with two Down presses and Enter, answers an `interaction_` question with `opt-sqlite`, checks two xAI multi-select options with Space and Enter, then answers a duplicate-label question and selects `opt-two` from `Same label [opt-one]` and `Same label [opt-two]`. It verifies all four native responses.

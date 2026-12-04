@@ -9274,6 +9274,60 @@ CREATE TABLE audit_events (
     }
 
     #[test]
+    fn two_file_stores_race_the_audited_submit_and_only_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let thread_id = {
+            let store = BatonStore::open(&path).unwrap();
+            thread_for_archive(&store, "audited submit race").id
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut event = sample_audit_event("turn.submit");
+        event.thread_id = Some(thread_id.clone());
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = path.clone();
+            let thread_id = thread_id.clone();
+            let barrier = barrier.clone();
+            let event = event.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = BatonStore::open(&path).unwrap();
+                barrier.wait();
+                store.submit_turn_with_audit(
+                    &thread_id,
+                    ProviderId::Codex,
+                    None,
+                    "audited race",
+                    false,
+                    &event,
+                )
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| {
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| error.downcast_ref::<SubmitRefused>())
+                        == Some(&SubmitRefused(ThreadOpenWork::Turn))
+                })
+                .count(),
+            1
+        );
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(store.list_messages(&thread_id).unwrap().len(), 1);
+        assert_eq!(store.list_turn_records(&thread_id).unwrap().len(), 1);
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
     fn submit_turn_writes_the_message_and_owner_in_one_transaction() {
         let store = BatonStore::memory().unwrap();
         let thread = store

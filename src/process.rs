@@ -493,7 +493,9 @@ pub fn process_identity_alive(pid: u32, expected_start: Option<&str>) -> bool {
     // look alive: an unreadable or missing identity means this is not our
     // recorded owner.
     let Some((state, start)) = process_state_and_start(pid) else {
-        return false;
+        // Without a recorded start, keep the conservative rule: an
+        // unreadable process table must not make a live owner look dead.
+        return expected_start.is_none() && pid_alive(pid);
     };
     if !state_is_live(&state) {
         return false;
@@ -819,6 +821,10 @@ mod tests {
     fn process_identity_alive_requires_a_matching_start() {
         let (mut child, pid, _command, start) = sleeper();
         assert!(process_identity_alive(pid, Some(&start)));
+        assert!(
+            process_identity_alive(pid, None),
+            "a live process with no recorded start stays alive"
+        );
         assert!(!process_identity_alive(pid, Some("not the recorded start")));
         child.0.kill().unwrap();
         child.0.wait().unwrap();

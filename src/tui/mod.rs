@@ -22710,22 +22710,29 @@ fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool
         return false;
     }
     let selection = if name == "default" { None } else { Some(name) };
-    let saved = crate::config::update_config_file(&state.home, true, |file| {
-        if let Err(error) = crate::config::set_active_profile(file, provider, selection) {
-            let names = crate::config::profile_names(file, provider);
-            let choices = if names.is_empty() {
-                format!(
-                    "no profiles for {provider}; add profiles.{} in config.json",
-                    provider.as_str()
-                )
-            } else {
-                format!("choices: default, {}", names.join(", "))
-            };
-            anyhow::bail!("{error}; {choices}");
+    let mut transaction = match crate::config::ConfigTransaction::begin(&state.home, true) {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            state.notice = Some(format!("cannot read config: {error}"));
+            return false;
         }
-        Ok(())
-    });
-    if let Err(error) = saved {
+    };
+    if let Err(error) =
+        crate::config::set_active_profile(transaction.file_mut(), provider, selection)
+    {
+        let names = crate::config::profile_names(transaction.file(), provider);
+        let choices = if names.is_empty() {
+            format!(
+                "no profiles for {provider}; add profiles.{} in config.json",
+                provider.as_str()
+            )
+        } else {
+            format!("choices: default, {}", names.join(", "))
+        };
+        state.notice = Some(format!("{error}; {choices}"));
+        return false;
+    }
+    if let Err(error) = transaction.commit() {
         state.notice = Some(format!("cannot save config: {error}"));
         return false;
     }
@@ -22788,30 +22795,36 @@ fn create_profile_from(
             "profile names use ASCII letters, digits, `_`, and `-`; `default` is reserved".into(),
         );
     }
-    crate::config::update_config_file(&state.home, true, |file| {
-        let entry = if template == "default" {
-            file.providers
-                .get(provider.as_str())
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            file.profiles
-                .get(provider.as_str())
-                .and_then(|profiles| profiles.get(template))
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("source profile {template} no longer exists"))?
-        };
-        let profiles = file
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
+    let entry = if template == "default" {
+        transaction
+            .file()
+            .providers
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or_default()
+    } else {
+        transaction
+            .file()
             .profiles
-            .entry(provider.as_str().to_string())
-            .or_default();
-        if profiles.contains_key(name) {
-            anyhow::bail!("{provider} already has a profile named {name}");
-        }
-        profiles.insert(name.to_string(), entry);
-        Ok(())
-    })
-    .map_err(|error| format!("cannot save config: {error}"))?;
+            .get(provider.as_str())
+            .and_then(|profiles| profiles.get(template))
+            .cloned()
+            .ok_or_else(|| format!("source profile {template} no longer exists"))?
+    };
+    let profiles = transaction
+        .file_mut()
+        .profiles
+        .entry(provider.as_str().to_string())
+        .or_default();
+    if profiles.contains_key(name) {
+        return Err(format!("{provider} already has a profile named {name}"));
+    }
+    profiles.insert(name.to_string(), entry);
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot save config: {error}"))?;
     state.notice = Some(format!("{provider} profile {name} created from {template}"));
     Ok(name.to_string())
 }
@@ -23040,41 +23053,47 @@ fn set_profile_mode(
     if profile_change_blocked(state) {
         return Err("wait for the current work to finish before editing a profile".into());
     }
-    crate::config::update_config_file(&state.home, true, |file| {
-        if name != "default" && crate::config::scoped_auth_entry(file, provider, name).is_none() {
-            anyhow::bail!("{} has no profile {name}", provider_label(provider));
+    let mut transaction = crate::config::ConfigTransaction::begin(&state.home, true)
+        .map_err(|error| format!("cannot read config: {error}"))?;
+    if name != "default"
+        && crate::config::scoped_auth_entry(transaction.file(), provider, name).is_none()
+    {
+        return Err(format!(
+            "{} has no profile {name}",
+            provider_label(provider)
+        ));
+    }
+    if mode == crate::config::AuthMode::Api {
+        let profile = if name == "default" { None } else { Some(name) };
+        let config = crate::config::resolve_provider_config_pinned(
+            provider,
+            &state.home,
+            std::path::Path::new(&state.thread.cwd),
+            None,
+            None,
+            None,
+            profile,
+        );
+        if !crate::config::api_credentials_present(&config) {
+            return Err(format!(
+                "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
+                provider_label(provider),
+                config.api_key_env_name
+            ));
         }
-        if mode == crate::config::AuthMode::Api {
-            let profile = if name == "default" { None } else { Some(name) };
-            let config = crate::config::resolve_provider_config_pinned(
-                provider,
-                &state.home,
-                std::path::Path::new(&state.thread.cwd),
-                None,
-                None,
-                None,
-                profile,
-            );
-            if !crate::config::api_credentials_present(&config) {
-                anyhow::bail!(
-                    "no API key for {} {name}. Set {} in the environment, the harness config, or config.json.",
-                    provider_label(provider),
-                    config.api_key_env_name
-                );
-            }
-            if !crate::config::api_recipe_ready(&config) {
-                anyhow::bail!(
-                    "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
-                    provider_label(provider)
-                );
-            }
+        if !crate::config::api_recipe_ready(&config) {
+            return Err(format!(
+                "the {} {name} recipe is missing its endpoint. Run `/auth {provider} api` and finish the form.",
+                provider_label(provider)
+            ));
         }
-        let entry = crate::config::scoped_auth_entry_mut(file, provider, name)
-            .ok_or_else(|| anyhow::anyhow!("{} has no profile {name}", provider_label(provider)))?;
-        entry.mode = Some(mode);
-        Ok(())
-    })
-    .map_err(|error| format!("cannot save config: {error}"))?;
+    }
+    let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
+        .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
+    entry.mode = Some(mode);
+    transaction
+        .commit()
+        .map_err(|error| format!("cannot save config: {error}"))?;
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!(
         "{} mode set to {}",

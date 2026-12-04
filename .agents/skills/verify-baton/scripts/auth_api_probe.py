@@ -113,12 +113,12 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
     drive: Drive | None = None
     try:
         drive = Drive(binary, home, cwd)
-        if not probe.wait_for(drive.master, "Ask anything", 15, drive.transcript):
+        if not probe.wait_for(drive.master, "Ask anything", timeout, drive.transcript):
             raise RuntimeError("TUI never became ready")
         drive.pump(3.0)
 
         drive.write(b"/auth codex api\r", 0.6)
-        if not drive.wait_for("api credentials | codex", 5):
+        if not drive.wait_for("api credentials | codex", timeout):
             raise RuntimeError("the API source picker did not open")
         picker = drive.screen()
         for row in [
@@ -143,7 +143,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if "*" not in form:
             raise RuntimeError("the key field was not masked")
         drive.write(b"\r", 0.6)
-        if not drive.wait_for("api credentials saved (direct API key)", 5):
+        if not drive.wait_for("api credentials saved (direct API key)", timeout):
             raise RuntimeError("the direct key was not saved")
         config = read_config(home)
         entry = config.get("codex", {})
@@ -154,7 +154,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         steps.append("direct")
 
         drive.write(b"/auth codex api\r", 0.6)
-        if not drive.wait_for("api credentials", 5):
+        if not drive.wait_for("api credentials", timeout):
             raise RuntimeError("the picker did not reopen")
         drive.select("Vercel AI Gateway")
         drive.write(b"\r", 0.4)
@@ -163,7 +163,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if "https://ai-gateway.vercel.sh/v1" not in drive.screen():
             raise RuntimeError("the gateway endpoint was not prefilled")
         drive.write(b"\r", 0.6)
-        if not drive.wait_for("api credentials saved (Vercel AI Gateway)", 5):
+        if not drive.wait_for("api credentials saved (Vercel AI Gateway)", timeout):
             raise RuntimeError("the gateway recipe was not saved")
         entry = read_config(home).get("codex", {})
         if entry.get("api_key") != gateway_key:
@@ -173,14 +173,14 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         steps.append("vercel")
 
         drive.write(b"/auth claude api\r", 0.6)
-        if not drive.wait_for("api credentials | claude", 5):
+        if not drive.wait_for("api credentials | claude", timeout):
             raise RuntimeError("the claude picker did not open")
         drive.select("Amazon Bedrock")
         drive.write(b"\r", 0.4)
         drive.write(b"us-east-1", 0.3)
         drive.write(b"\r", 0.3)
         drive.write(b"\r", 0.6)
-        if not drive.wait_for("api credentials saved (Amazon Bedrock)", 5):
+        if not drive.wait_for("api credentials saved (Amazon Bedrock)", timeout):
             raise RuntimeError("the bedrock recipe was not saved")
         entry = read_config(home).get("claude", {})
         if entry.get("mode") != "api" or entry.get("api_key"):

@@ -10960,32 +10960,34 @@ fn handle_key(
                         value,
                         error: Some(format!("{} is required", field.label())),
                     };
-                } else {
+                } else if index + 1 < fields.len() {
                     collected.push(trimmed);
-                    if index + 1 < fields.len() {
-                        let next = fields[index + 1];
-                        let prefill = auth_field_prefill(state, provider, source, next);
-                        state.overlay = Overlay::AuthValue {
-                            provider,
-                            source,
-                            field: next,
-                            collected,
-                            value: prefill,
-                            error: None,
-                        };
-                    } else {
-                        match apply_api_source(state, provider, source, &collected) {
-                            Ok(()) => state.overlay = Overlay::None,
-                            Err(message) => {
-                                state.overlay = Overlay::AuthValue {
-                                    provider,
-                                    source,
-                                    field,
-                                    collected,
-                                    value,
-                                    error: Some(message),
-                                };
-                            }
+                    let next = fields[index + 1];
+                    let prefill = auth_field_prefill(state, provider, source, next);
+                    state.overlay = Overlay::AuthValue {
+                        provider,
+                        source,
+                        field: next,
+                        collected,
+                        value: prefill,
+                        error: None,
+                    };
+                } else {
+                    // Keep the failed value out of the collected list so a
+                    // corrected retry replaces it instead of appending.
+                    let mut candidate = collected.clone();
+                    candidate.push(trimmed);
+                    match apply_api_source(state, provider, source, &candidate) {
+                        Ok(()) => state.overlay = Overlay::None,
+                        Err(message) => {
+                            state.overlay = Overlay::AuthValue {
+                                provider,
+                                source,
+                                field,
+                                collected,
+                                value,
+                                error: Some(message),
+                            };
                         }
                     }
                 }
@@ -45302,6 +45304,65 @@ mod tests {
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert!(file.providers["codex"].mode.is_none());
         assert!(file.providers["codex"].api_key.is_none());
+    }
+
+    #[test]
+    fn auth_api_form_retries_a_rejected_final_field_with_the_corrected_value() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "gateway-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue {
+                field: AuthField::Endpoint,
+                value,
+                ..
+            } => assert_eq!(value, "https://ai-gateway.vercel.sh/v1"),
+            _ => panic!("expected the endpoint field"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        type_text(&mut state, &store, &sender, "not-a-url");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::AuthValue { error, .. } = &state.overlay else {
+            panic!("expected the form to stay open");
+        };
+        assert!(
+            error.as_deref().unwrap_or("").contains("absolute"),
+            "{error:?}"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        type_text(&mut state, &store, &sender, "https://gw.test/v1");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert_eq!(entry.api_key.as_deref(), Some("gateway-key"));
+        assert_eq!(
+            entry.api_env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("https://gw.test/v1")
+        );
     }
 
     #[test]

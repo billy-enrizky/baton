@@ -1287,16 +1287,6 @@ pub fn provider_auth_env(auth: &EffectiveProviderConfig) -> Vec<(String, String)
                 .filter(|value| !value.trim().is_empty())
         });
     let mut env = Vec::new();
-    // Gateway recipes come first so the explicit key and endpoint below win
-    // when both name the same variable.
-    for (name, value) in &auth.api_env {
-        let name = name.trim();
-        let value = value.trim();
-        if name.is_empty() || value.is_empty() {
-            continue;
-        }
-        env.push((name.to_string(), value.to_string()));
-    }
     if let Some(key) = key {
         // The child expects the harness-native variable even when the key was
         // read from a provider-neutral one such as CODEX_ICA_API_KEY.
@@ -1313,6 +1303,20 @@ pub fn provider_auth_env(auth: &EffectiveProviderConfig) -> Vec<(String, String)
     {
         for name in crate::models::base_url_envs(auth.provider) {
             env.push((name.to_string(), base.to_string()));
+        }
+    }
+    // A recipe is the most specific override, so it is applied last and wins a
+    // collision with the resolved key or endpoint.
+    for (name, value) in &auth.api_env {
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || value.is_empty() {
+            continue;
+        }
+        if let Some(existing) = env.iter_mut().find(|(existing, _)| existing == name) {
+            existing.1 = value.to_string();
+        } else {
+            env.push((name.to_string(), value.to_string()));
         }
     }
     env
@@ -1367,7 +1371,9 @@ pub fn api_source_default_endpoint(provider: ProviderId, source: ApiSource) -> &
 /// True when the API mode has something to run with: an inline key, a key in
 /// the resolved variable, or the Bedrock recipe that relies on the AWS chain.
 pub fn api_credentials_present(auth: &EffectiveProviderConfig) -> bool {
-    if auth.api_source == Some(ApiSource::Bedrock) {
+    if auth.api_source == Some(ApiSource::Bedrock)
+        && api_source_available(auth.provider, ApiSource::Bedrock).is_ok()
+    {
         return true;
     }
     auth.api_key.is_some()
@@ -2120,7 +2126,7 @@ mod tests {
     }
 
     #[test]
-    fn api_env_reaches_the_child_and_the_resolved_key_wins() {
+    fn api_env_reaches_the_child_and_wins_a_collision() {
         let mut api_env = BTreeMap::new();
         api_env.insert(
             "OPENAI_BASE_URL".to_string(),
@@ -2149,7 +2155,13 @@ mod tests {
             .rev()
             .find(|(name, _)| name == "OPENAI_API_KEY")
             .unwrap();
-        assert_eq!(key.1, "inline-key");
+        assert_eq!(key.1, "gateway-key");
+        assert_eq!(
+            env.iter()
+                .filter(|(name, _)| name == "OPENAI_API_KEY")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2193,6 +2205,11 @@ mod tests {
         auth.api_env.clear();
         assert!(!api_credentials_present(&auth));
         assert_eq!(describe_auth(&auth), "api (MISSING ANTHROPIC_API_KEY)");
+        auth.provider = ProviderId::Codex;
+        auth.api_source = Some(ApiSource::Bedrock);
+        auth.api_env
+            .insert("AWS_REGION".to_string(), "us-east-1".to_string());
+        assert!(!api_credentials_present(&auth));
     }
 
     #[test]

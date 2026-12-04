@@ -262,6 +262,21 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn login_sanitizes_the_reported_tier_name() {
+        let home = tempdir().unwrap();
+        let (_bin_home, binary) = fake_agy(
+            "#!/bin/sh\nread -r init\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}'\nread -r auth\necho '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"_meta\":{\"antigravity\":{\"tier\":{\"name\":\"Google \\u001b[31mAI Pro\"}}}}}'\n",
+        );
+
+        let summary = login_with_binary(home.path(), &binary).unwrap();
+
+        assert!(!summary.contains('\u{1b}'), "{summary:?}");
+        assert!(summary.contains("Google"), "{summary:?}");
+        assert!(summary.contains("AI Pro"), "{summary:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn login_reports_an_acp_error() {
         let home = tempdir().unwrap();
         let (_bin_home, binary) = fake_agy(
@@ -299,7 +314,9 @@ pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().context("start Antigravity login")?;
+    let mut child = command
+        .spawn()
+        .context("start `agy acp` for Antigravity login; install Antigravity or put agy on PATH")?;
     let stdout = child.stdout.take().context("Antigravity stdout")?;
     let (sender, receiver) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
@@ -346,7 +363,10 @@ pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
             .pointer("/result/_meta/antigravity/tier/name")
             .and_then(|value| value.as_str());
         Ok(match tier {
-            Some(name) => format!("Antigravity login finished ({name})"),
+            Some(name) => format!(
+                "Antigravity login finished ({})",
+                crate::sanitize::sanitize_terminal_text(name)
+            ),
             None => "Antigravity login finished".to_string(),
         })
     })();
@@ -366,8 +386,14 @@ fn wait_for_response(
         if remaining.is_zero() {
             anyhow::bail!("Antigravity did not answer the login request in time");
         }
-        let Ok(line) = receiver.recv_timeout(remaining) else {
-            anyhow::bail!("Antigravity closed before answering the login request");
+        let line = match receiver.recv_timeout(remaining) {
+            Ok(line) => line,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                anyhow::bail!("Antigravity did not answer the login request in time")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("Antigravity closed before answering the login request")
+            }
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
             continue;

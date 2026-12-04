@@ -178,7 +178,11 @@ def main() -> int:
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     parser.add_argument("--timeout", type=float, default=15.0)
-    parser.add_argument("--provider", default="codex")
+    parser.add_argument(
+        "--provider",
+        default="codex",
+        choices=["codex", "claude", "cursor", "grok", "opencode", "antigravity"],
+    )
     parser.add_argument("--mode", default="subscription")
     args = parser.parse_args()
 

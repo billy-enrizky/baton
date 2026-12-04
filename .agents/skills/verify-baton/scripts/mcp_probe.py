@@ -97,8 +97,8 @@ def run(binary: str, evidence: Path) -> dict:
             "baton_queue", "baton_messages", "baton_search", "baton_latest_diff",
             "baton_doctor", "baton_processes", "baton_activity", "baton_memories",
             "baton_send", "baton_fork", "baton_orchestration_runs",
-            "baton_orchestration_report", "baton_orchestration_settle",
-            "baton_orchestration_start",
+            "baton_orchestration_report", "baton_orchestration_wait",
+            "baton_orchestration_settle", "baton_orchestration_start",
         }
         status_error, status = rpc.tool("baton_status")
         turns_error, turns = rpc.tool("baton_turns")
@@ -110,6 +110,9 @@ def run(binary: str, evidence: Path) -> dict:
         )
         clear_error, cleared = rpc.tool(
             "baton_queue", {"thread": thread_id, "clear": True}
+        )
+        wait_error, wait = rpc.tool(
+            "baton_orchestration_wait", {"run": "probe-missing-run"}
         )
         unknown_error, unknown = rpc.tool("baton_not_a_tool")
 
@@ -224,6 +227,8 @@ def run(binary: str, evidence: Path) -> dict:
             "send_count": send.get("count"),
             "send_clear_error": clear_error,
             "send_clear_count": cleared.get("count"),
+            "wait_error": wait_error,
+            "wait_text": wait,
             "unknown_error": unknown_error,
             "unknown_text": unknown,
             "exit_code": exit_code,
@@ -281,6 +286,8 @@ def run(binary: str, evidence: Path) -> dict:
             "threads_count": threads.get("count") == 1,
             "doctor_error": not doctor_error,
             "doctor_next_action": bool(doctor.get("next_action")),
+            "wait_missing_run": wait_error
+            and "no orchestration run matches" in json.dumps(wait),
             "unknown_error": bool(unknown_error),
             "unknown_tool": "unknown baton tool" in json.dumps(unknown),
             "exit_code": exit_code == 0,

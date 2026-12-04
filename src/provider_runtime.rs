@@ -69,13 +69,36 @@ pub fn build_opencode_adapter(store: &SharedStore, cwd: &std::path::Path) -> Sha
     build_opencode_adapter_with_recorder(cwd, recorder)
 }
 
+/// The OpenCode server command. The resolved auth environment is passed to
+/// the child so a Baton-saved key reaches the same process the turn uses.
+fn opencode_command(
+    port: u16,
+    password: &str,
+    auth_env: &[(String, String)],
+) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new("opencode");
+    command.args(["serve", "--hostname=127.0.0.1", "--port", &port.to_string()]);
+    command.env("OPENCODE_PASSWORD", password);
+    command.env("OPENCODE_SERVER_PASSWORD", password);
+    command.env("OPENCODE_CONFIG_CONTENT", "{}");
+    for (key, value) in auth_env {
+        command.env(key, value);
+    }
+    command.stdin(std::process::Stdio::null());
+    command.stdout(std::process::Stdio::piped());
+    command.stderr(std::process::Stdio::null());
+    // The server never sees stdin EOF (it is null), so it must die with baton.
+    command.kill_on_drop(true);
+    command
+}
+
 pub fn build_opencode_adapter_with_recorder(
     _cwd: &std::path::Path,
     recorder: ProcessRecorder,
 ) -> SharedAdapter {
     let recorder_for_spawner = recorder.clone();
     let spawner: OpenCodeSpawner = Arc::new(
-        move |_auth_env: &[(String, String)]| -> Result<OpenCodeChild> {
+        move |auth_env: &[(String, String)]| -> Result<OpenCodeChild> {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
             let port = listener.local_addr()?.port();
             drop(listener);
@@ -84,16 +107,7 @@ pub fn build_opencode_adapter_with_recorder(
                 uuid::Uuid::new_v4().simple(),
                 uuid::Uuid::new_v4().simple()
             );
-            let mut command = tokio::process::Command::new("opencode");
-            command.args(["serve", "--hostname=127.0.0.1", "--port", &port.to_string()]);
-            command.env("OPENCODE_PASSWORD", &password);
-            command.env("OPENCODE_SERVER_PASSWORD", &password);
-            command.env("OPENCODE_CONFIG_CONTENT", "{}");
-            command.stdin(std::process::Stdio::null());
-            command.stdout(std::process::Stdio::piped());
-            command.stderr(std::process::Stdio::null());
-            // The server never sees stdin EOF (it is null), so it must die with baton.
-            command.kill_on_drop(true);
+            let mut command = opencode_command(port, &password, auth_env);
             let mut child = command.spawn()?;
             let pid = child
                 .id()
@@ -454,6 +468,23 @@ mod tests {
     use super::*;
     use crate::store::NewThread;
     use std::sync::Mutex;
+
+    #[test]
+    fn the_opencode_command_receives_the_recipe_environment() {
+        let command = opencode_command(
+            1234,
+            "pw",
+            &[("OPENCODE_API_KEY".to_string(), "recipe-key".to_string())],
+        );
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        assert!(
+            envs.iter().any(|(name, value)| {
+                *name == std::ffi::OsStr::new("OPENCODE_API_KEY")
+                    && *value == Some(std::ffi::OsStr::new("recipe-key"))
+            }),
+            "{envs:?}"
+        );
+    }
 
     #[test]
     fn a_native_session_requires_the_active_profile() {

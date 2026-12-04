@@ -976,6 +976,26 @@ impl AuthField {
     }
 }
 
+/// Validates one field as the form advances, so a bad value is rejected on
+/// its own step instead of surfacing on a later one.
+fn validate_auth_field(field: AuthField, value: &str) -> Result<(), String> {
+    match field {
+        AuthField::Key => crate::config::normalize_inline_api_key(value)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        AuthField::Endpoint => crate::config::normalize_custom_endpoint(value)
+            .map(|_| ())
+            .map_err(|error| error.to_string()),
+        AuthField::Region => {
+            if value.trim().is_empty() {
+                return Err("aws region is required".into());
+            }
+            Ok(())
+        }
+        AuthField::Profile => Ok(()),
+    }
+}
+
 fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
     use crate::config::ApiSource;
     match source {
@@ -10984,14 +11004,19 @@ fn handle_key(
                     .position(|candidate| *candidate == field)
                     .unwrap_or(0);
                 let trimmed = value.trim().to_string();
-                if trimmed.is_empty() && field != AuthField::Profile {
+                let validation = if trimmed.is_empty() && field != AuthField::Profile {
+                    Err(format!("{} is required", field.label()))
+                } else {
+                    validate_auth_field(field, &trimmed)
+                };
+                if let Err(message) = validation {
                     state.overlay = Overlay::AuthValue {
                         provider,
                         source,
                         field,
                         collected,
                         value,
-                        error: Some(format!("{} is required", field.label())),
+                        error: Some(message),
                     };
                 } else if index + 1 < fields.len() {
                     collected.push(trimmed);
@@ -45416,6 +45441,51 @@ mod tests {
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert!(file.providers["codex"].mode.is_none());
         assert!(file.providers["codex"].api_key.is_none());
+    }
+
+    #[test]
+    fn auth_api_form_rejects_a_bad_key_on_the_key_step() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "bad key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::AuthValue { field, error, .. } => {
+                assert_eq!(*field, AuthField::Key);
+                assert!(
+                    error.as_deref().unwrap_or("").contains("spaces"),
+                    "{error:?}"
+                );
+            }
+            _ => panic!("expected the key field to stay open"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        type_text(&mut state, &store, &sender, "good-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::AuthValue {
+                field: AuthField::Endpoint,
+                ..
+            }
+        ));
     }
 
     #[test]

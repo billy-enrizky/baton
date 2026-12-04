@@ -752,7 +752,7 @@ enum NativeRewindEvent {
 struct OrchestrationWorkerView {
     index: usize,
     title: String,
-    provider: ProviderId,
+    provider: String,
     model: String,
     status: String,
     worktree: Option<String>,
@@ -3158,7 +3158,7 @@ fn apply_orchestration_event(
                     .map(|(index, task)| OrchestrationWorkerView {
                         index: index + 1,
                         title: task.title.clone(),
-                        provider: ProviderId::parse(&task.provider).unwrap_or(ProviderId::Codex),
+                        provider: task.provider.clone(),
                         model: String::new(),
                         status: "queued".to_string(),
                         worktree: None,
@@ -3216,7 +3216,7 @@ fn apply_orchestration_event(
                 worktree,
             } => {
                 let view = orchestration_worker(state, index, &title);
-                view.provider = provider;
+                view.provider = provider.to_string();
                 view.model = model;
                 view.status = "running".to_string();
                 view.worktree = worktree.map(|path| path.display().to_string());
@@ -3477,7 +3477,7 @@ fn orchestration_worker<'a>(
     state.orchestration_workers.push(OrchestrationWorkerView {
         index,
         title: title.to_string(),
-        provider: ProviderId::Codex,
+        provider: "codex".to_string(),
         model: String::new(),
         status: "queued".to_string(),
         worktree: None,
@@ -47262,7 +47262,7 @@ exit 1
                 crate::orchestrate::WorkerResult {
                     id: "task-1".to_string(),
                     title: "worker one".to_string(),
-                    provider: ProviderId::Codex,
+                    provider: ProviderId::Codex.into(),
                     model: "gpt-test".to_string(),
                     effort: None,
                     prompt: "do one".to_string(),
@@ -47290,7 +47290,7 @@ exit 1
                 crate::orchestrate::WorkerResult {
                     id: "task-2".to_string(),
                     title: "worker two".to_string(),
-                    provider: ProviderId::Claude,
+                    provider: ProviderId::Claude.into(),
                     model: "claude-test".to_string(),
                     effort: None,
                     prompt: "do two".to_string(),
@@ -51024,7 +51024,7 @@ exit 1
             OrchestrationEvent::Progress(OrchestrationProgress::WorkerStarted {
                 index: 1,
                 title: "first task".to_string(),
-                provider: ProviderId::Codex,
+                provider: ProviderId::Codex.into(),
                 model: "gpt-test".to_string(),
                 worktree: Some(std::path::PathBuf::from("/tmp/worktree")),
             }),
@@ -51125,7 +51125,7 @@ exit 1
         state.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker one".to_string(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
             worktree: None,
@@ -51193,7 +51193,7 @@ exit 1
         background_state.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker two".to_string(),
-            provider: ProviderId::Claude,
+            provider: ProviderId::Claude.to_string(),
             model: "claude-test".to_string(),
             status: "running".to_string(),
             worktree: None,
@@ -51262,7 +51262,7 @@ exit 1
         state.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker one".to_string(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
             worktree: None,
@@ -51354,7 +51354,7 @@ exit 1
         background_state.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker two".to_string(),
-            provider: ProviderId::Claude,
+            provider: ProviderId::Claude.to_string(),
             model: "claude-test".to_string(),
             status: "running".to_string(),
             worktree: None,
@@ -51431,7 +51431,7 @@ exit 1
             OrchestrationWorkerView {
                 index: 1,
                 title: "worker one".to_string(),
-                provider: ProviderId::Codex,
+                provider: ProviderId::Codex.to_string(),
                 model: "gpt-test".to_string(),
                 status: "running".to_string(),
                 worktree: None,
@@ -51442,7 +51442,7 @@ exit 1
             OrchestrationWorkerView {
                 index: 2,
                 title: "worker two".to_string(),
-                provider: ProviderId::Claude,
+                provider: ProviderId::Claude.to_string(),
                 model: String::new(),
                 status: "queued".to_string(),
                 worktree: None,
@@ -51465,7 +51465,7 @@ exit 1
         pending.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker one".to_string(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "queued".to_string(),
             worktree: None,
@@ -51533,7 +51533,7 @@ exit 1
         state.orchestration_workers = vec![OrchestrationWorkerView {
             index: 1,
             title: "worker one".to_string(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
             worktree: None,

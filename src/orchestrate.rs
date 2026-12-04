@@ -277,7 +277,7 @@ struct SetupAuditRecord {
 pub struct WorkerResult {
     pub id: String,
     pub title: String,
-    pub provider: ProviderId,
+    pub provider: crate::types::ProviderKey,
     pub model: String,
     pub effort: Option<String>,
     pub prompt: String,
@@ -308,7 +308,7 @@ pub enum OrchestrationProgress {
     WorkerStarted {
         index: usize,
         title: String,
-        provider: ProviderId,
+        provider: crate::types::ProviderKey,
         model: String,
         worktree: Option<PathBuf>,
     },
@@ -869,20 +869,34 @@ fn planner_failure_plan(
     }
 }
 
-fn validate_plan_providers(plan: &Plan, available: &[ProviderId]) -> Result<()> {
+fn validate_plan_providers(
+    plan: &Plan,
+    available: &[ProviderId],
+    agents: &std::collections::BTreeMap<crate::types::ProviderKey, crate::config::ConfiguredAgent>,
+) -> Result<()> {
     for task in &plan.tasks {
-        let provider = ProviderId::parse(task.provider.trim())
-            .ok_or_else(|| anyhow::anyhow!("planner returned unknown provider {}", task.provider))?;
-        if !available.contains(&provider) {
-            anyhow::bail!(
-                "planner selected {} but that harness is not installed; available: {}",
-                provider,
-                available
-                    .iter()
-                    .map(|provider| provider.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        let key = crate::types::ProviderKey::parse(task.provider.trim()).ok_or_else(|| {
+            anyhow::anyhow!("planner returned unknown provider {}", task.provider)
+        })?;
+        match key.builtin() {
+            Some(provider) => {
+                if !available.contains(&provider) {
+                    anyhow::bail!(
+                        "planner selected {} but that harness is not installed; available: {}",
+                        provider,
+                        available
+                            .iter()
+                            .map(|provider| provider.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+            }
+            None => {
+                if !agents.contains_key(&key) {
+                    anyhow::bail!("planner selected {key} but no configured agent has that name");
+                }
+            }
         }
     }
     Ok(())
@@ -1081,8 +1095,8 @@ pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
                 "planner returned a task prompt larger than {MAX_TASK_PROMPT_BYTES} bytes"
             );
         }
-        if ProviderId::parse(task.provider.trim()).is_none() {
-            anyhow::bail!("planner returned unknown provider {}", task.provider);
+        if crate::types::ProviderKey::parse(task.provider.trim()).is_none() {
+            anyhow::bail!("planner returned an invalid provider name {}", task.provider);
         }
         let id = task.id.take();
         task.id = match id {
@@ -1396,8 +1410,9 @@ fn run_planner(
                 attempt + 1
             );
         }
+        let agents = crate::config::configured_agents(home).unwrap_or_default();
         match parse_plan(&text, max_tasks)
-            .and_then(|plan| validate_plan_providers(&plan, available).map(|()| plan))
+            .and_then(|plan| validate_plan_providers(&plan, available, &agents).map(|()| plan))
         {
             Ok(plan) => return finish_plan(plan, roles, cwd),
             Err(error) => {
@@ -1495,7 +1510,7 @@ fn load_plan(path: &Path, max_tasks: usize) -> Result<Plan> {
 struct WorkerFallback {
     index: usize,
     title: String,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     model: String,
     effort: Option<String>,
     prompt: String,
@@ -1631,7 +1646,7 @@ fn blocked_worker(fallback: &WorkerFallback, status: &str, error: String) -> (us
             reviewed_at: None,
             id: uuid::Uuid::new_v4().to_string(),
             title: fallback.title.clone(),
-            provider: fallback.provider,
+            provider: fallback.provider.clone(),
             model: fallback.model.clone(),
             effort: fallback.effort.clone(),
             prompt: fallback.prompt.clone(),
@@ -1660,7 +1675,7 @@ fn panicked_worker(fallback: &WorkerFallback) -> (usize, WorkerResult) {
             reviewed_at: None,
             id: uuid::Uuid::new_v4().to_string(),
             title: fallback.title.clone(),
-            provider: fallback.provider,
+            provider: fallback.provider.clone(),
             model: fallback.model.clone(),
             effort: fallback.effort.clone(),
             prompt: fallback.prompt.clone(),
@@ -1727,11 +1742,25 @@ fn run_worker(
     (index, result)
 }
 
-fn worker_model(task: &PlanTask, home: &Path, cwd: &Path, provider: ProviderId) -> String {
-    task.model
-        .clone()
-        .filter(|model| !model.trim().is_empty())
-        .unwrap_or_else(|| resolve_config(home, cwd).for_provider(provider).model.clone())
+fn worker_model(
+    task: &PlanTask,
+    home: &Path,
+    cwd: &Path,
+    provider: &crate::types::ProviderKey,
+) -> String {
+    if let Some(model) = task.model.clone().filter(|model| !model.trim().is_empty()) {
+        return model;
+    }
+    match provider.builtin() {
+        Some(builtin) => resolve_config(home, cwd)
+            .for_provider(builtin)
+            .model
+            .clone(),
+        None => crate::config::configured_agents(home)
+            .ok()
+            .and_then(|agents| agents.get(provider).and_then(|agent| agent.model.clone()))
+            .unwrap_or_default(),
+    }
 }
 
 /// Reserves a thread for a worker before the child process starts, so a deep
@@ -1740,7 +1769,7 @@ fn precreate_worker_thread(
     home: &Path,
     host_id: Option<&str>,
     task: &PlanTask,
-    provider: ProviderId,
+    provider: &crate::types::ProviderKey,
     model: &str,
     worker_cwd: &Path,
 ) -> Option<String> {
@@ -1759,9 +1788,9 @@ fn precreate_worker_thread(
             crate::store::NewThread {
                 title: task.title.clone(),
                 cwd: worker_cwd.to_string_lossy().to_string(),
-                provider_key: Some(provider.into()),
-                current_provider: provider,
-                current_model: Some(model.to_string()),
+                provider_key: Some(provider.clone()),
+                current_provider: provider.builtin().unwrap_or(ProviderId::Codex),
+                current_model: (!model.is_empty()).then(|| model.to_string()),
             },
             thread_id.clone(),
         )
@@ -1788,8 +1817,68 @@ fn run_worker_inner(
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
 ) -> (usize, WorkerResult) {
     let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let provider = ProviderId::parse(task.provider.trim()).unwrap_or(ProviderId::Codex);
-    let model = worker_model(task, home, cwd, provider);
+    let Some(provider) = crate::types::ProviderKey::parse(task.provider.trim()) else {
+        return (
+            index,
+            WorkerResult {
+                review_status: None,
+                review_text: None,
+                reviewed_at: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                title: task.title.clone(),
+                provider: ProviderId::Codex.into(),
+                model: String::new(),
+                effort: task.effort.clone(),
+                prompt: task.prompt.clone(),
+                worktree: None,
+                commit: None,
+                thread_id: None,
+                status: "failed".to_string(),
+                text: None,
+                error: Some(format!("invalid provider name {:?}", task.provider)),
+                pr_url: None,
+                merged_at: None,
+                created_at: created_at.clone(),
+                finished_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                snapshot: None,
+            },
+        );
+    };
+    let builtin = provider.builtin();
+    let known = builtin.is_some()
+        || crate::config::configured_agents(home)
+            .map(|agents| agents.contains_key(&provider))
+            .unwrap_or(false);
+    if !known {
+        return (
+            index,
+            WorkerResult {
+                review_status: None,
+                review_text: None,
+                reviewed_at: None,
+                id: uuid::Uuid::new_v4().to_string(),
+                title: task.title.clone(),
+                provider: provider.clone(),
+                model: String::new(),
+                effort: task.effort.clone(),
+                prompt: task.prompt.clone(),
+                worktree: None,
+                commit: None,
+                thread_id: None,
+                status: "failed".to_string(),
+                text: None,
+                error: Some(format!("unknown provider {provider}")),
+                pr_url: None,
+                merged_at: None,
+                created_at: created_at.clone(),
+                finished_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                snapshot: None,
+            },
+        );
+    }
+    let model = worker_model(task, home, cwd, &provider);
     if is_cancelled(cancel) {
         return (
             index,
@@ -1799,7 +1888,7 @@ fn run_worker_inner(
                 reviewed_at: None,
                 id: uuid::Uuid::new_v4().to_string(),
                 title: task.title.clone(),
-                provider,
+                provider: provider.clone(),
                 model,
                 effort: task.effort.clone(),
                 prompt: task.prompt.clone(),
@@ -1819,7 +1908,7 @@ fn run_worker_inner(
     }
     let effort = task.effort.clone();
     if let Some(effort) = effort.as_deref() {
-        if !provider.supports_effort() {
+        if !builtin.map(|provider| provider.supports_effort()).unwrap_or(false) {
             return (
                 index,
                 WorkerResult {
@@ -1828,7 +1917,7 @@ fn run_worker_inner(
                     reviewed_at: None,
                     id: uuid::Uuid::new_v4().to_string(),
                     title: task.title.clone(),
-                    provider,
+                    provider: provider.clone(),
                     model,
                     effort: Some(effort.to_string()),
                     prompt: task.prompt.clone(),
@@ -1872,7 +1961,7 @@ fn run_worker_inner(
                             reviewed_at: None,
                             id: uuid::Uuid::new_v4().to_string(),
                             title: task.title.clone(),
-                            provider,
+                            provider: provider.clone(),
                             model,
                             effort: effort.clone(),
                             prompt: task.prompt.clone(),
@@ -1909,7 +1998,7 @@ fn run_worker_inner(
                         reviewed_at: None,
                         id: uuid::Uuid::new_v4().to_string(),
                         title: task.title.clone(),
-                        provider,
+                        provider: provider.clone(),
                         model,
                         effort: effort.clone(),
                         prompt: task.prompt.clone(),
@@ -2029,7 +2118,7 @@ fn run_worker_inner(
         OrchestrationProgress::WorkerStarted {
             index: index + 1,
             title: task.title.clone(),
-            provider,
+            provider: provider.clone(),
             model: model.clone(),
             worktree: worktree.as_ref().map(|worktree| worktree.path.clone()),
         },
@@ -2038,7 +2127,7 @@ fn run_worker_inner(
     // The child attaches to this thread with `-t`, so the id cannot change
     // after a failure to start the harness.
     let precreated_thread_id =
-        precreate_worker_thread(home, host_id, task, provider, &model, &worker_cwd);
+        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd);
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         emit(
             progress,
@@ -2055,12 +2144,11 @@ fn run_worker_inner(
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         command.arg("-t").arg(thread_id);
     }
-    command
-        .arg("-p")
-        .arg(provider.as_str())
-        .arg("-m")
-        .arg(&model)
-        .arg("--stream-json");
+    command.arg("-p").arg(provider.as_str());
+    if !model.is_empty() {
+        command.arg("-m").arg(&model);
+    }
+    command.arg("--stream-json");
     if let Some(effort) = effort.as_deref() {
         command.arg("--effort").arg(effort);
     }
@@ -3639,13 +3727,13 @@ fn run_with_worker_bin_and_progress(
             .iter()
             .enumerate()
             .map(|(index, task)| {
-                let fallback_provider = ProviderId::parse(task.provider.trim())
-                    .unwrap_or(ProviderId::Codex);
+                let fallback_provider = crate::types::ProviderKey::parse(task.provider.trim())
+                    .unwrap_or_else(|| ProviderId::Codex.into());
                 let fallback = WorkerFallback {
                     index,
                     title: task.title.clone(),
-                    provider: fallback_provider,
-                    model: worker_model(task, home, cwd, fallback_provider),
+                    provider: fallback_provider.clone(),
+                    model: worker_model(task, home, cwd, &fallback_provider),
                     effort: task.effort.clone(),
                     prompt: task.prompt.clone(),
                 };
@@ -3663,7 +3751,7 @@ fn run_with_worker_bin_and_progress(
                 let gate_fallback = WorkerFallback {
                     index: fallback.index,
                     title: fallback.title.clone(),
-                    provider: fallback.provider,
+                    provider: fallback.provider.clone(),
                     model: fallback.model.clone(),
                     effort: fallback.effort.clone(),
                     prompt: fallback.prompt.clone(),
@@ -3794,7 +3882,7 @@ fn run_with_worker_bin_and_progress(
             &run_id,
             (position + 1) as i64,
             &task.title,
-            task.provider,
+            task.provider.builtin().unwrap_or(ProviderId::Codex),
             &task.model,
             &task.prompt,
             task.worktree.as_ref().map(|worktree| worktree.path.to_string_lossy().to_string()).as_deref(),
@@ -4173,7 +4261,7 @@ pub fn report_from_rows(store: &BatonStore, cwd: &Path, run_id: &str) -> Result<
                 reviewed_at: task.reviewed_at,
                 id: task.id,
                 title: task.title,
-                provider: task.provider,
+                provider: task.provider.into(),
                 model: task.model,
                 effort: task.reasoning_effort,
                 prompt: task.prompt,
@@ -4974,7 +5062,7 @@ printf worker > worker.txt"#,
             home.path(),
             None,
             &task,
-            ProviderId::Claude,
+            &ProviderId::Claude.into(),
             "claude-test",
             &worktree,
         )
@@ -4984,7 +5072,7 @@ printf worker > worker.txt"#,
             home.path(),
             None,
             &task,
-            ProviderId::Claude,
+            &ProviderId::Claude.into(),
             "claude-test",
             &worktree,
         )
@@ -5159,7 +5247,7 @@ printf worker > worker.txt"#,
         let started = progress_json(&OrchestrationProgress::WorkerStarted {
             index: 1,
             title: "one".into(),
-            provider: ProviderId::OpenCode,
+            provider: ProviderId::OpenCode.into(),
             model: "model".into(),
             worktree: Some(PathBuf::from("/tmp/worktree")),
         });
@@ -5180,7 +5268,7 @@ printf worker > worker.txt"#,
 
         let plan = progress_json(&OrchestrationProgress::WorkerPlanReported {
             thread_id: "thread-1".into(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.into(),
             plan_id: Some("plan-1".into()),
             turn_id: Some("turn-1".into()),
             entries: vec![crate::types::PlanEntry {
@@ -5757,8 +5845,12 @@ printf worker > worker.txt"#,
             4,
         )
         .unwrap();
-        let error = validate_plan_providers(&plan, &[ProviderId::Codex, ProviderId::Claude])
-            .unwrap_err();
+        let error = validate_plan_providers(
+            &plan,
+            &[ProviderId::Codex, ProviderId::Claude],
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
         assert!(
             error.to_string().contains("not installed"),
             "unexpected error: {error}"
@@ -5811,9 +5903,25 @@ printf worker > worker.txt"#,
     }
 
     #[test]
-    fn rejects_unknown_provider() {
-        let text = r#"{"tasks":[{"title":"a","provider":"not-a-provider","prompt":"do a"}]}"#;
-        assert!(parse_plan(text, 4).is_err());
+    fn rejects_an_invalid_provider_name_and_unconfigured_agent() {
+        let invalid = r#"{"tasks":[{"title":"a","provider":"not a provider","prompt":"do a"}]}"#;
+        assert!(parse_plan(invalid, 4).is_err());
+
+        let unconfigured = parse_plan(
+            r#"{"tasks":[{"title":"a","provider":"not-a-provider","prompt":"do a"}]}"#,
+            4,
+        )
+        .unwrap();
+        let error = validate_plan_providers(
+            &unconfigured,
+            &[ProviderId::Codex, ProviderId::Claude],
+            &std::collections::BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("no configured agent"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -5849,6 +5957,44 @@ printf worker > worker.txt"#,
         let stored = report_from_rows(&store, _repo.path(), &report.run_id).unwrap();
         assert_eq!(stored.tasks[0].effort.as_deref(), Some("high"));
         assert_eq!(to_json(&stored)["tasks"][0]["effort"], "high");
+    }
+
+    #[test]
+    fn a_configured_agent_runs_the_worker_command_under_its_own_name() {
+        let plan = r#"{"summary":"agent","tasks":[{"title":"worker","provider":"my-agent","prompt":"do it"}]}"#;
+        let (_repo, _home, _store, report) = run_fixture_with_control_and_agents(
+            plan,
+            "printf '%s\n' \"$@\" > worker-args.txt",
+            None,
+            None,
+            Some(r#"{"my-agent":{"command":"/bin/echo","model":"agent-model"}}"#),
+        );
+        assert_eq!(report.status, "completed", "{:?}", report.tasks[0].error);
+        assert_eq!(report.tasks[0].provider.as_str(), "my-agent");
+        let worktree = report.tasks[0].worktree.as_ref().unwrap();
+        let args = std::fs::read_to_string(worktree.path.join("worker-args.txt")).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        let provider_index = lines.iter().position(|line| *line == "-p").unwrap();
+        assert_eq!(lines.get(provider_index + 1), Some(&"my-agent"));
+        let model_index = lines.iter().position(|line| *line == "-m").unwrap();
+        assert_eq!(lines.get(model_index + 1), Some(&"agent-model"));
+    }
+
+    #[test]
+    fn an_unknown_plan_provider_is_refused_by_name() {
+        let plan = r#"{"summary":"agent","tasks":[{"title":"worker","provider":"not-real","prompt":"do it"}]}"#;
+        let (_repo, _home, _store, report) =
+            run_fixture_with_control_and_agents(plan, "true", None, None, None);
+        assert_eq!(report.tasks[0].status, "failed");
+        assert!(
+            report.tasks[0]
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown provider not-real"),
+            "{:?}",
+            report.tasks[0].error
+        );
     }
 
     #[test]
@@ -6438,6 +6584,16 @@ exit 1
         progress: Option<&ProgressFn<'_>>,
         cancel: Option<std::sync::Arc<AtomicBool>>,
     ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
+        run_fixture_with_control_and_agents(plan, worker_body, progress, cancel, None)
+    }
+
+    fn run_fixture_with_control_and_agents(
+        plan: &str,
+        worker_body: &str,
+        progress: Option<&ProgressFn<'_>>,
+        cancel: Option<std::sync::Arc<AtomicBool>>,
+        agents: Option<&str>,
+    ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
@@ -6451,6 +6607,13 @@ exit 1
         git(&["commit", "-q", "-m", "init"]);
         let home = tempfile::tempdir().unwrap();
         no_review(home.path());
+        if let Some(agents) = agents {
+            std::fs::write(
+                home.path().join("config.json"),
+                format!("{{\"agents\": {agents}}}"),
+            )
+            .unwrap();
+        }
         let worker = worker_script(home.path(), "fake-worker", worker_body);
         let plan_path = home.path().join("plan.json");
         std::fs::write(&plan_path, plan).unwrap();
@@ -6827,7 +6990,7 @@ printf 'worker\n' > worker.txt",
         let fallback = WorkerFallback {
             index: 2,
             title: "second task".to_string(),
-            provider: ProviderId::Claude,
+            provider: ProviderId::Claude.into(),
             model: "claude-test".to_string(),
             effort: Some("high".to_string()),
             prompt: "do two".to_string(),
@@ -6835,7 +6998,7 @@ printf 'worker\n' > worker.txt",
         let (index, result) = panicked_worker(&fallback);
         assert_eq!(index, 2, "position survives a panic");
         assert_eq!(result.title, "second task");
-        assert_eq!(result.provider, ProviderId::Claude);
+        assert_eq!(result.provider, crate::types::ProviderKey::from(ProviderId::Claude));
         assert_eq!(result.model, "claude-test");
         assert_eq!(result.effort.as_deref(), Some("high"));
         assert_eq!(result.prompt, "do two");
@@ -6875,7 +7038,7 @@ printf 'worker\n' > worker.txt",
         let started = render_progress(&OrchestrationProgress::WorkerStarted {
             index: 1,
             title: "first".to_string(),
-            provider: ProviderId::Codex,
+            provider: ProviderId::Codex.into(),
             model: "gpt-test".to_string(),
             worktree: None,
         });

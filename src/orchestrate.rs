@@ -4535,11 +4535,6 @@ mod tests {
         assert!(!json.contains("\"id\""), "{json}");
     }
 
-    /// A worker that records which task ran, in order, and can be told to fail.
-    fn order_log(home: &std::path::Path) -> String {
-        home.join("order.log").to_string_lossy().to_string()
-    }
-
     fn read_order(home: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(home.join("order.log"))
             .unwrap_or_default()
@@ -5273,7 +5268,7 @@ printf worker > worker.txt"#,
 
         let plan = progress_json(&OrchestrationProgress::WorkerPlanReported {
             thread_id: "thread-1".into(),
-            provider: ProviderId::Codex.into(),
+            provider: ProviderId::Codex,
             plan_id: Some("plan-1".into()),
             turn_id: Some("turn-1".into()),
             entries: vec![crate::types::PlanEntry {

@@ -1,5 +1,15 @@
 # Baton CI acceptance record
 
+## 2026-12-04 Dirty checkpoint and final-only reply sync
+
+The TUI was slow on a large dirty checkout because the pre-turn checkpoint staged the entire worktree before the harness started, and the post-turn checkpoint ran before the TUI accepted the final-only completion text. A 100,000-file dirty fixture separated the two effects. The installed 0.4.27 binary took 6,474 ms from submit to the scripted harness receiving `turn/start`, 12,910 ms to show the final-only marker, and 6,435 ms from the final event to the screen. Five fixed release runs took 521 to 815 ms to `turn/start`, 578 to 886 ms to the final marker, and 56 to 84 ms from the final event to the screen. Evidence is `dirty-checkpoint-sync-1796352956` for 0.4.27 and `dirty-checkpoint-sync-1796353975`, `-1796353986`, `-1796353996`, `-1796354007`, and `-1796354017` for the fix.
+
+The checkpoint now reads one worktree snapshot, stages only the changed and untracked paths through a NUL-separated literal pathspec file, and reuses that snapshot for the tree, head, and post-turn comparison. A disappearing path falls back to the full scan. The TUI now adopts `TurnCompleted` final text immediately, marks the provider finished, and stops the spinner without waiting for the post-turn store and checkpoint work. The new `dirty_checkpoint_sync_probe.py` measures the scale case, and `harness_reply_sync_probe.py` now initializes a dirty Git checkout and requires the Codex fake to receive `turn/start` within 1,000 ms. That dirty-repository run measured 250 ms; Codex, Claude, ACP, and OpenCode tool rows reached the screen in 77 to 146 ms and replies in 103 to 142 ms from their emit times, and the replay is `harness-reply-sync-1796354542`. The nightly `Sync budget` job now runs the 100,000-file dirty-checkpoint probe with the same 1,000 ms limit.
+
+The all-harness orchestrate probe measured `Orchestrating` at 222 ms, the coordinator at 286 ms, all four worker rows at 358 ms, the `/workers` picker at 71 ms, all thread rows at 694 ms, and the opened worker at 139 ms in `orchestrate-harnesses-1796353110`. The real Codex ICA turn measured `Thinking` at 69 ms, the tool row at 43 ms, and the reply at 294 ms from app-server stdout emit in `real-codex-sync-1796353175`.
+
+Local proof: 1,468 library tests are present; 1,467 passed in the full run before the final tree-only test was added, and that test passed on its own. All integration test binaries pass. Format debt is 487 of 487 and Clippy debt is 57 of 59. The pending-feedback gate generated 18 states with 5 distinct and caught the new `stale_provider_finished` mutant; the thread-run-state gate generated 27,068,425 states with 2,126,494 distinct and passed all three existing mutants. Spend: none.
+
 ## 2026-12-04 Antigravity duplicate choice labels
 
 The 2026-12-04 upstream refresh moved T3 to `74eaca7`, Orca to `de19736`, and Codex to `8e5955e`. All 168 cited upstream paths still resolve. The first adopted change is T3 `77480e69d`: ACP forms with colliding choice titles now get distinct labels.

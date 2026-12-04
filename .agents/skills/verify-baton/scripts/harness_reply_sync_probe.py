@@ -9,6 +9,7 @@ import os
 import pty
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -47,6 +48,12 @@ def sync_ready():
 
 def sync_tool_emit():
     path = os.environ.get("BATON_SYNC_TOOL_EMIT_FILE")
+    if path:
+        Path(path).write_text(str(time.time_ns()))
+
+
+def sync_turn_start():
+    path = os.environ.get("BATON_SYNC_TURN_START_FILE")
     if path:
         Path(path).write_text(str(time.time_ns()))
 '''
@@ -92,6 +99,7 @@ for line in sys.stdin:
     elif method == "model/list":
         send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
     elif method == "turn/start":
+        sync_turn_start()
         turn_id = "fake-sync-turn"
         send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
         sync_ready()
@@ -451,9 +459,37 @@ def run_case(
     for path in (home, workdir, bin_dir, gate_dir):
         path.mkdir()
     (workdir / "README.md").write_text("sync probe\n")
+    subprocess.run(
+        ["git", "-C", str(workdir), "init", "-q"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["git", "-C", str(workdir), "config", "user.email", "probe@example.com"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(workdir), "config", "user.name", "probe"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(workdir), "config", "commit.gpgsign", "false"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(workdir), "add", "README.md"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(workdir), "commit", "-qm", "init"],
+        check=True,
+    )
+    (workdir / "dirty.txt").write_text("checkpointed before the turn\n")
     args, env = case_env(case, root, home, bin_dir)
     env["BATON_SYNC_GATE_DIR"] = str(gate_dir)
     env["BATON_SYNC_TOOL_EMIT_FILE"] = str(root / "tool_emit_at")
+    env["BATON_SYNC_TURN_START_FILE"] = str(root / "turn_start_at")
     evidence = evidence_root / f"harness-reply-sync-{case}-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
@@ -493,6 +529,9 @@ def run_case(
         sent = time.time()
         os.write(master, b"\r")
         spinner = wait_for("Thinking", max_spinner_ms / 1000, "spinner")
+        turn_start_seen = case != "codex" or wait_for_file(
+            root / "turn_start_at", max_sync_ms / 1000
+        )
         ready = wait_for_file(gate_dir / "ready", 5.0)
         if ready:
             (gate_dir / "tool_release").write_text("release")
@@ -538,6 +577,10 @@ def run_case(
                 shutil.copyfile(source, evidence / f"{command}.{name}")
         emit_source = root / "emit_at"
         emit_ns = int(emit_source.read_text()) if emit_source.exists() else None
+        turn_start_source = root / "turn_start_at"
+        turn_start_ns = (
+            int(turn_start_source.read_text()) if turn_start_source.exists() else None
+        )
         tool_emit_source = root / "tool_emit_at"
         tool_emit_ns = (
             int(tool_emit_source.read_text()) if tool_emit_source.exists() else None
@@ -568,11 +611,18 @@ def run_case(
             )
             if "tool" in marks and tool_emit_ns
             else None,
+            "submit_to_harness_start_ms": int(
+                turn_start_ns / 1_000_000 - sent * 1000
+            )
+            if turn_start_ns
+            else None,
             "spinner": spinner,
             "tool": tool,
             "tool_marker_in_prompt": "SYNC_TOOL" in PROMPT,
             "emit_at_present": emit_ns is not None,
             "tool_emit_at_present": tool_emit_ns is not None,
+            "turn_start_at_present": turn_start_ns is not None,
+            "turn_start_seen": turn_start_seen,
         }
     )
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
@@ -615,6 +665,13 @@ def main() -> int:
         "passed": all(
             result.get("emit_to_screen_ms") is not None
             and result["emit_to_screen_ms"] <= args.max_sync_ms
+            and (
+                result["case"] != "codex"
+                or (
+                    result.get("submit_to_harness_start_ms") is not None
+                    and result["submit_to_harness_start_ms"] <= args.max_sync_ms
+                )
+            )
             and result.get("tool_emit_to_screen_ms") is not None
             and result["tool_emit_to_screen_ms"] <= args.max_sync_ms
             and result.get("spinner_ms") is not None

@@ -1460,6 +1460,7 @@ impl OpenThreadTab {
 #[derive(Default)]
 struct ThreadRunState {
     running: bool,
+    provider_finished: bool,
     submit_pending: bool,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
@@ -1536,6 +1537,7 @@ pub struct TuiState {
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
     git_pr_scroll_max: std::cell::Cell<usize>,
     running: bool,
+    provider_finished: bool,
     submit_pending: bool,
     /// The provider whose runtime was already asked to warm. The first draw
     /// and every provider change queue one warm request.
@@ -1766,6 +1768,7 @@ pub fn run_tui(
         suggestion_cache: std::cell::RefCell::new(None),
         git_pr_scroll_max: std::cell::Cell::new(0),
         running: false,
+        provider_finished: false,
         submit_pending: false,
         warmed_provider: None,
         queued_provider: None,
@@ -2653,6 +2656,7 @@ fn apply_engine_event(
                 if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
+                    run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = Some(provider.clone());
                     run.streaming_text.clear();
@@ -2662,6 +2666,7 @@ fn apply_engine_event(
             }
             state.submit_pending = false;
             state.running = true;
+            state.provider_finished = false;
             state.notice = Some(format!(
                 "queued for {provider}; waiting for that provider's active turn to finish"
             ));
@@ -2685,6 +2690,7 @@ fn apply_engine_event(
                 if state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
+                    run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
@@ -2694,6 +2700,7 @@ fn apply_engine_event(
             }
             state.submit_pending = false;
             state.running = true;
+            state.provider_finished = false;
             state.queued_provider = None;
             state.streaming_text.clear();
             state.tool_lines.clear();
@@ -2754,6 +2761,7 @@ fn apply_engine_event(
                 if let Some(title) = title {
                     let run = state.background_runs.entry(thread_id.clone()).or_default();
                     run.running = false;
+                    run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
@@ -2785,6 +2793,7 @@ fn apply_engine_event(
             state.ring_attention();
             state.submit_pending = false;
             state.running = false;
+            state.provider_finished = false;
             state.queued_provider = None;
             state.streaming_text.clear();
             state.tool_lines.clear();
@@ -2977,6 +2986,7 @@ fn apply_engine_event(
                 state.submit_pending = false;
                 if rejected_pending_submit {
                     state.running = false;
+                    state.provider_finished = false;
                     state.queued_provider = None;
                     state.streaming_text.clear();
                     state.tool_lines.clear();
@@ -2993,6 +3003,7 @@ fn apply_engine_event(
             } else {
                 if let Some(run) = state.background_runs.get_mut(&thread_id) {
                     run.running = false;
+                    run.provider_finished = false;
                     run.submit_pending = false;
                     run.queued_provider = None;
                     run.streaming_text.clear();
@@ -3170,8 +3181,11 @@ fn apply_orchestration_event(
                 view.thread_id = Some(thread_id.clone());
                 if state.thread.id == thread_id {
                     state.running = true;
+                    state.provider_finished = false;
                 } else {
-                    state.background_runs.entry(thread_id).or_default().running = true;
+                    let run = state.background_runs.entry(thread_id).or_default();
+                    run.running = true;
+                    run.provider_finished = false;
                 }
             }
             OrchestrationProgress::WorkerTextDelta { index, text, .. } => {
@@ -3185,10 +3199,12 @@ fn apply_orchestration_event(
                 };
                 if state.thread.id == thread_id {
                     state.running = true;
+                    state.provider_finished = false;
                     push_text_delta(&mut state.streaming_text, &text);
                 } else {
                     let run = state.background_runs.entry(thread_id).or_default();
                     run.running = true;
+                    run.provider_finished = false;
                     push_text_delta(&mut run.streaming_text, &text);
                 }
             }
@@ -3290,6 +3306,7 @@ fn apply_orchestration_event(
                             );
                         } else {
                             state.running = true;
+                            state.provider_finished = false;
                             track_tool_started(&mut state.tool_lines, id, tool, detail);
                         }
                     } else {
@@ -3298,6 +3315,7 @@ fn apply_orchestration_event(
                             track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code);
                         } else {
                             run.running = true;
+                            run.provider_finished = false;
                             track_tool_started(&mut run.tool_lines, id, tool, detail);
                         }
                     }
@@ -4179,6 +4197,12 @@ fn push_text_delta(streaming_text: &mut String, text: &str) {
     streaming_text.push_str(&crate::sanitize::sanitize_terminal_text(text));
 }
 
+fn set_terminal_text(streaming_text: &mut String, final_text: String) {
+    if !final_text.is_empty() {
+        *streaming_text = crate::sanitize::sanitize_terminal_text(&final_text).into_owned();
+    }
+}
+
 /// A worker that sends no text delta can still send more than one whole
 /// assistant message. Keep each message separate in the live fallback.
 fn push_worker_message(streaming_text: &mut String, text: &str) {
@@ -4363,9 +4387,13 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                     .remove_plan(&state.thread.id, &provider);
             }
         }
-        TurnEvent::TextDelta { text } => push_text_delta(&mut state.streaming_text, &text),
+        TurnEvent::TextDelta { text } => {
+            state.provider_finished = false;
+            push_text_delta(&mut state.streaming_text, &text);
+        }
         TurnEvent::AssistantText { .. } => {}
         TurnEvent::ToolStarted { id, tool, detail } => {
+            state.provider_finished = false;
             track_tool_started(&mut state.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -4405,9 +4433,17 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         // through apply_turn_event_for_thread before calling this function.
         TurnEvent::ApprovalRequest { .. } => {}
         TurnEvent::QuestionRequest { .. } => {}
-        TurnEvent::TurnCompleted { .. }
-        | TurnEvent::TurnInterrupted { .. }
-        | TurnEvent::TurnFailed { .. } => {
+        TurnEvent::TurnCompleted { final_text, .. } => {
+            if state.running {
+                set_terminal_text(&mut state.streaming_text, final_text);
+                state.provider_finished = true;
+            }
+            state.live_subagents.clear();
+        }
+        TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
+            if state.running {
+                state.provider_finished = true;
+            }
             state.live_subagents.clear();
         }
     }
@@ -4485,6 +4521,7 @@ fn background_queue_advance(
         .entry(thread_id.to_string())
         .or_default();
     run.running = true;
+    run.provider_finished = false;
     run.queued_provider = None;
     run.streaming_text.clear();
     run.tool_lines.clear();
@@ -4509,13 +4546,30 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
     if !state.open_tabs.iter().any(|tab| tab.id() == thread_id) {
         return;
     }
-    let run = state
-        .background_runs
-        .entry(thread_id.to_string())
-        .or_default();
+    let terminal = matches!(
+        &event,
+        TurnEvent::TurnCompleted { .. }
+            | TurnEvent::TurnInterrupted { .. }
+            | TurnEvent::TurnFailed { .. }
+    );
+    let run = if terminal {
+        let Some(run) = state.background_runs.get_mut(thread_id) else {
+            return;
+        };
+        run
+    } else {
+        state
+            .background_runs
+            .entry(thread_id.to_string())
+            .or_default()
+    };
     match event {
-        TurnEvent::TextDelta { text } => push_text_delta(&mut run.streaming_text, &text),
+        TurnEvent::TextDelta { text } => {
+            run.provider_finished = false;
+            push_text_delta(&mut run.streaming_text, &text);
+        }
         TurnEvent::ToolStarted { id, tool, detail } => {
+            run.provider_finished = false;
             track_tool_started(&mut run.tool_lines, id, tool, detail)
         }
         TurnEvent::ToolCompleted {
@@ -4533,9 +4587,15 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             status,
             detail,
         } => track_subagent_finished(&mut run.live_subagents, id, name, status, detail),
-        TurnEvent::TurnCompleted { .. }
-        | TurnEvent::TurnInterrupted { .. }
-        | TurnEvent::TurnFailed { .. } => run.live_subagents.clear(),
+        TurnEvent::TurnCompleted { final_text, .. } => {
+            run.provider_finished = true;
+            set_terminal_text(&mut run.streaming_text, final_text);
+            run.live_subagents.clear();
+        }
+        TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
+            run.provider_finished = true;
+            run.live_subagents.clear();
+        }
         _ => {}
     }
 }
@@ -14606,12 +14666,14 @@ fn dispatch_submit(
     });
     if sent.is_ok() {
         state.running = true;
+        state.provider_finished = false;
         state.submit_pending = true;
         state.queued_provider = None;
         state.streaming_text.clear();
         state.tool_lines.clear();
     } else {
         state.running = false;
+        state.provider_finished = false;
         state.submit_pending = false;
         state.notice = Some("cannot reach the engine".into());
     }
@@ -24868,7 +24930,11 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // Live turn activity flows right after the newest message, in the
     // transcript itself rather than a separate panel above the composer.
     let mut live: Vec<Line<'static>> = Vec::new();
-    if state.running && state.tool_lines.is_empty() && state.streaming_text.is_empty() {
+    if state.running
+        && !state.provider_finished
+        && state.tool_lines.is_empty()
+        && state.streaming_text.is_empty()
+    {
         if let Some(provider) = state.queued_provider.clone() {
             live.push(Line::from(vec![
                 Span::styled("○", Style::default().fg(COLORS.muted)),
@@ -26404,7 +26470,11 @@ fn draw_secondary_pane(
     }
     if let Some(run) = run {
         let spinner = SPINNER_FRAMES[spinner_frame];
-        if run.running && run.tool_lines.is_empty() && run.streaming_text.is_empty() {
+        if run.running
+            && !run.provider_finished
+            && run.tool_lines.is_empty()
+            && run.streaming_text.is_empty()
+        {
             if let Some(provider) = run.queued_provider.clone() {
                 lines.push(Line::styled(
                     format!("○ Queued for {provider}"),
@@ -26569,6 +26639,7 @@ impl TuiState {
     /// continuous frame ticks for its spinner. A PTY redraws on output instead.
     fn needs_animation(&self) -> bool {
         let turn_spinner = self.running
+            && !self.provider_finished
             && (self
                 .tool_lines
                 .iter()
@@ -26576,6 +26647,7 @@ impl TuiState {
                 || (self.tool_lines.is_empty() && self.streaming_text.is_empty()));
         let background_spinner = self.background_runs.values().any(|run| {
             run.running
+                && !run.provider_finished
                 && (run
                     .tool_lines
                     .iter()
@@ -26995,6 +27067,7 @@ impl TuiState {
     fn save_run_state(&mut self) {
         let run = ThreadRunState {
             running: self.running,
+            provider_finished: self.provider_finished,
             submit_pending: self.submit_pending,
             queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
@@ -27002,6 +27075,7 @@ impl TuiState {
             live_subagents: std::mem::take(&mut self.live_subagents),
         };
         if run.running
+            || run.provider_finished
             || run.submit_pending
             || run.queued_provider.is_some()
             || !run.streaming_text.is_empty()
@@ -27013,6 +27087,7 @@ impl TuiState {
             self.background_runs.remove(&self.thread.id);
         }
         self.running = false;
+        self.provider_finished = false;
         self.queued_provider = None;
         self.submit_pending = false;
     }
@@ -27022,6 +27097,7 @@ impl TuiState {
         match self.background_runs.remove(&self.thread.id) {
             Some(run) => {
                 self.running = run.running;
+                self.provider_finished = run.provider_finished;
                 self.submit_pending = run.submit_pending;
                 self.queued_provider = run.queued_provider;
                 self.streaming_text = run.streaming_text;
@@ -27030,6 +27106,7 @@ impl TuiState {
             }
             None => {
                 self.running = false;
+                self.provider_finished = false;
                 self.submit_pending = false;
                 self.queued_provider = None;
                 self.streaming_text.clear();
@@ -27466,6 +27543,7 @@ mod tests {
             suggestion_cache: std::cell::RefCell::new(None),
             git_pr_scroll_max: std::cell::Cell::new(0),
             running: false,
+            provider_finished: false,
             submit_pending: false,
             warmed_provider: None,
             queued_provider: None,
@@ -32147,6 +32225,7 @@ mod tests {
             state.thread.id.clone(),
             ThreadRunState {
                 running: true,
+                provider_finished: false,
                 submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
@@ -49374,6 +49453,122 @@ exit 1
         assert!(state.running);
         assert_eq!(state.streaming_text, "alpha omega");
         assert_eq!(state.tool_lines.len(), 1);
+    }
+
+    #[test]
+    fn a_final_only_reply_is_visible_before_turn_finish() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted {
+                thread_id: thread_id.clone(),
+            },
+            &sender,
+        );
+        assert!(state.running);
+        assert!(state.needs_animation());
+
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::TurnCompleted {
+                final_text: "FINAL_ONLY_MARKER".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+
+        assert_eq!(state.streaming_text, "FINAL_ONLY_MARKER");
+        assert!(state.provider_finished);
+        assert!(!state.needs_animation());
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("FINAL_ONLY_MARKER"), "{text}");
+    }
+
+    #[test]
+    fn a_final_only_background_reply_replaces_the_spinner() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, _second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted {
+                thread_id: first.clone(),
+            },
+            &sender,
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
+        );
+
+        apply_turn_event_for_thread(
+            &mut state,
+            first.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "BACKGROUND_FINAL".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+
+        let run = state.background_runs.get(&first).unwrap();
+        assert_eq!(run.streaming_text, "BACKGROUND_FINAL");
+        assert!(run.provider_finished);
+        assert!(!state.needs_animation());
+    }
+
+    #[test]
+    fn a_late_terminal_event_does_not_revive_a_finished_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let thread_id = state.thread.id.clone();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted {
+                thread_id: thread_id.clone(),
+            },
+            &sender,
+        );
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnFinished {
+                thread_id: thread_id.clone(),
+                ok: true,
+                error: None,
+                phase: TurnPhase::Completed,
+            },
+            &sender,
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::TurnCompleted {
+                final_text: "STALE_FINAL".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+
+        assert!(!state.running);
+        assert!(!state.provider_finished);
+        assert!(state.streaming_text.is_empty());
     }
 
     #[test]

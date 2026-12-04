@@ -7,7 +7,7 @@
 - Trusted `baton.json` setup in every worker worktree before its implementor hook
 - Parallel worker execution
 - Durable run/task records
-- `--list` and `--run` inspection, plus idempotent `--archive`
+- `--list`, `--run`, and `baton runs wait` inspection, plus idempotent `--archive`
 - `--plan-file` for deterministic plans
 - Orchestrate mode as the default for new interactive sessions
 - Worker commits, `--integrate`, and `worktrees --clean`
@@ -40,6 +40,7 @@ baton orchestrate --integrate <run-id> --json
 baton orchestrate --integrate <run-id> --task 2 --json
 baton orchestrate --open-prs <run-id> --json
 baton orchestrate --open-prs <run-id> --task 2 --json
+baton runs wait <run-id> --timeout-seconds 600 --json
 baton orchestrate --progress --json "Audit billing, add tests, update docs"
 baton exec -t <worker-thread-id> --json "use blue"
 ```

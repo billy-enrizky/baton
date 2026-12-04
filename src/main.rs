@@ -989,7 +989,7 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Host { command } => run_host(&home, command),
         cli::Commands::Grant { command } => run_grant(&home, command),
         cli::Commands::Audit { command } => run_audit(command),
-        cli::Commands::Runs { command } => run_runs(command),
+        cli::Commands::Runs { command } => run_runs(command, &cwd),
         cli::Commands::Mcp {
             http,
             token_file,
@@ -3508,13 +3508,13 @@ fn resolve_schedule(store: &BatonStore, id: &str) -> Result<store::ScheduleRow> 
     }
 }
 
-fn run_runs(command: cli::RunCommand) -> Result<()> {
+fn run_runs(command: cli::RunCommand, cwd: &Path) -> Result<()> {
     match command {
         cli::RunCommand::Wait {
             run_id,
             timeout_seconds,
             json,
-        } => wait_run(&run_id, timeout_seconds, json),
+        } => wait_run(&run_id, timeout_seconds, json, cwd),
         cli::RunCommand::Settle {
             run_id,
             status,
@@ -3524,7 +3524,7 @@ fn run_runs(command: cli::RunCommand) -> Result<()> {
     }
 }
 
-fn wait_run(run_id: &str, timeout_seconds: u64, json: bool) -> Result<()> {
+fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Result<()> {
     if !(1..=3600).contains(&timeout_seconds) {
         anyhow::bail!("timeout_seconds must be between 1 and 3600");
     }
@@ -3533,6 +3533,14 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool) -> Result<()> {
     // or host for the whole timeout.
     let store = BatonStore::open_read_only(&paths::baton_db_path())?;
     let run_id = orchestrate::resolve_run_id(&store, run_id)?;
+    let short = &run_id[..8.min(run_id.len())];
+    if json {
+        // Keep stdout as one JSON object; a watcher can use this line as a
+        // readiness signal before it settles the run.
+        eprintln!("waiting for run {short}");
+    } else {
+        println!("waiting for run {short} ...");
+    }
     let timeout = std::time::Duration::from_secs(timeout_seconds);
     let started = std::time::Instant::now();
     loop {
@@ -3544,9 +3552,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool) -> Result<()> {
         let settled = run.status != "running";
         let remaining = timeout.saturating_sub(started.elapsed());
         if settled || remaining.is_zero() {
-            let cwd = std::env::current_dir()?;
             let report = if settled {
-                Some(orchestrate::report_from_rows(&store, &cwd, &run_id)?)
+                Some(orchestrate::report_from_rows(&store, cwd, &run_id)?)
             } else {
                 None
             };

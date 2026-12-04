@@ -3,7 +3,7 @@ use baton::store::{BatonStore, ImportedMessage, NewThread, PinMoveOutcome};
 use baton::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
 use baton::usage::{cache_hit_rate, format_token_count, format_usage_line, sum_usage};
 use baton::scanner::{parse_claude_transcript, parse_codex_transcript};
-use std::io::Write;
+use std::io::{BufRead, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 #[cfg(unix)]
@@ -4227,7 +4227,7 @@ fn runs_wait_times_out_on_a_running_run() {
 fn runs_wait_returns_when_another_writer_settles_the_run() {
     let home = tempfile::tempdir().unwrap();
     seed_wait_run(home.path());
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args([
             "runs",
             "wait",
@@ -4238,9 +4238,16 @@ fn runs_wait_returns_when_another_writer_settles_the_run() {
         ])
         .env("BATON_HOME", home.path())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    // The JSON waiter reports its readiness on stderr, so the test settles the
+    // run only after the first poll is underway rather than after a sleep.
+    let mut waiting = String::new();
+    std::io::BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut waiting)
+        .unwrap();
+    assert!(waiting.contains("waiting for run"), "{waiting}");
     let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
     store
         .update_orchestration_task_success("task-wait-1", Some("done"), None, true)

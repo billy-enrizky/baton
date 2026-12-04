@@ -34,35 +34,60 @@ here, tmp = sys.argv[1], sys.argv[2]
 script = f"{here}/shard-tests.py"
 tests = [line.removesuffix(": test") for line in open(f"{tmp}/tests.txt").read().splitlines()]
 
-def run(shard, of, mode="skip"):
-    return subprocess.run(
-        [sys.executable, script, "--tests", f"{tmp}/tests.txt", "--timings", f"{tmp}/timings.tsv", "--shard", str(shard), "--of", str(of), "--mode", mode],
-        capture_output=True, text=True, check=True,
-    ).stdout
+def run(shard, of, mode="skip", timings=True):
+    args = [sys.executable, script, "--tests", f"{tmp}/tests.txt", "--shard", str(shard), "--of", str(of), "--mode", mode]
+    if timings:
+        args += ["--timings", f"{tmp}/timings.tsv"]
+    return subprocess.run(args, capture_output=True, text=True, check=True).stdout
+
+def owners(of, timings=True):
+    result = {}
+    for shard in range(1, of + 1):
+        skips = set(run(shard, of, timings=timings).splitlines())
+        for name in tests:
+            if name not in skips:
+                assert name not in result, (name, "assigned twice")
+                result[name] = shard
+    assert sorted(result) == sorted(tests), "coverage"
+    return result
 
 for of in (1, 2, 3, 5):
     covered = []
-    total = 0
     for shard in range(1, of + 1):
         counts = run(shard, of, "counts")
         count = int(counts.split()[0].split("=")[1])
-        total += count
         skips = set(run(shard, of).splitlines())
         allow = [name for name in tests if name not in skips]
+        assert count == len(allow), (of, shard, count, len(allow))
         covered.extend(allow)
-    assert total == len(tests), (of, total)
     assert sorted(covered) == sorted(tests), (of, "coverage")
     assert len(covered) == len(set(covered)), (of, "duplicates")
 
-# A skip pattern is a substring: sync must never be skipped while sync_probe runs.
+# A skip pattern is a substring: sync and sync_probe must share one shard, and
+# no shard may skip sync_probe while allowing sync.
+ownership = owners(2)
+assert ownership["alpha::tests::sync"] == ownership["alpha::tests::sync_probe"], "substring pair split"
 for shard in (1, 2):
     skips = set(run(shard, 2).splitlines())
-    if "alpha::tests::sync" in skips:
-        assert "alpha::tests::sync_probe" in skips, "sync skip would hide sync_probe"
-    if "alpha::tests::sync_probe" in skips:
-        assert "alpha::tests::sync" not in skips or True
+    assert not ("alpha::tests::sync_probe" in skips and "alpha::tests::sync" not in skips), "skip would hide a test"
+
+# The hash bootstrap (no timing map) must also cover every test exactly once.
+owners(2, timings=False)
+owners(3, timings=False)
 
 # Determinism.
 assert run(1, 2) == run(1, 2), "planner is not deterministic"
+assert run(1, 2, timings=False) == run(1, 2, timings=False), "hash planner is not deterministic"
+
+# Malformed durations must be refused.
+for bad in ("nan", "-1"):
+    with open(f"{tmp}/bad.tsv", "w") as handle:
+        handle.write(f"alpha::tests::a\t{bad}\n")
+    result = subprocess.run(
+        [sys.executable, script, "--tests", f"{tmp}/tests.txt", "--timings", f"{tmp}/bad.tsv", "--shard", "1", "--of", "2"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode != 0, f"accepted timing {bad}"
+
 print("shard-tests selftest passed")
 PY

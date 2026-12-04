@@ -444,7 +444,6 @@ def run_git(workdir: Path, *args: str) -> None:
         ["git", "-C", str(workdir), *args],
         check=True,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
         env=fixture_env(),
     )
 

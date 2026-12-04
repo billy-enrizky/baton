@@ -154,13 +154,6 @@ fn changed_paths(cwd: &Path) -> Result<Vec<Vec<u8>>> {
     Ok(paths)
 }
 
-fn repository_root(cwd: &Path) -> Result<std::path::PathBuf> {
-    let root = git(cwd, &["rev-parse", "--show-toplevel"], &[])?;
-    Ok(std::path::PathBuf::from(
-        root.trim_end_matches(['\r', '\n']),
-    ))
-}
-
 fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -191,7 +184,7 @@ fn stage_changed_paths(cwd: &Path, env: &[(&str, &str)], paths: &[Vec<u8>]) -> R
 }
 
 pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
-    let root = repository_root(cwd)?;
+    let root = crate::git_workflow::repository_root(cwd)?;
     let paths = changed_paths(cwd)?;
     let head = resolve_head(cwd)?;
     Ok(WorktreeSnapshot {
@@ -208,7 +201,7 @@ pub fn worktree_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
 /// Builds a full-scan snapshot when status inspection is unavailable. The
 /// single `.` path stages every tracked and untracked file from the root.
 pub fn full_scan_snapshot(cwd: &Path) -> Result<WorktreeSnapshot> {
-    let root = repository_root(cwd)?;
+    let root = crate::git_workflow::repository_root(cwd)?;
     let head = resolve_head(&root)?;
     Ok(WorktreeSnapshot {
         state: WorktreeState {

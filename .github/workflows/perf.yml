@@ -206,6 +206,17 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/orchestrate-harness-sync-evidence" \
             > "$RUNNER_TEMP/perf-orchestrate-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"
+      - name: Dirty checkpoint and final-only sync budget
+        run: |
+          set -euo pipefail
+          python3 .agents/skills/verify-baton/scripts/dirty_checkpoint_sync_probe.py \
+            --binary target/debug/baton \
+            --files 100000 \
+            --max-ms 1000 \
+            --max-spinner-ms 500 \
+            --evidence-dir "$RUNNER_TEMP/dirty-checkpoint-sync-evidence" \
+            > "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json"; exit 1; }
+          cat "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json"
       - name: Upload the sync reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -216,5 +227,7 @@ jobs:
             ${{ runner.temp }}/perf-orchestrate-sync.json
             ${{ runner.temp }}/perf-harness-sync.json
             ${{ runner.temp }}/perf-orchestrate-harness-sync.json
+            ${{ runner.temp }}/perf-dirty-checkpoint-sync.json
             ${{ runner.temp }}/orchestrate-harness-sync-evidence
+            ${{ runner.temp }}/dirty-checkpoint-sync-evidence
           retention-days: 30

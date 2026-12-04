@@ -4346,6 +4346,45 @@ fn track_subagent_finished(
     }
 }
 
+const PLAN_LINE_ID: &str = "__baton_plan__";
+
+fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
+    let total = entries.len();
+    let done = entries
+        .iter()
+        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "completed")
+        .count();
+    let active = entries
+        .iter()
+        .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "in_progress")
+        .count();
+    let mut label = format!("plan · {done}/{total} done");
+    if active > 0 {
+        label.push_str(&format!(" · {active} in progress"));
+    }
+    label.push_str(" | /plan to view");
+    label
+}
+
+/// One live row per active plan in the transcript. Updates replace the row
+/// instead of appending, and the row leaves with the turn while `/plan` keeps
+/// the stored snapshot.
+fn upsert_plan_line(lines: &mut Vec<ToolLine>, entries: &[crate::types::PlanEntry]) {
+    let label = plan_transcript_label(entries);
+    if let Some(line) = lines
+        .iter_mut()
+        .find(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
+    {
+        line.label = label;
+        return;
+    }
+    lines.push(ToolLine {
+        id: Some(PLAN_LINE_ID.to_string()),
+        label,
+        status: ToolStatus::Done,
+    });
+}
+
 fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
     match event {
         TurnEvent::PlanUpdated {
@@ -4355,6 +4394,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             entries,
             explanation,
         } => {
+            upsert_plan_line(&mut state.tool_lines, &entries);
             state
                 .plans
                 .entry(state.thread.id.clone())
@@ -4377,6 +4417,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 .and_then(|plans| plans.get(&provider))
                 .is_some_and(|plan| plan.plan_id.as_deref() == Some(plan_id.as_str()));
             if remove {
+                state
+                    .tool_lines
+                    .retain(|line| line.id.as_deref() != Some(PLAN_LINE_ID));
                 if let Some(plans) = state.plans.get_mut(&state.thread.id) {
                     plans.remove(&provider);
                 }
@@ -48112,6 +48155,82 @@ exit 1
             panic!("expected the usage report");
         };
         assert_eq!(lines, &vec!["no usage yet".to_string()]);
+    }
+
+    #[test]
+    fn plan_event_adds_one_live_transcript_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let provider = state.thread.current_provider;
+        let entry = |content: &str, status: &str| crate::types::PlanEntry {
+            content: content.into(),
+            status: status.into(),
+            priority: None,
+            kind: crate::types::PlanKind::Items,
+            uri: None,
+        };
+        apply_turn_event(
+            &mut state,
+            TurnEvent::PlanUpdated {
+                provider: provider.into(),
+                plan_id: Some("p1".into()),
+                turn_id: None,
+                entries: vec![entry("first", "completed"), entry("second", "in_progress")],
+                explanation: None,
+            },
+        );
+        let plan_lines: Vec<&ToolLine> = state
+            .tool_lines
+            .iter()
+            .filter(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
+            .collect();
+        assert_eq!(plan_lines.len(), 1);
+        assert!(
+            plan_lines[0].label.contains("1/2 done"),
+            "{}",
+            plan_lines[0].label
+        );
+        assert!(
+            plan_lines[0].label.contains("1 in progress"),
+            "{}",
+            plan_lines[0].label
+        );
+        assert!(plan_lines[0].label.contains("/plan to view"));
+        state.running = true;
+        let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(rendered.contains("plan · 1/2 done"), "{rendered}");
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::PlanUpdated {
+                provider: provider.into(),
+                plan_id: Some("p1".into()),
+                turn_id: None,
+                entries: vec![entry("only", "pending")],
+                explanation: None,
+            },
+        );
+        let plan_lines: Vec<&ToolLine> = state
+            .tool_lines
+            .iter()
+            .filter(|line| line.id.as_deref() == Some(PLAN_LINE_ID))
+            .collect();
+        assert_eq!(plan_lines.len(), 1, "updates replace the row");
+        assert!(plan_lines[0].label.contains("0/1 done"), "{}", plan_lines[0].label);
+        assert!(!plan_lines[0].label.contains("in progress"));
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::PlanRemoved {
+                provider: provider.into(),
+                plan_id: "p1".into(),
+            },
+        );
+        assert!(state
+            .tool_lines
+            .iter()
+            .all(|line| line.id.as_deref() != Some(PLAN_LINE_ID)));
     }
 
     #[test]

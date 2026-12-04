@@ -1327,6 +1327,123 @@ fn run_coordinator(
         .ok_or_else(|| anyhow::anyhow!("coordinator returned no text"))
 }
 
+const MAX_ORCHESTRATOR_ANSWER_BYTES: usize = 4_000;
+const MAX_ORCHESTRATOR_ANSWER_WORDS: usize = 120;
+const MAX_ANSWER_EVIDENCE_BYTES: usize = 6_000;
+const MAX_ANSWER_FIELD_BYTES: usize = 300;
+
+fn bounded_answer_field(value: &str, max_bytes: usize) -> String {
+    let clean = crate::sanitize::sanitize_single_line(value);
+    let mut end = clean.len().min(max_bytes);
+    while end > 0 && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    clean[..end].trim().to_string()
+}
+
+fn orchestrator_answer_prompt(
+    role_prompt: &str,
+    goal: &str,
+    status: &str,
+    tasks: &[WorkerResult],
+) -> String {
+    let mut evidence = String::new();
+    for (index, task) in tasks.iter().enumerate() {
+        if evidence.len() >= MAX_ANSWER_EVIDENCE_BYTES {
+            evidence.push_str("...\n");
+            break;
+        }
+        let title = bounded_answer_field(&task.title, 120);
+        evidence.push_str(&format!(
+            "{}. {} | {}/{} | {}",
+            index + 1,
+            title,
+            task.provider,
+            task.model,
+            task.status
+        ));
+        if let Some(commit) = &task.commit {
+            evidence.push_str(&format!(" | commit {}", &commit[..8.min(commit.len())]));
+        }
+        if let Some(review) = &task.review_status {
+            evidence.push_str(&format!(" | review {review}"));
+        }
+        if let Some(error) = &task.error {
+            evidence.push_str(&format!(
+                " | error {}",
+                bounded_answer_field(error, MAX_ANSWER_FIELD_BYTES)
+            ));
+        }
+        if let Some(text) = task.text.as_deref().filter(|text| !text.trim().is_empty()) {
+            if let Some(question) = worker_question(text) {
+                evidence.push_str(&format!(
+                    " | question {}",
+                    bounded_answer_field(&question, MAX_ANSWER_FIELD_BYTES)
+                ));
+            } else {
+                evidence.push_str(&format!(
+                    " | report {}",
+                    bounded_answer_field(text, MAX_ANSWER_FIELD_BYTES)
+                ));
+            }
+        }
+        evidence.push('\n');
+    }
+    format!(
+        "{role_prompt}\n\nYou are the orchestrator. You own the reply to the user. The run below already finished; do not start or claim new work.\n\nGoal: {goal}\nRun status: {status}\nWorker evidence:\n{evidence}\nWrite a short reply to the user, at most 120 words. Say what changed, what needs attention, and the next action. Name every task that is not completed. Never claim a review passed unless its review status is approved. If a task needs input, quote its question. Do not invent work, commits, or reviews."
+    )
+}
+
+fn should_answer_run(
+    plan_path: Option<&Path>,
+    cancelled: bool,
+    verdict: crate::store::RunVerdict,
+) -> bool {
+    plan_path.is_none() && !cancelled && verdict != crate::store::RunVerdict::Failed
+}
+
+fn apply_orchestrator_answer<F>(
+    store: &BatonStore,
+    run_id: &str,
+    role_prompt: &str,
+    goal: &str,
+    status: &str,
+    tasks: &[WorkerResult],
+    synthesize: F,
+) -> Option<String>
+where
+    F: FnOnce(&str) -> Result<String>,
+{
+    let prompt = orchestrator_answer_prompt(role_prompt, goal, status, tasks);
+    let answer = trim_orchestrator_answer(&synthesize(&prompt).ok()?)?;
+    // The run is already settled. A failed report write must not turn a
+    // completed run into a failure, but it must not show an answer that later
+    // history cannot read either, so fall back to the planner summary.
+    store.set_orchestration_run_summary(run_id, &answer).ok()?;
+    Some(answer)
+}
+
+fn trim_orchestrator_answer(text: &str) -> Option<String> {
+    let text = crate::sanitize::sanitize_terminal_text(text);
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let words = text.split_whitespace().collect::<Vec<_>>();
+    let mut text = if words.len() > MAX_ORCHESTRATOR_ANSWER_WORDS {
+        format!("{} ...", words[..MAX_ORCHESTRATOR_ANSWER_WORDS].join(" "))
+    } else {
+        text.to_string()
+    };
+    let mut end = text.len().min(MAX_ORCHESTRATOR_ANSWER_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 pub fn is_conversational_greeting(text: &str) -> bool {
     let normalized = text
         .trim()
@@ -3976,6 +4093,34 @@ fn run_with_worker_bin_and_progress(
         }),
     )?;
     store.finish_orchestration_run_with_audit(&run_id, verdict, &audit)?;
+    let mut summary = summary;
+    if should_answer_run(plan_path, cancelled, verdict) {
+        let orchestrator = registry.get(RoleId::Orchestrator);
+        let orchestrator_model = role_model(orchestrator, home);
+        if let Some(answer) = apply_orchestrator_answer(
+            store,
+            &run_id,
+            &orchestrator.prompt,
+            goal,
+            verdict.as_str(),
+            &tasks,
+            |prompt| {
+                // The answer turn only reads the evidence in its prompt.
+                // Plan mode keeps a settled run from editing the source.
+                run_coordinator(
+                    prompt,
+                    cwd,
+                    orchestrator.provider,
+                    &orchestrator_model,
+                    orchestrator.effort.as_deref(),
+                    PermissionMode::Plan,
+                    cancel,
+                )
+            },
+        ) {
+            summary = Some(answer);
+        }
+    }
     Ok(RunReport {
         run_id,
         goal: goal.to_string(),
@@ -7911,5 +8056,177 @@ printf 'worker\n' > worker.txt",
             error.to_string().contains("review did not approve"),
             "{error}"
         );
+    }
+
+    fn answer_task(title: &str, status: &str) -> WorkerResult {
+        WorkerResult {
+            id: title.into(),
+            title: title.into(),
+            provider: ProviderId::Codex.into(),
+            model: "m".into(),
+            effort: None,
+            prompt: "p".into(),
+            worktree: None,
+            snapshot: None,
+            commit: None,
+            thread_id: None,
+            status: status.into(),
+            text: None,
+            error: None,
+            review_status: None,
+            review_text: None,
+            reviewed_at: None,
+            pr_url: None,
+            merged_at: None,
+            created_at: String::new(),
+            finished_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn orchestrator_answer_prompt_carries_the_evidence_and_guardrails() {
+        let mut done = answer_task("api", "completed");
+        done.commit = Some("abcdef123456".into());
+        done.review_status = Some("approved".into());
+        done.text = Some("created answer.txt with 42".into());
+        let mut waiting = answer_task("docs", "needs_input");
+        waiting.text = Some("BATON_QUESTION: which style?".into());
+        let prompt = orchestrator_answer_prompt(
+            "ORCHESTRATOR ROLE",
+            "ship it",
+            "needs_input",
+            &[done, waiting],
+        );
+        assert!(prompt.contains("ORCHESTRATOR ROLE"), "{prompt}");
+        assert!(
+            prompt.contains("api | codex/m | completed | commit abcdef12 | review approved"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("api | codex/m | completed | commit abcdef12 | review approved | report created answer.txt with 42"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("docs | codex/m | needs_input | question which style?"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not start or claim new work"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Never claim a review passed"), "{prompt}");
+    }
+
+    #[test]
+    fn apply_orchestrator_answer_stores_the_answer_and_falls_back_on_failure() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .create_orchestration_run(
+                "run-answer",
+                "goal",
+                ProviderId::Codex,
+                "m",
+                Some("plan summary"),
+                "{}",
+                false,
+            )
+            .unwrap();
+        let tasks = vec![answer_task("api", "completed")];
+        let answer = apply_orchestrator_answer(
+            &store,
+            "run-answer",
+            "ROLE",
+            "goal",
+            "completed",
+            &tasks,
+            |prompt| {
+                assert!(prompt.contains("ROLE"), "{prompt}");
+                Ok("shipped".to_string())
+            },
+        )
+        .unwrap();
+        assert_eq!(answer, "shipped");
+        assert_eq!(
+            store.find_orchestration_runs("run-answer").unwrap()[0]
+                .summary
+                .as_deref(),
+            Some("shipped")
+        );
+        let fallback = apply_orchestrator_answer(
+            &store,
+            "run-answer",
+            "ROLE",
+            "goal",
+            "completed",
+            &tasks,
+            |_| anyhow::bail!("coordinator down"),
+        );
+        assert!(fallback.is_none());
+        assert_eq!(
+            store.find_orchestration_runs("run-answer").unwrap()[0]
+                .summary
+                .as_deref(),
+            Some("shipped"),
+            "a failed synthesis leaves the stored answer unchanged"
+        );
+    }
+
+    #[test]
+    fn orchestrator_answer_prompt_caps_oversized_evidence() {
+        let mut task = answer_task(&"t".repeat(500), "completed");
+        task.error = Some("e".repeat(2_000));
+        task.text = Some("r".repeat(2_000));
+        let prompt = orchestrator_answer_prompt("ROLE", "goal", "completed", &[task]);
+        assert!(prompt.len() < 10_000, "prompt length {}", prompt.len());
+        assert!(!prompt.contains(&"t".repeat(500)), "title was not capped");
+        assert!(!prompt.contains(&"e".repeat(2_000)), "error was not capped");
+    }
+
+    #[test]
+    fn only_a_settled_non_failed_coordinator_run_answers() {
+        assert!(should_answer_run(
+            None,
+            false,
+            crate::store::RunVerdict::Completed
+        ));
+        assert!(should_answer_run(
+            None,
+            false,
+            crate::store::RunVerdict::NeedsInput
+        ));
+        assert!(!should_answer_run(
+            Some(Path::new("plan.json")),
+            false,
+            crate::store::RunVerdict::Completed
+        ));
+        assert!(!should_answer_run(
+            None,
+            true,
+            crate::store::RunVerdict::Cancelled
+        ));
+        assert!(!should_answer_run(
+            None,
+            false,
+            crate::store::RunVerdict::Failed
+        ));
+    }
+
+    #[test]
+    fn trim_orchestrator_answer_rejects_empty_and_caps_bytes() {
+        assert!(trim_orchestrator_answer("  \n ").is_none());
+        let long = "x".repeat(MAX_ORCHESTRATOR_ANSWER_BYTES + 100);
+        let trimmed = trim_orchestrator_answer(&long).unwrap();
+        assert!(trimmed.len() <= MAX_ORCHESTRATOR_ANSWER_BYTES);
+        let words = (0..(MAX_ORCHESTRATOR_ANSWER_WORDS + 50))
+            .map(|index| format!("word{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let trimmed = trim_orchestrator_answer(&words).unwrap();
+        assert!(
+            trimmed.split_whitespace().count() <= MAX_ORCHESTRATOR_ANSWER_WORDS + 1,
+            "{}",
+            trimmed.split_whitespace().count()
+        );
+        assert!(trimmed.ends_with("..."), "{trimmed}");
     }
 }

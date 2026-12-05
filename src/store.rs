@@ -4154,6 +4154,16 @@ impl BatonStore {
         Ok(Self::audit_event_row(id, created_at, event))
     }
 
+    /// Counts accepted audit rows of one action since an RFC 3339 instant.
+    /// The MCP start budget uses this with the UTC day start.
+    pub fn count_accepted_audit_events_since(&self, action: &str, since: &str) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE action = ? AND result = 'accepted' AND created_at >= ?",
+            params![action, since],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRow>> {
         let limit = limit.min(i64::MAX as usize) as i64;
         let mut statement = self.db.prepare(
@@ -8407,6 +8417,48 @@ CREATE TABLE audit_events (
             .unwrap_err();
         assert!(delete.to_string().contains("audit_events_append_only"));
         assert_eq!(store.list_audit_events(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn count_accepted_audit_events_filters_result_and_time() {
+        let store = BatonStore::memory().unwrap();
+        for (target, result) in [("a", "accepted"), ("b", "refused")] {
+            let event = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                "installation",
+                Some(target),
+                None,
+                crate::audit::AuditAction::OrchestrationStartRequest,
+                &serde_json::json!({}),
+                result,
+            )
+            .unwrap();
+            store.append_audit_event(&event).unwrap();
+        }
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since(
+                    "orchestration.start_request",
+                    "1970-01-01T00:00:00.000Z"
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since(
+                    "orchestration.start_request",
+                    "2999-01-01T00:00:00.000Z"
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since("grant.mint", "1970-01-01T00:00:00.000Z")
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

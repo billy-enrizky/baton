@@ -79,6 +79,7 @@ pub struct McpServer {
     cwd: PathBuf,
     shutdown: Arc<AtomicBool>,
     http_waits: Arc<AtomicUsize>,
+    max_starts_per_day: Option<u32>,
     access: McpAccess,
     transport: McpTransport,
     permission_mode: crate::types::PermissionMode,
@@ -100,6 +101,7 @@ impl McpServer {
             cwd,
             shutdown: Arc::new(AtomicBool::new(false)),
             http_waits: Arc::new(AtomicUsize::new(0)),
+            max_starts_per_day: None,
             access: McpAccess::ReadWrite,
             transport: McpTransport::Stdio,
             permission_mode: crate::types::PermissionMode::Default,
@@ -133,6 +135,12 @@ impl McpServer {
     /// instead of holding a blocking worker for its whole timeout.
     pub fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
         self.shutdown = shutdown;
+        self
+    }
+
+    /// Overrides the daily accepted-start budget from `config.json`.
+    pub fn with_max_starts_per_day(mut self, cap: Option<u32>) -> Self {
+        self.max_starts_per_day = cap;
         self
     }
 
@@ -196,6 +204,11 @@ impl McpServer {
                         .push_str(" baton_orchestration_start is disabled on a read-only server.");
                 } else {
                     instructions.push_str(" baton_orchestration_start starts a durable orchestration run over stdio; it requires confirm=true and waits for the settled report unless async=true, which returns the run id immediately and leaves a detached baton process running it. Provider, model, and effort fields are ignored.");
+                }
+                if let Ok(Some(cap)) = self.effective_max_starts_per_day() {
+                    instructions.push_str(&format!(
+                        " Orchestration starts are limited to {cap} accepted runs per UTC day."
+                    ));
                 }
                 if let Some(notice) = &self.client_notice {
                     instructions.push(' ');
@@ -404,6 +417,9 @@ impl McpServer {
             anyhow::bail!("read-only MCP server refuses baton_orchestration_start");
         }
         let args = self.orchestration_start_args(arguments)?;
+        if let Some(reason) = self.start_budget_refusal()? {
+            anyhow::bail!(reason);
+        }
         let registry = crate::roles::load(&self.home)?;
         let role = registry.get(orchestrate::coordinator_role_for(
             &args.goal,
@@ -570,6 +586,29 @@ impl McpServer {
         let _ = finished_sender.send(());
         let _ = watcher.join();
         result
+    }
+
+    fn effective_max_starts_per_day(&self) -> Result<Option<u32>> {
+        if self.max_starts_per_day.is_some() {
+            return Ok(self.max_starts_per_day);
+        }
+        crate::config::mcp_max_starts_per_day(&self.home)
+    }
+
+    fn start_budget_refusal(&self) -> Result<Option<String>> {
+        let Some(cap) = self.effective_max_starts_per_day()? else {
+            return Ok(None);
+        };
+        let since = utc_day_start(chrono::Utc::now());
+        let used = self
+            .store
+            .count_accepted_audit_events_since("orchestration.start_request", &since)?;
+        if used >= u64::from(cap) {
+            return Ok(Some(format!(
+                "orchestration start budget exhausted: {used}/{cap} accepted today; raise mcp.maxStartsPerDay or retry after 00:00 UTC"
+            )));
+        }
+        Ok(None)
     }
 
     fn orchestration_start_args(&self, arguments: &Value) -> Result<OrchestrationStart> {
@@ -1287,6 +1326,14 @@ fn argument_thread(arguments: &Value) -> Option<&str> {
         .get("thread")
         .and_then(Value::as_str)
         .filter(|thread| !thread.trim().is_empty())
+}
+
+fn utc_day_start(now: chrono::DateTime<chrono::Utc>) -> String {
+    now.date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight is a valid time")
+        .and_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 fn tool_content(value: &Value, is_error: bool) -> Value {
@@ -3114,6 +3161,118 @@ mod tests {
             .iter()
             .all(|tool| tool["name"] != "baton_orchestration_start"));
         assert!(read_only.store.list_audit_events(10).unwrap().is_empty());
+    }
+
+    fn seed_start_request(server: &McpServer, target: &str, result: &str) {
+        let event = crate::audit::event_with_result(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(target),
+            None,
+            crate::audit::AuditAction::OrchestrationStartRequest,
+            &json!({ "goal": "seeded" }),
+            result,
+        )
+        .unwrap();
+        server.store.append_audit_event(&event).unwrap();
+    }
+
+    fn start_budget_server(cap: Option<u32>) -> (McpServer, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baton.sqlite");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let server = McpServer::new(
+            BatonStore::open(&path).unwrap(),
+            dir.path().to_path_buf(),
+            cwd.clone(),
+        )
+        .with_max_starts_per_day(cap);
+        (server, dir, path)
+    }
+
+    #[test]
+    fn a_start_budget_refuses_after_the_daily_cap() {
+        let (server, _dir, _path) = start_budget_server(Some(2));
+        seed_start_request(&server, "request-1", "accepted");
+        seed_start_request(&server, "request-2", "accepted");
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({ "goal": "over budget", "confirm": true }),
+        );
+        assert!(is_error, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("budget exhausted"),
+            "{value}"
+        );
+        assert_eq!(server.store.list_audit_events(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_start_budget_comes_from_the_config() {
+        let (server, dir, _path) = start_budget_server(None);
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"mcp":{"maxStartsPerDay":1}}"#,
+        )
+        .unwrap();
+        seed_start_request(&server, "request-1", "accepted");
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({ "goal": "over budget", "confirm": true }),
+        );
+        assert!(is_error, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("budget exhausted"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn a_refused_start_does_not_consume_the_budget() {
+        let (server, _dir, _path) = start_budget_server(Some(1));
+        seed_start_request(&server, "request-1", "refused");
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({ "goal": "still allowed", "confirm": false }),
+        );
+        assert!(is_error, "{value}");
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("confirm must be true"),
+            "{value}"
+        );
+        let count = server
+            .store
+            .count_accepted_audit_events_since(
+                "orchestration.start_request",
+                "1970-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn initialize_reports_the_start_budget() {
+        let (server, _root) = start_server();
+        let server = server.with_max_starts_per_day(Some(3));
+        let init = request(&server, 1, "initialize", json!({}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("3 accepted runs per UTC day"),
+            "{instructions}"
+        );
     }
 
     #[test]

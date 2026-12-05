@@ -292,6 +292,9 @@ pub enum Commands {
         /// Allow only these MCP tools; repeat for several (default: all)
         #[arg(long = "allow-tool", value_name = "NAME", conflicts_with = "read_only", action = clap::ArgAction::Append)]
         allow_tool: Vec<String>,
+        /// Refuse orchestration starts after this many accepted starts per UTC day
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
+        max_starts_per_day: Option<u32>,
     },
     /// Inspect every turn's tool calls, diff, and usage
     Activity {
@@ -984,6 +987,19 @@ mod tests {
                 _ => panic!("expected host command"),
             }
         }
+    }
+
+    #[test]
+    fn mcp_accepts_a_daily_start_budget() {
+        let cli = Cli::try_parse_from(["baton", "mcp", "--max-starts-per-day", "5"]).unwrap();
+        match cli.command {
+            Some(Commands::Mcp {
+                max_starts_per_day: Some(5),
+                ..
+            }) => {}
+            _ => panic!("expected the MCP start budget"),
+        }
+        assert!(Cli::try_parse_from(["baton", "mcp", "--max-starts-per-day", "0"]).is_err());
     }
 
     #[test]

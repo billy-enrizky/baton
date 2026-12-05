@@ -737,6 +737,18 @@ pub fn configured_agents(
     Ok(agents)
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct McpConfig {
+    /// Accepted orchestration starts allowed per UTC day. Missing or zero
+    /// leaves the server unlimited.
+    #[serde(
+        default,
+        rename = "maxStartsPerDay",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_starts_per_day: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
     #[serde(default)]
@@ -745,6 +757,8 @@ pub struct BatonConfigFile {
     pub terminal: TerminalConfig,
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// Global key overrides, `action -> ctrl+<letter>`. Unknown actions are
     /// ignored; an invalid spec falls back to the defaults in `keymap.rs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -783,6 +797,15 @@ pub struct BatonConfigFile {
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
+
+/// The configured MCP orchestration start budget. A malformed config is an
+/// error so a start cannot silently ignore a budget the user tried to set.
+pub fn mcp_max_starts_per_day(home: &Path) -> Result<Option<u32>> {
+    let Some(file) = load_config_file_strict(home)? else {
+        return Ok(None);
+    };
+    Ok(file.mcp.max_starts_per_day.filter(|cap| *cap > 0))
+}
 
 /// Reads a configured context window. A non-positive or oversized value is
 /// ignored instead of being trusted as a percentage denominator.
@@ -2610,6 +2633,7 @@ mod tests {
                 missed_run: Some(json!("coalesce")),
                 extra: BTreeMap::new(),
             },
+            mcp: McpConfig::default(),
             keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
             profiles: BTreeMap::from([(
                 "codex".to_string(),

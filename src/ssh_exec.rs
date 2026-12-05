@@ -327,19 +327,37 @@ pub fn remote_command(argv: &[String]) -> String {
         .join(" ")
 }
 
+/// Keepalive options for the local OpenSSH client. A dropped network or a
+/// dead remote host should fail the command instead of leaving the terminal
+/// waiting forever.
+const SSH_ALIVE_INTERVAL: &str = "ServerAliveInterval=15";
+const SSH_ALIVE_COUNT_MAX: &str = "ServerAliveCountMax=3";
+
+/// The local ssh client arguments, in order: tty, config, keepalive, host,
+/// remote command.
+fn ssh_client_args(host: &str, ssh_config: Option<&str>, command: &str, tty: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if tty {
+        args.push("-t".to_string());
+    }
+    if let Some(config) = ssh_config {
+        args.push("-F".to_string());
+        args.push(config.to_string());
+    }
+    args.push("-o".to_string());
+    args.push(SSH_ALIVE_INTERVAL.to_string());
+    args.push("-o".to_string());
+    args.push(SSH_ALIVE_COUNT_MAX.to_string());
+    args.push(host.to_string());
+    args.push(command.to_string());
+    args
+}
+
 fn run_remote(host: &str, ssh_config: Option<&str>, argv: &[String], tty: bool) -> Result<i32> {
     validate_host(host)?;
     let command = remote_command(argv);
-    let mut ssh = Command::new("ssh");
-    if tty {
-        ssh.arg("-t");
-    }
-    if let Some(config) = ssh_config {
-        ssh.arg("-F").arg(config);
-    }
-    let status = ssh
-        .arg(host)
-        .arg(&command)
+    let status = Command::new("ssh")
+        .args(ssh_client_args(host, ssh_config, &command, tty))
         .status()
         .with_context(|| format!("cannot run ssh for host {host}"))?;
     Ok(status.code().unwrap_or(1))
@@ -650,6 +668,35 @@ mod tests {
         assert_eq!(
             chat(None).remote_argv(),
             vec!["baton", "--cwd", "/srv/project"]
+        );
+    }
+
+    #[test]
+    fn ssh_client_args_keep_alive_before_the_host() {
+        assert_eq!(
+            ssh_client_args("build-host", Some("/tmp/probe-config"), "baton exec", true),
+            vec![
+                "-t",
+                "-F",
+                "/tmp/probe-config",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "build-host",
+                "baton exec",
+            ]
+        );
+        assert_eq!(
+            ssh_client_args("build-host", None, "baton exec", false),
+            vec![
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "build-host",
+                "baton exec",
+            ]
         );
     }
 

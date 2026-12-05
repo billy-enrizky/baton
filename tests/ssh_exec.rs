@@ -2,6 +2,14 @@
 use std::os::unix::fs::PermissionsExt;
 
 #[cfg(unix)]
+fn assert_keepalive(lines: &[&str], offset: usize) {
+    assert_eq!(lines[offset], "-o");
+    assert_eq!(lines[offset + 1], "ServerAliveInterval=15");
+    assert_eq!(lines[offset + 2], "-o");
+    assert_eq!(lines[offset + 3], "ServerAliveCountMax=3");
+}
+
+#[cfg(unix)]
 #[test]
 fn exec_ssh_runs_ssh_with_the_remote_command_and_forwards_the_exit_code() {
     let root = tempfile::tempdir().unwrap();
@@ -46,14 +54,15 @@ fn exec_ssh_runs_ssh_with_the_remote_command_and_forwards_the_exit_code() {
     assert!(!home.exists(), "the local proxy must not create a store");
     let recorded = std::fs::read_to_string(&args_path).unwrap();
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 4, "{recorded}");
+    assert_eq!(lines.len(), 8, "{recorded}");
     assert_eq!(lines[0], "-F");
     assert_eq!(lines[1], ssh_config.to_str().unwrap());
-    assert_eq!(lines[2], "probe-host");
-    assert!(lines[3].starts_with("remote-baton exec"), "{recorded}");
-    assert!(lines[3].contains("--cwd"), "{recorded}");
-    assert!(lines[3].contains("--json"), "{recorded}");
-    assert!(lines[3].ends_with("'say hi'"), "{recorded}");
+    assert_keepalive(&lines, 2);
+    assert_eq!(lines[6], "probe-host");
+    assert!(lines[7].starts_with("remote-baton exec"), "{recorded}");
+    assert!(lines[7].contains("--cwd"), "{recorded}");
+    assert!(lines[7].contains("--json"), "{recorded}");
+    assert!(lines[7].ends_with("'say hi'"), "{recorded}");
 }
 
 #[cfg(unix)]
@@ -139,14 +148,15 @@ fn spawn_ssh_runs_the_remote_spawn_and_forwards_the_exit_code() {
     assert!(!home.exists(), "the local proxy must not create a store");
     let recorded = std::fs::read_to_string(&args_path).unwrap();
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 4, "{recorded}");
+    assert_eq!(lines.len(), 8, "{recorded}");
     assert_eq!(lines[0], "-F");
     assert_eq!(lines[1], ssh_config.to_str().unwrap());
-    assert_eq!(lines[2], "probe-host");
-    assert!(lines[3].starts_with("remote-baton spawn"), "{recorded}");
-    assert!(lines[3].contains("--cwd"), "{recorded}");
-    assert!(lines[3].contains("--json"), "{recorded}");
-    assert!(lines[3].ends_with("'build it'"), "{recorded}");
+    assert_keepalive(&lines, 2);
+    assert_eq!(lines[6], "probe-host");
+    assert!(lines[7].starts_with("remote-baton spawn"), "{recorded}");
+    assert!(lines[7].contains("--cwd"), "{recorded}");
+    assert!(lines[7].contains("--json"), "{recorded}");
+    assert!(lines[7].ends_with("'build it'"), "{recorded}");
 }
 
 #[cfg(unix)]
@@ -194,14 +204,15 @@ fn chat_ssh_runs_ssh_with_a_tty_and_the_remote_command() {
     assert!(!home.exists(), "the local proxy must not create a store");
     let recorded = std::fs::read_to_string(&args_path).unwrap();
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 5, "{recorded}");
+    assert_eq!(lines.len(), 9, "{recorded}");
     assert_eq!(lines[0], "-t");
     assert_eq!(lines[1], "-F");
     assert_eq!(lines[2], ssh_config.to_str().unwrap());
-    assert_eq!(lines[3], "probe-host");
+    assert_keepalive(&lines, 3);
+    assert_eq!(lines[7], "probe-host");
     let cwd = root.path().canonicalize().unwrap();
-    assert!(lines[4].starts_with("remote-baton --cwd"), "{recorded}");
-    assert!(lines[4].contains(cwd.to_str().unwrap()), "{recorded}");
+    assert!(lines[8].starts_with("remote-baton --cwd"), "{recorded}");
+    assert!(lines[8].contains(cwd.to_str().unwrap()), "{recorded}");
 }
 
 #[cfg(unix)]
@@ -262,13 +273,14 @@ fn worktrees_ssh_runs_the_remote_command_and_forwards_the_exit_code() {
     assert!(!home.exists(), "the local proxy must not create a store");
     let recorded = std::fs::read_to_string(&args_path).unwrap();
     let lines: Vec<&str> = recorded.lines().collect();
-    assert_eq!(lines.len(), 4, "{recorded}");
+    assert_eq!(lines.len(), 8, "{recorded}");
     assert_eq!(lines[0], "-F");
     assert_eq!(lines[1], ssh_config.to_str().unwrap());
-    assert_eq!(lines[2], "probe-host");
-    assert!(lines[3].starts_with("remote-baton --cwd "), "{recorded}");
-    assert!(lines[3].contains(" worktrees create "), "{recorded}");
-    assert!(lines[3].contains("--repo"), "{recorded}");
-    assert!(lines[3].contains("--branch feat/ship"), "{recorded}");
-    assert!(lines[3].ends_with("--json"), "{recorded}");
+    assert_keepalive(&lines, 2);
+    assert_eq!(lines[6], "probe-host");
+    assert!(lines[7].starts_with("remote-baton --cwd "), "{recorded}");
+    assert!(lines[7].contains(" worktrees create "), "{recorded}");
+    assert!(lines[7].contains("--repo"), "{recorded}");
+    assert!(lines[7].contains("--branch feat/ship"), "{recorded}");
+    assert!(lines[7].ends_with("--json"), "{recorded}");
 }

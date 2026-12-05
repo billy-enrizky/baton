@@ -7919,6 +7919,27 @@ mod tests {
     }
 
     #[test]
+    fn settle_completed_allows_a_reply_only_run() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .create_orchestration_run(
+                "run-reply",
+                "goal",
+                ProviderId::Codex,
+                "model",
+                Some("4"),
+                r#"{"reply":"4"}"#,
+                false,
+            )
+            .unwrap();
+        let settlement = store
+            .settle_orchestration_run("run-reply", RunVerdict::Completed, false)
+            .unwrap();
+        assert_eq!(settlement, RunSettlement { tasks: 0, turns: 0 });
+        assert_eq!(run_row(&store, "run-reply").status, "completed");
+    }
+
+    #[test]
     fn settle_cancelled_closes_tasks_and_turns_together() {
         let store = BatonStore::memory().unwrap();
         add_run(&store, "run-b", None);

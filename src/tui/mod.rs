@@ -4186,8 +4186,9 @@ fn start_orchestration_preview(
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
     let sender = state.orchestration_sender.clone();
+    let conversation_context = last_orchestration_context(&state.history);
     std::thread::spawn(move || {
-        let result = orchestrate::plan(
+        let result = orchestrate::plan_with_context(
             &effective_goal,
             std::path::Path::new(&cwd),
             &home,
@@ -4197,6 +4198,7 @@ fn start_orchestration_preview(
             plan_path.as_deref(),
             permission_mode,
             Some(cancel.as_ref()),
+            conversation_context.as_deref(),
         );
         let event = match result {
             Ok(plan) => OrchestrationEvent::Preview(Box::new(OrchestrationPreview {
@@ -19249,7 +19251,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SnoozePicker { .. } => 9,
             Overlay::SchedulePicker { rows, .. } => rows.len().min(8) + 6,
             Overlay::ScheduleAdd { .. } => 9,
-            Overlay::OrchestrationPreview { preview } => preview.plan.tasks.len().min(8) * 2 + 8,
+            Overlay::OrchestrationPreview { preview } => {
+                if preview.plan.reply.is_some() {
+                    12
+                } else {
+                    preview.plan.tasks.len().min(8) * 2 + 8
+                }
+            }
             Overlay::HandoffPreview { .. } => 14,
         }
     };
@@ -27357,7 +27365,7 @@ fn draw_orchestration_preview(
     }
     if let Some(reply) = &preview.plan.reply {
         lines.push(Line::styled(
-            format!("reply: {reply}"),
+            format!("reply: {}", truncate_chars(reply, 400)),
             Style::default().fg(COLORS.text),
         ));
     } else {

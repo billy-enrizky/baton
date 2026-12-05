@@ -1083,7 +1083,7 @@ pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
         return Ok(plan);
     }
     if plan.tasks.is_empty() {
-        anyhow::bail!("planner returned no tasks");
+        anyhow::bail!("planner returned neither tasks nor a reply");
     }
     let limit = max_tasks.min(MAX_TASKS);
     if limit == 0 {
@@ -1576,9 +1576,6 @@ fn run_planner(
         {
             Ok(plan) => return finish_plan(plan, roles, cwd),
             Err(error) => {
-                if plan_is_empty(&error) {
-                    return finish_plan(plan_after_planner_failure(&fallback, &error)?, roles, cwd);
-                }
                 last_error = Some(error);
             }
         }
@@ -1635,10 +1632,6 @@ pub fn single_task_plan(
             depends_on: Vec::new(),
         }],
     }
-}
-
-fn plan_is_empty(error: &anyhow::Error) -> bool {
-    error.to_string() == "planner returned no tasks"
 }
 
 /// A planner that cannot produce a usable plan must not strand the user's
@@ -3895,8 +3888,11 @@ fn run_with_worker_bin_and_progress(
         conversation_context,
     )?;
     if plan.tasks.is_empty() {
+        if is_cancelled(cancel) {
+            anyhow::bail!(CANCELLED_ERROR);
+        }
         let Some(reply) = plan.reply.clone() else {
-            anyhow::bail!("planner returned no tasks");
+            anyhow::bail!("planner returned neither tasks nor a reply");
         };
         let run_id = uuid::Uuid::new_v4().to_string();
         let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
@@ -5767,8 +5763,6 @@ printf worker > worker.txt"#,
         assert_eq!(plan.tasks.len(), 1);
         assert_eq!(plan.tasks[0].provider, "claude");
         assert_eq!(plan.tasks[0].prompt, "hi");
-        assert!(plan_is_empty(&anyhow::anyhow!("planner returned no tasks")));
-        assert!(!plan_is_empty(&anyhow::anyhow!("some other failure")));
     }
 
     #[test]

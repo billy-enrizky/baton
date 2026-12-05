@@ -8,6 +8,8 @@ recorded baseline. Shared library pages are excluded because their residency
 moves with the host image rather than the app.
 """
 
+from __future__ import annotations
+
 import argparse
 import fcntl
 import json
@@ -111,18 +113,24 @@ def rss_anon_kb(status: str) -> int | None:
     return None
 
 
+_LIBPROC = None
+
+
 def phys_footprint_kb(pid: int) -> int | None:
+    global _LIBPROC
     import ctypes
 
-    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
-    libproc.proc_pid_rusage.argtypes = [
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_void_p,
-    ]
-    libproc.proc_pid_rusage.restype = ctypes.c_int
+    if _LIBPROC is None:
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        libproc.proc_pid_rusage.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+        ]
+        libproc.proc_pid_rusage.restype = ctypes.c_int
+        _LIBPROC = libproc
     buffer = ctypes.create_string_buffer(4096)
-    if libproc.proc_pid_rusage(pid, 6, buffer) != 0:
+    if _LIBPROC.proc_pid_rusage(pid, 6, buffer) != 0:
         return None
     # rusage_info_v6: 16-byte uuid, seven u64 fields, then ri_phys_footprint.
     return int.from_bytes(buffer.raw[72:80], "little") // 1024
@@ -189,7 +197,16 @@ def main() -> int:
     parser.add_argument("--tolerance", type=float, default=0.10)
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
+
+    if args.self_test:
+        status = "Name:\tbaton\nRssAnon:\t   12345 kB\n"
+        assert rss_anon_kb(status) == 12345
+        assert rss_anon_kb("VmRSS:\t   999 kB\n") is None
+        assert rss_anon_kb("RssAnon:\tnot-a-number\n") is None
+        print("rss metric self-test passed")
+        return 0
 
     binary = Path(args.binary).resolve()
     if not binary.is_file():

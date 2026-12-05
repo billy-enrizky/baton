@@ -202,7 +202,7 @@ pub fn stop(home: &Path) -> Result<HostStatus> {
             }
             if Instant::now() >= deadline {
                 anyhow::bail!(
-                    "host pid {pid} stopped but left socket {}; remove it before starting a new host",
+                    "host pid {pid} stopped but left socket {}; a new host start will replace it",
                     current.socket.display()
                 );
             }

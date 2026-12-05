@@ -16,6 +16,7 @@ use crate::config::resolve_config;
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
 use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict};
 
+#[cfg(test)]
 type PlannerOverride = std::sync::Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 #[cfg(test)]

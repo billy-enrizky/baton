@@ -1,0 +1,95 @@
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
+#[cfg(unix)]
+#[test]
+fn exec_ssh_runs_ssh_with_the_remote_command_and_forwards_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let args_path = root.path().join("ssh-args");
+    let fake_ssh = bin.join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$BATON_SSH_ARGS\"\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = root.path().join("home");
+    let ssh_config = root.path().join("ssh-config");
+    std::fs::write(&ssh_config, "Host probe-host\n  HostName 127.0.0.1\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "--ssh", "probe-host", "--json", "say hi"])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("BATON_HOME", &home)
+        .env("BATON_SSH_ARGS", &args_path)
+        .env("BATON_SSH_BATON", "remote-baton")
+        .env("BATON_SSH_CONFIG", &ssh_config)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!home.exists(), "the local proxy must not create a store");
+    let recorded = std::fs::read_to_string(&args_path).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 4, "{recorded}");
+    assert_eq!(lines[0], "-F");
+    assert_eq!(lines[1], ssh_config.to_str().unwrap());
+    assert_eq!(lines[2], "probe-host");
+    assert!(lines[3].starts_with("remote-baton exec"), "{recorded}");
+    assert!(lines[3].contains("--cwd"), "{recorded}");
+    assert!(lines[3].contains("--json"), "{recorded}");
+    assert!(lines[3].ends_with("'say hi'"), "{recorded}");
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_ssh_reports_a_missing_ssh_client() {
+    let root = tempfile::tempdir().unwrap();
+    let empty = root.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let home = root.path().join("home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "--ssh", "probe-host", "hi"])
+        .env("PATH", &empty)
+        .env("BATON_HOME", &home)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("cannot run ssh"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!home.exists(), "the local proxy must not create a store");
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_ssh_refuses_a_host_that_looks_like_an_option() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["exec", "--ssh=-oProxyCommand=bad", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must not start with '-'"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

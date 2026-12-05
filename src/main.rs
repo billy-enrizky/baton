@@ -148,6 +148,60 @@ fn main_result(started: Instant) -> Result<()> {
         .clone()
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
+    let command = cli.command.clone().unwrap_or(cli::Commands::Chat);
+    if let cli::Commands::Exec {
+        ssh: Some(host),
+        prompt,
+        json,
+        stream_json,
+        no_review,
+        no_handoff,
+        preview_handoff,
+        yes,
+    } = &command
+    {
+        if cli.mode.is_some() {
+            anyhow::bail!(
+                "--mode applies to the interactive TUI; use `baton orchestrate` for a non-interactive run"
+            );
+        }
+        if cli.host_id.is_some() {
+            anyhow::bail!("--host-id cannot be combined with --ssh");
+        }
+        let prompt = prompt.join(" ");
+        if prompt.is_empty() {
+            eprintln!("usage: baton exec [--ssh <host>] <prompt>");
+            std::process::exit(2);
+        }
+        let cwd_arg = cli
+            .cwd
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let remote = baton::ssh_exec::SshExec {
+            host: host.clone(),
+            remote_baton: baton::ssh_exec::remote_baton(),
+            ssh_config: baton::ssh_exec::ssh_config(),
+            cwd: cwd_arg,
+            thread: cli.thread.clone(),
+            provider: cli.provider.clone(),
+            model: cli.model.clone(),
+            effort: cli.effort.clone(),
+            yolo: cli.yolo,
+            full_auto: cli.full_auto,
+            plan: cli.plan,
+            json: *json,
+            stream_json: *stream_json,
+            no_review: *no_review,
+            no_handoff: *no_handoff,
+            preview_handoff: *preview_handoff,
+            yes: *yes,
+            claude_home: cli.claude_home.clone(),
+            codex_home: cli.codex_home.clone(),
+            prompt,
+        };
+        let code = remote.run()?;
+        std::process::exit(code);
+    }
     let home = paths::baton_home();
     config::validate_provider_overrides(&home)?;
     let requested_effort = match cli.effort.as_deref() {
@@ -159,7 +213,6 @@ fn main_result(started: Instant) -> Result<()> {
         })?),
         None => None,
     };
-    let command = cli.command.clone().unwrap_or(cli::Commands::Chat);
     let cli_prompt = cli.prompt.clone();
     if cli.host_id.is_some() && !matches!(&command, cli::Commands::Exec { .. }) {
         anyhow::bail!("--host-id is reserved for internal child processes");
@@ -247,6 +300,7 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Exec {
             prompt,
+            ssh: _,
             json,
             stream_json,
             no_review,

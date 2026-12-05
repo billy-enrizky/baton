@@ -405,6 +405,44 @@ struct RetryChoice {
     session_covered_turn: Option<i64>,
 }
 
+/// A checkout created by `/worktree`: one repository, or a task folder with
+/// one checkout per repository. Both expose a path, a branch, and a removal.
+enum WorktreeTarget {
+    Single(crate::worktree::WorktreeInfo),
+    TaskFolder(crate::worktree::TaskFolderRecord),
+}
+
+impl WorktreeTarget {
+    fn path(&self) -> &std::path::Path {
+        match self {
+            Self::Single(worktree) => &worktree.path,
+            Self::TaskFolder(record) => std::path::Path::new(&record.path),
+        }
+    }
+
+    fn branch(&self) -> &str {
+        match self {
+            Self::Single(worktree) => &worktree.branch,
+            Self::TaskFolder(record) => &record.branch,
+        }
+    }
+
+    fn remove(&self) {
+        match self {
+            Self::Single(worktree) => {
+                let _ = crate::worktree::remove(worktree);
+            }
+            Self::TaskFolder(record) => {
+                let _ = crate::worktree::remove_task_folder(
+                    std::path::Path::new(&record.path),
+                    record,
+                    true,
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThreadPickerAction {
     Open,
@@ -5711,7 +5749,9 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/fork", _) => Some("fork [--turn N] [title]"),
         ("/btw", _) => Some("btw [prompt]"),
         ("/merge-back", _) => Some("merge-back [prompt]"),
-        ("/worktree", _) => Some("worktree [title]"),
+        ("/worktree", _) => {
+            Some("worktree [title] | worktree <title> --repo <path> [--branch <name>]")
+        }
         ("/task", _) => Some("task [issue number]"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
@@ -6084,6 +6124,20 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     push_suggestion(&mut suggestions, command, flag, description);
                 }
             }
+        }
+        "/worktree" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "--repo",
+                "add a repository to a multi-repo task folder",
+            );
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "--branch",
+                "name the branch every checkout uses",
+            );
         }
         "/multi" => {
             push_suggestion(
@@ -17344,19 +17398,54 @@ fn handle_command(
             let source_cwd = state.thread.cwd.clone();
             let source_provider = state.thread.provider_key.clone();
             let source_session_mode = state.thread.session_mode;
-            let repo_root = match crate::worktree::repo_root(std::path::Path::new(&source_cwd)) {
-                Ok(root) => root,
-                Err(error) => {
-                    state.notice = Some(format!("/worktree needs a git repository: {error}"));
-                    return;
+            let mut repos: Vec<std::path::PathBuf> = Vec::new();
+            let mut branch: Option<String> = None;
+            let mut title_parts: Vec<String> = Vec::new();
+            let mut index = 0;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--repo" => {
+                        let Some(value) = args.get(index + 1) else {
+                            state.notice = Some(
+                                "usage: /worktree <title> | /worktree <title> --repo <path> [--repo <path>]... [--branch <name>]"
+                                    .into(),
+                            );
+                            return;
+                        };
+                        repos.push(std::path::PathBuf::from(value));
+                        index += 2;
+                    }
+                    "--branch" => {
+                        let Some(value) = args.get(index + 1) else {
+                            state.notice = Some(
+                                "usage: /worktree <title> --repo <path> [--branch <name>]".into(),
+                            );
+                            return;
+                        };
+                        branch = Some(value.clone());
+                        index += 2;
+                    }
+                    value if value.starts_with("--") => {
+                        state.notice = Some(format!(
+                            "unknown /worktree option {value}; use --repo or --branch"
+                        ));
+                        return;
+                    }
+                    value => {
+                        title_parts.push(value.to_string());
+                        index += 1;
+                    }
                 }
-            };
-            if crate::worktree::is_dirty(&repo_root).unwrap_or(false) {
-                state.notice = Some(
-                    "source checkout has uncommitted changes; commit or stash before /worktree, or use /fork to stay in this checkout".into(),
-                );
-                return;
             }
+            let title = if title_parts.is_empty() {
+                if repos.is_empty() {
+                    format!("{source_title} (worktree)")
+                } else {
+                    format!("{source_title} (task folder)")
+                }
+            } else {
+                title_parts.join(" ")
+            };
             let persisted = {
                 let guard = store.lock().unwrap();
                 ensure_persisted(&guard, &mut state.thread)
@@ -17365,23 +17454,60 @@ fn handle_command(
                 state.notice = Some(format!("cannot prepare worktree fork: {error}"));
                 return;
             }
-            let title = if args.is_empty() {
-                format!("{source_title} (worktree)")
-            } else {
-                args.join(" ")
-            };
             let run_id = uuid::Uuid::new_v4().to_string();
             let short_thread = source_id[..8.min(source_id.len())].to_string();
-            let worktree = match crate::worktree::create(
-                &state.home,
-                &repo_root,
-                &run_id,
-                &format!("thread-{short_thread}"),
-            ) {
-                Ok(worktree) => worktree,
-                Err(error) => {
-                    state.notice = Some(format!("cannot create worktree: {error}"));
+            let mut setup_root = None;
+            let target = if repos.is_empty() {
+                let repo_root = match crate::worktree::repo_root(std::path::Path::new(&source_cwd))
+                {
+                    Ok(root) => root,
+                    Err(error) => {
+                        state.notice = Some(format!("/worktree needs a git repository: {error}"));
+                        return;
+                    }
+                };
+                if crate::worktree::is_dirty(&repo_root).unwrap_or(false) {
+                    state.notice = Some(
+                        "source checkout has uncommitted changes; commit or stash before /worktree, or use /fork to stay in this checkout".into(),
+                    );
                     return;
+                }
+                setup_root = Some(
+                    crate::worktree::project_identity_root(&repo_root)
+                        .unwrap_or_else(|| repo_root.clone()),
+                );
+                match crate::worktree::create(
+                    &state.home,
+                    &repo_root,
+                    &run_id,
+                    &format!("thread-{short_thread}"),
+                ) {
+                    Ok(worktree) => WorktreeTarget::Single(worktree),
+                    Err(error) => {
+                        state.notice = Some(format!("cannot create worktree: {error}"));
+                        return;
+                    }
+                }
+            } else {
+                let plan = match crate::worktree::plan_task_folder(
+                    &state.home,
+                    &run_id,
+                    &title,
+                    &repos,
+                    branch.as_deref(),
+                ) {
+                    Ok(plan) => plan,
+                    Err(error) => {
+                        state.notice = Some(format!("cannot plan task folder: {error}"));
+                        return;
+                    }
+                };
+                match crate::worktree::create_task_folder(plan) {
+                    Ok(record) => WorktreeTarget::TaskFolder(record),
+                    Err(error) => {
+                        state.notice = Some(format!("cannot create task folder: {error}"));
+                        return;
+                    }
                 }
             };
             let fork = {
@@ -17391,12 +17517,13 @@ fn handle_command(
             let fork = match fork {
                 Ok(fork) => fork,
                 Err(error) => {
-                    let _ = crate::worktree::remove(&worktree);
+                    target.remove();
                     state.notice = Some(format!("cannot fork into worktree: {error}"));
                     return;
                 }
             };
-            let worktree_path = worktree.path.to_string_lossy().to_string();
+            let worktree_path = target.path().to_string_lossy().to_string();
+            let worktree_branch = target.branch().to_string();
             let switched = {
                 let guard = store.lock().unwrap();
                 guard
@@ -17404,7 +17531,7 @@ fn handle_command(
                     .and_then(|()| guard.set_thread_session_mode(&fork.id, SessionMode::Single))
             };
             if let Err(error) = switched {
-                let _ = crate::worktree::remove(&worktree);
+                target.remove();
                 state.notice = Some(format!("cannot attach worktree to fork: {error}"));
                 return;
             }
@@ -17435,21 +17562,33 @@ fn handle_command(
                     "coordinator_model": model,
                     "tasks": 1,
                     "dirty_source": false,
+                    "task_folder": !repos.is_empty(),
                 }),
             ) {
                 Ok(audit) => audit,
                 Err(error) => {
+                    let _ = store.lock().unwrap().set_thread_cwd(&fork.id, &source_cwd);
+                    let _ = store
+                        .lock()
+                        .unwrap()
+                        .set_thread_session_mode(&fork.id, source_session_mode);
+                    target.remove();
                     state.notice = Some(format!("cannot record worktree run: {error}"));
                     return;
                 }
             };
+            let job_label = if repos.is_empty() {
+                "thread worktree"
+            } else {
+                "task folder"
+            };
             let plan = orchestrate::Plan {
-                summary: Some(format!("thread worktree from {short_thread}")),
+                summary: Some(format!("{job_label} from {short_thread}")),
                 reply: None,
                 role_defaults_applied: false,
                 tasks: vec![orchestrate::PlanTask {
                     id: None,
-                    title: "thread worktree".to_string(),
+                    title: job_label.to_string(),
                     provider: source_provider.as_str().to_string(),
                     model: None,
                     effort: None,
@@ -17469,7 +17608,7 @@ fn handle_command(
                             &title,
                             source_provider.builtin().unwrap_or(ProviderId::Codex),
                             &model,
-                            Some("thread worktree"),
+                            Some(job_label),
                             &plan_json,
                             false,
                             None,
@@ -17482,12 +17621,12 @@ fn handle_command(
                             &task_id,
                             &run_id,
                             1,
-                            "thread worktree",
+                            job_label,
                             &source_provider,
                             &model,
                             &title,
                             Some(worktree_path.as_str()),
-                            Some(&worktree.branch),
+                            Some(&worktree_branch),
                             None,
                             Some(fork.id.as_str()),
                             "completed",
@@ -17508,12 +17647,17 @@ fn handle_command(
                     .lock()
                     .unwrap()
                     .set_thread_session_mode(&fork.id, source_session_mode);
-                let _ = crate::worktree::remove(&worktree);
+                target.remove();
                 state.notice = Some(format!("cannot record worktree run: {error}"));
                 return;
             }
             let short_run = run_id[..8.min(run_id.len())].to_string();
             let short_fork = fork.id[..8.min(fork.id.len())].to_string();
+            let label = if repos.is_empty() {
+                "worktree fork"
+            } else {
+                "task folder"
+            };
             {
                 let guard = store.lock().unwrap();
                 let _ = guard.add_message(
@@ -17522,10 +17666,7 @@ fn handle_command(
                     "orchestration",
                     None,
                     None,
-                    &format!(
-                        "worktree fork {short_fork} | run {short_run} | branch {}",
-                        worktree.branch
-                    ),
+                    &format!("{label} {short_fork} | run {short_run} | branch {worktree_branch}"),
                 );
                 let _ = guard.add_message(
                     &fork.id,
@@ -17533,7 +17674,7 @@ fn handle_command(
                     "orchestration",
                     None,
                     None,
-                    &format!("worktree | run {short_run} | next successful turn commits here"),
+                    &format!("{label} | run {short_run} | next successful turn commits here"),
                 );
             }
             let mut fork = fork;
@@ -17549,17 +17690,17 @@ fn handle_command(
             state.input.clear();
             state.input_cursor = 0;
             state.notice = Some(format!(
-                "worktree fork {short_fork} | run {short_run} | next turn commits here"
+                "{label} {short_fork} | run {short_run} | next turn commits here"
             ));
-            let setup_root =
-                crate::worktree::project_identity_root(&repo_root).unwrap_or(repo_root);
-            spawn_worktree_setup(
-                state,
-                store,
-                &setup_root,
-                std::path::Path::new(&cwd),
-                &format!("worktree {short_run}"),
-            );
+            if let Some(setup_root) = setup_root {
+                spawn_worktree_setup(
+                    state,
+                    store,
+                    &setup_root,
+                    std::path::Path::new(&cwd),
+                    &format!("worktree {short_run}"),
+                );
+            }
         }
         "/pane" => match (args.first().map(String::as_str), args.len()) {
             (None, _) => open_pane_picker(state),
@@ -38468,6 +38609,149 @@ mod tests {
                 .iter()
                 .any(|message| message.text.contains("next successful turn commits here")),
             "fork thread records the worktree run"
+        );
+    }
+
+    #[test]
+    fn worktree_command_creates_a_task_folder_for_multiple_repositories() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "test@test"]);
+            run(&["config", "user.name", "test"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path());
+        init(second.path());
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        state.thread.session_mode = SessionMode::Orchestrate;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Cross repo --repo {} --repo {}",
+                first.path().display(),
+                second.path().display()
+            ),
+        );
+
+        assert_ne!(state.thread.id, source_id);
+        assert_eq!(state.thread.title, "Cross repo");
+        assert_eq!(state.thread.session_mode, SessionMode::Single);
+        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            .expect("task folder marker")
+            .expect("valid marker");
+        assert_eq!(record.state, "ready");
+        assert_eq!(record.repositories.len(), 2);
+        for repository in &record.repositories {
+            assert!(std::path::Path::new(&repository.path)
+                .join("base.txt")
+                .is_file());
+        }
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("task folder"), "{notice}");
+        let runs = store.lock().unwrap().list_orchestration_runs(10).unwrap();
+        assert_eq!(runs.len(), 1);
+        let tasks = store
+            .lock()
+            .unwrap()
+            .list_orchestration_tasks(&runs[0].id)
+            .unwrap();
+        assert_eq!(
+            tasks[0].worktree_path.as_deref(),
+            Some(state.thread.cwd.as_str())
+        );
+        assert_eq!(tasks[0].branch.as_deref(), Some(record.branch.as_str()));
+    }
+
+    #[test]
+    fn worktree_command_refuses_a_dirty_task_folder_repository() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "test@test"]);
+            run(&["config", "user.name", "test"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path());
+        init(second.path());
+        std::fs::write(second.path().join("dirty.txt"), "dirty\n").unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Dirty task --repo {} --repo {}",
+                first.path().display(),
+                second.path().display()
+            ),
+        );
+        assert_eq!(state.thread.id, source_id);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("uncommitted changes"), "{notice}");
+    }
+
+    #[test]
+    fn worktree_completion_offers_repo_and_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/worktree ".to_string();
+        let offered = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(
+            offered.iter().any(|value| value == "/worktree --repo"),
+            "{offered:?}"
+        );
+        assert!(
+            offered.iter().any(|value| value == "/worktree --branch"),
+            "{offered:?}"
         );
     }
 

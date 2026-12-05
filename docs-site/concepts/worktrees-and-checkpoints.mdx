@@ -25,6 +25,16 @@ The branch is `baton/<short-run>/<task-slug>`. Two workers can edit the same fil
 
 `/task <number>` creates a worktree for a GitHub issue. Without a number it loads open issues, and it prints a clear notice when it cannot read them. `baton task <number>` creates the same checkout from a shell. A trusted `baton.json` setup runs in the new task worktree; an untrusted or changed config is skipped. Orchestration workers, including `/multi --worktrees` and `baton spawn`, run the same trusted setup in each worker checkout. A failed setup command stops only that worker, keeps its worktree for inspection, and records the failure. Cancelling the run kills a running setup command, marks that worker cancelled, and leaves its worktree for inspection.
 
+## Multi-repository task folders
+
+Some work spans several repositories. `/worktree <title> --repo <path> --repo <path>` creates one task folder with one checkout per repository, all on one branch:
+
+```text
+$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>
+```
+
+Every source repository must be clean, and the branch must not already exist in any of them. The thread's working directory is the task folder, so an agent can edit every checkout together. A failure rolls back the checkouts and branches that call created. An interrupted folder keeps a `creating` marker, and `baton worktrees --clean --force` finishes the removal. The same capability is available from a shell with `baton worktrees create <title> --repo <path>...`.
+
 ## Share large directories
 
 Build output and dependency caches do not need a copy per worktree. Add `baton.json` to the repository root.

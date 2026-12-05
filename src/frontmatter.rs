@@ -38,6 +38,98 @@ pub fn scalar_value(value: &str) -> Option<String> {
     }
 }
 
+/// Reads a key's scalar from a frontmatter block. The value may be inline,
+/// continue on indented lines, or use a folded (`>`) or literal (`|`) block.
+/// The key must start at column zero.
+pub fn value_from_lines(lines: &[&str], key: &str) -> Option<String> {
+    for (index, line) in lines.iter().enumerate() {
+        let Some(rest) = line
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(':'))
+        else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            continue;
+        }
+        return parse_value(rest, &lines[index + 1..]);
+    }
+    None
+}
+
+fn parse_value(first: &str, following: &[&str]) -> Option<String> {
+    let first = first.trim();
+    if first.starts_with('>') || first.starts_with('|') {
+        return block_value(following, first.starts_with('>'));
+    }
+    let mut text = scalar_value(first)?;
+    let mut continued = Vec::new();
+    for line in following {
+        if line.trim().is_empty() {
+            continued.push("");
+            continue;
+        }
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            break;
+        }
+        let value = line.trim();
+        if value.starts_with('#') {
+            break;
+        }
+        continued.push(value);
+    }
+    let joined = continued
+        .iter()
+        .filter(|line| !line.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !joined.is_empty() {
+        text.push(' ');
+        text.push_str(&joined);
+    }
+    Some(text)
+}
+
+fn block_value(following: &[&str], folded: bool) -> Option<String> {
+    let mut block = Vec::new();
+    let mut indent = None;
+    for line in following {
+        if line.trim().is_empty() {
+            block.push(String::new());
+            continue;
+        }
+        let spaces = line.chars().take_while(|ch| *ch == ' ').count();
+        if spaces == 0 {
+            break;
+        }
+        let cut = *indent.get_or_insert(spaces);
+        block.push(line[cut.min(spaces)..].to_string());
+    }
+    while block.last().is_some_and(String::is_empty) {
+        block.pop();
+    }
+    if block.is_empty() {
+        return None;
+    }
+    let text = if folded {
+        block
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        block.join("\n")
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
 fn double_quoted(rest: &str) -> Option<String> {
     let mut escaped = false;
     let mut out = String::new();
@@ -80,7 +172,7 @@ fn single_quoted(rest: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::scalar_value;
+    use super::{scalar_value, value_from_lines};
 
     #[test]
     fn an_unquoted_comment_needs_whitespace_before_the_hash() {
@@ -106,6 +198,53 @@ mod tests {
         assert_eq!(
             scalar_value("\"A \\\"quoted\\\" word\"").as_deref(),
             Some("A \"quoted\" word")
+        );
+    }
+
+    #[test]
+    fn folded_literal_and_plain_continuations_are_read() {
+        let folded = [
+            "name: demo",
+            "description: >",
+            "  First line",
+            "  second line",
+            "",
+            "body: ignored",
+        ];
+        assert_eq!(
+            value_from_lines(&folded, "description").as_deref(),
+            Some("First line second line")
+        );
+
+        let literal = ["description: |", "  First line", "  second line"];
+        assert_eq!(
+            value_from_lines(&literal, "description").as_deref(),
+            Some("First line\nsecond line")
+        );
+
+        let plain = ["description: First line", "  second line", "name: next"];
+        assert_eq!(
+            value_from_lines(&plain, "description").as_deref(),
+            Some("First line second line")
+        );
+    }
+
+    #[test]
+    fn a_block_stops_at_the_next_key_and_keeps_a_comment() {
+        let folded = [
+            "description: >",
+            "  Keep # this",
+            "  and this",
+            "name: next",
+            "  ignored: true",
+        ];
+        assert_eq!(
+            value_from_lines(&folded, "description").as_deref(),
+            Some("Keep # this and this")
+        );
+        assert_eq!(
+            value_from_lines(&["description: inline # comment"], "description").as_deref(),
+            Some("inline")
         );
     }
 

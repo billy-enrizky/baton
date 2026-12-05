@@ -190,6 +190,10 @@ def main() -> int:
     (codex_config / "skills" / "codex-demo" / "SKILL.md").write_text(
         "---\nname: codex-demo\ndescription: Run the demo checks # keep it short\n---\n"
     )
+    (claude_config / "skills" / "folded-demo").mkdir(parents=True)
+    (claude_config / "skills" / "folded-demo" / "SKILL.md").write_text(
+        "---\nname: folded-demo\ndescription: >\n  Fold a change\n  into one row\n---\n"
+    )
     (Path(home) / "roles.json").write_text(
         json.dumps(
             {
@@ -343,13 +347,14 @@ def main() -> int:
         pump(master, 0.8, transcript)
         skills_picker = screen_text(transcript, args.width, args.height)
         skills_required = [
-            "skills (2)",
+            "skills (3)",
             "enter insert",
             "i install",
             "u update",
             "d remove",
             "x off/on",
             "claude-demo (claude | global)",
+            "folded-demo (claude | global) | Fold a change into one row",
         ]
         missing.extend(value for value in skills_required if value not in skills_picker)
         if "codex-demo (codex | global) | Run the demo checks" not in skills_picker:

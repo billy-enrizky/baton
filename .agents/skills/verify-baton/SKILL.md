@@ -96,6 +96,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Remote exec over SSH | `scripts/ssh_exec_probe.py` | zero, starts a temporary local sshd and a fake remote Baton |
 | Remote worktree commands | `scripts/ssh_exec_probe.py` | zero, forwards list, create, and clean to the remote Baton |
 | Managed worktree report (`/worktrees`) | `scripts/worktrees_report_probe.py` | zero, seeds one managed folder and drives the real TUI |
+| Managed worktree clean (`/worktrees` then `c`) | `scripts/worktrees_clean_probe.py` | zero, creates a real task folder and removes it in the real TUI |
 | Remote TUI over SSH | `scripts/ssh_chat_probe.py` | zero, local sshd and the real TUI on both ends |
 | Configured agent add | `scripts/provider_add_probe.py` | zero, fake ACP server and two TUI starts |
 | Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |

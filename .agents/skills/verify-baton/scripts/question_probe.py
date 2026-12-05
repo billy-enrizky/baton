@@ -25,6 +25,8 @@ from tui_probe import (  # noqa: E402
 )
 
 
+SECRET = "sk-probe-1234567890"
+
 FAKE_CODEX = '''#!/usr/bin/env python3
 import json
 import os
@@ -89,7 +91,7 @@ for line in sys.stdin:
                             "isSecret": False,
                             "options": [
                                 {
-                                    "label": "Strict schemas",
+                                    "label": "Use the key sk-probe-1234567890",
                                     "description": "Keep fixture data tightly validated.",
                                 },
                                 {
@@ -183,7 +185,14 @@ def main() -> int:
     evidence.mkdir(parents=True, exist_ok=True)
     write_fake_codex(fake_bin)
     (home / "config.json").write_text(
-        json.dumps({"defaultProvider": "codex", "defaultMode": "single"}) + "\n"
+        json.dumps(
+            {
+                "defaultProvider": "codex",
+                "defaultMode": "single",
+                "codex": {"mode": "api", "api_key": SECRET},
+            }
+        )
+        + "\n"
     )
     state_path = root / "responses.jsonl"
 
@@ -216,16 +225,16 @@ def main() -> int:
         ):
             raise RuntimeError("TUI did not show the first question")
         if not wait_for_screen(
-            master, "Strict schemas", 8.0, args.width, args.height, transcript
+            master, "Use the key [redacted]", 8.0, args.width, args.height, transcript
         ):
-            raise RuntimeError("the first question did not list its options")
+            raise RuntimeError("the first question did not list its redacted option")
         pump(master, 0.3, transcript)
         before = Screen(args.width, args.height)
         before.feed(bytes(transcript).decode("utf-8", "replace"))
         before_text = "\n".join(before.lines())
         (evidence / "screen-question-one.txt").write_text(before_text + "\n")
 
-        os.write(master, b"\x1b[B\r")
+        os.write(master, b"\r")
         if not wait_for_screen(
             master, "question 2/2", args.timeout, args.width, args.height, transcript
         ):
@@ -258,14 +267,16 @@ def main() -> int:
                 if "answers" in result:
                     answers = result["answers"]
         expected = {
-            "schema_preference": ["UI flexibility"],
+            "schema_preference": ["Use the key sk-probe-1234567890"],
             "note": ["custom note"],
         }
         missing = [
             label
-            for label in ["Strict schemas", "UI flexibility"]
+            for label in ["Use the key [redacted]", "UI flexibility"]
             if label not in before_text
         ]
+        if SECRET in before_text:
+            missing.append("the raw key leaked to the question screen")
         passed = (
             answers is not None
             and answers.get("schema_preference", {}).get("answers") == expected["schema_preference"]

@@ -2256,6 +2256,7 @@ mod tests {
             summary: None,
             plan: orchestrate::Plan {
                 summary: None,
+                reply: None,
                 tasks: Vec::new(),
                 role_defaults_applied: true,
             },

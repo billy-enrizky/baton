@@ -524,7 +524,7 @@ The orchestration view lists the coordinator and every planned worker as soon as
 
 ### 8.1 Plan
 
-A coordinator receives the goal and returns tasks. Each task has a title, a provider, an optional model, an optional `id`, an optional `effort`, a `dependsOn` list of task ids or 1-based positions, and a self-contained prompt. Plans are capped at 16 tasks; a duplicate id, an unknown dependency, a self-dependency, or a cycle is rejected before any worker starts. If the coordinator cannot produce valid JSON, Baton retries once and then falls back to one direct worker.
+A coordinator receives the goal and returns tasks, or a reply-only plan for a follow-up question. Each task has a title, a provider, an optional model, an optional `id`, an optional `effort`, a `dependsOn` list of task ids or 1-based positions, and a self-contained prompt. Plans are capped at 16 tasks; a duplicate id, an unknown dependency, a self-dependency, or a cycle is rejected before any worker starts. A reply-only plan is `{"reply":"..."}` with no tasks. Baton settles it as a completed run with zero workers, stores the reply as the summary, and shows it in the thread. The TUI passes the previous orchestration answer into the planner, so a follow-up can refer to earlier work. A plan that contains both a reply and tasks is rejected. If the coordinator cannot produce valid JSON, Baton retries once and then falls back to one direct worker.
 
 ### 8.2 Workers
 
@@ -538,7 +538,7 @@ After each completed worker with a commit, the reviewer reads the commit diff an
 
 Set `"review": false` in `roles.json` to skip the reviewer. The `before_review` and `after_review` hooks run around the turn.
 
-After a coordinator-planned run settles, the orchestrator role gets one read-only turn to write the user-facing answer. The answer is stored as the run summary and shown as the thread reply, with the run id and status below it. This spends one extra coordinator turn per run. A `--plan-file` run skips the turn, and a cancelled run or a failed orchestrator turn keeps the planner summary. The answer never changes the run verdict.
+After a coordinator-planned run settles, the orchestrator role gets one read-only turn to write the user-facing answer. The answer is stored as the run summary and shown as the thread reply, with the run id and status below it. This spends one extra coordinator turn for a run with tasks. A reply-only run uses the planner reply and skips the extra turn. A `--plan-file` run skips the turn, and a cancelled run or a failed orchestrator turn keeps the planner summary. The answer never changes the run verdict.
 
 ### 8.4 Integrate
 

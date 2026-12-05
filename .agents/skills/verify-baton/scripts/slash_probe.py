@@ -923,6 +923,11 @@ def main() -> int:
             "keymap |",
             "expand or collapse long diffs | ctrl+t",
             "open the command palette | ctrl+k",
+            "open or focus the terminal pane | ctrl+b",
+            "open the model picker | ctrl+p",
+            "open the harness switch picker | ctrl+e",
+            "open the thread picker | ctrl+r",
+            "start a new thread | ctrl+n",
             "enter rebind",
             "esc",
         ]

@@ -439,7 +439,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the thread goal |
 | `/settings` | Change the global default session mode and terminal bell, and inspect harness settings |
-| `/keymap` | Rebind the global expand-diffs, command-palette, and terminal-pane keys with a key-capture picker |
+| `/keymap` | Rebind the global diff, palette, terminal, model, switch, thread, and new-thread keys with a key-capture picker |
 | `/roles` | Inspect the four roles, models, and prompt sources |
 | `/role` | Pin an empty thread to one role's prompt, harness, model, and effort; `/role off` clears the pin |
 

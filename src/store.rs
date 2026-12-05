@@ -190,6 +190,12 @@ impl GrantRow {
     }
 }
 
+#[derive(Debug)]
+pub enum StartBudgetAppend {
+    Accepted(AuditEventRow),
+    Refused { used: u64, cap: u32 },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostClaimRow {
     pub host_id: String,
@@ -1097,6 +1103,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == SCHEMA_VERSION && schema_is_complete(db) {
         backfill_pin_order_keys(db)?;
+        ensure_audit_index(db)?;
         return Ok(());
     }
     if version > SCHEMA_VERSION {
@@ -1145,6 +1152,14 @@ fn apply_schema(db: &Connection) -> Result<()> {
         anyhow::bail!("schema_incomplete: this store still lacks {named} after migration");
     }
     db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    ensure_audit_index(db)?;
+    Ok(())
+}
+
+fn ensure_audit_index(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS audit_events_action_result_created_at_idx ON audit_events (action, result, created_at);",
+    )?;
     Ok(())
 }
 
@@ -4152,6 +4167,42 @@ impl BatonStore {
         let id = Self::insert_audit_event_in(&write, event, &created_at)?;
         write.commit()?;
         Ok(Self::audit_event_row(id, created_at, event))
+    }
+
+    /// Appends an accepted audit row only when fewer than `cap` accepted rows
+    /// of the same action exist since `since`. The count and insert share one
+    /// immediate transaction so concurrent MCP processes cannot exceed it.
+    pub fn append_start_request_within_budget(
+        &self,
+        event: &NewAuditEvent,
+        since: &str,
+        cap: u32,
+    ) -> Result<StartBudgetAppend> {
+        let now = now_iso();
+        let tx = self.write()?;
+        let used: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE action = ? AND result = 'accepted' AND created_at >= ?",
+            params![event.action, since],
+            |row| row.get(0),
+        )?;
+        if used >= u64::from(cap) {
+            return Ok(StartBudgetAppend::Refused { used, cap });
+        }
+        let event_id = Self::insert_audit_event_in(&tx, event, &now)?;
+        tx.commit()?;
+        Ok(StartBudgetAppend::Accepted(Self::audit_event_row(
+            event_id, now, event,
+        )))
+    }
+
+    /// Counts accepted audit rows of one action since an RFC 3339 instant.
+    /// The MCP start budget uses this with the UTC day start.
+    pub fn count_accepted_audit_events_since(&self, action: &str, since: &str) -> Result<u64> {
+        Ok(self.db.query_row(
+            "SELECT COUNT(*) FROM audit_events WHERE action = ? AND result = 'accepted' AND created_at >= ?",
+            params![action, since],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn list_audit_events(&self, limit: usize) -> Result<Vec<AuditEventRow>> {
@@ -8407,6 +8458,96 @@ CREATE TABLE audit_events (
             .unwrap_err();
         assert!(delete.to_string().contains("audit_events_append_only"));
         assert_eq!(store.list_audit_events(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn count_accepted_audit_events_filters_result_and_time() {
+        let store = BatonStore::memory().unwrap();
+        for (target, result) in [("a", "accepted"), ("b", "refused")] {
+            let event = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                "installation",
+                Some(target),
+                None,
+                crate::audit::AuditAction::OrchestrationStartRequest,
+                &serde_json::json!({}),
+                result,
+            )
+            .unwrap();
+            store.append_audit_event(&event).unwrap();
+        }
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since(
+                    "orchestration.start_request",
+                    "1970-01-01T00:00:00.000Z"
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since(
+                    "orchestration.start_request",
+                    "2999-01-01T00:00:00.000Z"
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since("grant.mint", "1970-01-01T00:00:00.000Z")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn start_budget_reservations_are_atomic_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baton.sqlite");
+        let first = BatonStore::open(&path).unwrap();
+        let second = BatonStore::open(&path).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for (store, target) in [(first, "a"), (second, "b")] {
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let event = crate::audit::event_with_result(
+                    crate::audit::MCP_STDIO_ACTOR,
+                    "installation",
+                    Some(target),
+                    None,
+                    crate::audit::AuditAction::OrchestrationStartRequest,
+                    &serde_json::json!({}),
+                    "accepted",
+                )
+                .unwrap();
+                barrier.wait();
+                store
+                    .append_start_request_within_budget(&event, "1970-01-01T00:00:00.000Z", 1)
+                    .unwrap()
+            }));
+        }
+        let results = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>();
+        let accepted = results
+            .iter()
+            .filter(|result| matches!(result, StartBudgetAppend::Accepted(_)))
+            .count();
+        assert_eq!(accepted, 1);
+        let store = BatonStore::open_read_only(&path).unwrap();
+        assert_eq!(
+            store
+                .count_accepted_audit_events_since(
+                    "orchestration.start_request",
+                    "1970-01-01T00:00:00.000Z"
+                )
+                .unwrap(),
+            1
+        );
     }
 
     #[test]

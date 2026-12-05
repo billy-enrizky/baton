@@ -270,6 +270,7 @@ fn resolve_config_precedence() {
             notifications: Default::default(),
             terminal: Default::default(),
             schedule: Default::default(),
+            mcp: Default::default(),
             keymap: Default::default(),
             profiles: Default::default(),
             active_profiles: Default::default(),

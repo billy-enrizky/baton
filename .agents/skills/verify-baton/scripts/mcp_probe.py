@@ -112,7 +112,8 @@ def run(binary: str, evidence: Path) -> dict:
             "baton_queue", {"thread": thread_id, "clear": True}
         )
         wait_error, wait = rpc.tool(
-            "baton_orchestration_wait", {"run": "probe-missing-run"}
+            "baton_orchestration_wait",
+            {"run": "probe-missing-run", "timeout_seconds": 0.2},
         )
         unknown_error, unknown = rpc.tool("baton_not_a_tool")
 
@@ -286,8 +287,9 @@ def run(binary: str, evidence: Path) -> dict:
             "threads_count": threads.get("count") == 1,
             "doctor_error": not doctor_error,
             "doctor_next_action": bool(doctor.get("next_action")),
-            "wait_missing_run": wait_error
-            and "no orchestration run matches" in json.dumps(wait),
+            "wait_missing_run": not wait_error
+            and wait.get("timed_out") is True
+            and wait.get("status") == "starting",
             "unknown_error": bool(unknown_error),
             "unknown_tool": "unknown baton tool" in json.dumps(unknown),
             "exit_code": exit_code == 0,

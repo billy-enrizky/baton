@@ -8664,16 +8664,15 @@ fn handle_key(
     }
 
     if matches!(state.overlay, Overlay::None) {
+        let reports_closed = state.review.is_none()
+            && state.activity.is_none()
+            && state.orchestration_report.is_none();
         match state.keymap.action_for(&key) {
             Some("command_palette") => {
                 open_command_palette(state, store);
                 return;
             }
-            Some("expand_diffs")
-                if state.review.is_none()
-                    && state.activity.is_none()
-                    && state.orchestration_report.is_none() =>
-            {
+            Some("expand_diffs") if reports_closed => {
                 state.expand_diffs = !state.expand_diffs;
                 state.notice = Some(if state.expand_diffs {
                     "long diffs expanded".into()
@@ -8682,11 +8681,7 @@ fn handle_key(
                 });
                 return;
             }
-            Some("open_terminal")
-                if state.review.is_none()
-                    && state.activity.is_none()
-                    && state.orchestration_report.is_none() =>
-            {
+            Some("open_terminal") if reports_closed => {
                 if !state.secondary_pane_fits.get() {
                     if state.secondary_terminal.is_some() {
                         state.notice =
@@ -8702,6 +8697,22 @@ fn handle_key(
                 } else {
                     handle_command(state, store, engine_command_sender, "/term --split");
                 }
+                return;
+            }
+            Some("open_model") if reports_closed => {
+                handle_command(state, store, engine_command_sender, "/model");
+                return;
+            }
+            Some("open_switch") if reports_closed => {
+                handle_command(state, store, engine_command_sender, "/switch");
+                return;
+            }
+            Some("open_threads") if reports_closed => {
+                handle_command(state, store, engine_command_sender, "/threads");
+                return;
+            }
+            Some("new_thread") if reports_closed => {
+                handle_command(state, store, engine_command_sender, "/new");
                 return;
             }
             _ => {}
@@ -20651,10 +20662,14 @@ fn draw_settings_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-const KEYMAP_ACTIONS: [(&str, &str); 3] = [
+const KEYMAP_ACTIONS: [(&str, &str); 7] = [
     ("expand_diffs", "expand or collapse long diffs"),
     ("command_palette", "open the command palette"),
     ("open_terminal", "open or focus the terminal pane"),
+    ("open_model", "open the model picker"),
+    ("open_switch", "open the harness switch picker"),
+    ("open_threads", "open the thread picker"),
+    ("new_thread", "start a new thread"),
 ];
 
 const MCP_PICKER_ACTIONS: [&str; 5] = [
@@ -20732,15 +20747,29 @@ fn draw_keymap_picker(
     selected: usize,
     capturing: bool,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        if capturing {
-            "keymap | press ctrl+<letter> to bind | esc cancels"
-        } else {
-            "keymap | enter rebind | esc close"
-        },
-        Style::default().fg(COLORS.muted),
-    )];
-    for (index, (action, label)) in KEYMAP_ACTIONS.iter().enumerate() {
+    let count = KEYMAP_ACTIONS.len();
+    let selected = selected.min(count.saturating_sub(1));
+    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
+    let header = if capturing {
+        format!(
+            "keymap | {}/{} | press ctrl+<letter> to bind | esc cancels",
+            selected + 1,
+            count
+        )
+    } else {
+        format!(
+            "keymap | {}/{} | enter rebind | esc close",
+            selected + 1,
+            count
+        )
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    for (index, (action, label)) in KEYMAP_ACTIONS.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -28265,7 +28294,11 @@ impl TuiState {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
         let mut message_lines: Vec<(i64, usize)> = Vec::new();
-        let expand_label = self.keymap.expand_diffs.label();
+        let expand_label = self
+            .keymap
+            .binding("expand_diffs")
+            .map(|binding| binding.label())
+            .unwrap_or_default();
         for message in &self.history {
             message_lines.push((message.id, all_lines.len()));
             if message.role == "tool" {
@@ -36666,6 +36699,75 @@ mod tests {
     }
 
     #[test]
+    fn navigation_keys_open_the_model_switch_and_thread_pickers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::ModelPicker { .. }),
+            "ctrl+p must open the model picker"
+        );
+
+        state.overlay = Overlay::None;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::SwitchPicker { .. }),
+            "ctrl+e must open the switch picker"
+        );
+
+        state.overlay = Overlay::None;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::ThreadPicker { .. }),
+            "ctrl+r must open the thread picker"
+        );
+
+        state.overlay = Overlay::None;
+        let before = state.thread.id.clone();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL),
+        );
+        assert_ne!(state.thread.id, before);
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn keymap_picker_windows_a_short_terminal_around_the_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::KeymapPicker {
+            selected: 6,
+            capturing: false,
+        };
+        let text = buffer_lines(&render_state(&state, 80, 14)).join("\n");
+        assert!(text.contains("7/7"), "{text}");
+        assert!(text.contains("start a new thread"), "{text}");
+        assert!(text.contains("❯ start a new thread"), "{text}");
+    }
+
+    #[test]
     fn keymap_command_rebinds_expand_diffs_and_updates_the_hint() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -36704,7 +36806,10 @@ mod tests {
             KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
         );
 
-        assert_eq!(state.keymap.expand_diffs.spec(), "ctrl+x");
+        assert_eq!(
+            state.keymap.binding("expand_diffs").unwrap().spec(),
+            "ctrl+x"
+        );
         let config = crate::config::load_config_file(home.path()).unwrap();
         assert_eq!(config.keymap["expand_diffs"], "ctrl+x");
         let events = store.lock().unwrap().list_audit_events(10).unwrap();
@@ -36753,7 +36858,10 @@ mod tests {
                 capturing: true
             }
         ));
-        assert_eq!(state.keymap.expand_diffs.spec(), "ctrl+t");
+        assert_eq!(
+            state.keymap.binding("expand_diffs").unwrap().spec(),
+            "ctrl+t"
+        );
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("ctrl+<letter>"), "{notice}");
         assert!(!home.path().join("config.json").exists());

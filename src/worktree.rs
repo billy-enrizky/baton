@@ -1,7 +1,8 @@
 //! Git worktree lifecycle for isolated worker threads.
 
-use anyhow::Result;
-use std::collections::HashMap;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -574,6 +575,8 @@ pub struct ManagedWorktree {
     pub dirty: bool,
     pub merged: bool,
     pub error: Option<String>,
+    /// Present when this managed directory is a multi-repository task folder.
+    pub task_folder: Option<TaskFolderRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -632,6 +635,40 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             }
             let path = task.path();
             let task_name = task.file_name().to_string_lossy().to_string();
+            match read_task_folder(&path) {
+                Some(Ok(record)) => {
+                    let (dirty, merged, error) = task_folder_status(&record);
+                    entries.push(ManagedWorktree {
+                        path,
+                        run: run_name.clone(),
+                        task: task_name,
+                        repo_root: None,
+                        branch: Some(record.branch.clone()),
+                        head: None,
+                        dirty,
+                        merged,
+                        error,
+                        task_folder: Some(record),
+                    });
+                    continue;
+                }
+                Some(Err(error)) => {
+                    entries.push(ManagedWorktree {
+                        path,
+                        run: run_name.clone(),
+                        task: task_name,
+                        repo_root: None,
+                        branch: None,
+                        head: None,
+                        dirty: true,
+                        merged: false,
+                        error: Some(format!("invalid task folder marker: {error}")),
+                        task_folder: None,
+                    });
+                    continue;
+                }
+                None => {}
+            }
             let repo_root = repo_root_of_worktree(&path);
             let branch = git_optional(&path, &["rev-parse", "--abbrev-ref", "HEAD"])
                 .filter(|branch| branch != "HEAD");
@@ -667,6 +704,7 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
                 dirty,
                 merged,
                 error,
+                task_folder: None,
             });
         }
     }
@@ -696,6 +734,46 @@ pub fn clean_managed(
             if !run_matches(&entry, filter) {
                 continue;
             }
+        }
+        if let Some(record) = entry.task_folder.clone() {
+            if let Some(error) = &entry.error {
+                if !force {
+                    cleanup.skipped.push(WorktreeSkip {
+                        path: entry.path,
+                        branch: entry.branch,
+                        reason: format!("task folder: {error}"),
+                    });
+                    continue;
+                }
+            }
+            if entry.dirty && !force {
+                cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path,
+                    branch: entry.branch,
+                    reason: "task folder has uncommitted changes".to_string(),
+                });
+                continue;
+            }
+            if !entry.merged && !force {
+                cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path,
+                    branch: entry.branch,
+                    reason: "task folder branch is not merged".to_string(),
+                });
+                continue;
+            }
+            match remove_task_folder(&entry.path, &record, force) {
+                Ok(removal) => {
+                    cleanup.warnings.extend(removal.warnings);
+                    cleanup.removed.push(entry);
+                }
+                Err(error) => cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path,
+                    branch: entry.branch,
+                    reason: format!("task folder removal failed: {error}"),
+                }),
+            }
+            continue;
         }
         if let Some(error) = &entry.error {
             if !force {
@@ -788,27 +866,697 @@ pub fn remove(worktree: &WorktreeInfo) -> Result<()> {
     Ok(())
 }
 
+pub const TASK_FOLDER_MARKER: &str = ".baton-task-folder.json";
+const TASK_FOLDER_SCHEMA_VERSION: u32 = 1;
+const TASK_FOLDER_CREATING: &str = "creating";
+const TASK_FOLDER_READY: &str = "ready";
+
+/// One checkout in a task folder. `source` is the repository the checkout was
+/// made from, `path` is the checkout inside the task folder, and `baseRef` is
+/// the commit every checkout in one create started from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFolderRepository {
+    pub source: String,
+    pub path: String,
+    pub base_ref: String,
+}
+
+/// The durable marker inside a task folder. `state` is `creating` until every
+/// checkout exists, then `ready`. A creating marker is repaired by removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskFolderRecord {
+    pub schema_version: u32,
+    pub state: String,
+    pub title: String,
+    pub path: String,
+    pub branch: String,
+    pub repositories: Vec<TaskFolderRepository>,
+}
+
+/// What a task folder will hold, decided before anything is created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFolderPlan {
+    pub title: String,
+    pub path: PathBuf,
+    pub branch: String,
+    pub repositories: Vec<TaskFolderRepository>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskFolderRemoval {
+    pub removed: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+fn checkout_name(source: &Path, used: &mut BTreeSet<String>) -> String {
+    let base = source
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "repository".to_string());
+    let base = slugify(&base);
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+/// Validates every repository and the branch before a task folder is created.
+/// A missing repository, a duplicate root, a dirty checkout, or a branch that
+/// already exists refuses the whole plan, so a create never needs to guess.
+pub fn plan_task_folder(
+    home: &Path,
+    run_id: &str,
+    title: &str,
+    repos: &[PathBuf],
+    branch: Option<&str>,
+) -> Result<TaskFolderPlan> {
+    if repos.is_empty() {
+        bail!("a task folder needs at least one --repo");
+    }
+    let short = run_id.chars().take(8).collect::<String>();
+    let slug = slugify(title);
+    let folder = home.join("worktrees").join(&short).join(&slug);
+    if folder.exists() {
+        bail!("task folder already exists: {}", folder.display());
+    }
+    let branch = match branch {
+        Some(name) => {
+            let name = name.trim();
+            if name.is_empty() || name.starts_with('-') {
+                bail!("--branch must be a non-empty branch name");
+            }
+            name.to_string()
+        }
+        None => format!("baton/{short}/{slug}"),
+    };
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut used = BTreeSet::new();
+    let mut records = Vec::new();
+    for repo in repos {
+        let root = repo_root(repo).with_context(|| format!("--repo {}", repo.display()))?;
+        if roots.contains(&root) {
+            bail!("repository listed twice: {}", root.display());
+        }
+        git(&root, &["check-ref-format", "--branch", &branch])
+            .with_context(|| format!("invalid branch {branch:?}"))?;
+        if git(
+            &root,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_ok()
+        {
+            bail!("branch {branch} already exists in {}", root.display());
+        }
+        if is_dirty(&root)? {
+            bail!(
+                "repository has uncommitted changes: {}; commit or stash before creating a task folder",
+                root.display()
+            );
+        }
+        let base_ref = git(&root, &["rev-parse", "HEAD"])?;
+        let name = checkout_name(&root, &mut used);
+        let path = folder.join(&name);
+        records.push(TaskFolderRepository {
+            source: root.display().to_string(),
+            path: path.display().to_string(),
+            base_ref,
+        });
+        roots.push(root);
+    }
+    Ok(TaskFolderPlan {
+        title: title.to_string(),
+        path: folder,
+        branch,
+        repositories: records,
+    })
+}
+
+fn write_task_folder_marker(folder: &Path, record: &TaskFolderRecord) -> Result<()> {
+    let path = folder.join(TASK_FOLDER_MARKER);
+    let temp = folder.join(format!(".{TASK_FOLDER_MARKER}.{}.tmp", std::process::id()));
+    let contents = format!("{}\n", serde_json::to_string_pretty(record)?);
+    let result = (|| -> Result<()> {
+        std::fs::write(&temp, contents)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        std::fs::rename(&temp, &path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Reads a task-folder marker. None means this is an ordinary directory, not a
+/// task folder; Some(Err) is a marker that cannot be trusted.
+pub fn read_task_folder(folder: &Path) -> Option<Result<TaskFolderRecord>> {
+    let path = folder.join(TASK_FOLDER_MARKER);
+    if !path.is_file() {
+        return None;
+    }
+    Some((|| -> Result<TaskFolderRecord> {
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let record: TaskFolderRecord = serde_json::from_str(&contents)
+            .with_context(|| format!("{} is not a valid task folder marker", path.display()))?;
+        if record.schema_version != TASK_FOLDER_SCHEMA_VERSION {
+            bail!(
+                "task folder schema {} is not supported",
+                record.schema_version
+            );
+        }
+        Ok(record)
+    })())
+}
+
+fn rollback_task_folder(
+    folder: &Path,
+    record: &TaskFolderRecord,
+    created: &[usize],
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    for index in created.iter().rev() {
+        let repo = &record.repositories[*index];
+        let source = Path::new(&repo.source);
+        let path = Path::new(&repo.path);
+        if path.exists() {
+            if let Err(error) = git(source, &["worktree", "remove", "--force", &repo.path]) {
+                failures.push(format!("cannot remove {}: {error}", repo.path));
+            }
+        }
+        if git(
+            source,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", record.branch),
+            ],
+        )
+        .is_ok()
+        {
+            if let Err(error) = git(source, &["branch", "-D", &record.branch]) {
+                failures.push(format!(
+                    "cannot delete branch {} in {}: {error}",
+                    record.branch, repo.source
+                ));
+            }
+        }
+    }
+    if failures.is_empty() {
+        let _ = std::fs::remove_file(folder.join(TASK_FOLDER_MARKER));
+        if let Err(error) = std::fs::remove_dir_all(folder) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!(
+                    "cannot remove task folder {}: {error}",
+                    folder.display()
+                ));
+            }
+        } else if let Some(parent) = folder.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    failures
+}
+
+/// Creates one worktree per repository on one branch. A failure removes every
+/// checkout and branch this call created, then the marker and folder. If that
+/// rollback also fails, the marker stays so `worktrees --clean --force` can
+/// finish the job.
+pub fn create_task_folder(plan: TaskFolderPlan) -> Result<TaskFolderRecord> {
+    std::fs::create_dir_all(&plan.path)
+        .with_context(|| format!("cannot create task folder {}", plan.path.display()))?;
+    let mut record = TaskFolderRecord {
+        schema_version: TASK_FOLDER_SCHEMA_VERSION,
+        state: TASK_FOLDER_CREATING.to_string(),
+        title: plan.title,
+        path: plan.path.display().to_string(),
+        branch: plan.branch,
+        repositories: plan.repositories,
+    };
+    if let Err(error) = write_task_folder_marker(&plan.path, &record) {
+        let _ = std::fs::remove_dir_all(&plan.path);
+        return Err(error);
+    }
+    let mut created: Vec<usize> = Vec::new();
+    for index in 0..record.repositories.len() {
+        let repo = &record.repositories[index];
+        let source = Path::new(&repo.source);
+        let create_lock = worktree_create_lock(source);
+        let _create_guard = create_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match git(
+            source,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                &record.branch,
+                &repo.path,
+                &repo.base_ref,
+            ],
+        ) {
+            Ok(_) => created.push(index),
+            Err(error) => {
+                let failures = rollback_task_folder(&plan.path, &record, &created);
+                let note = if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("; rollback incomplete: {}", failures.join("; "))
+                };
+                bail!("cannot create worktree for {}: {error}{note}", repo.source);
+            }
+        }
+    }
+    record.state = TASK_FOLDER_READY.to_string();
+    if let Err(error) = write_task_folder_marker(&plan.path, &record) {
+        let failures = rollback_task_folder(
+            &plan.path,
+            &record,
+            &(0..record.repositories.len()).collect::<Vec<_>>(),
+        );
+        let note = if failures.is_empty() {
+            String::new()
+        } else {
+            format!("; rollback incomplete: {}", failures.join("; "))
+        };
+        bail!("cannot record the task folder: {error}{note}");
+    }
+    Ok(record)
+}
+
+/// Dirty and merged status for the whole task folder. A missing checkout, an
+/// unfinished marker, or a branch that is not an ancestor of its source's
+/// current branch makes the folder ineligible for an unforced clean.
+fn task_folder_status(record: &TaskFolderRecord) -> (bool, bool, Option<String>) {
+    if record.state != TASK_FOLDER_READY {
+        return (
+            true,
+            false,
+            Some(format!("task folder is still {}", record.state)),
+        );
+    }
+    let mut dirty = false;
+    let mut merged = true;
+    let mut error = None;
+    for repo in &record.repositories {
+        let path = Path::new(&repo.path);
+        if !path.is_dir() {
+            dirty = true;
+            merged = false;
+            error = Some(format!("missing checkout {}", repo.path));
+            continue;
+        }
+        if git_optional(path, &["status", "--porcelain"])
+            .map(|status| !status.is_empty())
+            .unwrap_or(true)
+        {
+            dirty = true;
+        }
+        let source = Path::new(&repo.source);
+        let head = git_optional(
+            source,
+            &["rev-parse", &format!("refs/heads/{}", record.branch)],
+        );
+        let target =
+            git_optional(source, &["branch", "--show-current"]).filter(|branch| !branch.is_empty());
+        let is_merged = match (head, target) {
+            (Some(head), Some(target)) => Command::new("git")
+                .args(["merge-base", "--is-ancestor", &head, &target])
+                .current_dir(source)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false),
+            _ => false,
+        };
+        if !is_merged {
+            merged = false;
+        }
+    }
+    (dirty, merged, error)
+}
+
+/// Removes every checkout and branch, then the folder. The folder comes from
+/// the managed scan, never from the marker. Each checkout must be a direct
+/// child of that folder and a worktree of the source and branch the marker
+/// names, so a hand-edited marker cannot delete another directory or branch.
+pub fn remove_task_folder(
+    folder: &Path,
+    record: &TaskFolderRecord,
+    force: bool,
+) -> Result<TaskFolderRemoval> {
+    let folder_canonical = folder
+        .canonicalize()
+        .with_context(|| format!("cannot resolve task folder {}", folder.display()))?;
+    let mut removal = TaskFolderRemoval::default();
+    for repo in &record.repositories {
+        let checkout = Path::new(&repo.path);
+        if !checkout.exists() {
+            removal.warnings.push(format!(
+                "checkout {} is missing; its branch is left in {}",
+                repo.path, repo.source
+            ));
+            continue;
+        }
+        let checkout_canonical = checkout
+            .canonicalize()
+            .with_context(|| format!("cannot resolve checkout {}", repo.path))?;
+        if checkout_canonical.parent() != Some(folder_canonical.as_path()) {
+            bail!(
+                "task folder marker names checkout {} outside {}",
+                repo.path,
+                folder.display()
+            );
+        }
+        let source = Path::new(&repo.source);
+        let source_canonical = source
+            .canonicalize()
+            .with_context(|| format!("cannot resolve source repository {}", repo.source))?;
+        let actual_source = repo_root_of_worktree(checkout)
+            .ok_or_else(|| anyhow::anyhow!("{} is not a git worktree", repo.path))?;
+        if actual_source.canonicalize().ok().as_deref() != Some(source_canonical.as_path()) {
+            bail!(
+                "checkout {} is not a worktree of {}",
+                repo.path,
+                repo.source
+            );
+        }
+        let actual_branch = git(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if actual_branch != record.branch {
+            bail!(
+                "checkout {} is on {actual_branch}, not {}",
+                repo.path,
+                record.branch
+            );
+        }
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(&repo.path);
+        if let Err(error) = git(source, &args) {
+            bail!("cannot remove {}: {error}", repo.path);
+        }
+        removal.removed.push(repo.path.clone());
+        let flag = if force { "-D" } else { "-d" };
+        if let Err(error) = git(source, &["branch", flag, &record.branch]) {
+            removal.warnings.push(format!(
+                "removed {} but could not delete branch {} in {}: {error}",
+                repo.path, record.branch, repo.source
+            ));
+        }
+    }
+    std::fs::remove_dir_all(folder)
+        .with_context(|| format!("cannot remove task folder {}", folder.display()))?;
+    if let Some(parent) = folder.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+    Ok(removal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn repo() -> tempfile::TempDir {
-        let root = tempfile::tempdir().unwrap();
-        git(root.path(), &["init", "-q"]).unwrap();
+    fn init_repo(root: &Path) {
+        git(root, &["init", "-q"]).unwrap();
         let hooks = std::env::temp_dir().join("baton-test-no-hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        git(
-            root.path(),
-            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]).unwrap();
+        git(root, &["config", "commit.gpgsign", "false"]).unwrap();
+        git(root, &["config", "user.email", "test@test"]).unwrap();
+        git(root, &["config", "user.name", "test"]).unwrap();
+        std::fs::write(root.join("a.txt"), "base\n").unwrap();
+        git(root, &["add", "."]).unwrap();
+        git(root, &["commit", "-q", "-m", "init"]).unwrap();
+    }
+
+    fn repo() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        init_repo(root.path());
+        root
+    }
+
+    fn repo_in(parent: &Path, name: &str) -> PathBuf {
+        let root = parent.join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo(&root);
+        root
+    }
+
+    #[test]
+    fn task_folder_creates_one_checkout_per_repository_on_one_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-1",
+            "Cross repo task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
         )
         .unwrap();
-        git(root.path(), &["config", "commit.gpgsign", "false"]).unwrap();
-        git(root.path(), &["config", "user.email", "test@test"]).unwrap();
-        git(root.path(), &["config", "user.name", "test"]).unwrap();
-        std::fs::write(root.path().join("a.txt"), "base\n").unwrap();
-        git(root.path(), &["add", "."]).unwrap();
-        git(root.path(), &["commit", "-q", "-m", "init"]).unwrap();
-        root
+        let record = create_task_folder(plan).unwrap();
+        assert_eq!(record.state, TASK_FOLDER_READY);
+        assert_eq!(record.repositories.len(), 2);
+        for repository in &record.repositories {
+            let path = Path::new(&repository.path);
+            assert!(path.is_dir(), "{}", repository.path);
+            assert!(path.join("a.txt").is_file());
+            assert_eq!(
+                git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+                record.branch
+            );
+        }
+        let listed = list_managed(home.path()).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].task_folder.is_some());
+        assert!(!listed[0].dirty);
+        assert!(listed[0].merged);
+        std::fs::write(Path::new(&record.path).join("notes.txt"), "root\n").unwrap();
+        let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
+        for repository in &record.repositories {
+            assert!(!Path::new(&repository.path).exists());
+            assert!(git(
+                Path::new(&repository.source),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{}", record.branch),
+                ],
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn task_folder_rolls_back_every_created_checkout_and_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-2",
+            "Rollback task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let branch = plan.branch.clone();
+        let task_path = plan.path.clone();
+        git(second.path(), &["branch", &branch]).unwrap();
+        let error = create_task_folder(plan).unwrap_err().to_string();
+        assert!(error.contains("cannot create worktree"), "{error}");
+        assert!(!task_path.exists(), "{}", task_path.display());
+        for root in [first.path(), second.path()] {
+            assert_eq!(
+                git(root, &["worktree", "list", "--porcelain"])
+                    .unwrap()
+                    .matches("worktree ")
+                    .count(),
+                1,
+                "only the source checkout remains in {}",
+                root.display()
+            );
+        }
+        assert!(git(
+            first.path(),
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_err());
+        assert!(git(
+            second.path(),
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn task_folder_refuses_duplicate_dirty_and_preexisting_inputs() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let duplicate = plan_task_folder(
+            home.path(),
+            "run-task-3",
+            "Duplicate",
+            &[first.path().to_path_buf(), first.path().to_path_buf()],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(duplicate.contains("listed twice"), "{duplicate}");
+
+        std::fs::write(first.path().join("dirty.txt"), "dirty\n").unwrap();
+        let dirty = plan_task_folder(
+            home.path(),
+            "run-task-3",
+            "Dirty",
+            &[first.path().to_path_buf()],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dirty.contains("uncommitted changes"), "{dirty}");
+        std::fs::remove_file(first.path().join("dirty.txt")).unwrap();
+
+        git(first.path(), &["branch", "taken/branch"]).unwrap();
+        let taken = plan_task_folder(
+            home.path(),
+            "run-task-3",
+            "Taken",
+            &[first.path().to_path_buf()],
+            Some("taken/branch"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(taken.contains("already exists"), "{taken}");
+    }
+
+    #[test]
+    fn task_folder_checkout_names_do_not_collide() {
+        let home = tempfile::tempdir().unwrap();
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let first = repo_in(left.path(), "api");
+        let second = repo_in(right.path(), "api");
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-4",
+            "Same names",
+            &[first, second],
+            None,
+        )
+        .unwrap();
+        let names = plan
+            .repositories
+            .iter()
+            .map(|repository| {
+                Path::new(&repository.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["api", "api-2"]);
+    }
+
+    #[test]
+    fn task_folder_refuses_a_tampered_marker_before_removing_anything() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-6",
+            "Tampered task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let folder = Path::new(&record.path).to_path_buf();
+
+        let mut tampered = record.clone();
+        tampered.repositories[0].path = first.path().display().to_string();
+        write_task_folder_marker(&folder, &tampered).unwrap();
+        let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(cleanup.skipped[0].reason.contains("outside"), "{cleanup:?}");
+        assert!(folder.exists());
+        assert!(first.path().exists());
+
+        let source_branch = git(first.path(), &["branch", "--show-current"]).unwrap();
+        let mut tampered = record.clone();
+        tampered.branch = source_branch.clone();
+        write_task_folder_marker(&folder, &tampered).unwrap();
+        let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(cleanup.skipped[0].reason.contains("is on"), "{cleanup:?}");
+        assert!(git(
+            first.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{source_branch}"),
+            ],
+        )
+        .is_ok());
+        assert!(folder.exists());
+    }
+
+    #[test]
+    fn task_folder_listing_marks_dirty_and_incomplete_folders() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-5",
+            "Dirty task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        std::fs::write(
+            Path::new(&record.repositories[0].path).join("dirty.txt"),
+            "dirty\n",
+        )
+        .unwrap();
+        let listed = list_managed(home.path()).unwrap();
+        assert!(listed[0].dirty, "{listed:?}");
+        let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0);
+        assert!(
+            cleanup.skipped[0].reason.contains("uncommitted"),
+            "{cleanup:?}"
+        );
+
+        let mut incomplete = record.clone();
+        incomplete.state = TASK_FOLDER_CREATING.to_string();
+        write_task_folder_marker(Path::new(&record.path), &incomplete).unwrap();
+        let listed = list_managed(home.path()).unwrap();
+        assert!(listed[0].error.as_deref().unwrap().contains("creating"));
+        let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0);
+        assert!(
+            cleanup.skipped[0].reason.contains("creating"),
+            "{cleanup:?}"
+        );
+        let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
     }
 
     #[test]

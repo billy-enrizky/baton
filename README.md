@@ -455,7 +455,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/snippets` | List, add, or remove prompt commands under `.baton/commands` or `--global` under `~/.baton/commands`; a template expands `{{args}}` and `{{cwd}}`, a project command shadows a user command with the same name, a template that starts with `!` runs as a shell command, and a `description` or `label` frontmatter key becomes the label shown in the list |
 | `/schedule` | Open the schedule view; `p` pauses or resumes the selected row, `d` removes it after a second press, and Enter opens its thread. `/schedule add` starts a thread, cron, and prompt form; a blank thread uses the current one |
 | `/archive`, `/unarchive` | Hide a thread from the default lists and `/inbox`, or restore it; a running turn blocks the archive |
-| `/new`, `/fork`, `/worktree`, `/task` | Start a thread, fork one, or start from a git worktree or GitHub issue; `/task` without a number loads open issues and falls back to a clear notice when none can be read; after that list is loaded, typing `/task ` completes each open issue as `/task <number>` with its title. A trusted `baton.json` setup runs in the new checkout, while an untrusted or changed config is skipped |
+| `/new`, `/fork`, `/worktree`, `/task` | Start a thread, fork one, or start from a git worktree or GitHub issue; `/worktree <title> --repo <path> [--repo <path>]...` creates a multi-repository task folder and switches the thread into it; `/task` without a number loads open issues and falls back to a clear notice when none can be read; after that list is loaded, typing `/task ` completes each open issue as `/task <number>` with its title. A trusted `baton.json` setup runs in the new single-repository checkout, while an untrusted or changed config is skipped |
 | `/btw` | Open a side chat from this thread; the source thread is unchanged |
 | `/merge-back` | Append the side chat's new messages to its source as a redacted delta |
 | `/files` | Pick a project file, insert its path or `path:line`, or open it in your editor |
@@ -928,6 +928,7 @@ baton runs wait <run-id> [--timeout-seconds N] [--json]
 baton runs settle <run-id> --status <status> [--force] [--json]
 baton worktrees [--json] [--run <id>]
 baton worktrees --clean [--force] [--run <id>]
+baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json]
 ```
 
 `--run-id` accepts a canonical UUID for an async start that must return the id before its row exists.
@@ -1039,7 +1040,9 @@ Each provider child has a recorded owner, PID, command line, and start time. Bat
 
 ### 14.4 Worktrees
 
-`baton worktrees` lists managed worktrees. `baton worktrees --clean` removes clean worktrees whose branch is merged or recorded as shipped with a pull request. Dirty work, or a branch with no merged commit and no recorded pull request, needs `--force`.
+`baton worktrees` lists managed worktrees and task folders. `baton worktrees --clean` removes clean worktrees whose branch is merged or recorded as shipped with a pull request. Dirty work, or a branch with no merged commit and no recorded pull request, needs `--force`.
+
+`baton worktrees create <title> --repo <path>...` creates one task folder with one checkout per repository, all on one branch. The checkouts live under `$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>`. Every source repository must be clean, and the branch must not already exist in any of them. A failure rolls back the checkouts and branches that call created; an interrupted folder keeps a `creating` marker so `baton worktrees --clean --force` can finish the removal. `/worktree <title> --repo <path> --repo <path>` creates the same folder and switches the thread into it, with the folder as the working directory.
 
 ### 14.5 Privacy
 

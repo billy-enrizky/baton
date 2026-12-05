@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove /sessions imports a discovered CLI session and opens it."""
+"""Prove /sessions imports discovered Claude and OpenCode sessions and opens them."""
 
 from __future__ import annotations
 
@@ -76,6 +76,48 @@ def main() -> int:
     (claude / "projects" / "probe" / "probe-session-1.jsonl").write_text(
         "".join(json.dumps(record) + "\n" for record in records)
     )
+    fake_opencode = root / "opencode"
+    fake_opencode.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "db" ]; then\n'
+        "cat <<'JSON'\n"
+        + json.dumps(
+            [
+                {
+                    "id": "ses_probe",
+                    "title": "opencode probe session",
+                    "directory": str(workdir),
+                    "model": json.dumps({"id": "big-pickle"}),
+                    "time_updated": 1700000000000,
+                }
+            ]
+        )
+        + "\nJSON\n"
+        "else\n"
+        "cat <<'JSON'\n"
+        + json.dumps(
+            {
+                "info": {
+                    "title": "opencode probe session",
+                    "directory": str(workdir),
+                    "model": {"id": "big-pickle"},
+                },
+                "messages": [
+                    {
+                        "info": {"role": "user", "time": {"created": 1700000000000}},
+                        "parts": [{"type": "text", "text": "opencode prompt"}],
+                    },
+                    {
+                        "info": {"role": "assistant", "time": {"created": 1700000001000}},
+                        "parts": [{"type": "text", "text": "opencode reply"}],
+                    },
+                ],
+            }
+        )
+        + "\nJSON\n"
+        "fi\n"
+    )
+    fake_opencode.chmod(0o755)
 
     evidence = Path(args.evidence_dir) / f"sessions-picker-probe-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -86,6 +128,7 @@ def main() -> int:
         env["BATON_HOME"] = str(home)
         env["CLAUDE_CONFIG_DIR"] = str(claude)
         env["CODEX_HOME"] = str(root / "codex-empty")
+        env["BATON_OPENCODE_BIN"] = str(fake_opencode)
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
@@ -110,6 +153,14 @@ def main() -> int:
         os.write(master, b"\r")
         checks.append(("import notice", wait_for_screen(master, "imported claude", args.timeout, transcript, args.width, args.height)))
         checks.append(("thread opened with its transcript", wait_for_screen(master, "first probe prompt", args.timeout, transcript, args.width, args.height)))
+
+        type_text("/sessions opencode")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("opencode picker lists the session", wait_for_screen(master, "opencode probe session", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\r")
+        checks.append(("opencode import notice", wait_for_screen(master, "imported opencode", args.timeout, transcript, args.width, args.height)))
+        checks.append(("opencode transcript", wait_for_screen(master, "opencode prompt", args.timeout, transcript, args.width, args.height)))
     finally:
         try:
             os.write(master, b"\x03")

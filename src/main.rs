@@ -2097,11 +2097,13 @@ fn main_result(started: Instant) -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::codex_global_home)
                 .join("sessions");
-            let claude_sessions = scanner::scan_claude_sessions(&claude_dir, cli.limit);
-            let codex_sessions = scanner::scan_codex_sessions(&codex_home, cli.limit);
+            let mut sessions = scanner::scan_claude_sessions(&claude_dir, cli.limit);
+            sessions.extend(scanner::scan_codex_sessions(&codex_home, cli.limit));
+            let opencode = scanner::opencode_binary();
+            sessions.extend(scanner::scan_opencode_sessions(&opencode, cli.limit));
             let mut imported = 0;
             let mut skipped = 0;
-            for session in claude_sessions.into_iter().chain(codex_sessions) {
+            for mut session in sessions {
                 if store
                     .find_thread_by_native_session(session.provider, &session.native_session_id)?
                     .is_some()
@@ -2116,6 +2118,15 @@ fn main_result(started: Instant) -> Result<()> {
                         &session.native_session_id[..8.min(session.native_session_id.len())],
                         session.title
                     );
+                    continue;
+                }
+                if let Err(error) = scanner::hydrate_session(&mut session) {
+                    println!(
+                        "skipped {} {}: {error}",
+                        session.provider,
+                        &session.native_session_id[..8.min(session.native_session_id.len())]
+                    );
+                    skipped += 1;
                     continue;
                 }
                 let thread = store.import_discovered_session(

@@ -22615,15 +22615,6 @@ fn resolved_provider_config_for_target(
     )
 }
 
-fn resolved_provider_config(
-    state: &TuiState,
-    provider: ProviderId,
-) -> crate::config::EffectiveProviderConfig {
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let target = auth_target(state, provider, &file);
-    resolved_provider_config_for_target(state, provider, &target)
-}
-
 /// Rows of the API source picker. Saved credentials lead the list only when
 /// the resolver already finds a key, so Enter stays a one-keystroke apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

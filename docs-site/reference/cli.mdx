@@ -259,14 +259,16 @@ baton orchestrate --open-prs <run-id> [--task N] [--json]
 baton orchestrate --archive <run-id> [--json]
 baton runs wait <run-id> [--timeout-seconds N] [--json]
 baton runs settle <run-id> --status <status> [--force] [--json]
-baton worktrees [--json] [--run <id>]
-baton worktrees --clean [--force] [--run <id>]
-baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json]
+baton worktrees [--ssh <host>] [--json] [--run <id>]
+baton worktrees --clean [--force] [--run <id>] [--ssh <host>]
+baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json] [--ssh <host>]
 ```
 
 `--max-tasks` accepts 1 to 16. `--run-id` accepts a canonical UUID for an async start that must return the id before its row exists. `--integrate` merges approved worker branches. `--open-prs` pushes each approved branch and opens one pull request.
 
 `baton runs wait` opens the store read-only and polls until the run leaves `running`, then prints the report. An id with no row yet is pending: the wait reports `starting` and times out instead of failing. `--timeout-seconds` defaults to 600 and accepts 1 to 3600. A timeout exits 1; `--json` carries `timed_out: true` and the current status, and writes a readiness line to stderr so stdout stays one JSON object. `baton runs settle` records a final status for a run that nothing is driving. Statuses are `completed`, `partial`, `failed`, `cancelled`, `needs_review`, and `needs_input`. `completed` is refused unless every task completed and no turn is open. Any other status closes open tasks and turns first. A run whose recorded owner is still alive needs `--force`.
+
+Add `--ssh <host>` to list, clean, or create on a remote host: the command runs through the remote Baton and the remote store, and the local process opens no store. The repository paths and the working directory are paths on the remote host.
 
 `baton worktrees` lists managed single-repository worktrees and multi-repository task folders. `baton worktrees --clean` removes a clean worktree or task folder whose branch is merged; dirty work or an unmerged branch needs `--force`. `baton worktrees create <title> --repo <path>...` creates one task folder with one checkout per repository on one branch under `$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>`. Every source repository must be clean, and the branch must not already exist in any of them. A failure rolls back the checkouts and branches that call created. An interrupted folder keeps a `creating` marker, and `baton worktrees --clean --force` finishes its removal.
 

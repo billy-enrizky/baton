@@ -184,6 +184,78 @@ impl SshSpawn {
     }
 }
 
+/// The flags one `worktrees create --ssh` call forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshWorktreeCreate {
+    pub title: String,
+    pub repo: Vec<String>,
+    pub branch: Option<String>,
+    pub json: bool,
+}
+
+/// The flags one `worktrees --ssh` call forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshWorktrees {
+    pub host: String,
+    pub remote_baton: String,
+    pub ssh_config: Option<String>,
+    pub cwd: String,
+    pub create: Option<SshWorktreeCreate>,
+    pub clean: bool,
+    pub force: bool,
+    pub run: Option<String>,
+    pub json: bool,
+}
+
+impl SshWorktrees {
+    /// `worktrees` reads the global `--cwd`, so the working directory stays
+    /// between the executable and the subcommand.
+    pub fn remote_argv(&self) -> Vec<String> {
+        let mut argv = vec![
+            self.remote_baton.clone(),
+            "--cwd".to_string(),
+            self.cwd.clone(),
+            "worktrees".to_string(),
+        ];
+        if let Some(create) = self.create.as_ref() {
+            argv.push("create".to_string());
+            argv.push(create.title.clone());
+            for repo in &create.repo {
+                argv.push("--repo".to_string());
+                argv.push(repo.clone());
+            }
+            push_option(&mut argv, "--branch", create.branch.as_deref());
+            if create.json {
+                argv.push("--json".to_string());
+            }
+            return argv;
+        }
+        if self.clean {
+            argv.push("--clean".to_string());
+        }
+        if self.force {
+            argv.push("--force".to_string());
+        }
+        push_option(&mut argv, "--run", self.run.as_deref());
+        if self.json {
+            argv.push("--json".to_string());
+        }
+        argv
+    }
+
+    pub fn run(&self) -> Result<i32> {
+        if self.cwd.trim().is_empty() {
+            bail!("--ssh needs a working directory");
+        }
+        run_remote(
+            &self.host,
+            self.ssh_config.as_deref(),
+            &self.remote_argv(),
+            false,
+        )
+    }
+}
+
 /// The flags the full TUI forwards to a remote host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshChat {
@@ -442,6 +514,76 @@ mod tests {
                 "/home/u/.claude",
                 "--",
                 "build it",
+            ]
+        );
+    }
+
+    fn worktrees() -> SshWorktrees {
+        SshWorktrees {
+            host: "build-host".to_string(),
+            remote_baton: "baton".to_string(),
+            ssh_config: None,
+            cwd: "/srv/project".to_string(),
+            create: None,
+            clean: false,
+            force: false,
+            run: None,
+            json: false,
+        }
+    }
+
+    #[test]
+    fn ssh_worktrees_create_forwards_repositories_and_branch() {
+        let worktrees = SshWorktrees {
+            create: Some(SshWorktreeCreate {
+                title: "Ship it".to_string(),
+                repo: vec!["/srv/app".to_string(), "/srv/lib".to_string()],
+                branch: Some("feat/ship".to_string()),
+                json: true,
+            }),
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "create",
+                "Ship it",
+                "--repo",
+                "/srv/app",
+                "--repo",
+                "/srv/lib",
+                "--branch",
+                "feat/ship",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktrees_clean_forwards_filters() {
+        let worktrees = SshWorktrees {
+            clean: true,
+            force: true,
+            run: Some("abc123".to_string()),
+            json: true,
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "--clean",
+                "--force",
+                "--run",
+                "abc123",
+                "--json",
             ]
         );
     }

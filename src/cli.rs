@@ -455,6 +455,9 @@ pub enum Commands {
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
+        /// Run this worktree command on a remote host over SSH
+        #[arg(long, value_name = "HOST")]
+        ssh: Option<String>,
     },
     /// Inspect or settle orchestration runs
     Runs {
@@ -1276,6 +1279,19 @@ mod tests {
         match cli.command {
             Some(Commands::Chat { ssh }) => assert_eq!(ssh.as_deref(), Some("build-host")),
             _ => panic!("expected the chat command"),
+        }
+    }
+
+    #[test]
+    fn worktrees_accepts_ssh() {
+        let cli =
+            Cli::try_parse_from(["baton", "worktrees", "--ssh", "build-host", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Worktrees { ssh, json, .. }) => {
+                assert_eq!(ssh.as_deref(), Some("build-host"));
+                assert!(json);
+            }
+            _ => panic!("expected the worktrees command"),
         }
     }
 

@@ -3318,7 +3318,7 @@ fn remote_name(root: &Path) -> Result<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    if remotes.iter().any(|remote| *remote == "origin") {
+    if remotes.contains(&"origin") {
         return Ok("origin".to_string());
     }
     match remotes.as_slice() {

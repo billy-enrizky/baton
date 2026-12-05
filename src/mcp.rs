@@ -156,12 +156,8 @@ impl McpServer {
     }
 
     pub fn handle(&self, frame: Value) -> Option<Value> {
-        let id = frame.get("id").cloned();
+        let id = frame.get("id").cloned()?;
         let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() {
-            return None;
-        }
-        let id = id.unwrap_or(Value::Null);
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => {

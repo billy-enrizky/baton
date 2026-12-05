@@ -8,6 +8,7 @@
 - Enter on an API row opens the API source picker instead of writing a mode: `use saved credentials` when a key already resolves, then `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`. A source that the harness cannot use stays visible with its reason, for example `Amazon Bedrock | unavailable: Bedrock is a Claude deployment only`.
 - Every source opens a guided form with a masked key field. Direct collects the key. Bedrock collects the AWS region and an optional profile. Vercel, Azure, and third-party collect the key and an endpoint, with the Vercel endpoint prefilled. Nothing is written until every required field validates, and a submitted recipe writes `apiKey` or `apiEnv`, `apiSource`, and the API mode together.
 - A malformed `config.json` keeps the picker open and names the parse error.
+- `/login <provider>` runs the same sign-in map as a subscription choice and writes no billing mode; `/login` opens a picker with every harness.
 - `/auth <provider>` opens a two-row picker for that provider with the current mode marked. `/auth <provider> subscription` saves the mode and starts the sign-in; `/auth <provider> api` opens the same source picker. Completion lists all twelve choices.
 - The completion list paints one cursor. On an untouched `/auth ` list, Enter opens the bare picker; after Up or Down, Enter completes the highlighted row instead of running the bare command.
 - `/auth` and `/auth <provider>` stay readable while work is running, but a write refuses until it ends. `/auth <provider> <mode> extra` is a usage error rather than a silent partial write.
@@ -59,14 +60,16 @@ uv run --no-project python .agents/skills/verify-baton/scripts/slash_probe.py \
   --binary target/debug/baton \
   --evidence-dir local_docs/verification/evidence/auth-probe
 uv run --no-project python .agents/skills/verify-baton/scripts/auth_login_probe.py \
-  --binary target/debug/baton --provider antigravity
+  --binary target/debug/baton --surface auth --provider antigravity
+uv run --no-project python .agents/skills/verify-baton/scripts/auth_login_probe.py \
+  --binary target/debug/baton --surface login --provider codex
 uv run --no-project python .agents/skills/verify-baton/scripts/auth_api_probe.py \
   --binary target/debug/baton
 ```
 
 `slash_probe.py` filters `/auth antigravity `, requires both billing choices and one cursor, then presses Down and Enter and requires the composer box itself to contain `/auth antigravity api`, with no bare picker opened. It clears the line, opens `/auth`, requires `billing mode | 1/12`, the keyed Codex row, `antigravity api` without scrolling, and the apply hint, wraps to `12/12`, opens `codex api` and requires the five source rows without a mode write, runs `/auth codex` and requires the scoped `codex billing` picker with an unchanged config, selects `grok api` without a key, and requires the source picker with the direct XAI row.
 
-`auth_login_probe.py` seeds a fake harness on `PATH`, types `/auth <provider> subscription`, and requires the login command or the Antigravity `authenticate` request, the finished notice, and the saved mode. `auth_api_probe.py` walks the real source picker for a direct key, the Vercel gateway, and Bedrock, then opens `/profile codex`, edits the `work` profile, chooses api, and completes the same picker for that row. It requires masked input and checks the stored `config.json`, including owner-only permissions, the profile target, and the absence of every raw key in the transcript.
+`auth_login_probe.py` seeds a fake harness on `PATH` and drives one surface at a time. With `--surface auth` it types `/auth <provider> subscription` and requires the login command or the Antigravity `authenticate` request, the finished notice, and the saved mode. With `--surface login` it types `/login <provider>` and requires the same command plus the finished notice, with no billing-mode write. Running both surfaces across the six providers is the acceptance matrix (`codex login`, `claude auth login --claudeai`, `cursor-agent login`, `grok login --oauth`, `opencode auth login`, and the Antigravity ACP `oauth-personal` request). `auth_api_probe.py` walks the real source picker for a direct key, the Vercel gateway, and Bedrock, then opens `/profile codex`, edits the `work` profile, chooses api, and completes the same picker for that row. It requires masked input and checks the stored `config.json`, including owner-only permissions, the profile target, and the absence of every raw key in the transcript.
 
 ## Risks and mitigations
 

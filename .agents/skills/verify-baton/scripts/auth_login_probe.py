@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Prove `/auth <provider> subscription` runs that harness's own sign-in.
+"""Prove `/auth <provider> subscription` and `/login <provider>` run that
+harness's own sign-in.
 
 A fake harness binary stands in for the real one, records the arguments it
-received, and exits cleanly. The probe drives the real TUI through a PTY,
-requires the finished notice on screen, and checks that the billing mode was
-written. Antigravity's fake `agy` speaks just enough ACP to answer `initialize`
-and `authenticate`, so the probe also proves the Google sign-in request names
-`oauth-personal`. It spends no tokens and never touches the real store.
+received, and exits cleanly. The probe drives the real TUI through a PTY and
+requires the finished notice on screen. `/auth` must also write the billing
+mode; `/login` must leave it absent. Antigravity's fake `agy` speaks just enough
+ACP to answer `initialize` and `authenticate`, so the probe also proves the
+Google sign-in request names `oauth-personal`. It spends no tokens and never
+touches the real store.
 """
 
 import argparse
@@ -28,7 +30,9 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 
-def run(binary: str, timeout: float, evidence: Path, provider: str, mode: str) -> dict:
+def run(
+    binary: str, timeout: float, evidence: Path, provider: str, mode: str, surface: str
+) -> dict:
     home = Path(tempfile.mkdtemp(prefix="baton-auth-home-"))
     cwd = Path(tempfile.mkdtemp(prefix="baton-auth-cwd-"))
     shim = Path(tempfile.mkdtemp(prefix="baton-auth-shim-"))
@@ -70,6 +74,7 @@ def run(binary: str, timeout: float, evidence: Path, provider: str, mode: str) -
     env["PATH"] = f"{shim}:{env.get('PATH', '')}"
     result: dict = {
         "provider": provider,
+        "surface": surface,
         "mode": mode,
         "expected_command": [program, *expected_args],
     }
@@ -94,7 +99,10 @@ def run(binary: str, timeout: float, evidence: Path, provider: str, mode: str) -
         if not probe.wait_for(master, "Ask anything", 15, transcript):
             raise RuntimeError("TUI never became ready")
         probe.pump(master, 3.0, transcript)
-        os.write(master, f"/auth {provider} {mode}\r".encode())
+        command = f"/{surface} {provider}"
+        if surface == "auth":
+            command += f" {mode}"
+        os.write(master, f"{command}\r".encode())
         deadline = time.time() + timeout
         final = ""
         while time.time() < deadline:
@@ -144,10 +152,15 @@ def run(binary: str, timeout: float, evidence: Path, provider: str, mode: str) -
                 "command_ok": command_ok,
             }
         )
+        # `/login` signs in only; it never writes a billing mode.
+        mode_ok = (
+            modes.get("mode") == mode if surface == "auth" else modes.get("mode") is None
+        )
+        result["mode_ok"] = mode_ok
         result["passed"] = (
             exit_code == 0
             and command_ok
-            and modes.get("mode") == mode
+            and mode_ok
             and "login finished" in final
         )
         if not result["passed"]:
@@ -184,6 +197,7 @@ def main() -> int:
         choices=["codex", "claude", "cursor", "grok", "opencode", "antigravity"],
     )
     parser.add_argument("--mode", default="subscription")
+    parser.add_argument("--surface", default="auth", choices=["auth", "login"])
     args = parser.parse_args()
 
     binary = str(Path(args.binary).resolve())
@@ -193,7 +207,9 @@ def main() -> int:
     evidence = Path(args.evidence_dir) / f"auth-login-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     try:
-        result = run(binary, args.timeout, evidence, args.provider, args.mode)
+        result = run(
+            binary, args.timeout, evidence, args.provider, args.mode, args.surface
+        )
     except Exception as error:  # noqa: BLE001 - a probe reports, it does not raise
         result = {"passed": False, "error": str(error)}
     result["evidence"] = str(evidence)

@@ -1845,22 +1845,51 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
-        cli::Commands::Worktrees { clean, force, run, json } => {
-            let (shipped_branches, store_warning) =
-                match open_store(None)
-                    .and_then(|store| store.shipped_worktree_branches())
-                {
-                    Ok(branches) => (branches, None),
-                    Err(error)
-                        if clean && error.downcast_ref::<store::ClientRefusal>().is_some() =>
-                    {
-                        return Err(error);
+        cli::Commands::Worktrees {
+            command,
+            clean,
+            force,
+            run,
+            json,
+        } => {
+            if let Some(cli::WorktreesCommand::Create {
+                title,
+                repo,
+                branch,
+                json,
+            }) = command
+            {
+                let run_id = uuid::Uuid::new_v4().to_string();
+                let plan = worktree::plan_task_folder(
+                    &home,
+                    &run_id,
+                    &title,
+                    &repo,
+                    branch.as_deref(),
+                )?;
+                let record = worktree::create_task_folder(plan)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&record)?);
+                } else {
+                    println!("created task folder {} on {}", record.path, record.branch);
+                    for repository in &record.repositories {
+                        println!("  {} -> {}", repository.source, repository.path);
                     }
-                    Err(error) => (
-                        Vec::new(),
-                        Some(format!("could not read shipped PR markers: {error}")),
-                    ),
-                };
+                }
+                return Ok(());
+            }
+            let (shipped_branches, store_warning) = match open_store(None)
+                .and_then(|store| store.shipped_worktree_branches())
+            {
+                Ok(branches) => (branches, None),
+                Err(error) if clean && error.downcast_ref::<store::ClientRefusal>().is_some() => {
+                    return Err(error);
+                }
+                Err(error) => (
+                    Vec::new(),
+                    Some(format!("could not read shipped PR markers: {error}")),
+                ),
+            };
             let is_shipped = |entry: &worktree::ManagedWorktree| {
                 entry
                     .branch

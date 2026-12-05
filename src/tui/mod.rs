@@ -190,7 +190,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
-    ("/sessions", "resume a Claude or Codex CLI session in a new thread"),
+    ("/sessions", "resume a Claude, Codex, or OpenCode session in a new thread"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -6436,6 +6436,15 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/threads" => {
             push_suggestion(&mut suggestions, command, "all", "include archived threads");
         }
+        "/sessions" => {
+            for (provider, description) in [
+                ("claude", "import a Claude Code session"),
+                ("codex", "import a Codex session"),
+                ("opencode", "import an OpenCode session"),
+            ] {
+                push_suggestion(&mut suggestions, command, provider, description);
+            }
+        }
         "/role" => {
             for role in ["orchestrator", "planner", "implementor", "reviewer"] {
                 push_suggestion(
@@ -11634,10 +11643,15 @@ fn handle_key(
                 state.overlay = Overlay::SessionsPicker { selected, sessions };
             }
             KeyCode::Enter => {
-                let Some(session) = sessions.get(selected).cloned() else {
+                let Some(mut session) = sessions.get(selected).cloned() else {
                     state.overlay = Overlay::SessionsPicker { selected, sessions };
                     return;
                 };
+                if let Err(error) = crate::scanner::hydrate_session(&mut session) {
+                    state.notice = Some(format!("import failed: {error}"));
+                    state.overlay = Overlay::SessionsPicker { selected, sessions };
+                    return;
+                }
                 let fallback_cwd = state.thread.cwd.clone();
                 let fallback_model = state.thread.current_model.clone().unwrap_or_else(|| {
                     crate::config::resolve_config(&state.home, std::path::Path::new(&fallback_cwd))
@@ -17761,14 +17775,15 @@ fn handle_command(
                 (None, _) => None,
                 (Some("claude"), 1) => Some(ProviderId::Claude),
                 (Some("codex"), 1) => Some(ProviderId::Codex),
+                (Some("opencode"), 1) => Some(ProviderId::OpenCode),
                 (Some(other), 1) => {
                     state.notice = Some(format!(
-                        "use /sessions, /sessions claude, or /sessions codex, not {other}"
+                        "use /sessions, /sessions claude, /sessions codex, or /sessions opencode, not {other}"
                     ));
                     return;
                 }
                 _ => {
-                    state.notice = Some("use /sessions [claude|codex]".into());
+                    state.notice = Some("use /sessions [claude|codex|opencode]".into());
                     return;
                 }
             };
@@ -17776,10 +17791,12 @@ fn handle_command(
             let codex_sessions = crate::paths::codex_global_home().join("sessions");
             let scanned = {
                 let guard = store.lock().unwrap();
-                crate::scanner::recent_sessions(
+                let opencode = crate::scanner::opencode_binary();
+                crate::scanner::recent_sessions_with_opencode(
                     &guard,
                     &claude_projects,
                     &codex_sessions,
+                    Some(opencode.as_str()),
                     provider,
                     SESSIONS_PICKER_LIMIT,
                 )
@@ -35839,6 +35856,7 @@ mod tests {
             cwd: Some("/tmp/project".into()),
             path: std::path::PathBuf::from("/tmp/session.jsonl"),
             last_active_ms: 0,
+            export: None,
             messages: vec![
                 crate::scanner::DiscoveredMessage {
                     role: "user".into(),
@@ -36413,6 +36431,52 @@ mod tests {
         assert_eq!(guard.list_messages(&state.thread.id).unwrap().len(), 2);
         assert!(guard
             .find_thread_by_native_session(ProviderId::Claude, "session-import")
+            .unwrap()
+            .is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sessions_picker_hydrates_an_opencode_session_before_importing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("opencode");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/sh
+cat <<'JSON'
+{"info":{"title":"OpenCode import","directory":"/tmp/project","model":{"id":"big-pickle"}},"messages":[{"info":{"role":"user","time":{"created":1700000000000}},"parts":[{"type":"text","text":"hello from opencode"}]},{"info":{"role":"assistant","time":{"created":1700000001000}},"parts":[{"type":"text","text":"reply"}]}]}
+JSON
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut session = discovered_session("ses_new", "placeholder", ProviderId::OpenCode);
+        session.messages.clear();
+        session.export = Some(crate::scanner::OpenCodeExport {
+            binary: fake.to_string_lossy().to_string(),
+            session_id: "ses_new".into(),
+        });
+        state.overlay = Overlay::SessionsPicker {
+            selected: 0,
+            sessions: vec![session],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.title, "OpenCode import");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.starts_with("imported opencode"), "{notice}");
+        let guard = store.lock().unwrap();
+        let messages = guard.list_messages(&state.thread.id).unwrap();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages[0].text, "hello from opencode");
+        assert!(guard
+            .find_thread_by_native_session(ProviderId::OpenCode, "ses_new")
             .unwrap()
             .is_some());
     }

@@ -1,3 +1,4 @@
+use anyhow::{bail, Context};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,13 @@ pub struct DiscoveredMessage {
     pub created_at: String,
 }
 
+/// The CLI call that fills in an OpenCode session's messages on selection.
+#[derive(Debug, Clone)]
+pub struct OpenCodeExport {
+    pub binary: String,
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredSession {
     pub provider: ProviderId,
@@ -21,6 +29,8 @@ pub struct DiscoveredSession {
     pub path: PathBuf,
     pub last_active_ms: i64,
     pub messages: Vec<DiscoveredMessage>,
+    /// Set for a session whose transcript is exported only when selected.
+    pub export: Option<OpenCodeExport>,
 }
 
 const MAX_RECORDS: usize = 4000;
@@ -110,6 +120,7 @@ fn finish_session(
         path,
         last_active_ms,
         messages: visible,
+        export: None,
     })
 }
 
@@ -458,21 +469,212 @@ pub fn scan_codex_sessions(sessions_dir: &Path, limit: usize) -> Vec<DiscoveredS
     scan_sessions(files).into_iter().take(limit).collect()
 }
 
-/// Sessions that are not in the store yet, newest first and capped at `limit`.
-/// An optional provider narrows the scan to one harness.
-pub fn recent_sessions(
+/// The OpenCode binary a scan or export uses. `BATON_OPENCODE_BIN` overrides
+/// the PATH lookup for a nonstandard install or an isolated probe.
+pub fn opencode_binary() -> String {
+    std::env::var("BATON_OPENCODE_BIN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "opencode".to_string())
+}
+
+/// Reads OpenCode sessions from its local SQLite database through the CLI.
+/// Only sessions with at least one stored message are offered; the transcript
+/// itself is exported on selection, so a scan stays one process.
+pub fn scan_opencode_sessions(binary: &str, limit: usize) -> Vec<DiscoveredSession> {
+    let query = format!(
+        "SELECT s.id, s.title, s.directory, s.model, s.time_updated \
+         FROM session s WHERE s.time_archived IS NULL \
+         AND EXISTS (SELECT 1 FROM message m WHERE m.session_id = s.id) \
+         ORDER BY s.time_updated DESC LIMIT {limit}"
+    );
+    let Ok(output) = std::process::Command::new(binary)
+        .args(["db", &query, "--format", "json"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&output.stdout) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| parse_opencode_session(row, binary))
+        .collect()
+}
+
+fn parse_opencode_session(row: &Value, binary: &str) -> Option<DiscoveredSession> {
+    let id = row.get("id")?.as_str()?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let title = if title.is_empty() {
+        format!("OpenCode session {}", &id[..8.min(id.len())])
+    } else {
+        title
+    };
+    let cwd = row
+        .get("directory")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string);
+    let model = row
+        .get("model")
+        .and_then(|value| match value {
+            Value::String(text) => serde_json::from_str::<Value>(text).ok(),
+            other => Some(other.clone()),
+        })
+        .and_then(|value| value.get("id").and_then(Value::as_str).map(str::to_string));
+    let last_active_ms = row
+        .get("time_updated")
+        .and_then(Value::as_i64)
+        .unwrap_or_default();
+    Some(DiscoveredSession {
+        provider: ProviderId::OpenCode,
+        native_session_id: id.clone(),
+        title,
+        model,
+        cwd,
+        path: PathBuf::from(format!("opencode:{id}")),
+        last_active_ms,
+        messages: Vec::new(),
+        export: Some(OpenCodeExport {
+            binary: binary.to_string(),
+            session_id: id,
+        }),
+    })
+}
+
+fn parse_opencode_export_messages(value: &Value) -> Vec<DiscoveredMessage> {
+    let Some(messages) = value.get("messages").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut visible = Vec::new();
+    for message in messages.iter().take(MAX_MESSAGES) {
+        let info = message.get("info").unwrap_or(&Value::Null);
+        let role = info
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("assistant");
+        let created_ms = info
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let text = message
+            .get("parts")
+            .and_then(Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
+        if text.is_empty() {
+            continue;
+        }
+        let created_at = if created_ms > 0 {
+            chrono::DateTime::from_timestamp_millis(created_ms)
+                .map(|value| value.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        visible.push(DiscoveredMessage {
+            role: role.to_string(),
+            text,
+            created_at,
+        });
+    }
+    visible
+}
+
+/// Fills in an OpenCode transcript just before import. Claude and Codex
+/// sessions already carry their messages, so this is a no-op for them.
+pub fn hydrate_session(session: &mut DiscoveredSession) -> anyhow::Result<()> {
+    let Some(export) = session.export.clone() else {
+        return Ok(());
+    };
+    if !session.messages.is_empty() {
+        return Ok(());
+    }
+    let output = std::process::Command::new(&export.binary)
+        .args(["export", &export.session_id])
+        .output()
+        .with_context(|| format!("cannot run {} export", export.binary))?;
+    if !output.status.success() {
+        bail!(
+            "{} export {} exited with {}",
+            export.binary,
+            export.session_id,
+            output.status
+        );
+    }
+    let value: Value = serde_json::from_slice(&output.stdout)
+        .context("OpenCode export did not return JSON")?;
+    let messages = parse_opencode_export_messages(&value);
+    if messages.is_empty() {
+        bail!("OpenCode session {} has no text messages", export.session_id);
+    }
+    session.messages = messages;
+    if let Some(info) = value.get("info") {
+        if let Some(title) = info
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|title| !title.trim().is_empty())
+        {
+            session.title = title.to_string();
+        }
+        if let Some(directory) = info.get("directory").and_then(Value::as_str) {
+            session.cwd = Some(directory.to_string());
+        }
+        if session.model.is_none() {
+            session.model = info
+                .get("model")
+                .and_then(|model| model.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+        }
+    }
+    Ok(())
+}
+
+/// Like `recent_sessions`, with an optional OpenCode binary. Passing `Some`
+/// adds OpenCode sessions; `None` keeps the Claude and Codex scan.
+pub fn recent_sessions_with_opencode(
     store: &crate::store::BatonStore,
     claude_projects: &Path,
     codex_sessions: &Path,
+    opencode_bin: Option<&str>,
     provider: Option<ProviderId>,
     limit: usize,
 ) -> anyhow::Result<Vec<DiscoveredSession>> {
+    let all = provider.is_none();
     let mut sessions = Vec::new();
-    if provider != Some(ProviderId::Codex) {
+    if all || provider == Some(ProviderId::Claude) {
         sessions.extend(scan_claude_sessions(claude_projects, limit));
     }
-    if provider != Some(ProviderId::Claude) {
+    if all || provider == Some(ProviderId::Codex) {
         sessions.extend(scan_codex_sessions(codex_sessions, limit));
+    }
+    if all || provider == Some(ProviderId::OpenCode) {
+        if let Some(binary) = opencode_bin {
+            sessions.extend(scan_opencode_sessions(binary, limit));
+        }
     }
     let mut unimported = Vec::with_capacity(sessions.len());
     for session in sessions {
@@ -488,11 +690,119 @@ pub fn recent_sessions(
     Ok(unimported)
 }
 
+/// Sessions that are not in the store yet, newest first and capped at `limit`.
+/// An optional provider narrows the scan to one harness.
+pub fn recent_sessions(
+    store: &crate::store::BatonStore,
+    claude_projects: &Path,
+    codex_sessions: &Path,
+    provider: Option<ProviderId>,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredSession>> {
+    recent_sessions_with_opencode(
+        store,
+        claude_projects,
+        codex_sessions,
+        None,
+        provider,
+        limit,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::BatonStore;
     use serde_json::json;
+
+    #[cfg(unix)]
+    fn fake_opencode(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("opencode");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+if [ "$1" = "db" ]; then
+cat <<'JSON'
+[{"id":"ses_new","title":"OpenCode task","directory":"/work","model":"{\"id\":\"big-pickle\"}","time_updated":1700000000000}]
+JSON
+else
+cat <<'JSON'
+{"info":{"title":"OpenCode task","directory":"/work","model":{"id":"big-pickle"}},"messages":[{"info":{"role":"user","time":{"created":1700000000000}},"parts":[{"type":"text","text":"hello"}]},{"info":{"role":"assistant","time":{"created":1700000001000}},"parts":[{"type":"text","text":"hi there"}]}]}
+JSON
+fi
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_scan_and_hydrate_read_the_database_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_opencode(dir.path());
+        let sessions = scan_opencode_sessions(binary.to_str().unwrap(), 10);
+        assert_eq!(sessions.len(), 1);
+        let mut session = sessions.into_iter().next().unwrap();
+        assert_eq!(session.provider, ProviderId::OpenCode);
+        assert_eq!(session.title, "OpenCode task");
+        assert_eq!(session.cwd.as_deref(), Some("/work"));
+        assert_eq!(session.model.as_deref(), Some("big-pickle"));
+        assert!(session.messages.is_empty());
+        assert!(session.export.is_some());
+        hydrate_session(&mut session).unwrap();
+        assert_eq!(session.messages.len(), 2);
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(session.messages[0].text, "hello");
+        assert_eq!(session.messages[1].role, "assistant");
+        assert_eq!(session.messages[1].text, "hi there");
+        assert!(session.messages[0].created_at.contains('T'));
+    }
+
+    #[test]
+    fn opencode_scan_skips_a_missing_binary() {
+        assert!(scan_opencode_sessions("/definitely/missing/opencode", 10).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_sessions_with_opencode_lists_the_exported_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = fake_opencode(dir.path());
+        let store = BatonStore::memory().unwrap();
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let sessions = recent_sessions_with_opencode(
+            &store,
+            &claude,
+            &codex,
+            Some(binary.to_str().unwrap()),
+            Some(ProviderId::OpenCode),
+            10,
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].provider, ProviderId::OpenCode);
+        let mut session = sessions.into_iter().next().unwrap();
+        hydrate_session(&mut session).unwrap();
+        store
+            .import_discovered_session(&session, "/tmp", "model")
+            .unwrap();
+        let remaining = recent_sessions_with_opencode(
+            &store,
+            &claude,
+            &codex,
+            Some(binary.to_str().unwrap()),
+            Some(ProviderId::OpenCode),
+            10,
+        )
+        .unwrap();
+        assert!(remaining.is_empty());
+    }
 
     #[test]
     fn recent_sessions_skips_imported_and_orders_newest_first() {

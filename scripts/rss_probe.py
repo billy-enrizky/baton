@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Measure the TUI's resident memory at idle, under load, and after quit.
+"""Measure the TUI's owned memory at idle, under load, and after quit.
 
 A terminal app that leaks or grows without bound is a correctness problem for a
 user who leaves it open all day. The probe drives the real binary through a
-PTY, samples RSS from the OS, and fails above a recorded baseline.
+PTY, samples RssAnon on Linux and phys_footprint on macOS, and fails above a
+recorded baseline. Shared library pages are excluded because their residency
+moves with the host image rather than the app.
 """
 
 import argparse
@@ -91,8 +93,59 @@ def set_size(fd: int, width: int, height: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
 
+def rss_metric() -> str:
+    """The metric that tracks memory the app owns, not shared library pages."""
+    if sys.platform.startswith("linux"):
+        return "RssAnon"
+    if sys.platform == "darwin":
+        return "phys_footprint"
+    return "ps_rss"
+
+
+def rss_anon_kb(status: str) -> int | None:
+    for line in status.splitlines():
+        if line.startswith("RssAnon:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1])
+    return None
+
+
+def phys_footprint_kb(pid: int) -> int | None:
+    import ctypes
+
+    libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    libproc.proc_pid_rusage.argtypes = [
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+    ]
+    libproc.proc_pid_rusage.restype = ctypes.c_int
+    buffer = ctypes.create_string_buffer(4096)
+    if libproc.proc_pid_rusage(pid, 6, buffer) != 0:
+        return None
+    # rusage_info_v6: 16-byte uuid, seven u64 fields, then ri_phys_footprint.
+    return int.from_bytes(buffer.raw[72:80], "little") // 1024
+
+
 def rss_kb(pid: int) -> int | None:
-    """Resident set in KiB, from ps so the probe works the same on macOS and Linux."""
+    """Memory the process owns, in KiB.
+
+    Linux reports RssAnon and macOS reports phys_footprint. Both exclude shared
+    library and page-cache residency, which moves with the host image and made
+    the ps RSS budget flaky. Other platforms fall back to ps.
+    """
+    if sys.platform.startswith("linux"):
+        try:
+            status = Path(f"/proc/{pid}/status").read_text()
+        except OSError:
+            return None
+        return rss_anon_kb(status)
+    if sys.platform == "darwin":
+        value = phys_footprint_kb(pid)
+        if value is not None:
+            return value
+
     import subprocess
 
     result = subprocess.run(
@@ -240,6 +293,7 @@ def main() -> int:
         return 1
     result = {
         "machine": f"{platform.system()}-{platform.machine()}",
+        "metric": rss_metric(),
         "binary": str(args.binary),
         "idle_mb": max(idle_samples) / 1024.0,
         "load_peak_mb": max(load_samples or idle_samples) / 1024.0,
@@ -262,6 +316,12 @@ def main() -> int:
         print(f"wrote {args.baseline}", file=sys.stderr)
     if args.check:
         baseline = json.loads(args.check.read_text())
+        if baseline.get("metric") != result["metric"]:
+            print(
+                f"baseline metric {baseline.get('metric')!r} does not match {result['metric']!r}; record a new baseline with --baseline",
+                file=sys.stderr,
+            )
+            return 2
         if baseline["machine"] != result["machine"] and not args.force:
             print(
                 f"baseline is from {baseline['machine']}, this host is {result['machine']}; pass --force",

@@ -75,7 +75,7 @@ A repository can list sequential setup commands at `worktree.setup` in `baton.js
 
 ## Host and remote access
 
-`baton serve` makes one process the store owner. A second terminal can pair with that host, read status, submit turns, and answer prompts. `baton host start` detaches that host under `setsid`, writes `BATON_HOME/serve.log` at mode 0600, waits for the socket, and keeps schedules firing after the terminal closes. `baton host status` exits 0 only for a live claim; `baton host stop` signals only the pid whose process start matches the claim and waits for shutdown.
+`baton serve` makes one process the store owner. A second terminal can pair with that host, read status, submit turns, and answer prompts. `baton host start` detaches that host under `setsid`, writes `BATON_HOME/serve.log` at mode 0600, waits for the socket, and keeps schedules firing after the terminal closes. `baton host status` exits 0 only for a live claim; `baton host stop` signals only the pid whose process start matches the claim and waits for shutdown. `host start` and `host stop` are macOS and Linux only; Windows uses `serve --stdio`.
 
 ### Start a host
 

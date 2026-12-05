@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -40,6 +41,10 @@ fn host_start_status_and_stop_manage_the_detached_process() {
     let _guard = HostGuard {
         home: home.path().to_path_buf(),
     };
+    // A pre-existing permissive log must be tightened before it is appended.
+    let preseeded_log = home.path().join("serve.log");
+    std::fs::write(&preseeded_log, "old log\n").unwrap();
+    std::fs::set_permissions(&preseeded_log, std::fs::Permissions::from_mode(0o644)).unwrap();
     let started = baton(home.path(), &["host", "start", "--json"]);
     assert!(
         started.status.success(),
@@ -53,6 +58,8 @@ fn host_start_status_and_stop_manage_the_detached_process() {
     let log = PathBuf::from(started["log"].as_str().unwrap());
     assert!(socket.exists(), "socket missing: {}", socket.display());
     assert!(log.exists(), "log missing: {}", log.display());
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "host log mode: {mode:o}");
     let pid = started["pid"].as_u64().unwrap();
 
     let status = baton(home.path(), &["host", "status", "--json"]);

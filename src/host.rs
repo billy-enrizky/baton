@@ -45,12 +45,13 @@ impl HostStatus {
     pub fn line(&self) -> String {
         match (self.running, self.pid) {
             (true, Some(pid)) => format!(
-                "host running pid {pid} socket {} log {}",
+                "host running pid {pid} start {} socket {} log {}",
+                self.process_start.as_deref().unwrap_or("unknown"),
                 self.socket.display(),
                 self.log.display()
             ),
             (false, Some(pid)) if self.stale => format!(
-                "host stale pid {pid} start {}; start a new host or use host takeover",
+                "host stale pid {pid} start {}; start a new host",
                 self.process_start.as_deref().unwrap_or("unknown")
             ),
             _ => "host not running".to_string(),
@@ -99,7 +100,7 @@ pub fn status(home: &Path) -> Result<HostStatus> {
 
 #[cfg(unix)]
 pub fn start(home: &Path) -> Result<HostStatus> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
 
     let current = status(home)?;
@@ -114,8 +115,11 @@ pub fn start(home: &Path) -> Result<HostStatus> {
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(log_path(home))
         .context("open the host log")?;
+    log.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .context("make the host log private")?;
     let log_err = log.try_clone().context("clone the host log")?;
     let executable = std::env::current_exe().context("find the baton executable")?;
     let mut command = std::process::Command::new(executable);
@@ -144,10 +148,13 @@ pub fn start(home: &Path) -> Result<HostStatus> {
                 log_tail(&log_path(home))
             );
         }
-        let state = status(home)?;
-        if state.running && state.pid == Some(pid) {
-            if std::os::unix::net::UnixStream::connect(&state.socket).is_ok() {
-                return Ok(state);
+        // A transient store-busy error while the host claims the store is
+        // not a failure: keep polling until the deadline.
+        if let Ok(state) = status(home) {
+            if state.running && state.pid == Some(pid) {
+                if std::os::unix::net::UnixStream::connect(&state.socket).is_ok() {
+                    return Ok(state);
+                }
             }
         }
         if Instant::now() >= deadline {
@@ -190,9 +197,16 @@ pub fn stop(home: &Path) -> Result<HostStatus> {
     loop {
         let current = status(home)?;
         if !current.running {
-            return Ok(current);
-        }
-        if Instant::now() >= deadline {
+            if !current.socket.exists() {
+                return Ok(current);
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "host pid {pid} stopped but left socket {}; remove it before starting a new host",
+                    current.socket.display()
+                );
+            }
+        } else if Instant::now() >= deadline {
             anyhow::bail!(
                 "host pid {pid} did not stop within 10s; see {}",
                 state.log.display()

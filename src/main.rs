@@ -4667,10 +4667,11 @@ fn run_host(home: &Path, command: cli::HostCommand) -> Result<()> {
             Ok(())
         }
         cli::HostCommand::Stop { json } => {
+            let was_running = host::status(home)?.pid.is_some();
             let status = host::stop(home)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&status.to_json())?);
-            } else if status.pid.is_some() {
+            } else if was_running {
                 println!("host stopped");
             } else {
                 println!("host not running");

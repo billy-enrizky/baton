@@ -1706,6 +1706,7 @@ fn main_result(started: Instant) -> Result<()> {
                             "dirty_source": dirty_source,
                             "worker_baseline": if dirty_source { "source snapshot" } else { "HEAD" },
                             "summary": plan.summary,
+                            "reply": plan.reply,
                             "tasks": tasks,
                         }))?
                     );
@@ -1724,6 +1725,9 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                     if let Some(summary) = &plan.summary {
                         println!("summary: {summary}");
+                    }
+                    if let Some(reply) = &plan.reply {
+                        println!("reply: {reply}");
                     }
                     for (index, task) in plan.tasks.iter().enumerate() {
                         let task_provider = ProviderId::parse(task.provider.trim())

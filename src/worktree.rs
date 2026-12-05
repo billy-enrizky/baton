@@ -718,6 +718,9 @@ pub fn run_matches(entry: &ManagedWorktree, filter: &str) -> bool {
     entry.run.starts_with(filter) || filter.starts_with(&entry.run)
 }
 
+/// Removes every managed worktree or task folder that passes the state rules.
+/// A run filter narrows the list; the per-entry rules live in
+/// `clean_managed_entry`.
 pub fn clean_managed(
     home: &Path,
     run_filter: Option<&str>,
@@ -735,125 +738,145 @@ pub fn clean_managed(
                 continue;
             }
         }
-        if let Some(record) = entry.task_folder.clone() {
-            if let Some(error) = &entry.error {
-                if !force {
-                    cleanup.skipped.push(WorktreeSkip {
-                        path: entry.path,
-                        branch: entry.branch,
-                        reason: format!("task folder: {error}"),
-                    });
-                    continue;
-                }
-            }
-            if entry.dirty && !force {
-                cleanup.skipped.push(WorktreeSkip {
-                    path: entry.path,
-                    branch: entry.branch,
-                    reason: "task folder has uncommitted changes".to_string(),
-                });
-                continue;
-            }
-            if !entry.merged && !force {
-                cleanup.skipped.push(WorktreeSkip {
-                    path: entry.path,
-                    branch: entry.branch,
-                    reason: "task folder branch is not merged".to_string(),
-                });
-                continue;
-            }
-            match remove_task_folder(&entry.path, &record, force) {
-                Ok(removal) => {
-                    cleanup.warnings.extend(removal.warnings);
-                    cleanup.removed.push(entry);
-                }
-                Err(error) => cleanup.skipped.push(WorktreeSkip {
-                    path: entry.path,
-                    branch: entry.branch,
-                    reason: format!("task folder removal failed: {error}"),
-                }),
-            }
-            continue;
-        }
+        let one = clean_managed_entry(&entry, force, shipped_branches);
+        cleanup.removed.extend(one.removed);
+        cleanup.skipped.extend(one.skipped);
+        cleanup.warnings.extend(one.warnings);
+    }
+    Ok(cleanup)
+}
+
+/// Removes one managed worktree or task folder when its state allows it.
+/// The caller supplies the shipped branches read from the store. The result
+/// holds one removed or skipped row and any warnings.
+pub fn clean_managed_entry(
+    entry: &ManagedWorktree,
+    force: bool,
+    shipped_branches: &[String],
+) -> WorktreeCleanup {
+    let mut cleanup = WorktreeCleanup {
+        removed: Vec::new(),
+        skipped: Vec::new(),
+        warnings: Vec::new(),
+    };
+    if let Some(record) = entry.task_folder.clone() {
         if let Some(error) = &entry.error {
             if !force {
                 cleanup.skipped.push(WorktreeSkip {
-                    path: entry.path,
-                    branch: entry.branch,
-                    reason: format!("not a valid worktree: {error}"),
+                    path: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: format!("task folder: {error}"),
                 });
-                continue;
+                return cleanup;
             }
-            match std::fs::remove_dir_all(&entry.path) {
-                Ok(()) => {
-                    if let Some(root) = &entry.repo_root {
-                        let _ = git(root, &["worktree", "prune"]);
-                    }
-                    cleanup.removed.push(entry);
-                }
-                Err(remove_error) => cleanup.skipped.push(WorktreeSkip {
-                    path: entry.path,
-                    branch: entry.branch,
-                    reason: format!("cannot remove directory: {remove_error}"),
-                }),
-            }
-            continue;
         }
         if entry.dirty && !force {
             cleanup.skipped.push(WorktreeSkip {
-                path: entry.path,
-                branch: entry.branch,
-                reason: "dirty".to_string(),
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: "task folder has uncommitted changes".to_string(),
             });
-            continue;
+            return cleanup;
         }
-        let shipped = entry
-            .branch
-            .as_ref()
-            .map(|branch| shipped_branches.iter().any(|shipped| shipped == branch))
-            .unwrap_or(false);
-        if !entry.merged && !shipped && !force {
+        if !entry.merged && !force {
             cleanup.skipped.push(WorktreeSkip {
-                path: entry.path,
-                branch: entry.branch,
-                reason: "branch is not merged and has no opened PR".to_string(),
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: "task folder branch is not merged".to_string(),
             });
-            continue;
+            return cleanup;
         }
-        let Some(repo_root) = entry.repo_root.clone() else {
-            cleanup.skipped.push(WorktreeSkip {
-                path: entry.path,
-                branch: entry.branch,
-                reason: "no repository root".to_string(),
-            });
-            continue;
-        };
-        let path_text = entry.path.to_string_lossy().to_string();
-        let mut args = vec!["worktree", "remove"];
-        if force {
-            args.push("--force");
-        }
-        args.push(&path_text);
-        if let Err(error) = git(&repo_root, &args) {
-            cleanup.skipped.push(WorktreeSkip {
-                path: entry.path,
-                branch: entry.branch,
-                reason: format!("git worktree remove failed: {error}"),
-            });
-            continue;
-        }
-        if let Some(branch) = &entry.branch {
-            let flag = if force || !entry.merged { "-D" } else { "-d" };
-            if let Err(error) = git(&repo_root, &["branch", flag, branch]) {
-                cleanup.warnings.push(format!(
-                    "removed {} but could not delete branch {branch}: {error}",
-                    entry.path.display()
-                ));
+        match remove_task_folder(&entry.path, &record, force) {
+            Ok(removal) => {
+                cleanup.warnings.extend(removal.warnings);
+                cleanup.removed.push(entry.clone());
             }
+            Err(error) => cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("task folder removal failed: {error}"),
+            }),
         }
-        cleanup.removed.push(entry);
+        return cleanup;
     }
-    Ok(cleanup)
+    if let Some(error) = &entry.error {
+        if !force {
+            cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("not a valid worktree: {error}"),
+            });
+            return cleanup;
+        }
+        match std::fs::remove_dir_all(&entry.path) {
+            Ok(()) => {
+                if let Some(root) = &entry.repo_root {
+                    let _ = git(root, &["worktree", "prune"]);
+                }
+                cleanup.removed.push(entry.clone());
+            }
+            Err(remove_error) => cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("cannot remove directory: {remove_error}"),
+            }),
+        }
+        return cleanup;
+    }
+    if entry.dirty && !force {
+        cleanup.skipped.push(WorktreeSkip {
+            path: entry.path.clone(),
+            branch: entry.branch.clone(),
+            reason: "dirty".to_string(),
+        });
+        return cleanup;
+    }
+    let shipped = entry
+        .branch
+        .as_ref()
+        .map(|branch| shipped_branches.iter().any(|shipped| shipped == branch))
+        .unwrap_or(false);
+    if !entry.merged && !shipped && !force {
+        cleanup.skipped.push(WorktreeSkip {
+            path: entry.path.clone(),
+            branch: entry.branch.clone(),
+            reason: "branch is not merged and has no opened PR".to_string(),
+        });
+        return cleanup;
+    }
+    let Some(repo_root) = entry.repo_root.clone() else {
+        cleanup.skipped.push(WorktreeSkip {
+            path: entry.path.clone(),
+            branch: entry.branch.clone(),
+            reason: "no repository root".to_string(),
+        });
+        return cleanup;
+    };
+    let path_text = entry.path.to_string_lossy().to_string();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path_text);
+    if let Err(error) = git(&repo_root, &args) {
+        cleanup.skipped.push(WorktreeSkip {
+            path: entry.path.clone(),
+            branch: entry.branch.clone(),
+            reason: format!("git worktree remove failed: {error}"),
+        });
+        return cleanup;
+    }
+    if let Some(branch) = &entry.branch {
+        let flag = if force || !entry.merged { "-D" } else { "-d" };
+        if let Err(error) = git(&repo_root, &["branch", flag, branch]) {
+            cleanup.warnings.push(format!(
+                "removed {} but could not delete branch {branch}: {error}",
+                entry.path.display()
+            ));
+        }
+    }
+    cleanup.removed.push(entry.clone());
+    cleanup
 }
 
 /// Removes the worktree directory and its branch. The caller should keep the

@@ -13,6 +13,8 @@ pub const HOST_TERMINAL_CONFIRMATION: &str = "host_terminal";
 pub const LOCAL_CLI_CONFIRMATION: &str = "local_cli";
 pub const MCP_STDIO_ACTOR: &str = "mcp_stdio";
 pub const MCP_STDIO_CONFIRMATION: &str = "stdio_spawner";
+pub const MCP_HTTP_ACTOR: &str = "mcp_http";
+pub const MCP_HTTP_CONFIRMATION: &str = "http_bearer";
 pub const HOST_ENGINE_ACTOR: &str = "host_engine";
 pub const SCHEDULER_ACTOR: &str = "scheduler";
 pub const TUI_ACTOR: &str = "tui";
@@ -159,6 +161,7 @@ pub fn confirmation_for(actor: &str) -> &'static str {
         HOST_TERMINAL_ACTOR => HOST_TERMINAL_CONFIRMATION,
         LOCAL_CLI_ACTOR => LOCAL_CLI_CONFIRMATION,
         MCP_STDIO_ACTOR => MCP_STDIO_CONFIRMATION,
+        MCP_HTTP_ACTOR => MCP_HTTP_CONFIRMATION,
         SCHEDULER_ACTOR => SCHEDULER_CONFIRMATION,
         _ => HOST_SESSION_CONFIRMATION,
     }
@@ -389,6 +392,7 @@ mod tests {
         );
         assert_eq!(confirmation_for(LOCAL_CLI_ACTOR), LOCAL_CLI_CONFIRMATION);
         assert_eq!(confirmation_for(MCP_STDIO_ACTOR), MCP_STDIO_CONFIRMATION);
+        assert_eq!(confirmation_for(MCP_HTTP_ACTOR), MCP_HTTP_CONFIRMATION);
         assert_eq!(
             confirmation_for(HOST_ENGINE_ACTOR),
             HOST_SESSION_CONFIRMATION

@@ -684,10 +684,7 @@ fn skill_description(path: &Path) -> Option<String> {
             break;
         }
         if let Some(rest) = line.strip_prefix("description:") {
-            let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
-            if value.is_empty() {
-                return None;
-            }
+            let value = crate::frontmatter::scalar_value(rest)?;
             return Some(value.chars().take(160).collect());
         }
     }
@@ -1298,6 +1295,28 @@ mod tests {
             .unwrap()
             .description
             .is_none());
+    }
+
+    #[test]
+    fn skill_description_strips_an_inline_comment() {
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let path = claude.path().join("commented");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            "---\ndescription: Summarize a change quickly # keep it short\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = scan_skill_roots(claude.path(), codex.path());
+        let commented = skills
+            .iter()
+            .find(|skill| skill.name == "commented")
+            .unwrap();
+        assert_eq!(
+            commented.description.as_deref(),
+            Some("Summarize a change quickly")
+        );
     }
 
     #[test]

@@ -5354,6 +5354,18 @@ impl BatonStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         if total_tasks == 0 {
+            let plan_json: String = tx.query_row(
+                "SELECT plan_json FROM orchestration_runs WHERE id = ?",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            let has_reply = serde_json::from_str::<crate::orchestrate::Plan>(&plan_json)
+                .ok()
+                .and_then(|plan| plan.reply)
+                .is_some_and(|reply| !reply.trim().is_empty());
+            if has_reply {
+                return Ok(());
+            }
             anyhow::bail!("cannot settle run {short} as completed because it has no tasks");
         }
         if open_tasks > 0 {
@@ -7904,6 +7916,27 @@ mod tests {
             "{error}"
         );
         assert_eq!(run_row(&store, "run-empty").status, "running");
+    }
+
+    #[test]
+    fn settle_completed_allows_a_reply_only_run() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .create_orchestration_run(
+                "run-reply",
+                "goal",
+                ProviderId::Codex,
+                "model",
+                Some("4"),
+                r#"{"reply":"4"}"#,
+                false,
+            )
+            .unwrap();
+        let settlement = store
+            .settle_orchestration_run("run-reply", RunVerdict::Completed, false)
+            .unwrap();
+        assert_eq!(settlement, RunSettlement { tasks: 0, turns: 0 });
+        assert_eq!(run_row(&store, "run-reply").status, "completed");
     }
 
     #[test]

@@ -52,6 +52,9 @@ baton doctor [--json]
 # doctor also reports `agent_usage`: the heaviest tracked provider processes by resident memory
 baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
+baton host start [--json]                # detached host that survives the terminal
+baton host status [--json]               # verified claim, pid, socket, and log
+baton host stop [--json]                 # signal the verified host and wait
 # at the host terminal: pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
 baton attach --url <url> [--json] [--threads]  # read a paired host's status or thread list
 baton attach --url <url> --thread <id> [--messages] [--after N] [--limit N] [--follow] [--json]
@@ -72,7 +75,7 @@ A repository can list sequential setup commands at `worktree.setup` in `baton.js
 
 ## Host and remote access
 
-`baton serve` makes one process the store owner. A second terminal can pair with that host, read status, submit turns, and answer prompts.
+`baton serve` makes one process the store owner. A second terminal can pair with that host, read status, submit turns, and answer prompts. `baton host start` detaches that host under `setsid`, writes `BATON_HOME/serve.log` at mode 0600, waits for the socket, and keeps schedules firing after the terminal closes. `baton host status` exits 0 only for a live claim; `baton host stop` signals only the pid whose process start matches the claim and waits for shutdown.
 
 ### Start a host
 

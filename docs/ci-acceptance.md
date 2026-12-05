@@ -1,5 +1,16 @@
 # Baton CI acceptance record
 
+## 2026-12-04 v0.4.32 acceptance
+
+Release run [47455429442](https://github.com/billy-enrizky/baton/actions/runs/47455429442) published five archives plus `SHA256SUMS` from tag `v0.4.32` on merge commit `be34752`. The release reports `isImmutable=true`.
+
+Both install paths carry 0.4.32. The curl installer placed `/Users/billy/.local/bin/baton` at `baton 0.4.32`; tap commit `6e3ead8` upgraded the Homebrew copy to `baton 0.4.32` at `/opt/homebrew/opt/baton/bin/baton`.
+
+The installed binary was driven through a real reply-only follow-up on Codex DeepSeek V4.1 Flash with the reviewer disabled. `baton orchestrate --json "Answer without changing any files: what is 2+2? Return only the number."` returned `status: completed`, `summary: "4"`, zero tasks, no worktrees, and the source checkout still at its initial commit. `baton runs wait 35f6598f --timeout-seconds 5 --json` returned at once with `status: completed`, `timed_out: false`, `summary: "4"`, and zero tasks. Spend: one small DeepSeek Flash planner turn.
+
+The release bump pull request, run 47455198901, passed in 81 seconds. Check was 35 seconds, the library shards 50 to 59 seconds, integration 36 seconds, and Build 36 seconds. The 60-second pull-request median is still missed; the remaining lever is a larger paid runner, which stays a spend item and is not enabled.
+
+
 ## 2026-12-04 v0.4.31 acceptance
 
 Release run [47448103521](https://github.com/billy-enrizky/baton/actions/runs/47448103521) published five archives plus `SHA256SUMS` from tag `v0.4.31` on merge commit `25439ee`. The release reports `isImmutable=true`.

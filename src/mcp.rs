@@ -112,6 +112,7 @@ pub struct McpServer {
     transport: McpTransport,
     permission_mode: crate::types::PermissionMode,
     allowed_tools: Option<BTreeSet<String>>,
+    allowed_projects: Vec<String>,
     scope: Option<McpScope>,
     /// Why the server fell back to read-only, when a live host owns the store.
     client_notice: Option<String>,
@@ -135,6 +136,7 @@ impl McpServer {
             transport: McpTransport::Stdio,
             permission_mode: crate::types::PermissionMode::Default,
             allowed_tools: None,
+            allowed_projects: Vec::new(),
             scope: None,
             client_notice: None,
             #[cfg(test)]
@@ -184,6 +186,13 @@ impl McpServer {
         self
     }
 
+    /// Restricts send, fork, and queue clear to threads under these
+    /// canonical project roots. An empty list allows every project.
+    pub fn with_allowed_projects(mut self, roots: Vec<String>) -> Self {
+        self.allowed_projects = roots;
+        self
+    }
+
     /// Restricts the transport to read, operate, or admin scope. None keeps
     /// every mutating tool available, matching the pre-scope behavior.
     pub fn with_scope(mut self, scope: Option<McpScope>) -> Self {
@@ -209,6 +218,25 @@ impl McpServer {
             McpTransport::Stdio => crate::audit::MCP_STDIO_ACTOR,
             McpTransport::Http => crate::audit::MCP_HTTP_ACTOR,
         }
+    }
+
+    fn require_thread_project(&self, thread: &ThreadRow) -> Result<()> {
+        let cwd = std::path::Path::new(&thread.cwd);
+        // A thread created with a relative -C path stores it verbatim, so it
+        // must resolve against this server's start directory, not the MCP
+        // process's inherited cwd.
+        let resolved = if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            self.cwd.join(cwd)
+        };
+        if crate::grants::allows_project(&self.allowed_projects, &resolved) {
+            return Ok(());
+        }
+        anyhow::bail!(
+            "not_permitted: thread {} is outside the allowed projects",
+            &thread.id[..8.min(thread.id.len())]
+        )
     }
 
     fn mutation_audit(
@@ -243,6 +271,12 @@ impl McpServer {
                     instructions.push_str(
                         " baton_orchestration_start is available only over stdio. baton_orchestration_wait runs outside the HTTP server lock, so other tools keep answering while it waits.",
                     );
+                    if !self.allowed_projects.is_empty() {
+                        instructions.push_str(&format!(
+                            " This HTTP token is limited to {} project root(s).",
+                            self.allowed_projects.len()
+                        ));
+                    }
                     match self.scope {
                         Some(McpScope::Read) => instructions.push_str(
                             " This HTTP token allows read scope; baton_fork, baton_send, queue clear, and baton_orchestration_settle are blocked.",
@@ -944,6 +978,7 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
+                    self.require_thread_project(&thread)?;
                     let audit = self.mutation_audit(
                         &thread.id,
                         crate::audit::AuditAction::QueueClear,
@@ -972,6 +1007,7 @@ impl McpServer {
             }
             "baton_send" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
+                self.require_thread_project(&thread)?;
                 if thread.archived_at.is_some() {
                     anyhow::bail!("thread {} is archived", thread.id);
                 }
@@ -1248,6 +1284,7 @@ impl McpServer {
             }
             "baton_fork" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
+                self.require_thread_project(&thread)?;
                 let turn = arguments.get("turn").and_then(Value::as_i64);
                 let title = arguments
                     .get("title")
@@ -1398,6 +1435,25 @@ fn argument_thread(arguments: &Value) -> Option<&str> {
         .get("thread")
         .and_then(Value::as_str)
         .filter(|thread| !thread.trim().is_empty())
+}
+
+/// Validate and canonicalize `--allow-project` roots once at startup.
+pub fn canonical_projects(paths: impl IntoIterator<Item = PathBuf>) -> Result<Vec<String>> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let canonical = path
+                .canonicalize()
+                .with_context(|| format!("--allow-project {}", path.display()))?;
+            if !canonical.is_dir() {
+                anyhow::bail!(
+                    "--allow-project must be a directory: {}",
+                    canonical.display()
+                );
+            }
+            Ok(canonical.to_string_lossy().to_string())
+        })
+        .collect()
 }
 
 fn required_scope(name: &str, params: &Value) -> McpScope {
@@ -3320,6 +3376,119 @@ mod tests {
         for name in ["baton_fork", "baton_send", "baton_orchestration_settle"] {
             assert!(admin_names.iter().any(|visible| visible == name), "{name}");
         }
+    }
+
+    #[test]
+    fn a_project_allowlist_refuses_send_fork_and_clear_outside_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let make = |cwd: &std::path::Path| {
+            store
+                .create_thread(NewThread {
+                    title: cwd.display().to_string(),
+                    cwd: cwd.to_string_lossy().to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: Some("model-1".into()),
+                })
+                .unwrap()
+        };
+        let inside_thread = make(&inside);
+        let outside_thread = make(&outside);
+        let server = McpServer::new(store, dir.path().to_path_buf(), dir.path().to_path_buf())
+            .with_http()
+            .with_allowed_projects(crate::mcp::canonical_projects([inside.clone()]).unwrap());
+        let sent = tool_json(
+            &server,
+            "baton_send",
+            json!({ "thread": inside_thread.id, "text": "inside" }),
+        );
+        assert_eq!(sent["queued"], true, "{sent}");
+        for (tool, arguments) in [
+            (
+                "baton_send",
+                json!({ "thread": outside_thread.id, "text": "outside" }),
+            ),
+            ("baton_fork", json!({ "thread": outside_thread.id })),
+            (
+                "baton_queue",
+                json!({ "thread": outside_thread.id, "clear": true }),
+            ),
+        ] {
+            let (is_error, value) = tool_result(&server, tool, arguments);
+            assert!(is_error, "{tool}: {value}");
+            assert!(
+                value["error"].as_str().unwrap().contains("not_permitted"),
+                "{tool}: {value}"
+            );
+        }
+        let init = request(&server, 1, "initialize", json!({}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("1 project root(s)"), "{instructions}");
+    }
+
+    #[test]
+    fn a_project_allowlist_resolves_a_relative_thread_cwd_against_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let make = |cwd: &str| {
+            store
+                .create_thread(NewThread {
+                    title: cwd.to_string(),
+                    cwd: cwd.to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: Some("model-1".into()),
+                })
+                .unwrap()
+        };
+        let inside_thread = make("inside");
+        let outside_thread = make("outside");
+        let server = McpServer::new(store, dir.path().to_path_buf(), dir.path().to_path_buf())
+            .with_http()
+            .with_allowed_projects(crate::mcp::canonical_projects([inside.clone()]).unwrap());
+        let sent = tool_json(
+            &server,
+            "baton_send",
+            json!({ "thread": inside_thread.id, "text": "inside" }),
+        );
+        assert_eq!(sent["queued"], true, "{sent}");
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_send",
+            json!({ "thread": outside_thread.id, "text": "outside" }),
+        );
+        assert!(is_error, "{value}");
+        assert!(
+            value["error"].as_str().unwrap().contains("not_permitted"),
+            "{value}"
+        );
+    }
+
+    #[test]
+    fn canonical_projects_require_existing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let roots = crate::mcp::canonical_projects([dir.path().to_path_buf()]).unwrap();
+        assert_eq!(
+            roots,
+            vec![dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .to_string()]
+        );
+        assert!(crate::mcp::canonical_projects([file]).is_err());
+        assert!(crate::mcp::canonical_projects([dir.path().join("missing")]).is_err());
     }
 
     #[test]

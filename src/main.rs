@@ -1438,6 +1438,7 @@ fn main_result(started: Instant) -> Result<()> {
             goal,
             max_tasks,
             plan_file,
+            run_id,
             plan_only,
             list,
             all,
@@ -1762,7 +1763,7 @@ fn main_result(started: Instant) -> Result<()> {
                         let _ = std::io::stdout().flush();
                     }
                 };
-                orchestrate::run_with_progress(
+                orchestrate::run_with_progress_and_context(
                     &goal,
                     &cwd,
                     &home,
@@ -1774,6 +1775,8 @@ fn main_result(started: Instant) -> Result<()> {
                     permission_mode,
                     Some(&sink as &orchestrate::ProgressFn<'_>),
                     None,
+                    None,
+                    run_id.as_deref(),
                 )?
             } else if progress {
                 let sink = |event: orchestrate::OrchestrationProgress| {
@@ -1782,7 +1785,7 @@ fn main_result(started: Instant) -> Result<()> {
                         eprintln!("{line}");
                     }
                 };
-                orchestrate::run_with_progress(
+                orchestrate::run_with_progress_and_context(
                     &goal,
                     &cwd,
                     &home,
@@ -1794,9 +1797,11 @@ fn main_result(started: Instant) -> Result<()> {
                     permission_mode,
                     Some(&sink as &orchestrate::ProgressFn<'_>),
                     None,
+                    None,
+                    run_id.as_deref(),
                 )?
             } else {
-                orchestrate::run(
+                orchestrate::run_with_progress_and_context(
                     &goal,
                     &cwd,
                     &home,
@@ -1806,6 +1811,10 @@ fn main_result(started: Instant) -> Result<()> {
                     plan_path.as_deref(),
                     &store,
                     permission_mode,
+                    None,
+                    None,
+                    None,
+                    run_id.as_deref(),
                 )?
             };
             if stream_json {
@@ -3536,8 +3545,9 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
     // owner keep writing while this process polls, and avoids blocking a TUI
     // or host for the whole timeout.
     let store = BatonStore::open_read_only(&paths::baton_db_path())?;
-    let run_id = orchestrate::resolve_run_id(&store, run_id)?;
-    let short = &run_id[..8.min(run_id.len())];
+    let mut resolved = orchestrate::resolve_run_id_opt(&store, run_id)?;
+    let display_id = resolved.as_deref().unwrap_or(run_id);
+    let short: String = display_id.chars().take(8).collect();
     if json {
         // Keep stdout as one JSON object; a watcher can use this line as a
         // readiness signal before it settles the run.
@@ -3548,16 +3558,29 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
     let timeout = std::time::Duration::from_secs(timeout_seconds);
     let started = std::time::Instant::now();
     loop {
-        let run = store
-            .find_orchestration_runs(&run_id)?
-            .into_iter()
-            .find(|run| run.id == run_id)
-            .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
-        let settled = run.status != "running";
+        if resolved.is_none() {
+            resolved = orchestrate::resolve_run_id_opt(&store, run_id)?;
+        }
+        let run = match &resolved {
+            Some(id) => Some(
+                store
+                    .find_orchestration_runs(id)?
+                    .into_iter()
+                    .find(|run| run.id == *id)
+                    .ok_or_else(|| anyhow::anyhow!("run {id} disappeared"))?,
+            ),
+            None => None,
+        };
+        let status = run
+            .as_ref()
+            .map(|run| run.status.clone())
+            .unwrap_or_else(|| "starting".to_string());
+        let settled = status != "running" && run.is_some();
         let remaining = timeout.saturating_sub(started.elapsed());
         if settled || remaining.is_zero() {
+            let full_id = resolved.clone().unwrap_or_else(|| run_id.to_string());
             let report = if settled {
-                Some(orchestrate::report_from_rows(&store, cwd, &run_id)?)
+                Some(orchestrate::report_from_rows(&store, cwd, &full_id)?)
             } else {
                 None
             };
@@ -3566,8 +3589,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
                     Some(report) => orchestrate::to_json(report),
                     None => serde_json::json!({
                         "schema_version": orchestrate::SCHEMA_VERSION,
-                        "run_id": run_id,
-                        "status": run.status,
+                        "run_id": full_id,
+                        "status": status,
                         "timed_out": true,
                     }),
                 };
@@ -3576,7 +3599,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
                 }
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else if let Some(report) = &report {
-                println!("run {}  {}", &run_id[..8.min(run_id.len())], report.status);
+                let short: String = full_id.chars().take(8).collect();
+                println!("run {short}  {}", report.status);
                 println!("goal: {}", report.goal);
                 if let Some(summary) = report.summary.as_deref() {
                     println!("summary: {summary}");
@@ -3588,10 +3612,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
                     );
                 }
             } else {
-                println!(
-                    "run {}  running; timed out after {timeout_seconds}s",
-                    &run_id[..8.min(run_id.len())]
-                );
+                let short: String = full_id.chars().take(8).collect();
+                println!("run {short}  {status}; timed out after {timeout_seconds}s");
             }
             if !settled {
                 std::process::exit(1);
@@ -3601,7 +3623,6 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
         std::thread::sleep(remaining.min(std::time::Duration::from_millis(200)));
     }
 }
-
 /// One CLI-originated audit event. The environment is created on demand, so a
 /// first write still records a real installation id.
 fn cli_audit_event(

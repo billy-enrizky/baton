@@ -4380,6 +4380,7 @@ fn start_orchestration(
                 Some(&progress as &orchestrate::ProgressFn<'_>),
                 Some(cancel_for_run.as_ref()),
                 conversation_context.as_deref(),
+                None,
             )
         });
         let event = match result {

@@ -86,6 +86,12 @@ def main() -> int:
     parser.add_argument("--key-env", default="CODEX_ICA_API_KEY")
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     parser.add_argument("--require-live", action="store_true")
+    parser.add_argument(
+        "--async",
+        dest="asynchronous",
+        action="store_true",
+        help="Start with async=true, stop the MCP server, then wait for the detached run",
+    )
     args = parser.parse_args()
 
     binary = str(Path(args.binary).resolve())
@@ -171,29 +177,79 @@ def main() -> int:
             text=True,
         )
         rpc = Rpc(process)
+        server_stopped = False
+        async_pid = None
+        settled = False
+        start_return_ms = None
         try:
             rpc.call("initialize", {"protocolVersion": "2025-06-18"})
             tools = rpc.call("tools/list")["result"]["tools"]
             names = [tool["name"] for tool in tools]
             if "baton_orchestration_start" not in names:
                 raise RuntimeError("baton_orchestration_start is missing from tools/list")
+            start_arguments = {
+                "goal": "Run pwd in the worker",
+                "plan_file": "plan.json",
+                "confirm": True,
+                "timeout_seconds": 240,
+            }
+            if args.asynchronous:
+                start_arguments["async"] = True
+            started = time.monotonic()
             error, value = rpc.tool(
                 "baton_orchestration_start",
-                {
-                    "goal": "Run pwd in the worker",
-                    "plan_file": "plan.json",
-                    "confirm": True,
-                    "timeout_seconds": 240,
-                },
-                timeout=300,
+                start_arguments,
+                timeout=30 if args.asynchronous else 300,
             )
+            start_return_ms = round((time.monotonic() - started) * 1000)
             if error:
                 raise RuntimeError(f"baton_orchestration_start failed: {value}")
             refusal_error, refusal_value = rpc.tool(
                 "baton_orchestration_start",
                 {"goal": "must not start", "confirm": False},
             )
-            report = value.get("report") or {}
+            if args.asynchronous:
+                if value.get("async") is not True or value.get("status") != "starting":
+                    raise RuntimeError(f"async start did not return a starting run: {value}")
+                if value.get("report") is not None:
+                    raise RuntimeError(f"async start returned a report: {value}")
+                run_id = value.get("run_id")
+                if not isinstance(run_id, str) or not run_id:
+                    raise RuntimeError(f"async start returned no run id: {value}")
+                pid = value.get("pid")
+                async_pid = pid if isinstance(pid, int) else None
+                # Stop the server before waiting. A detached child keeps the
+                # run alive; the store is the only authority.
+                if process.stdin and not process.stdin.closed:
+                    process.stdin.close()
+                process.wait(timeout=20)
+                server_stopped = True
+                waited = run_command(
+                    [
+                        binary,
+                        "runs",
+                        "wait",
+                        run_id,
+                        "--timeout-seconds",
+                        "180",
+                        "--json",
+                    ],
+                    env=env,
+                    timeout=200,
+                )
+                try:
+                    report = json.loads(waited.stdout)
+                except json.JSONDecodeError as error_text:
+                    raise RuntimeError(
+                        f"runs wait did not return JSON: {error_text}: {waited.stderr}"
+                    ) from error_text
+                if waited.returncode != 0 or report.get("timed_out"):
+                    raise RuntimeError(
+                        f"detached run did not settle: rc={waited.returncode} {report}"
+                    )
+                settled = True
+            else:
+                report = value.get("report") or {}
             task = (report.get("tasks") or [{}])[0]
             worktree = ((task.get("worktree") or {}).get("path")) or ""
             text = task.get("text") or ""
@@ -204,8 +260,7 @@ def main() -> int:
             runs_json = json.loads(runs.stdout) if runs.returncode == 0 else {}
             ps = run_command([binary, "ps", "--json"], env=env)
             ps_json = json.loads(ps.stdout) if ps.returncode == 0 else {}
-            summary = {
-                "passed": (
+            common = (
                     value.get("started_by") == "mcp"
                     and bool(value.get("audit_request_id"))
                     and report.get("status") == "completed"
@@ -238,7 +293,21 @@ def main() -> int:
                     == "confirm must be true to start orchestration"
                     and len(runs_json.get("runs") or []) == 1
                     and ps_json.get("processes") == []
-                ),
+            )
+            if args.asynchronous:
+                common = (
+                    common
+                    and value.get("async") is True
+                    and value.get("status") == "starting"
+                    and start_return_ms < 5_000
+                    and server_stopped
+                    and report.get("run_id") == run_id
+                )
+            summary = {
+                "passed": common,
+                "async": args.asynchronous,
+                "start_return_ms": start_return_ms,
+                "server_stopped_before_wait": server_stopped,
                 "started_by": value.get("started_by"),
                 "audit_request_id": value.get("audit_request_id"),
                 "validation_refusal_error": refusal_value.get("error"),
@@ -253,12 +322,30 @@ def main() -> int:
                 "evidence": str(evidence),
             }
         finally:
-            process.stdin.close()
-            try:
-                process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            if args.asynchronous and async_pid and not settled:
+                # The probe is about to remove its temporary home and
+                # worktrees. Stop the detached child it started first.
+                try:
+                    os.kill(async_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                else:
+                    time.sleep(0.5)
+                    try:
+                        os.kill(async_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if process.poll() is None:
+                try:
+                    if process.stdin and not process.stdin.closed:
+                        process.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+                try:
+                    process.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
         (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(summary, indent=2))
         return 0 if summary["passed"] else 1

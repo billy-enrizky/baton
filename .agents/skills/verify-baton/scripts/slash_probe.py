@@ -290,9 +290,10 @@ def main() -> int:
         pump(master, 0.3, transcript)
         pump(master, 0.6, transcript)
         renamed = screen_text(transcript, args.width, args.height)
-        for value in ["Probe title", "renamed to Probe title"]:
-            if value not in renamed:
-                missing.append(f"rename: {value}")
+        if not any(line.strip() == "Probe title" for line in renamed.splitlines()):
+            missing.append("rename banner title")
+        if "renamed to Probe title" not in renamed:
+            missing.append("rename notice")
         (evidence / "rename-screen.txt").write_text(renamed + "\n")
         # Later steps expect the starter title, so put it back after proving
         # the rename reached both the banner and the notice.

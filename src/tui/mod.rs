@@ -17548,10 +17548,10 @@ fn handle_command(
             }
             let saved = {
                 let store = store.lock().unwrap();
-                if store.get_thread(&state.thread.id).ok().flatten().is_some() {
-                    store.rename_thread(&state.thread.id, &title)
-                } else {
-                    Ok(())
+                match store.get_thread(&state.thread.id) {
+                    Ok(Some(_)) => store.rename_thread(&state.thread.id, &title),
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
                 }
             };
             if let Err(error) = saved {

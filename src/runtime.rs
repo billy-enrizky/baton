@@ -1645,7 +1645,10 @@ async fn execute_turn(
 
     if thread_title == "New thread" {
         let title = derive_title(text);
-        store.lock().unwrap().rename_thread(thread_id, &title)?;
+        store
+            .lock()
+            .unwrap()
+            .rename_thread_if_placeholder(thread_id, &title)?;
     }
 
     let mut secret_values: Vec<&str> = config

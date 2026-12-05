@@ -281,9 +281,13 @@ def main() -> int:
             raise RuntimeError("TUI did not show its composer")
         pump(master, 3.0, transcript)
 
-        os.write(master, b"/rename Probe title")
+        os.write(master, b"/rename ")
+        pump(master, 0.4, transcript)
+        rename_hint = screen_text(transcript, args.width, args.height)
+        if "rename <title>" not in rename_hint:
+            missing.append("rename usage")
+        os.write(master, b"Probe title\r")
         pump(master, 0.3, transcript)
-        os.write(master, b"\r")
         pump(master, 0.6, transcript)
         renamed = screen_text(transcript, args.width, args.height)
         for value in ["Probe title", "renamed to Probe title"]:

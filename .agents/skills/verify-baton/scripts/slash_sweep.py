@@ -47,7 +47,7 @@ COMMANDS = [
     ("/mode", ["permission mode", "acceptEdits", "plan"]),
     ("/auth", ["billing mode", "1/12", "enter apply"]),
     ("/auth codex", ["codex billing", "subscription", "api"]),
-    ("/login", ["sign in |", "run claude auth login", "antigravity", "enter run"]),
+    ("/login", ["sign in |", "run claude auth login --claudeai", "antigravity", "enter run"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
     ("/settings", ["+ global", "default session mode", "enter apply"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),

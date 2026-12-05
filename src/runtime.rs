@@ -484,22 +484,13 @@ fn persist_tool_records(
     Ok(())
 }
 
-/// Builds one adapter per provider for a working directory. The spawners
-/// capture the directory because each provider CLI starts there; a host that
-/// serves one project reuses this set for every turn.
 /// Replaces a configured secret in every provider-originated text field before
-/// the event reaches the TUI, the `--json` stream, or the stored reply. Option
-/// and choice labels keep their text because an answer maps a label back to an
-/// option id, so rewriting one could change what a provider receives.
+/// the event reaches the TUI, the `--json` stream, or the stored reply.
+/// Question options always get their stable ids first, and a question or
+/// approval label, description, header, and summary are scrubbed like any
+/// other text. Each answer still routes by id, so the adapter keeps the raw
+/// provider label and a redacted screen cannot change what a provider receives.
 pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
-    if let TurnEvent::QuestionRequest { questions, .. } = event {
-        for question in questions.iter_mut() {
-            question.assign_option_ids();
-        }
-    }
-    if secrets.is_empty() {
-        return;
-    }
     fn scrub(value: &mut String, secrets: &[String]) {
         if let std::borrow::Cow::Owned(clean) = crate::redact::redact(value, secrets) {
             *value = clean;
@@ -510,12 +501,35 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
             scrub(value, secrets);
         }
     }
+    if let TurnEvent::QuestionRequest { questions, .. } = event {
+        for question in questions.iter_mut() {
+            question.assign_option_ids();
+            if !secrets.is_empty() {
+                scrub(&mut question.header, secrets);
+                scrub(&mut question.question, secrets);
+                for option in &mut question.options {
+                    scrub(&mut option.label, secrets);
+                    scrub(&mut option.description, secrets);
+                }
+            }
+        }
+    }
+    if secrets.is_empty() {
+        return;
+    }
     match event {
         TurnEvent::TextDelta { text } | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::ToolStarted { detail, .. } | TurnEvent::ToolCompleted { detail, .. } => {
             scrub_option(detail, secrets)
         }
-        TurnEvent::ApprovalRequest { summary, .. } => scrub(summary, secrets),
+        TurnEvent::ApprovalRequest {
+            summary, choices, ..
+        } => {
+            scrub(summary, secrets);
+            for choice in choices {
+                scrub(&mut choice.label, secrets);
+            }
+        }
         TurnEvent::PlanUpdated {
             explanation,
             entries,
@@ -2238,20 +2252,21 @@ mod tests {
     }
 
     #[test]
-    fn question_labels_keep_the_text_a_provider_sent() {
+    fn question_labels_are_redacted_and_keep_their_id() {
         use super::*;
-        let secrets = crate::redact::collect(["sk-live-abcdef123456"]);
+        let secret = "sk-live-abcdef123456";
+        let secrets = crate::redact::collect([secret]);
         let (respond, _answer) = tokio::sync::oneshot::channel();
         let mut event = TurnEvent::QuestionRequest {
             id: "q1".into(),
             questions: vec![crate::types::QuestionPrompt {
                 id: "p1".into(),
-                header: "Pick".into(),
-                question: "which key".into(),
+                header: format!("Pick {secret}"),
+                question: format!("which {secret}"),
                 options: vec![crate::types::QuestionOption {
                     id: String::new(),
-                    label: "sk-live-abcdef123456".into(),
-                    description: "option one".into(),
+                    label: format!("use {secret}"),
+                    description: format!("description {secret}"),
                 }],
                 allow_custom: false,
                 multi_select: false,
@@ -2260,11 +2275,46 @@ mod tests {
             respond,
         };
         redact_turn_event(&mut event, &secrets);
-        let rendered = format!("{event:?}");
-        assert!(
-            rendered.contains("sk-live-abcdef123456"),
-            "an option label maps back to an option id and must not be rewritten: {rendered}"
-        );
+        match event {
+            TurnEvent::QuestionRequest { questions, .. } => {
+                assert_eq!(questions[0].options[0].id, "option-0");
+                let rendered = format!("{questions:?}");
+                assert!(!rendered.contains(secret), "{rendered}");
+                assert!(rendered.contains(crate::redact::PLACEHOLDER), "{rendered}");
+            }
+            _ => panic!("expected a question event"),
+        }
+    }
+
+    #[test]
+    fn approval_choice_labels_are_redacted() {
+        use super::*;
+        let secret = "sk-live-abcdef123456";
+        let secrets = crate::redact::collect([secret]);
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        let mut event = TurnEvent::ApprovalRequest {
+            id: "a1".into(),
+            kind: "command".into(),
+            summary: format!("run with {secret}"),
+            choices: vec![crate::types::ApprovalChoice {
+                id: "accept".into(),
+                label: format!("allow {secret}"),
+                kind: "allow".into(),
+            }],
+            respond,
+        };
+        redact_turn_event(&mut event, &secrets);
+        match event {
+            TurnEvent::ApprovalRequest {
+                summary, choices, ..
+            } => {
+                assert!(!summary.contains(secret), "{summary}");
+                assert!(!choices[0].label.contains(secret), "{choices:?}");
+                assert_eq!(choices[0].id, "accept");
+                assert!(choices[0].label.contains(crate::redact::PLACEHOLDER));
+            }
+            _ => panic!("expected an approval event"),
+        }
     }
 
     #[test]

@@ -228,6 +228,7 @@ impl RemoteQuestions {
                         "header": prompt.header,
                         "question": prompt.question,
                         "options": prompt.options.iter().map(|option| json!({
+                            "id": option.id,
                             "label": option.label,
                             "description": option.description,
                         })).collect::<Vec<_>>(),
@@ -702,6 +703,18 @@ impl EnginePool {
     }
 }
 
+/// The configured keys a host removes from every provider event before a
+/// remote client sees it.
+fn event_secrets(home: &Path, root: &Path) -> Vec<String> {
+    let config = crate::config::resolve_config(home, root);
+    crate::redact::collect(
+        config
+            .providers
+            .values()
+            .filter_map(|provider| provider.api_key.as_deref()),
+    )
+}
+
 fn start_engine(
     store: Arc<Mutex<BatonStore>>,
     home: &Path,
@@ -713,13 +726,15 @@ fn start_engine(
     let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
     let approvals = Arc::new(Mutex::new(RemoteApprovals::default()));
     let questions = Arc::new(Mutex::new(RemoteQuestions::default()));
+    let event_secrets = event_secrets(home, root);
     // The host has no UI to consume engine events. Turn events are read to
     // keep remote interactions alive and to drop them when their turn ends.
     std::thread::spawn(move || for _ in engine_event_receiver {});
     let approval_sink = approvals.clone();
     let question_sink = questions.clone();
     std::thread::spawn(move || {
-        for (thread_id, event) in turn_event_receiver {
+        for (thread_id, mut event) in turn_event_receiver {
+            crate::runtime::redact_turn_event(&mut event, &event_secrets);
             match event {
                 crate::adapters::TurnEvent::ApprovalRequest {
                     id,
@@ -4106,6 +4121,51 @@ mod tests {
             1,
             "a replay does not write a second row"
         );
+    }
+
+    #[test]
+    fn remote_question_json_is_redacted_and_keeps_the_option_id() {
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let secret = "sk-live-abcdef123456";
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(r#"{{"codex":{{"api_key":"{secret}"}}}}"#),
+        )
+        .unwrap();
+        let secrets = event_secrets(home.path(), root.path());
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        let mut event = crate::adapters::TurnEvent::QuestionRequest {
+            id: "q-1".into(),
+            questions: vec![crate::types::QuestionPrompt {
+                id: "p1".into(),
+                header: "Pick".into(),
+                question: format!("which {secret}"),
+                options: vec![crate::types::QuestionOption {
+                    id: String::new(),
+                    label: format!("use {secret}"),
+                    description: format!("about {secret}"),
+                }],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            respond,
+        };
+        crate::runtime::redact_turn_event(&mut event, &secrets);
+        let (questions, respond) = match event {
+            crate::adapters::TurnEvent::QuestionRequest {
+                questions, respond, ..
+            } => (questions, respond),
+            _ => panic!("expected a question event"),
+        };
+        let mut pending = RemoteQuestions::default();
+        pending.insert("thread-1".into(), "q-1".into(), questions, respond);
+        let listed = pending.list(None);
+        let rendered = serde_json::to_string(&listed).unwrap();
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(rendered.contains(crate::redact::PLACEHOLDER), "{rendered}");
+        assert_eq!(listed[0]["questions"][0]["options"][0]["id"], "option-0");
     }
 
     #[test]

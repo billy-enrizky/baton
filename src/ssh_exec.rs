@@ -1,5 +1,5 @@
-//! Forwards one non-interactive exec turn to a remote host over the system
-//! OpenSSH client.
+//! Forwards a non-interactive exec turn or a spawn worker to a remote host
+//! over the system OpenSSH client.
 //!
 //! The remote host owns its own store, claim, and provider children. The local
 //! process starts no provider, opens no local store, and forwards only stdio
@@ -104,32 +104,97 @@ impl SshExec {
 
     /// The single string OpenSSH hands to the remote shell.
     pub fn remote_command(&self) -> String {
-        self.remote_argv()
-            .iter()
-            .map(|value| crate::resume::shell_quote(value))
-            .collect::<Vec<_>>()
-            .join(" ")
+        remote_command(&self.remote_argv())
     }
 
     /// Runs the system `ssh` client with inherited stdio. On success the code
     /// is the remote command's exit code because ssh exits with it.
     pub fn run(&self) -> Result<i32> {
-        validate_host(&self.host)?;
         if self.cwd.trim().is_empty() {
             bail!("--ssh needs a working directory");
         }
-        let command = self.remote_command();
-        let mut ssh = Command::new("ssh");
-        if let Some(config) = self.ssh_config.as_deref() {
-            ssh.arg("-F").arg(config);
-        }
-        let status = ssh
-            .arg(&self.host)
-            .arg(&command)
-            .status()
-            .with_context(|| format!("cannot run ssh for host {}", self.host))?;
-        Ok(status.code().unwrap_or(1))
+        run_remote(&self.host, self.ssh_config.as_deref(), &self.remote_argv())
     }
+}
+
+/// The flags one `spawn --ssh` worker forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshSpawn {
+    pub host: String,
+    pub remote_baton: String,
+    pub ssh_config: Option<String>,
+    pub cwd: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub yolo: bool,
+    pub full_auto: bool,
+    pub plan: bool,
+    pub json: bool,
+    pub claude_home: Option<String>,
+    pub codex_home: Option<String>,
+    pub prompt: String,
+}
+
+impl SshSpawn {
+    pub fn remote_argv(&self) -> Vec<String> {
+        let mut argv = vec![
+            self.remote_baton.clone(),
+            "spawn".to_string(),
+            "--cwd".to_string(),
+            self.cwd.clone(),
+        ];
+        push_option(&mut argv, "--provider", self.provider.as_deref());
+        push_option(&mut argv, "--model", self.model.as_deref());
+        push_option(&mut argv, "--effort", self.effort.as_deref());
+        if self.yolo {
+            argv.push("--yolo".to_string());
+        }
+        if self.full_auto {
+            argv.push("--full-auto".to_string());
+        }
+        if self.plan {
+            argv.push("--plan".to_string());
+        }
+        if self.json {
+            argv.push("--json".to_string());
+        }
+        push_option(&mut argv, "--claude-home", self.claude_home.as_deref());
+        push_option(&mut argv, "--codex-home", self.codex_home.as_deref());
+        argv.push("--".to_string());
+        argv.push(self.prompt.clone());
+        argv
+    }
+
+    pub fn run(&self) -> Result<i32> {
+        if self.cwd.trim().is_empty() {
+            bail!("--ssh needs a working directory");
+        }
+        run_remote(&self.host, self.ssh_config.as_deref(), &self.remote_argv())
+    }
+}
+
+/// The single string OpenSSH hands to the remote shell.
+pub fn remote_command(argv: &[String]) -> String {
+    argv.iter()
+        .map(|value| crate::resume::shell_quote(value))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_remote(host: &str, ssh_config: Option<&str>, argv: &[String]) -> Result<i32> {
+    validate_host(host)?;
+    let command = remote_command(argv);
+    let mut ssh = Command::new("ssh");
+    if let Some(config) = ssh_config {
+        ssh.arg("-F").arg(config);
+    }
+    let status = ssh
+        .arg(host)
+        .arg(&command)
+        .status()
+        .with_context(|| format!("cannot run ssh for host {host}"))?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn push_option(argv: &mut Vec<String>, flag: &str, value: Option<&str>) {
@@ -250,6 +315,59 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(lines, exec.remote_argv());
+    }
+
+    fn spawn(prompt: &str) -> SshSpawn {
+        SshSpawn {
+            host: "build-host".to_string(),
+            remote_baton: "baton".to_string(),
+            ssh_config: None,
+            cwd: "/srv/project".to_string(),
+            provider: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            full_auto: false,
+            plan: false,
+            json: false,
+            claude_home: None,
+            codex_home: None,
+            prompt: prompt.to_string(),
+        }
+    }
+
+    #[test]
+    fn ssh_spawn_forwards_the_worker_contract() {
+        let spawn = SshSpawn {
+            provider: Some("codex".to_string()),
+            model: Some("gpt-6".to_string()),
+            effort: Some("high".to_string()),
+            yolo: true,
+            json: true,
+            claude_home: Some("/home/u/.claude".to_string()),
+            ..spawn("build it")
+        };
+        assert_eq!(
+            spawn.remote_argv(),
+            vec![
+                "baton",
+                "spawn",
+                "--cwd",
+                "/srv/project",
+                "--provider",
+                "codex",
+                "--model",
+                "gpt-6",
+                "--effort",
+                "high",
+                "--yolo",
+                "--json",
+                "--claude-home",
+                "/home/u/.claude",
+                "--",
+                "build it",
+            ]
+        );
     }
 
     #[test]

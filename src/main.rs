@@ -202,6 +202,48 @@ fn main_result(started: Instant) -> Result<()> {
         let code = remote.run()?;
         std::process::exit(code);
     }
+    if let cli::Commands::Spawn {
+        ssh: Some(host),
+        prompt,
+        json,
+    } = &command
+    {
+        if cli.mode.is_some() {
+            anyhow::bail!("--mode applies to the interactive TUI; omit it for spawn");
+        }
+        if cli.thread.is_some() {
+            anyhow::bail!("spawn creates a new worker thread; omit --thread");
+        }
+        if cli.host_id.is_some() {
+            anyhow::bail!("--host-id cannot be combined with --ssh");
+        }
+        let prompt = prompt.join(" ");
+        if prompt.trim().is_empty() {
+            anyhow::bail!("usage: baton spawn [--ssh <host>] <task>");
+        }
+        let cwd_arg = cli
+            .cwd
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let remote = baton::ssh_exec::SshSpawn {
+            host: host.clone(),
+            remote_baton: baton::ssh_exec::remote_baton(),
+            ssh_config: baton::ssh_exec::ssh_config(),
+            cwd: cwd_arg,
+            provider: cli.provider.clone(),
+            model: cli.model.clone(),
+            effort: cli.effort.clone(),
+            yolo: cli.yolo,
+            full_auto: cli.full_auto,
+            plan: cli.plan,
+            json: *json,
+            claude_home: cli.claude_home.clone(),
+            codex_home: cli.codex_home.clone(),
+            prompt,
+        };
+        let code = remote.run()?;
+        std::process::exit(code);
+    }
     let home = paths::baton_home();
     config::validate_provider_overrides(&home)?;
     let requested_effort = match cli.effort.as_deref() {
@@ -876,7 +918,11 @@ fn main_result(started: Instant) -> Result<()> {
             }
             return Ok(());
         }
-        cli::Commands::Spawn { prompt, json } => {
+        cli::Commands::Spawn {
+            prompt,
+            ssh: _,
+            json,
+        } => {
             if cli.mode.is_some() {
                 anyhow::bail!("--mode applies to the interactive TUI; omit it for spawn");
             }

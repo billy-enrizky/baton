@@ -92,8 +92,8 @@ def serve_fake_host(path: Path, seen: dict) -> threading.Event:
                                     "header": "Features",
                                     "question": "Which features?",
                                     "options": [
-                                        {"label": "CI", "description": "Keep it fast"},
-                                        {"label": "Installer", "description": "Ship it"},
+                                        {"id": "option-0", "label": "CI", "description": "Keep it fast"},
+                                        {"id": "option-1", "label": "Installer", "description": "Ship it"},
                                     ],
                                     "allow_custom": False,
                                     "multi_select": False,
@@ -190,9 +190,9 @@ def main() -> int:
         checks["answer is reported"] = wait_for(
             master, "question q-1 answered (1 prompt(s))", 15, transcript, 120, 36
         )
-        checks["socket received the option label"] = seen.get("answer") == {
+        checks["socket received the option id"] = seen.get("answer") == {
             "request": "q-1",
-            "answers": {"features": "Installer"},
+            "answers": {"features": "option-1"},
         }
         checks["question leaves the view"] = wait_for(
             master, "question: Which features?", 2, transcript, 120, 36

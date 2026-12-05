@@ -12173,7 +12173,7 @@ fn handle_key(
                                 (
                                     question.request_id.clone(),
                                     prompt.id.clone(),
-                                    option.label.clone(),
+                                    option.id.clone(),
                                 )
                             })
                             .collect()
@@ -12420,10 +12420,10 @@ fn handle_key(
                     let index = digit.to_digit(10).unwrap_or(1) as usize - 1;
                     if let Some((request, choice)) = choices.get(index).cloned() {
                         answer_remote_approval(state, credential_for_call, request, choice);
-                    } else if let Some((request, prompt, label)) =
+                    } else if let Some((request, prompt, answer)) =
                         question_choices.get(index).cloned()
                     {
-                        answer_remote_question(state, credential_for_call, request, prompt, label);
+                        answer_remote_question(state, credential_for_call, request, prompt, answer);
                     }
                 }
                 _ => {
@@ -13734,13 +13734,13 @@ fn answer_remote_question(
     credential: crate::attach::PairingCredential,
     request_id: String,
     prompt_id: String,
-    label: String,
+    answer: String,
 ) {
     let home = state.home.clone();
     let sender = state.remote_sender.clone();
     std::thread::spawn(move || {
         let key = uuid::Uuid::new_v4().to_string();
-        let answers = serde_json::json!({ prompt_id: label });
+        let answers = serde_json::json!({ prompt_id: answer });
         let result = crate::attach::answer_questions(
             &home,
             &credential,
@@ -36816,12 +36816,12 @@ mod tests {
                     question: "Which features?".into(),
                     options: vec![
                         crate::attach::RemoteQuestionOption {
-                            id: String::new(),
+                            id: "option-0".into(),
                             label: "CI".into(),
                             description: String::new(),
                         },
                         crate::attach::RemoteQuestionOption {
-                            id: String::new(),
+                            id: "option-1".into(),
                             label: "Installer".into(),
                             description: String::new(),
                         },

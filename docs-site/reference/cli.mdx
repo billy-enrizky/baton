@@ -192,7 +192,7 @@ The table rejects updates and deletes. A grant mint or revoke commits with its a
 | `orchestration.settle` | `local_cli` for normal completion or `baton runs settle`, `mcp_stdio` or `mcp_http` for MCP settlement, or `tui` for TUI settlement | `admin` | Run id | Normal completion writes the terminal status and this row in one transaction. | A refused settlement writes no row. A later normal completion cannot overwrite an operator settlement. |
 | `memory.add`, `memory.remove`, `memory.clear` | `local_cli` | `settings` | Memory id or scope | Same transaction as the memory change | A refused change writes no row. |
 | `grant.renew` | `local_cli` | `admin` | Grant id | When the host renews a live grant | A refused renewal writes no row. |
-| `thread.fork`, `queue.clear` | `mcp_stdio` over stdio or `mcp_http` over HTTP | `admin` | Thread id | With the mutation | Baton records the stdio spawner or HTTP bearer as the confirming authority. |
+| `thread.fork`, `queue.clear` | `mcp_stdio` over stdio or `mcp_http` over HTTP | `admin` audit classification; an HTTP `operate` token may fork, while queue clear needs admin | Thread id | With the mutation | Baton records the stdio spawner or HTTP bearer as the confirming authority. |
 
 Follow-up and TUI `/worktree` run completion, abandonment, `baton default` and `baton auth` config writes, and hand-edited config files remain unaudited.
 

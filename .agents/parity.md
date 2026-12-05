@@ -52,7 +52,7 @@ The product problem is: a terminal user should be able to start, supervise, reco
 | T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `19b56b9093cd575abc317d7f03a50d0ddd77c028` |
 | Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `5af49280673db0602f36c0ce717e33d0fb9a83ac` |
 | Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `a4f5ee362b77f5d11d0ddd4a82d408f2d8fe08dc` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `727ec34e5dce1a173349b7ee04faba7ccbac880c` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `c1c28308b22de1a820d88e20a7d1cd0f326239bb` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-05. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 

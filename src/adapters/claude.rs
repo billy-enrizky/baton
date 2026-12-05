@@ -281,6 +281,7 @@ fn question_prompts(tool_input: &Value) -> Vec<QuestionPrompt> {
                                 .unwrap_or(label)
                                 .to_string();
                             Some(QuestionOption {
+                                id: String::new(),
                                 label: label.to_string(),
                                 description,
                             })
@@ -312,10 +313,18 @@ fn question_response(tool_input: &Value, answers: &[QuestionAnswer]) -> Value {
     let prompts = question_prompts(tool_input);
     let mut map = serde_json::Map::new();
     for answer in answers {
-        if answer.answers.is_empty() || !prompts.iter().any(|prompt| prompt.id == answer.id) {
+        let Some(prompt) = prompts.iter().find(|prompt| prompt.id == answer.id) else {
+            continue;
+        };
+        if answer.answers.is_empty() {
             continue;
         }
-        map.insert(answer.id.clone(), json!(answer.answers.join(", ")));
+        let values: Vec<&str> = answer
+            .answers
+            .iter()
+            .map(|value| prompt.answer_label(value))
+            .collect();
+        map.insert(answer.id.clone(), json!(values.join(", ")));
     }
     json!({
         "behavior": "allow",
@@ -727,6 +736,27 @@ impl BatonAdapter for ClaudeAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn question_response_resolves_a_stable_option_id() {
+        let input = json!({
+            "questions": [
+                {
+                    "question": "Pick one",
+                    "options": [
+                        { "label": "Alpha", "description": "First" },
+                        { "label": "Beta", "description": "Second" }
+                    ]
+                }
+            ]
+        });
+        let answers = vec![QuestionAnswer {
+            id: "Pick one".into(),
+            answers: vec!["option-1".into()],
+        }];
+        let response = question_response(&input, &answers);
+        assert_eq!(response["updatedInput"]["answers"]["Pick one"], "Beta");
+    }
+
     use super::*;
 
     #[test]

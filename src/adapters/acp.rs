@@ -438,6 +438,7 @@ fn xai_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                                 .unwrap_or(label)
                                 .to_string();
                             Some(QuestionOption {
+                                id: String::new(),
                                 label: label.to_string(),
                                 description,
                             })
@@ -447,6 +448,7 @@ fn xai_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                 .unwrap_or_default();
             if options.is_empty() {
                 options.push(QuestionOption {
+                    id: String::new(),
                     label: "OK".into(),
                     description: "Continue".into(),
                 });
@@ -472,7 +474,12 @@ fn xai_question_response(questions: &[QuestionPrompt], answers: &[QuestionAnswer
     for question in questions {
         if let Some(answer) = answers.iter().find(|answer| answer.id == question.id) {
             if !answer.answers.is_empty() {
-                map.insert(question.question.clone(), json!(answer.answers));
+                let values: Vec<&str> = answer
+                    .answers
+                    .iter()
+                    .map(|value| question.answer_label(value))
+                    .collect();
+                map.insert(question.question.clone(), json!(values));
             }
         }
     }
@@ -570,6 +577,7 @@ fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
     let options: Vec<QuestionOption> = antigravity_question_choices(params)
         .into_iter()
         .map(|(label, _)| QuestionOption {
+            id: String::new(),
             description: label.clone(),
             label,
         })
@@ -605,6 +613,7 @@ fn antigravity_question_response(
     else {
         return cancelled;
     };
+    let answer = question.answer_label(answer);
     let choices = antigravity_question_choices(params);
     let option_id = choices
         .iter()
@@ -1657,7 +1666,7 @@ mod tests {
         xai_question_prompts, xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent,
         ACP_CLIENT_FILE_MAX_BYTES,
     };
-    use crate::types::{ApprovalDecision, QuestionAnswer, QuestionPrompt};
+    use crate::types::{ApprovalDecision, QuestionAnswer, QuestionOption, QuestionPrompt};
     use serde_json::json;
 
     #[tokio::test]
@@ -2078,6 +2087,24 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_question_response_resolves_a_stable_option_id() {
+        let params = json!({
+            "toolCall": { "toolCallId": "interaction_1", "title": "Pick" },
+            "options": [
+                { "optionId": "A", "name": "Alpha" },
+                { "optionId": "B", "name": "Beta" }
+            ]
+        });
+        let questions = antigravity_question_prompts(&params);
+        let answers = vec![QuestionAnswer {
+            id: "interaction_1".into(),
+            answers: vec!["option-1".into()],
+        }];
+        let response = antigravity_question_response(&params, &questions, &answers);
+        assert_eq!(response["outcome"]["optionId"], "B");
+    }
+
+    #[test]
     fn antigravity_question_response_refuses_an_ambiguous_label() {
         let params = json!({
             "options": [
@@ -2193,6 +2220,25 @@ mod tests {
         );
         let cancelled = xai_question_response(&questions, &[]);
         assert_eq!(cancelled["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn xai_question_response_resolves_a_stable_option_id() {
+        let questions = vec![QuestionPrompt {
+            id: "scope".into(),
+            header: "Question".into(),
+            question: "Which scope?".into(),
+            options: vec![QuestionOption::with_id("option-0", "Workspace", "")],
+            allow_custom: false,
+            multi_select: false,
+            secret: false,
+        }];
+        let answers = vec![QuestionAnswer {
+            id: "scope".into(),
+            answers: vec!["option-0".into()],
+        }];
+        let response = xai_question_response(&questions, &answers);
+        assert_eq!(response["answers"]["Which scope?"][0], "Workspace");
     }
 
     #[test]

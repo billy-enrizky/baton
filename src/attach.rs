@@ -447,6 +447,7 @@ impl AttachAnswer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteQuestionOption {
+    pub id: String,
     pub label: String,
     pub description: String,
 }
@@ -526,6 +527,11 @@ impl AttachQuestions {
                                     .ok_or_else(|| anyhow::anyhow!("host option has no {name}"))
                             };
                             Ok(RemoteQuestionOption {
+                                id: prompt
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
                                 label: field("label")?.to_string(),
                                 description: field("description").unwrap_or_default().to_string(),
                             })
@@ -571,6 +577,7 @@ impl AttachQuestions {
                     "header": prompt.header,
                     "question": prompt.question,
                     "options": prompt.options.iter().map(|option| json!({
+                        "id": option.id,
                         "label": option.label,
                         "description": option.description,
                     })).collect::<Vec<_>>(),

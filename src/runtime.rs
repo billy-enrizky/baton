@@ -492,6 +492,11 @@ fn persist_tool_records(
 /// and choice labels keep their text because an answer maps a label back to an
 /// option id, so rewriting one could change what a provider receives.
 pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
+    if let TurnEvent::QuestionRequest { questions, .. } = event {
+        for question in questions.iter_mut() {
+            question.assign_option_ids();
+        }
+    }
     if secrets.is_empty() {
         return;
     }
@@ -2195,6 +2200,44 @@ mod tests {
     }
 
     #[test]
+    fn question_options_get_stable_ids_without_secrets() {
+        use super::*;
+        let (respond, _answer) = tokio::sync::oneshot::channel();
+        let mut event = TurnEvent::QuestionRequest {
+            id: "q1".into(),
+            questions: vec![crate::types::QuestionPrompt {
+                id: "p1".into(),
+                header: "Pick".into(),
+                question: "which".into(),
+                options: vec![
+                    crate::types::QuestionOption {
+                        id: String::new(),
+                        label: "one".into(),
+                        description: String::new(),
+                    },
+                    crate::types::QuestionOption {
+                        id: String::new(),
+                        label: "two".into(),
+                        description: String::new(),
+                    },
+                ],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            respond,
+        };
+        redact_turn_event(&mut event, &[]);
+        match event {
+            TurnEvent::QuestionRequest { questions, .. } => {
+                assert_eq!(questions[0].options[0].id, "option-0");
+                assert_eq!(questions[0].options[1].id, "option-1");
+            }
+            _ => panic!("expected a question event"),
+        }
+    }
+
+    #[test]
     fn question_labels_keep_the_text_a_provider_sent() {
         use super::*;
         let secrets = crate::redact::collect(["sk-live-abcdef123456"]);
@@ -2206,6 +2249,7 @@ mod tests {
                 header: "Pick".into(),
                 question: "which key".into(),
                 options: vec![crate::types::QuestionOption {
+                    id: String::new(),
                     label: "sk-live-abcdef123456".into(),
                     description: "option one".into(),
                 }],

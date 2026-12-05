@@ -325,6 +325,7 @@ fn form_question_prompts(form: &Value) -> Vec<QuestionPrompt> {
                                 .unwrap_or(label)
                                 .to_string();
                             Some(QuestionOption {
+                                id: String::new(),
                                 label: label.to_string(),
                                 description,
                             })
@@ -337,10 +338,12 @@ fn form_question_prompts(form: &Value) -> Vec<QuestionPrompt> {
             let options = if field_type == "boolean" {
                 vec![
                     QuestionOption {
+                        id: String::new(),
                         label: "Yes".into(),
                         description: "true".into(),
                     },
                     QuestionOption {
+                        id: String::new(),
                         label: "No".into(),
                         description: "false".into(),
                     },
@@ -363,6 +366,33 @@ fn form_question_prompts(form: &Value) -> Vec<QuestionPrompt> {
         .collect()
 }
 
+/// Maps an option id back to the value or label the form field expects.
+fn form_answer_value(field: &Value, value: &str) -> String {
+    let Some(index) = value
+        .strip_prefix("option-")
+        .and_then(|value| value.parse::<usize>().ok())
+    else {
+        return value.to_string();
+    };
+    if let Some(option) = field
+        .get("options")
+        .and_then(Value::as_array)
+        .and_then(|options| options.get(index))
+    {
+        if let Some(provider_value) = option
+            .get("value")
+            .or_else(|| option.get("label"))
+            .and_then(Value::as_str)
+        {
+            return provider_value.to_string();
+        }
+    }
+    if field.get("type").and_then(Value::as_str) == Some("boolean") {
+        return if index == 0 { "Yes" } else { "No" }.to_string();
+    }
+    value.to_string()
+}
+
 /// Builds the `answer` map for `POST .../form/:formID/reply`. A multi-select
 /// field answers with an array and every other field answers with one string.
 fn form_answer(form: &Value, answers: &[QuestionAnswer]) -> Value {
@@ -381,7 +411,7 @@ fn form_answer(form: &Value, answers: &[QuestionAnswer]) -> Value {
             .answers
             .iter()
             .filter(|value| !value.trim().is_empty())
-            .map(|value| json!(value))
+            .map(|value| json!(form_answer_value(field, value)))
             .collect();
         if values.is_empty() {
             continue;
@@ -1173,6 +1203,23 @@ mod tests {
             prompts[2].header, "Question 3",
             "a missing title still names the question"
         );
+    }
+
+    #[test]
+    fn form_answer_resolves_a_stable_option_id() {
+        let answers = vec![
+            QuestionAnswer {
+                id: "q0".into(),
+                answers: vec!["option-1".into()],
+            },
+            QuestionAnswer {
+                id: "q1".into(),
+                answers: vec!["option-0".into()],
+            },
+        ];
+        let answer = form_answer(&form(), &answers);
+        assert_eq!(answer["q0"], json!(["Blue"]));
+        assert_eq!(answer["q1"], "Yes");
     }
 
     #[test]

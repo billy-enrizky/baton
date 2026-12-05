@@ -240,8 +240,8 @@ pub fn question_answer_payload(
                     answer
                         .answers
                         .iter()
-                        .filter(|value| prompt.options.iter().any(|option| &option.label == *value))
-                        .map(String::as_str)
+                        .filter_map(|value| prompt.option_for_answer(value))
+                        .map(|option| option.label.as_str())
                         .collect()
                 })
                 .unwrap_or_default();
@@ -289,10 +289,12 @@ mod tests {
                 question: "Which language?".into(),
                 options: vec![
                     crate::types::QuestionOption {
+                        id: String::new(),
                         label: "Rust".into(),
                         description: String::new(),
                     },
                     crate::types::QuestionOption {
+                        id: String::new(),
                         label: "Go".into(),
                         description: String::new(),
                     },
@@ -332,6 +334,39 @@ mod tests {
         );
         assert_eq!(payload["answers"][1]["custom"], true);
         assert!(!payload.to_string().contains("a secret"));
+    }
+
+    #[test]
+    fn question_answer_payload_records_the_label_for_an_option_id() {
+        let mut prompt = QuestionPrompt {
+            id: "language".into(),
+            header: "Language".into(),
+            question: "Which language?".into(),
+            options: vec![
+                crate::types::QuestionOption {
+                    id: String::new(),
+                    label: "Rust".into(),
+                    description: String::new(),
+                },
+                crate::types::QuestionOption {
+                    id: String::new(),
+                    label: "Go".into(),
+                    description: String::new(),
+                },
+            ],
+            allow_custom: false,
+            multi_select: false,
+            secret: false,
+        };
+        prompt.assign_option_ids();
+        let answers = vec![QuestionAnswer {
+            id: "language".into(),
+            answers: vec!["option-1".into()],
+        }];
+        let payload = question_answer_payload("req-1", &[prompt], &answers);
+        assert_eq!(payload["answers"][0]["options"][0], "Go");
+        assert_eq!(payload["answers"][0]["custom"], false);
+        assert!(!payload.to_string().contains("option-1"));
     }
 
     #[test]

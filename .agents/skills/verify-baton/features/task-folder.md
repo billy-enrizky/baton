@@ -44,4 +44,5 @@ The real, rollback, and three mutant configs must finish with `all task folder c
 - A dirty source repository is refused, not snapshotted. Commit or stash first.
 - The branch must be free in every repository; a pre-existing branch in any one refuses the whole plan.
 - Checkout names use the repository basename, so `org-a/api` and `org-b/api` become `api` and `api-2`.
+- Removal trusts the scanned folder and each checkout's actual Git source and branch, not the marker. A hand-edited marker that names an outside directory or another branch is refused before anything is removed.
 - `/worktree --repo` skips the source repository's `baton.json` setup. Per-repository setup is a later slice.

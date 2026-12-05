@@ -762,7 +762,7 @@ pub fn clean_managed(
                 });
                 continue;
             }
-            match remove_task_folder(&record, force) {
+            match remove_task_folder(&entry.path, &record, force) {
                 Ok(removal) => {
                     cleanup.warnings.extend(removal.warnings);
                     cleanup.removed.push(entry);
@@ -1203,46 +1203,76 @@ fn task_folder_status(record: &TaskFolderRecord) -> (bool, bool, Option<String>)
     (dirty, merged, error)
 }
 
-/// Removes every checkout and branch, then the marker and folder. The caller
-/// decides whether dirty or unmerged work is allowed; this function does not
-/// re-check, so a force clean always makes progress.
-pub fn remove_task_folder(record: &TaskFolderRecord, force: bool) -> Result<TaskFolderRemoval> {
+/// Removes every checkout and branch, then the folder. The folder comes from
+/// the managed scan, never from the marker. Each checkout must be a direct
+/// child of that folder and a worktree of the source and branch the marker
+/// names, so a hand-edited marker cannot delete another directory or branch.
+pub fn remove_task_folder(
+    folder: &Path,
+    record: &TaskFolderRecord,
+    force: bool,
+) -> Result<TaskFolderRemoval> {
+    let folder_canonical = folder
+        .canonicalize()
+        .with_context(|| format!("cannot resolve task folder {}", folder.display()))?;
     let mut removal = TaskFolderRemoval::default();
     for repo in &record.repositories {
-        let source = Path::new(&repo.source);
-        let path = Path::new(&repo.path);
-        if path.exists() {
-            let mut args = vec!["worktree", "remove"];
-            if force {
-                args.push("--force");
-            }
-            args.push(&repo.path);
-            if let Err(error) = git(source, &args) {
-                bail!("cannot remove {}: {error}", repo.path);
-            }
-            removal.removed.push(repo.path.clone());
+        let checkout = Path::new(&repo.path);
+        if !checkout.exists() {
+            removal.warnings.push(format!(
+                "checkout {} is missing; its branch is left in {}",
+                repo.path, repo.source
+            ));
+            continue;
         }
-        if git(
-            source,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("refs/heads/{}", record.branch),
-            ],
-        )
-        .is_ok()
-        {
-            let flag = if force { "-D" } else { "-d" };
-            if let Err(error) = git(source, &["branch", flag, &record.branch]) {
-                removal.warnings.push(format!(
-                    "removed {} but could not delete branch {} in {}: {error}",
-                    repo.path, record.branch, repo.source
-                ));
-            }
+        let checkout_canonical = checkout
+            .canonicalize()
+            .with_context(|| format!("cannot resolve checkout {}", repo.path))?;
+        if checkout_canonical.parent() != Some(folder_canonical.as_path()) {
+            bail!(
+                "task folder marker names checkout {} outside {}",
+                repo.path,
+                folder.display()
+            );
+        }
+        let source = Path::new(&repo.source);
+        let source_canonical = source
+            .canonicalize()
+            .with_context(|| format!("cannot resolve source repository {}", repo.source))?;
+        let actual_source = repo_root_of_worktree(checkout)
+            .ok_or_else(|| anyhow::anyhow!("{} is not a git worktree", repo.path))?;
+        if actual_source.canonicalize().ok().as_deref() != Some(source_canonical.as_path()) {
+            bail!(
+                "checkout {} is not a worktree of {}",
+                repo.path,
+                repo.source
+            );
+        }
+        let actual_branch = git(checkout, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+        if actual_branch != record.branch {
+            bail!(
+                "checkout {} is on {actual_branch}, not {}",
+                repo.path,
+                record.branch
+            );
+        }
+        let mut args = vec!["worktree", "remove"];
+        if force {
+            args.push("--force");
+        }
+        args.push(&repo.path);
+        if let Err(error) = git(source, &args) {
+            bail!("cannot remove {}: {error}", repo.path);
+        }
+        removal.removed.push(repo.path.clone());
+        let flag = if force { "-D" } else { "-d" };
+        if let Err(error) = git(source, &["branch", flag, &record.branch]) {
+            removal.warnings.push(format!(
+                "removed {} but could not delete branch {} in {}: {error}",
+                repo.path, record.branch, repo.source
+            ));
         }
     }
-    let folder = Path::new(&record.path);
-    let _ = std::fs::remove_file(folder.join(TASK_FOLDER_MARKER));
     std::fs::remove_dir_all(folder)
         .with_context(|| format!("cannot remove task folder {}", folder.display()))?;
     if let Some(parent) = folder.parent() {
@@ -1439,6 +1469,50 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(names, ["api", "api-2"]);
+    }
+
+    #[test]
+    fn task_folder_refuses_a_tampered_marker_before_removing_anything() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-6",
+            "Tampered task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let folder = Path::new(&record.path).to_path_buf();
+
+        let mut tampered = record.clone();
+        tampered.repositories[0].path = first.path().display().to_string();
+        write_task_folder_marker(&folder, &tampered).unwrap();
+        let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(cleanup.skipped[0].reason.contains("outside"), "{cleanup:?}");
+        assert!(folder.exists());
+        assert!(first.path().exists());
+
+        let source_branch = git(first.path(), &["branch", "--show-current"]).unwrap();
+        let mut tampered = record.clone();
+        tampered.branch = source_branch.clone();
+        write_task_folder_marker(&folder, &tampered).unwrap();
+        let cleanup = clean_managed(home.path(), None, true, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(cleanup.skipped[0].reason.contains("is on"), "{cleanup:?}");
+        assert!(git(
+            first.path(),
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{source_branch}"),
+            ],
+        )
+        .is_ok());
+        assert!(folder.exists());
     }
 
     #[test]

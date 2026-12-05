@@ -433,7 +433,11 @@ impl WorktreeTarget {
                 let _ = crate::worktree::remove(worktree);
             }
             Self::TaskFolder(record) => {
-                let _ = crate::worktree::remove_task_folder(record, true);
+                let _ = crate::worktree::remove_task_folder(
+                    std::path::Path::new(&record.path),
+                    record,
+                    true,
+                );
             }
         }
     }

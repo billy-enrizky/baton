@@ -1860,13 +1860,8 @@ fn main_result(started: Instant) -> Result<()> {
             }) = command
             {
                 let run_id = uuid::Uuid::new_v4().to_string();
-                let plan = worktree::plan_task_folder(
-                    &home,
-                    &run_id,
-                    &title,
-                    &repo,
-                    branch.as_deref(),
-                )?;
+                let plan =
+                    worktree::plan_task_folder(&home, &run_id, &title, &repo, branch.as_deref())?;
                 let record = worktree::create_task_folder(plan)?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&record)?);

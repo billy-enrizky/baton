@@ -526,13 +526,19 @@ impl AttachQuestions {
                                     .and_then(Value::as_str)
                                     .ok_or_else(|| anyhow::anyhow!("host option has no {name}"))
                             };
+                            let label = field("label")?;
+                            // A host before the option-id change sends no id;
+                            // fall back to the label so an older host still
+                            // answers by the value it knows.
+                            let id = option
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                                .unwrap_or(label)
+                                .to_string();
                             Ok(RemoteQuestionOption {
-                                id: prompt
-                                    .get("id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                label: field("label")?.to_string(),
+                                id,
+                                label: label.to_string(),
                                 description: field("description").unwrap_or_default().to_string(),
                             })
                         })
@@ -1417,6 +1423,39 @@ mod tests {
         assert!(text.contains("multi-select"), "{text}");
         assert!(!text.contains('\u{1b}'), "{text}");
         assert_eq!(questions.json()["questions"][0]["request_id"], "question-1");
+    }
+
+    #[test]
+    fn questions_response_keeps_each_option_id_and_falls_back_for_an_old_host() {
+        let response = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": QUESTIONS_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "questions": [{
+                    "request_id": "question-1",
+                    "thread_id": "thread",
+                    "questions": [{
+                        "id": "features",
+                        "header": "Features",
+                        "question": "Which features?",
+                        "options": [
+                            {"id":"option-0","label":"CI","description":""},
+                            {"label":"Installer","description":""}
+                        ],
+                        "allow_custom": false,
+                        "multi_select": false,
+                        "secret": false
+                    }]
+                }]
+            }
+        });
+        let questions = AttachQuestions::from_response(&response).unwrap();
+        let options = &questions.questions[0].questions[0].options;
+        assert_eq!(options[0].id, "option-0");
+        assert_eq!(options[0].label, "CI");
+        assert_eq!(options[1].id, "Installer");
     }
 
     #[test]

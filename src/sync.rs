@@ -678,17 +678,19 @@ fn skill_description(path: &Path) -> Option<String> {
     if lines.next()?.trim() != "---" {
         return None;
     }
+    let mut front = Vec::new();
     for line in lines.take(60) {
-        let line = line.trim();
-        if line == "---" {
+        if line.trim_end() == "---" {
             break;
         }
-        if let Some(rest) = line.strip_prefix("description:") {
-            let value = crate::frontmatter::scalar_value(rest)?;
-            return Some(value.chars().take(160).collect());
-        }
+        front.push(line);
     }
-    None
+    let value = crate::frontmatter::value_from_lines(&front, "description")?;
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.chars().take(160).collect())
 }
 
 fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<DiscoveredSkill>) {
@@ -1295,6 +1297,35 @@ mod tests {
             .unwrap()
             .description
             .is_none());
+    }
+
+    #[test]
+    fn skill_description_reads_a_folded_or_literal_block() {
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let folded = claude.path().join("folded");
+        std::fs::create_dir_all(&folded).unwrap();
+        std::fs::write(
+            folded.join("SKILL.md"),
+            "---\ndescription: >\n  Summarize a change\n  quickly\n---\nbody\n",
+        )
+        .unwrap();
+        let literal = claude.path().join("literal");
+        std::fs::create_dir_all(&literal).unwrap();
+        std::fs::write(
+            literal.join("SKILL.md"),
+            "---\ndescription: |\n  Summarize a change\n  quickly\n---\nbody\n",
+        )
+        .unwrap();
+        let skills = scan_skill_roots(claude.path(), codex.path());
+        for name in ["folded", "literal"] {
+            let skill = skills.iter().find(|skill| skill.name == name).unwrap();
+            assert_eq!(
+                skill.description.as_deref(),
+                Some("Summarize a change quickly"),
+                "{name}"
+            );
+        }
     }
 
     #[test]

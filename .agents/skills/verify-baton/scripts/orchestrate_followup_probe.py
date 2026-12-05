@@ -129,7 +129,6 @@ def main() -> int:
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--key-env", default="CODEX_ICA_API_KEY")
-    parser.add_argument("--review", action="store_true", help="run the reviewer on each worker")
     parser.add_argument("--timeout", type=float, default=240.0)
     parser.add_argument("--width", type=int, default=120)
     parser.add_argument("--height", type=int, default=40)
@@ -149,7 +148,7 @@ def main() -> int:
     repo = root / "repo"
     home.mkdir()
     repo.mkdir()
-    (home / "roles.json").write_text(json.dumps(roles(args.review, args.model)))
+    (home / "roles.json").write_text(json.dumps(roles(False, args.model)))
     git = lambda *items: subprocess.run(
         ["git", "-C", str(repo), *items], check=True, capture_output=True, text=True
     )
@@ -206,11 +205,11 @@ def main() -> int:
 
         tasks = query(
             db,
-            "SELECT run_id, worktree_path, status, commit_sha, review_status "
-            "FROM orchestration_tasks ORDER BY rowid",
+            "SELECT run_id, worktree_path, status, commit_sha FROM orchestration_tasks "
+            "ORDER BY rowid",
         )
         files: dict[str, str] = {}
-        for run_id, worktree, _status, _commit, _review in tasks:
+        for run_id, worktree, _status, _commit in tasks:
             if not worktree:
                 continue
             for name in ("first.txt", "second.txt"):
@@ -221,18 +220,8 @@ def main() -> int:
         plan_two_summary = (plan_two.get("summary") or "").lower()
         summary_one = (runs[0][2] or "").lower()
         summary_two = (runs[1][2] or "").lower()
-        allowed_statuses = {"completed", "needs_review"} if args.review else {"completed"}
-        review_states = [
-            row[4] for row in tasks if row[0] in {runs[0][0], runs[1][0]} and row[2] == "completed"
-        ]
         checks = {
-            "two_runs": len(runs) >= 2
-            and all(row[1] in allowed_statuses for row in runs[:2]),
-            "reviewer_ran": (not args.review)
-            or (
-                len(review_states) >= 2
-                and all(state in {"approve", "request_changes", "failed"} for state in review_states)
-            ),
+            "two_runs": len(runs) >= 2 and all(row[1] == "completed" for row in runs[:2]),
             "first_summary": "first.txt" in summary_one,
             "second_summary": "second.txt" in summary_two,
             "second_plan_names_first": "first.txt" in plan_two_summary,

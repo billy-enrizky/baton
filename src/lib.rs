@@ -48,6 +48,7 @@ pub mod serve;
 pub mod skill_dispatch;
 pub mod skills;
 pub mod snooze;
+pub mod ssh_exec;
 pub mod status;
 pub mod store;
 pub mod sync;

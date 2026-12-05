@@ -91,6 +91,9 @@ pub enum Commands {
     /// Run a prompt non-interactively and print the result
     Exec {
         prompt: Vec<String>,
+        /// Run this turn on a remote host over SSH (the host needs baton on PATH)
+        #[arg(long, value_name = "HOST")]
+        ssh: Option<String>,
         /// Emit a JSON result object instead of plain text
         #[arg(long)]
         json: bool,
@@ -1249,6 +1252,29 @@ mod tests {
                 assert_eq!(text, vec!["Use", "tabs"]);
             }
             _ => panic!("expected memories add"),
+        }
+    }
+
+    #[test]
+    fn exec_accepts_ssh() {
+        let cli = Cli::try_parse_from(["baton", "exec", "--ssh", "build-host", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { ssh, prompt, .. }) => {
+                assert_eq!(ssh.as_deref(), Some("build-host"));
+                assert_eq!(prompt, vec!["hi".to_string()]);
+            }
+            _ => panic!("expected the exec command"),
+        }
+    }
+
+    #[test]
+    fn exec_accepts_a_prompt_after_the_separator() {
+        let cli = Cli::try_parse_from(["baton", "exec", "--", "-hello"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { prompt, .. }) => {
+                assert_eq!(prompt, vec!["-hello".to_string()]);
+            }
+            _ => panic!("expected the exec command"),
         }
     }
 

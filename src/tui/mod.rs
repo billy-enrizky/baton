@@ -47310,6 +47310,37 @@ JSON
     }
 
     #[test]
+    fn auth_picker_subscription_queues_the_harness_login() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::AuthPicker { selected: 0 };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        match state.pending_login.as_ref().expect("queued login") {
+            PendingLogin::Command { provider, command } => {
+                assert_eq!(*provider, ProviderId::Claude);
+                assert_eq!(
+                    command,
+                    &crate::cli::login_command(ProviderId::Claude).expect("claude login")
+                );
+            }
+            PendingLogin::Antigravity => panic!("expected the Claude login command"),
+        }
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(
+            file.providers["claude"].mode,
+            Some(crate::config::AuthMode::Subscription)
+        );
+    }
+
+    #[test]
     fn auth_picker_applies_a_keyed_api_mode_and_closes() {
         let _guard = EDITOR_ENV_LOCK.lock().unwrap();
         let home = tempfile::tempdir().unwrap();

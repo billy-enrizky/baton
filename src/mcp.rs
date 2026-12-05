@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -76,6 +77,8 @@ pub struct McpServer {
     store_path: PathBuf,
     home: PathBuf,
     cwd: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    http_waits: Arc<AtomicUsize>,
     access: McpAccess,
     transport: McpTransport,
     permission_mode: crate::types::PermissionMode,
@@ -95,6 +98,8 @@ impl McpServer {
             store_path: home.join("baton.sqlite"),
             home,
             cwd,
+            shutdown: Arc::new(AtomicBool::new(false)),
+            http_waits: Arc::new(AtomicUsize::new(0)),
             access: McpAccess::ReadWrite,
             transport: McpTransport::Stdio,
             permission_mode: crate::types::PermissionMode::Default,
@@ -121,6 +126,13 @@ impl McpServer {
     /// default `$BATON_HOME/baton.sqlite`.
     pub fn with_store_path(mut self, path: PathBuf) -> Self {
         self.store_path = path;
+        self
+    }
+
+    /// Shares the HTTP server's stop flag so an in-flight wait exits promptly
+    /// instead of holding a blocking worker for its whole timeout.
+    pub fn with_shutdown(mut self, shutdown: Arc<AtomicBool>) -> Self {
+        self.shutdown = shutdown;
         self
     }
 
@@ -310,11 +322,16 @@ impl McpServer {
         if self.transport == McpTransport::Http {
             anyhow::bail!("baton_orchestration_wait over HTTP must run outside the server lock");
         }
-        wait_orchestration(&self.store, &self.cwd, arguments)
+        wait_orchestration(&self.store, &self.cwd, arguments, None)
     }
 }
 
-fn wait_orchestration(store: &BatonStore, cwd: &Path, arguments: &Value) -> Result<Value> {
+fn wait_orchestration(
+    store: &BatonStore,
+    cwd: &Path,
+    arguments: &Value,
+    cancel: Option<&AtomicBool>,
+) -> Result<Value> {
     let requested = arguments
         .get("run")
         .and_then(Value::as_str)
@@ -334,6 +351,9 @@ fn wait_orchestration(store: &BatonStore, cwd: &Path, arguments: &Value) -> Resu
     let started = Instant::now();
     let mut resolved: Option<String> = None;
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            anyhow::bail!("wait cancelled");
+        }
         if resolved.is_none() {
             resolved = orchestrate::resolve_run_id_opt(&store, requested)?;
         }
@@ -1761,7 +1781,8 @@ pub fn run_http(
     trusted_overlay: bool,
     tls: Option<(&Path, &Path)>,
 ) -> Result<()> {
-    let server = server.with_http();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server = server.with_http().with_shutdown(shutdown.clone());
     let token = Arc::new(RwLock::new(read_token_file(token_file)?));
     let tls_acceptor = tls
         .map(|(cert_path, key_path)| {
@@ -1813,7 +1834,10 @@ pub fn run_http(
                 }
             };
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => break,
+                _ = tokio::signal::ctrl_c() => {
+                    shutdown.store(true, Ordering::Relaxed);
+                    break;
+                }
                 _ = reload_signal => {
                     match reload_token(&token, token_file) {
                         Ok(()) => eprintln!("baton: reloaded the MCP bearer token"),
@@ -1866,7 +1890,7 @@ fn is_http_wait_call(frame: &Value) -> bool {
 async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Result<Option<Value>> {
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
-    let (store_path, cwd, refusal) = {
+    let (store_path, cwd, refusal, shutdown, waits) = {
         let guard = server
             .lock()
             .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?;
@@ -1874,6 +1898,8 @@ async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Resul
             guard.store_path.clone(),
             guard.cwd.clone(),
             guard.refusal_reason(&params),
+            guard.shutdown.clone(),
+            guard.http_waits.clone(),
         )
     };
     if let Some(reason) = refusal {
@@ -1883,13 +1909,32 @@ async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Resul
             "error": { "code": -32003, "message": reason }
         })));
     }
+    const MAX_HTTP_WAITS: usize = 16;
+    if waits.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_WAITS {
+        waits.fetch_sub(1, Ordering::AcqRel);
+        return Ok(Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": tool_content(
+                &json!({ "error": "too many concurrent orchestration waits" }),
+                true
+            )
+        })));
+    }
     let arguments = params
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let value = tokio::task::spawn_blocking(move || {
+        struct WaitGuard(Arc<AtomicUsize>);
+        impl Drop for WaitGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let _guard = WaitGuard(waits);
         let store = BatonStore::open_read_only(&store_path)?;
-        wait_orchestration(&store, &cwd, &arguments)
+        wait_orchestration(&store, &cwd, &arguments, Some(&shutdown))
     })
     .await
     .map_err(|error| anyhow::anyhow!("MCP HTTP wait task failed: {error}"))?;
@@ -3653,13 +3698,19 @@ mod tests {
         let path = dir.path().join("baton.sqlite");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
-        let server = McpServer::new(
-            BatonStore::open(&path).unwrap(),
-            dir.path().to_path_buf(),
-            cwd,
-        )
-        .with_http()
-        .with_store_path(path.clone());
+        let store = BatonStore::open(&path).unwrap();
+        store
+            .create_thread(NewThread {
+                title: "wait thread".into(),
+                cwd: cwd.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("model-1".into()),
+            })
+            .unwrap();
+        let server = McpServer::new(store, dir.path().to_path_buf(), cwd)
+            .with_http()
+            .with_store_path(path.clone());
         seed_running_orchestration(&server);
         let server = Arc::new(Mutex::new(server));
         let sessions: HttpSessions = Arc::new(Mutex::new(HashMap::new()));
@@ -3723,7 +3774,14 @@ mod tests {
             .nth(1)
             .expect("a status body");
         let status_envelope: Value = serde_json::from_str(status_body).unwrap();
-        assert!(status_envelope["result"].is_object(), "{status_envelope}");
+        assert_eq!(
+            status_envelope["result"]["isError"], false,
+            "{status_envelope}"
+        );
+        assert!(
+            status_envelope["result"]["content"][0]["text"].is_string(),
+            "{status_envelope}"
+        );
         let writer = BatonStore::open(&path).unwrap();
         writer
             .update_orchestration_task_success("task-settle-1", Some("done"), None, true)
@@ -3740,6 +3798,137 @@ mod tests {
         let value: Value = serde_json::from_str(text).unwrap();
         assert_eq!(value["timed_out"], false, "{value}");
         assert_eq!(value["status"], "completed", "{value}");
+    }
+
+    #[tokio::test]
+    async fn http_wait_cancels_when_the_server_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baton.sqlite");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server = McpServer::new(
+            BatonStore::open(&path).unwrap(),
+            dir.path().to_path_buf(),
+            cwd,
+        )
+        .with_http()
+        .with_store_path(path)
+        .with_shutdown(shutdown.clone());
+        let server = Arc::new(Mutex::new(server));
+        let sessions: HttpSessions = Arc::new(Mutex::new(HashMap::new()));
+        let token = "a".repeat(64);
+        let auth = format!("Bearer {token}");
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        })
+        .to_string();
+        let init = http_request(
+            server.clone(),
+            &token,
+            sessions.clone(),
+            &http_post(Some(&auth), &initialize, None),
+        )
+        .await;
+        let session = http_session(&init).expect("an initialize session");
+        let wait = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "baton_orchestration_wait",
+                "arguments": { "run": "missing-run", "timeout_seconds": 30 }
+            }
+        })
+        .to_string();
+        let wait_request = http_post(Some(&auth), &wait, Some(&session));
+        let wait_server = server.clone();
+        let wait_token = token.clone();
+        let wait_sessions = sessions.clone();
+        let wait_task = tokio::spawn(async move {
+            http_request(wait_server, &wait_token, wait_sessions, &wait_request).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        shutdown.store(true, Ordering::Relaxed);
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(2), wait_task)
+            .await
+            .expect("the wait must exit after shutdown")
+            .unwrap();
+        let body = waited.split("\r\n\r\n").nth(1).expect("a wait body");
+        let envelope: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(envelope["result"]["isError"], true, "{envelope}");
+        assert!(
+            envelope["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("wait cancelled"),
+            "{envelope}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_wait_refuses_above_the_concurrency_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baton.sqlite");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut server = McpServer::new(
+            BatonStore::open(&path).unwrap(),
+            dir.path().to_path_buf(),
+            cwd,
+        )
+        .with_http()
+        .with_store_path(path);
+        server.http_waits.store(16, Ordering::Relaxed);
+        let server = Arc::new(Mutex::new(server));
+        let sessions: HttpSessions = Arc::new(Mutex::new(HashMap::new()));
+        let token = "a".repeat(64);
+        let auth = format!("Bearer {token}");
+        let initialize = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18" }
+        })
+        .to_string();
+        let init = http_request(
+            server.clone(),
+            &token,
+            sessions.clone(),
+            &http_post(Some(&auth), &initialize, None),
+        )
+        .await;
+        let session = http_session(&init).expect("an initialize session");
+        let wait = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "baton_orchestration_wait",
+                "arguments": { "run": "missing-run", "timeout_seconds": 0.2 }
+            }
+        })
+        .to_string();
+        let response = http_request(
+            server.clone(),
+            &token,
+            sessions.clone(),
+            &http_post(Some(&auth), &wait, Some(&session)),
+        )
+        .await;
+        let body = response.split("\r\n\r\n").nth(1).expect("a wait body");
+        let envelope: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(envelope["result"]["isError"], true, "{envelope}");
+        assert!(
+            envelope["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("too many concurrent orchestration waits"),
+            "{envelope}"
+        );
     }
 
     #[tokio::test]

@@ -8878,8 +8878,8 @@ fn handle_key(
         },
         Overlay::WorktreePicker {
             mut selected,
-            entries,
-            shipped,
+            mut entries,
+            mut shipped,
         } => {
             let mut keep = true;
             match key.code {
@@ -8897,16 +8897,47 @@ fn handle_key(
                 KeyCode::Enter => {
                     keep = false;
                     if let Some(entry) = entries.get(selected) {
-                        let title = entry
-                            .task_folder
-                            .as_ref()
-                            .map(|folder| folder.title.clone())
-                            .unwrap_or_else(|| entry.task.clone());
+                        let title = worktree_entry_title(entry);
                         let cwd = entry.path.to_string_lossy().to_string();
                         start_draft_thread(state, store, title.clone(), cwd);
                         state.notice = Some(format!(
                             "new thread in {title}, unsaved until you send a message"
                         ));
+                    }
+                }
+                KeyCode::Char('c') => {
+                    if let Some(entry) = entries.get(selected).cloned() {
+                        if std::path::Path::new(&state.thread.cwd).starts_with(&entry.path) {
+                            state.notice =
+                                Some("cannot clean the worktree this thread is using".to_string());
+                        } else {
+                            let title = worktree_entry_title(&entry);
+                            let result =
+                                crate::worktree::clean_managed_entry(&entry, false, &shipped);
+                            if !result.removed.is_empty() {
+                                state.notice = Some(format!(
+                                    "removed {title}{}",
+                                    result
+                                        .warnings
+                                        .first()
+                                        .map(|warning| format!("; {warning}"))
+                                        .unwrap_or_default()
+                                ));
+                            } else if let Some(skip) = result.skipped.first() {
+                                state.notice = Some(format!("skipped {title}: {}", skip.reason));
+                            }
+                            match load_worktree_picker(state, store) {
+                                Ok((fresh, fresh_shipped)) => {
+                                    entries = fresh;
+                                    shipped = fresh_shipped;
+                                }
+                                Err(error) => {
+                                    state.notice =
+                                        Some(format!("cannot refresh worktrees: {error}"))
+                                }
+                            }
+                            selected = selected.min(entries.len().saturating_sub(1));
+                        }
                     }
                 }
                 _ => {}
@@ -15939,6 +15970,20 @@ fn write_global_setting(
     Ok(format!("{notice}{note}"))
 }
 
+fn load_worktree_picker(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
+    let mut entries = crate::worktree::list_managed(&state.home)?;
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let shipped = store
+        .lock()
+        .unwrap()
+        .shipped_worktree_branches()
+        .unwrap_or_default();
+    Ok((entries, shipped))
+}
+
 /// Starts an unsaved draft thread in `cwd`. The draft becomes durable on the
 /// first send, so opening a worktree never writes a thread by itself.
 fn start_draft_thread(
@@ -17439,19 +17484,13 @@ fn handle_command(
                 state.notice = Some("use /worktrees with no arguments".into());
                 return;
             }
-            let mut entries = match crate::worktree::list_managed(&state.home) {
-                Ok(entries) => entries,
+            let (entries, shipped) = match load_worktree_picker(state, store) {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     state.notice = Some(format!("cannot list worktrees: {error}"));
                     return;
                 }
             };
-            entries.sort_by(|left, right| left.path.cmp(&right.path));
-            let shipped = store
-                .lock()
-                .unwrap()
-                .shipped_worktree_branches()
-                .unwrap_or_default();
             state.overlay = Overlay::WorktreePicker {
                 selected: 0,
                 entries,
@@ -25821,6 +25860,14 @@ fn draw_usage_report(
     frame.render_widget(Paragraph::new(rendered), inner);
 }
 
+fn worktree_entry_title(entry: &crate::worktree::ManagedWorktree) -> String {
+    entry
+        .task_folder
+        .as_ref()
+        .map(|folder| folder.title.clone())
+        .unwrap_or_else(|| entry.task.clone())
+}
+
 fn worktree_state_labels(entry: &crate::worktree::ManagedWorktree, shipped: &[String]) -> String {
     let mut labels = Vec::new();
     if entry.dirty {
@@ -25855,7 +25902,7 @@ fn draw_worktree_picker(
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "worktrees | {} | ↑↓ select | enter new thread | esc close",
+            "worktrees | {} | ↑↓ select | enter new thread | c clean | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -25877,11 +25924,7 @@ fn draw_worktree_picker(
         } else {
             "worktree"
         };
-        let title = entry
-            .task_folder
-            .as_ref()
-            .map(|folder| folder.title.as_str())
-            .unwrap_or(entry.task.as_str());
+        let title = worktree_entry_title(entry);
         let branch = entry.branch.as_deref().unwrap_or("detached");
         let labels = worktree_state_labels(entry, shipped);
         let cursor = if index == selected { "❯" } else { " " };
@@ -39591,7 +39634,7 @@ JSON
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
 
         assert!(
-            text.contains("worktrees | 1 | ↑↓ select | enter new thread | esc close"),
+            text.contains("worktrees | 1 | ↑↓ select | enter new thread | c clean | esc close"),
             "{text}"
         );
         assert!(
@@ -39600,6 +39643,113 @@ JSON
         );
         assert!(text.contains(&managed.display().to_string()), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn worktrees_picker_c_refuses_a_folder_invalid_for_cleanup() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
+        );
+
+        let notice = state.notice.as_deref().unwrap_or_default();
+        assert!(notice.starts_with("skipped "), "{notice}");
+        assert!(notice.contains("not a valid worktree"), "{notice}");
+        let text = buffer_lines(&render_state(&state, 120, 34)).join("\n");
+        assert!(
+            text.contains("skipped task-456: not a valid worktree"),
+            "{text}"
+        );
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker to stay open");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(managed.exists());
+    }
+
+    #[test]
+    fn worktrees_picker_c_refuses_the_current_thread_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = managed.display().to_string();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
+        );
+
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("cannot clean the worktree this thread is using")
+        );
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker to stay open");
+        };
+        assert_eq!(entries.len(), 1);
+        assert!(managed.exists());
+    }
+
+    #[test]
+    fn worktrees_picker_c_removes_a_clean_merged_worktree() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let worktree =
+            crate::worktree::create(&state.home, repo.path(), "run-clean", "task-clean").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker");
+        };
+        assert_eq!(entries.len(), 1);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
+        );
+
+        assert!(!worktree.path.exists());
+        let notice = state.notice.as_deref().unwrap_or_default();
+        assert!(notice.starts_with("removed "), "{notice}");
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker to stay open");
+        };
+        assert!(entries.is_empty());
     }
 
     #[test]

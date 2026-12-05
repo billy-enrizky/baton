@@ -27534,7 +27534,7 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                 }
                 let prompt = &question.questions[question.index];
                 let mut answers = if prompt.multi_select {
-                    question_selected_labels(question)
+                    question_selected_answers(question)
                 } else {
                     Vec::new()
                 };
@@ -27597,18 +27597,24 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
             }
         }
         KeyCode::Enter => {
-            let label = question.questions[question.index]
+            let answer = question.questions[question.index]
                 .options
                 .get(question.selected)
-                .map(|option| option.label.clone());
-            if let Some(label) = label {
+                .map(|option| {
+                    if option.id.is_empty() {
+                        option.label.clone()
+                    } else {
+                        option.id.clone()
+                    }
+                });
+            if let Some(answer) = answer {
                 if multi_select {
-                    let answers = question_selected_labels(question);
+                    let answers = question_selected_answers(question);
                     if !answers.is_empty() {
                         return QuestionKey::Answer(answers);
                     }
                 } else {
-                    return QuestionKey::Answer(vec![label]);
+                    return QuestionKey::Answer(vec![answer]);
                 }
             }
             if allow_custom {
@@ -27623,14 +27629,20 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
     QuestionKey::None
 }
 
-fn question_selected_labels(question: &QuestionState) -> Vec<String> {
+fn question_selected_answers(question: &QuestionState) -> Vec<String> {
     let prompt = &question.questions[question.index];
     prompt
         .options
         .iter()
         .enumerate()
         .filter(|(index, _)| question.toggled.contains(index))
-        .map(|(_, option)| option.label.clone())
+        .map(|(_, option)| {
+            if option.id.is_empty() {
+                option.label.clone()
+            } else {
+                option.id.clone()
+            }
+        })
         .collect()
 }
 
@@ -32574,6 +32586,7 @@ mod tests {
             header: "Question".into(),
             question: "Pick one".into(),
             options: vec![QuestionOption {
+                id: String::new(),
                 label: "One".into(),
                 description: String::new(),
             }],
@@ -32643,6 +32656,7 @@ mod tests {
                 header: "Question".into(),
                 question: "Pick one".into(),
                 options: vec![QuestionOption {
+                    id: String::new(),
                     label: "One".into(),
                     description: String::new(),
                 }],
@@ -32989,10 +33003,12 @@ mod tests {
                         question: "Pick one".into(),
                         options: vec![
                             QuestionOption {
+                                id: String::new(),
                                 label: "Strict".into(),
                                 description: "Tight validation".into(),
                             },
                             QuestionOption {
+                                id: String::new(),
                                 label: "Flexible".into(),
                                 description: "Loose validation".into(),
                             },
@@ -33007,10 +33023,12 @@ mod tests {
                         question: "Pick two".into(),
                         options: vec![
                             QuestionOption {
+                                id: String::new(),
                                 label: "A".into(),
                                 description: String::new(),
                             },
                             QuestionOption {
+                                id: String::new(),
                                 label: "B".into(),
                                 description: String::new(),
                             },
@@ -33087,6 +33105,7 @@ mod tests {
                 header: "Database".into(),
                 question: "Which database?".into(),
                 options: vec![QuestionOption {
+                    id: String::new(),
                     label: "SQLite".into(),
                     description: String::new(),
                 }],
@@ -33145,6 +33164,7 @@ mod tests {
                     header: "Database".into(),
                     question: "Which database?".into(),
                     options: vec![QuestionOption {
+                        id: String::new(),
                         label: "SQLite".into(),
                         description: String::new(),
                     }],
@@ -33181,6 +33201,59 @@ mod tests {
     }
 
     #[test]
+    fn question_picker_answers_by_stable_option_id() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        let mut prompt = QuestionPrompt {
+            id: "pick".into(),
+            header: "One".into(),
+            question: "Pick one".into(),
+            options: vec![
+                QuestionOption {
+                    id: String::new(),
+                    label: "Strict".into(),
+                    description: "Tight".into(),
+                },
+                QuestionOption {
+                    id: String::new(),
+                    label: "Flexible".into(),
+                    description: "Loose".into(),
+                },
+            ],
+            allow_custom: false,
+            multi_select: false,
+            secret: false,
+        };
+        prompt.assign_option_ids();
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id,
+            TurnEvent::QuestionRequest {
+                id: "question-request".into(),
+                questions: vec![prompt],
+                respond: sender,
+            },
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::empty(),
+                kind: KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::empty(),
+            },
+        );
+        let answers = receiver.try_recv().unwrap();
+        assert_eq!(answers[0].answers, vec!["option-0".to_string()]);
+    }
+
+    #[test]
     fn question_picker_accepts_a_custom_answer() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -33198,6 +33271,7 @@ mod tests {
                     header: "Fixture".into(),
                     question: "Pick one".into(),
                     options: vec![QuestionOption {
+                        id: String::new(),
                         label: "A".into(),
                         description: String::new(),
                     }],
@@ -33264,14 +33338,17 @@ mod tests {
                     question: "Which features should the release include?".into(),
                     options: vec![
                         QuestionOption {
+                            id: String::new(),
                             label: "Readme".into(),
                             description: String::new(),
                         },
                         QuestionOption {
+                            id: String::new(),
                             label: "CI".into(),
                             description: String::new(),
                         },
                         QuestionOption {
+                            id: String::new(),
                             label: "Installer".into(),
                             description: String::new(),
                         },
@@ -33365,10 +33442,12 @@ mod tests {
                     question: "Pick one".into(),
                     options: vec![
                         QuestionOption {
+                            id: String::new(),
                             label: "Strict".into(),
                             description: "Tight validation".into(),
                         },
                         QuestionOption {
+                            id: String::new(),
                             label: "Flexible".into(),
                             description: "Loose validation".into(),
                         },
@@ -33456,10 +33535,12 @@ mod tests {
                     question: "x".repeat(2000),
                     options: vec![
                         QuestionOption {
+                            id: String::new(),
                             label: "Strict".into(),
                             description: "Tight validation".into(),
                         },
                         QuestionOption {
+                            id: String::new(),
                             label: "Flexible".into(),
                             description: "Loose validation".into(),
                         },
@@ -36735,10 +36816,12 @@ mod tests {
                     question: "Which features?".into(),
                     options: vec![
                         crate::attach::RemoteQuestionOption {
+                            id: String::new(),
                             label: "CI".into(),
                             description: String::new(),
                         },
                         crate::attach::RemoteQuestionOption {
+                            id: String::new(),
                             label: "Installer".into(),
                             description: String::new(),
                         },

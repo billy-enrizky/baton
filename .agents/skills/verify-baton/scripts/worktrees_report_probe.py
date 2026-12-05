@@ -55,7 +55,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         probe.pump(master, 1.0, transcript)
         os.write(master, b"/worktrees\r")
         needed = [
-            "worktrees | 1 | ↑↓ select | enter new thread | esc close",
+            "worktrees | 1 | ↑↓ select | enter new thread | c clean | esc close",
             "worktree task-probe",
             "not a git worktree",
             str(managed),
@@ -71,6 +71,16 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
                 break
             time.sleep(0.1)
         (evidence / "worktrees-picker-screen.txt").write_text(picker_screen + "\n")
+        os.write(master, b"c")
+        clean_needed = ["skipped ", "not a valid worktree"]
+        clean_deadline = time.time() + timeout
+        cleaned = ""
+        while time.time() < clean_deadline:
+            probe.pump(master, 0.1, transcript)
+            cleaned = screen_text()
+            if all(needle in cleaned for needle in clean_needed):
+                break
+        (evidence / "worktrees-clean-screen.txt").write_text(cleaned + "\n")
         os.write(master, b"\r")
         probe.pump(master, 1.2, transcript)
         after = screen_text()
@@ -85,11 +95,13 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         exit_code = probe.reap(pid, 5)
         pid = None
         missing = [needle for needle in needed if needle not in picker_screen]
+        missing += [needle for needle in clean_needed if needle not in cleaned]
         missing += [needle for needle in after_needed if needle not in after]
         return {
             "picker_screen": picker_screen,
+            "clean_screen": cleaned,
             "new_thread_screen": after,
-            "needed": needed + after_needed,
+            "needed": needed + clean_needed + after_needed,
             "missing": missing,
             "exit_code": exit_code,
             "passed": exit_code == 0 and not missing,

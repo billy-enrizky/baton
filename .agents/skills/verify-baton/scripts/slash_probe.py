@@ -825,8 +825,8 @@ def main() -> int:
         for value in [
             "sign in |",
             "claude | run claude auth login --claudeai",
-            "codex | run codex login",
-            "antigravity | Google sign-in in browser or API key",
+            "codex | run codex login (browser when it asks)",
+            "antigravity | ACP Google sign-in (opens browser)",
             "enter run",
         ]:
             if value not in login_picker:

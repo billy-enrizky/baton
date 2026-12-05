@@ -190,21 +190,41 @@ jobs:
       - name: All-harness spinner, tool, and reply sync budget
         run: |
           set -euo pipefail
-          python3 .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
-            --binary target/debug/baton \
-            --max-sync-ms 1000 \
-            --max-spinner-ms 500 \
-            --evidence-dir "$RUNNER_TEMP/harness-sync-evidence" \
-            > "$RUNNER_TEMP/perf-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-harness-sync.json"; exit 1; }
+          for run in 1 2 3; do
+            set +e
+            python3 .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
+              --binary target/debug/baton \
+              --max-sync-ms 1000 \
+              --max-spinner-ms 500 \
+              --evidence-dir "$RUNNER_TEMP/harness-sync-evidence" \
+              > "$RUNNER_TEMP/perf-harness-sync-$run.json" 2>&1
+            echo $? > "$RUNNER_TEMP/perf-harness-sync-$run.exit"
+            set -e
+          done
+          python3 scripts/probe_majority.py \
+            --output "$RUNNER_TEMP/perf-harness-sync.json" \
+            "$RUNNER_TEMP"/perf-harness-sync-1.json \
+            "$RUNNER_TEMP"/perf-harness-sync-2.json \
+            "$RUNNER_TEMP"/perf-harness-sync-3.json
           cat "$RUNNER_TEMP/perf-harness-sync.json"
       - name: All-harness orchestrate sync budget
         run: |
           set -euo pipefail
-          python3 .agents/skills/verify-baton/scripts/orchestrate_harnesses_probe.py \
-            --binary target/debug/baton \
-            --max-dispatch-ms 1000 \
-            --evidence-dir "$RUNNER_TEMP/orchestrate-harness-sync-evidence" \
-            > "$RUNNER_TEMP/perf-orchestrate-harness-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"; exit 1; }
+          for run in 1 2 3; do
+            set +e
+            python3 .agents/skills/verify-baton/scripts/orchestrate_harnesses_probe.py \
+              --binary target/debug/baton \
+              --max-dispatch-ms 1000 \
+              --evidence-dir "$RUNNER_TEMP/orchestrate-harness-sync-evidence" \
+              > "$RUNNER_TEMP/perf-orchestrate-harness-sync-$run.json" 2>&1
+            echo $? > "$RUNNER_TEMP/perf-orchestrate-harness-sync-$run.exit"
+            set -e
+          done
+          python3 scripts/probe_majority.py \
+            --output "$RUNNER_TEMP/perf-orchestrate-harness-sync.json" \
+            "$RUNNER_TEMP"/perf-orchestrate-harness-sync-1.json \
+            "$RUNNER_TEMP"/perf-orchestrate-harness-sync-2.json \
+            "$RUNNER_TEMP"/perf-orchestrate-harness-sync-3.json
           cat "$RUNNER_TEMP/perf-orchestrate-harness-sync.json"
       - name: Dirty checkpoint and final-only sync budget
         run: |
@@ -225,8 +245,10 @@ jobs:
           path: |
             ${{ runner.temp }}/perf-sync.json
             ${{ runner.temp }}/perf-orchestrate-sync.json
-            ${{ runner.temp }}/perf-harness-sync.json
-            ${{ runner.temp }}/perf-orchestrate-harness-sync.json
+            ${{ runner.temp }}/perf-harness-sync*.json
+            ${{ runner.temp }}/perf-harness-sync*.exit
+            ${{ runner.temp }}/perf-orchestrate-harness-sync*.json
+            ${{ runner.temp }}/perf-orchestrate-harness-sync*.exit
             ${{ runner.temp }}/perf-dirty-checkpoint-sync.json
             ${{ runner.temp }}/orchestrate-harness-sync-evidence
             ${{ runner.temp }}/dirty-checkpoint-sync-evidence

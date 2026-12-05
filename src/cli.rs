@@ -429,8 +429,10 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List or clean orchestration worktrees
+    /// List, clean, or create task folders and orchestration worktrees
     Worktrees {
+        #[command(subcommand)]
+        command: Option<WorktreesCommand>,
         /// Remove clean worktrees whose branch is merged into the current branch
         #[arg(long)]
         clean: bool,
@@ -781,6 +783,24 @@ pub enum AuditCommand {
         /// Maximum rows to print
         #[arg(long, default_value_t = 50, value_name = "N")]
         limit: usize,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum WorktreesCommand {
+    /// Create one task folder with a worktree per repository
+    Create {
+        /// Task folder title
+        title: String,
+        /// Repository to check out; repeat for each repository
+        #[arg(long = "repo", value_name = "PATH", required = true)]
+        repo: Vec<PathBuf>,
+        /// Branch name for every checkout
+        #[arg(long)]
+        branch: Option<String>,
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
@@ -1827,6 +1847,55 @@ mod tests {
         match cli.command {
             Some(Commands::Roles { json: true }) => {}
             _ => panic!("expected roles --json"),
+        }
+    }
+
+    #[test]
+    fn worktrees_create_parses_repositories_branch_and_json() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "worktrees",
+            "create",
+            "Cross repo",
+            "--repo",
+            "../api",
+            "--repo",
+            "../web",
+            "--branch",
+            "task/x",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                command:
+                    Some(WorktreesCommand::Create {
+                        title,
+                        repo,
+                        branch,
+                        json: true,
+                    }),
+                ..
+            }) => {
+                assert_eq!(title, "Cross repo");
+                assert_eq!(repo, vec![PathBuf::from("../api"), PathBuf::from("../web")]);
+                assert_eq!(branch.as_deref(), Some("task/x"));
+            }
+            _ => panic!("expected worktrees create"),
+        }
+    }
+
+    #[test]
+    fn worktrees_list_and_clean_still_parse() {
+        let cli = Cli::try_parse_from(["baton", "worktrees", "--clean", "--force"]).unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                command: None,
+                clean: true,
+                force: true,
+                ..
+            }) => {}
+            _ => panic!("expected worktrees --clean --force"),
         }
     }
 }

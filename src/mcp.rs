@@ -496,6 +496,7 @@ impl McpServer {
             if let Err(error) = record_failed_async_run(
                 &reaper_home,
                 &reaper_run_id,
+                pid,
                 &reaper_goal,
                 reaper_provider,
                 &reaper_model,
@@ -1335,6 +1336,7 @@ fn child_permission_flag(mode: crate::types::PermissionMode) -> Option<&'static 
 fn record_failed_async_run(
     home: &Path,
     run_id: &str,
+    child_pid: u32,
     goal: &str,
     provider: crate::types::ProviderId,
     model: &str,
@@ -1353,21 +1355,23 @@ fn record_failed_async_run(
         "goal": goal,
         "exit": status.to_string(),
     });
+    let settle = crate::audit::event_with_result(
+        crate::audit::MCP_STDIO_ACTOR,
+        &environment,
+        Some(run_id),
+        None,
+        crate::audit::AuditAction::OrchestrationSettle,
+        &payload,
+        "failed",
+    )?;
     match existing {
         Some(run) if run.status != "running" => Ok(()),
+        Some(run) if run.owner_pid != Some(child_pid) => Ok(()),
         Some(_) => {
-            let settle = crate::audit::event_with_result(
-                crate::audit::MCP_STDIO_ACTOR,
-                &environment,
-                Some(run_id),
-                None,
-                crate::audit::AuditAction::OrchestrationSettle,
-                &payload,
-                "failed",
-            )?;
-            store.finish_orchestration_run_with_audit(
+            store.settle_orchestration_run_with_audit(
                 run_id,
                 crate::store::RunVerdict::Failed,
+                false,
                 &settle,
             )?;
             Ok(())
@@ -1390,22 +1394,14 @@ fn record_failed_async_run(
                 Some(&summary),
                 r#"{"summary":"orchestration process failed","tasks":[]}"#,
                 false,
-                None,
+                Some(child_pid),
                 None,
                 &start,
             )?;
-            let settle = crate::audit::event_with_result(
-                crate::audit::MCP_STDIO_ACTOR,
-                &environment,
-                Some(run_id),
-                None,
-                crate::audit::AuditAction::OrchestrationSettle,
-                &payload,
-                "failed",
-            )?;
-            store.finish_orchestration_run_with_audit(
+            store.settle_orchestration_run_with_audit(
                 run_id,
                 crate::store::RunVerdict::Failed,
+                true,
                 &settle,
             )?;
             Ok(())
@@ -2619,6 +2615,7 @@ mod tests {
         record_failed_async_run(
             dir.path(),
             "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab",
+            4242,
             "failed goal",
             ProviderId::Codex,
             "model-1",
@@ -2645,6 +2642,131 @@ mod tests {
         assert!(actions
             .iter()
             .any(|action| action == "orchestration.settle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_does_not_settle_another_owners_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let id = "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab";
+        let event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(id),
+            None,
+            crate::audit::AuditAction::OrchestrationStart,
+            &json!({"run_id": id}),
+        )
+        .unwrap();
+        store
+            .create_orchestration_run_owned_with_audit(
+                id,
+                "another owner",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+                Some(9999),
+                None,
+                &event,
+            )
+            .unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        record_failed_async_run(
+            dir.path(),
+            id,
+            4242,
+            "another owner",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let run = store
+            .find_orchestration_runs(id)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == id)
+            .unwrap();
+        assert_eq!(run.status, "running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_settles_its_run_and_closes_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let id = "1f7c2f5e-1d2a-4c3b-8e9f-0123456789ab";
+        let event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(id),
+            None,
+            crate::audit::AuditAction::OrchestrationStart,
+            &json!({"run_id": id}),
+        )
+        .unwrap();
+        store
+            .create_orchestration_run_owned_with_audit(
+                id,
+                "own run",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+                Some(4242),
+                None,
+                &event,
+            )
+            .unwrap();
+        store
+            .add_orchestration_task(
+                "task-own-1",
+                id,
+                1,
+                "worker",
+                &ProviderId::Codex.into(),
+                "model-1",
+                "do it",
+                None,
+                None,
+                None,
+                None,
+                "running",
+                None,
+                None,
+                "2026-12-02T00:00:00Z",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        record_failed_async_run(
+            dir.path(),
+            id,
+            4242,
+            "own run",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let run = store
+            .find_orchestration_runs(id)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == id)
+            .unwrap();
+        assert_eq!(run.status, "failed");
+        let tasks = store.list_orchestration_tasks(id).unwrap();
+        assert_eq!(tasks[0].status, "failed");
     }
 
     #[test]

@@ -172,6 +172,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/role", "pin this empty thread to one role's prompt and model"),
     ("/new", "start a new thread"),
+    ("/rename", "rename the current thread"),
     ("/fork", "branch this conversation into a new thread"),
     (
         "/btw",
@@ -5862,6 +5863,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/skills", _) => {
             Some("skills (enter insert | i install | u update | d remove)")
         }
+        ("/rename", _) => Some("rename <title>"),
         ("/snippets", _) => Some(
             "snippets [list|add [--global] <name> <template>|remove [--global] <name>]",
         ),
@@ -17536,6 +17538,32 @@ fn handle_command(
             start_draft_thread(state, store, title, cwd);
             state.notice = Some("new thread, unsaved until you send a message".into());
         }
+        "/rename" => {
+            let title = crate::sanitize::sanitize_single_line(&args.join(" "));
+            let title: String = title.trim().chars().take(80).collect();
+            let title = title.trim().to_string();
+            if title.is_empty() {
+                state.notice = Some("use /rename <title>".into());
+                return;
+            }
+            let saved = {
+                let store = store.lock().unwrap();
+                if store.get_thread(&state.thread.id).ok().flatten().is_some() {
+                    store.rename_thread(&state.thread.id, &title)
+                } else {
+                    Ok(())
+                }
+            };
+            if let Err(error) = saved {
+                state.notice = Some(format!("cannot rename the thread: {error}"));
+                return;
+            }
+            state.thread.title = title.clone();
+            let thread = state.thread.clone();
+            remember_open_thread(state, &thread);
+            state.banner_cache.borrow_mut().take();
+            state.notice = Some(format!("renamed to {title}"));
+        }
         "/worktrees" => {
             if !args.is_empty() {
                 state.notice = Some("use /worktrees with no arguments".into());
@@ -29109,13 +29137,14 @@ impl TuiState {
         let provider_name = self.thread.provider_key.to_string();
         let builtin = self.thread.provider_key.builtin();
         let key = format!(
-            "{}|{:?}|{}|{}|{}|{:?}",
+            "{}|{:?}|{}|{}|{}|{:?}|{}",
             self.thread.cwd,
             self.thread.session_mode,
             provider_name,
             self.thread.current_model.as_deref().unwrap_or(""),
             self.thread.reasoning_effort.as_deref().unwrap_or(""),
             self.permission_mode,
+            self.thread.title,
         );
         if let Some((cached_key, lines)) = &*self.banner_cache.borrow() {
             if cached_key == &key {
@@ -29175,6 +29204,19 @@ impl TuiState {
                 ),
             ]),
             Line::styled(format!("   {cwd}"), Style::default().fg(COLORS.muted)),
+            Line::styled(
+                format!(
+                    "   {}",
+                    if self.thread.title.trim().is_empty() {
+                        "New thread".to_string()
+                    } else {
+                        crate::sanitize::sanitize_single_line(self.thread.title.trim())
+                    }
+                ),
+                Style::default()
+                    .fg(COLORS.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
             Line::from(vec![
                 Span::raw("   "),
                 Span::styled(
@@ -51149,6 +51191,100 @@ exit 1
     }
 
     #[test]
+    fn rename_updates_the_thread_the_store_and_the_open_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/rename Shop flow",
+        );
+
+        assert_eq!(state.thread.title, "Shop flow");
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Shop flow"
+        );
+        assert_eq!(
+            state
+                .open_tabs
+                .iter()
+                .find(|tab| tab.id() == id)
+                .unwrap()
+                .title(),
+            "Shop flow"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("renamed to Shop flow"));
+    }
+
+    #[test]
+    fn rename_a_draft_without_touching_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/new draft");
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/rename Draft title",
+        );
+
+        assert_eq!(state.thread.title, "Draft title");
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .is_none());
+        assert_eq!(state.open_tabs.last().unwrap().title(), "Draft title");
+    }
+
+    #[test]
+    fn rename_refuses_an_empty_title_and_caps_the_stored_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let original = state.thread.title.clone();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/rename   ");
+        assert_eq!(state.thread.title, original);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("use /rename <title>"));
+
+        let long = format!("\u{1b}[31m{}", "x".repeat(200));
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/rename {long}"),
+        );
+        assert_eq!(state.thread.title.chars().count(), 80);
+        assert!(!state.thread.title.contains('\u{1b}'));
+    }
+
+    #[test]
     fn fork_command_branches_the_conversation_and_opens_the_new_thread() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -54858,6 +54994,7 @@ exit 1
         assert!(text.contains("orchestrate"), "{text}");
         assert!(text.contains("thread"), "{text}");
         assert!(text.contains(&state.thread.cwd), "{text}");
+        assert!(text.contains(&state.thread.title), "{text}");
     }
 
     #[test]

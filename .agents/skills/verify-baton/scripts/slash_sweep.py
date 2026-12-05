@@ -96,6 +96,7 @@ COMMANDS = [
     ("/fork", ["nothing to fork yet"]),
     ("/worktree", ["source checkout has uncommitted changes"]),
     ("/task", ["task: no origin remote", "/task <issue-number>"]),
+    ("/rename Sweep title", ["renamed to Sweep title", "Sweep title"]),
     ("/exit", []),
 ]
 

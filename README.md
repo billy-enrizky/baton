@@ -626,7 +626,7 @@ baton schedule list --json
 baton schedule remove <id>
 ```
 
-Cron is five fields in UTC: minute, hour, day of month, month, and weekday. Each field accepts `*`, a number, a list, a range, and a step. `baton serve` checks due schedules every second, claims each tick with a compare-and-set so two schedulers cannot fire the same run, writes a `schedule.trigger` audit row, and posts the prompt into its thread. A due schedule is skipped while its thread is archived, and the skip is logged. A schedule that fires adds an unread inbox notification with the expression; opening the thread marks it read. The turn phase remains the authoritative started/completed/failed state. A tick counts as missed only when at least one later occurrence was also due, so a host that scans ten minutes into an hourly tick still runs it. The default `schedule.missedRun` value `coalesce` fires one run for a missed tick and moves the row to the next future occurrence. Set `"schedule": { "missedRun": "skip" }` in `config.json` or pick `skip` for `schedule missed run` in `/settings` to advance past the missed tick without a run; the skip writes a `schedule.skip` audit row in the same transaction as the advance. An invalid stored expression is retried in an hour and is not recorded as a run. Manage schedules from the CLI while no host or TUI owns the store: `baton schedule add --thread <id> --cron "<expr>" --prompt "<text>"`, `baton schedule list`, `baton schedule pause <id>`, `baton schedule resume <id>`, and `baton schedule remove <id>`. `baton serve` accepts the same verbs without the `baton` prefix at its terminal, and `/schedule` opens a view where `p` pauses or resumes, `d` removes after a second press, and Enter opens the thread. `/schedule add` opens a three-field form for an optional thread prefix, the cron, and the prompt; a blank thread uses the current one. A paused row never fires, and resuming recomputes its next run from the current time so a long pause does not replay a missed tick. A host with stdin closed cannot use the terminal commands.
+Cron is five fields in UTC: minute, hour, day of month, month, and weekday. Each field accepts `*`, a number, a list, a range, and a step. `baton serve` checks due schedules every second, claims each tick with a compare-and-set so two schedulers cannot fire the same run, writes a `schedule.trigger` audit row, and posts the prompt into its thread. Start it with `baton host start` to keep schedules running after the terminal closes. A due schedule is skipped while its thread is archived, and the skip is logged. A schedule that fires adds an unread inbox notification with the expression; opening the thread marks it read. The turn phase remains the authoritative started/completed/failed state. A tick counts as missed only when at least one later occurrence was also due, so a host that scans ten minutes into an hourly tick still runs it. The default `schedule.missedRun` value `coalesce` fires one run for a missed tick and moves the row to the next future occurrence. Set `"schedule": { "missedRun": "skip" }` in `config.json` or pick `skip` for `schedule missed run` in `/settings` to advance past the missed tick without a run; the skip writes a `schedule.skip` audit row in the same transaction as the advance. An invalid stored expression is retried in an hour and is not recorded as a run. Manage schedules from the CLI while no host or TUI owns the store: `baton schedule add --thread <id> --cron "<expr>" --prompt "<text>"`, `baton schedule list`, `baton schedule pause <id>`, `baton schedule resume <id>`, and `baton schedule remove <id>`. `baton serve` accepts the same verbs without the `baton` prefix at its terminal, and `/schedule` opens a view where `p` pauses or resumes, `d` removes after a second press, and Enter opens the thread. `/schedule add` opens a three-field form for an optional thread prefix, the cron, and the prompt; a blank thread uses the current one. A paused row never fires, and resuming recomputes its next run from the current time so a long pause does not replay a missed tick. A host with stdin closed cannot use the terminal commands.
 
 ## 9. Git delivery loop
 
@@ -727,9 +727,12 @@ A `plan_updated` row carries `entries` with `content`, `status`, `priority`, an 
 
 ```sh
 baton serve [--stdio | --socket <path>]
+baton host start [--json]            # detached host that survives the terminal
+baton host status [--json]           # verified claim, pid, socket, and log
+baton host stop [--json]             # signal the verified host and wait for shutdown
 ```
 
-`baton serve` claims the local store for one host process. It runs provider and turn recovery and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead. `--socket <path>` overrides the socket path.
+`baton serve` claims the local store for one host process. It runs provider and turn recovery and listens on `BATON_HOME/serve.sock` with mode 0600 until SIGINT or SIGTERM. `--stdio` serves the spawner pipe instead. `--socket <path>` overrides the socket path. `baton host start` spawns that host under `setsid`, redirects its output to `BATON_HOME/serve.log` at mode 0600, waits for the socket, and prints the verified pid; the host keeps schedules firing after the terminal closes. `baton host status` exits 0 only when the claim is live and prints the pid, process start, socket, and log; a stale claim exits 1. `baton host stop` signals only the pid whose process start matches the claim, then waits for the socket and claim to clear. `host start` and `host stop` are available on macOS and Linux; `host status` reads the claim on every platform, and Windows uses `baton serve --stdio` for the host itself.
 
 On shutdown, the host does the following:
 
@@ -887,6 +890,9 @@ baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
 # in the host terminal: pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
 baton attach --url <url> [--json] [--threads]  # read a paired host's status or thread list
+baton host start [--json]           # detached host that survives the terminal
+baton host status [--json]          # verified claim, pid, socket, and log
+baton host stop [--json]            # signal the verified host and wait
 baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
 

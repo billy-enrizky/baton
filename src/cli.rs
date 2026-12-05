@@ -834,6 +834,24 @@ pub enum HostCommand {
         #[arg(long)]
         pid: u32,
     },
+    /// Start a detached host that owns the store and fires schedules
+    Start {
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report the verified host claim
+    Status {
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the verified host process
+    Stop {
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -946,6 +964,26 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn host_lifecycle_commands_parse_json() {
+        for (args, expected) in [
+            (vec!["baton", "host", "start", "--json"], "start"),
+            (vec!["baton", "host", "status", "--json"], "status"),
+            (vec!["baton", "host", "stop", "--json"], "stop"),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            match cli.command {
+                Some(Commands::Host { command }) => match (expected, command) {
+                    ("start", HostCommand::Start { json: true })
+                    | ("status", HostCommand::Status { json: true })
+                    | ("stop", HostCommand::Stop { json: true }) => {}
+                    (_, _) => panic!("unexpected host command"),
+                },
+                _ => panic!("expected host command"),
+            }
+        }
     }
 
     #[test]

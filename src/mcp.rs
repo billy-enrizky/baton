@@ -355,7 +355,7 @@ fn wait_orchestration(
             anyhow::bail!("wait cancelled");
         }
         if resolved.is_none() {
-            resolved = orchestrate::resolve_run_id_opt(&store, requested)?;
+            resolved = orchestrate::resolve_run_id_opt(store, requested)?;
         }
         let run = match &resolved {
             Some(run_id) => Some(
@@ -384,7 +384,7 @@ fn wait_orchestration(
                 "status": status,
             });
             if settled {
-                match orchestrate::report_from_rows(&store, cwd, &run_id) {
+                match orchestrate::report_from_rows(store, cwd, &run_id) {
                     Ok(report) => value["report"] = orchestrate::to_json(&report),
                     Err(error) => value["report_error"] = json!(error.to_string()),
                 }
@@ -3875,7 +3875,7 @@ mod tests {
         let path = dir.path().join("baton.sqlite");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
-        let mut server = McpServer::new(
+        let server = McpServer::new(
             BatonStore::open(&path).unwrap(),
             dir.path().to_path_buf(),
             cwd,

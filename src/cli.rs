@@ -301,6 +301,9 @@ pub enum Commands {
         /// Restrict the HTTP token to read, operate, or admin scope; repeat for a higher scope
         #[arg(long = "scope", value_name = "SCOPE", value_parser = parse_mcp_scope, requires = "http", action = clap::ArgAction::Append)]
         scope: Vec<McpScope>,
+        /// Allow send, fork, and queue clear only for threads under this directory; repeat for several
+        #[arg(long = "allow-project", value_name = "PATH", requires = "http", action = clap::ArgAction::Append)]
+        allow_project: Vec<PathBuf>,
         /// Refuse orchestration starts after this many accepted starts per UTC day (1 to 1000)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
         max_starts_per_day: Option<u32>,
@@ -1056,6 +1059,33 @@ mod tests {
             "read",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn mcp_allow_project_requires_http_and_parses() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "token",
+            "--allow-project",
+            "/tmp",
+            "--allow-project",
+            "/var",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp { allow_project, .. }) => {
+                assert_eq!(
+                    allow_project,
+                    vec![PathBuf::from("/tmp"), PathBuf::from("/var")]
+                );
+            }
+            _ => panic!("expected MCP project allowlist"),
+        }
+        assert!(Cli::try_parse_from(["baton", "mcp", "--allow-project", "/tmp"]).is_err());
     }
 
     #[test]

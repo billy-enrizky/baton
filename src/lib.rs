@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod egress;
 pub mod exec_events;
 pub mod files;
+pub mod frontmatter;
 pub mod git_workflow;
 pub mod grants;
 pub mod grep;

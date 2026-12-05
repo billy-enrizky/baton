@@ -20338,17 +20338,12 @@ fn command_frontmatter(contents: &str) -> (Option<String>, String) {
         if !matches!(key.trim(), "description" | "label") {
             return None;
         }
-        let value = value.trim().trim_matches('"').trim_matches('\'').trim();
-        if value.is_empty() || matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
-            None
-        } else {
-            Some(
-                crate::sanitize::sanitize_single_line(value)
-                    .chars()
-                    .take(120)
-                    .collect(),
-            )
-        }
+        crate::frontmatter::scalar_value(value).map(|value| {
+            crate::sanitize::sanitize_single_line(&value)
+                .chars()
+                .take(120)
+                .collect()
+        })
     });
     (label, body)
 }
@@ -40164,6 +40159,19 @@ JSON
         assert_eq!(commands[0].label, None);
         assert_eq!(commands[1].name, "/solo");
         assert_eq!(commands[1].template, "global claude");
+    }
+
+    #[test]
+    fn command_frontmatter_strips_an_inline_comment() {
+        let (label, body) = command_frontmatter(
+            "---\ndescription: Deploy the service # keep it short\n---\nship {{args}}\n",
+        );
+        assert_eq!(label.as_deref(), Some("Deploy the service"));
+        assert_eq!(body, "ship {{args}}");
+        let (label, body) =
+            command_frontmatter("---\ndescription: \"Ship #1\" # trailing\n---\nship\n");
+        assert_eq!(label.as_deref(), Some("Ship #1"));
+        assert_eq!(body, "ship");
     }
 
     #[test]

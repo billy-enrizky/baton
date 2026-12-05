@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -56,6 +57,7 @@ pub(crate) struct OrchestrationStart {
     max_tasks: usize,
     plan_file: Option<PathBuf>,
     timeout: Duration,
+    asynchronous: bool,
 }
 
 #[cfg(test)]
@@ -64,6 +66,10 @@ type OrchestrationRunner = Box<
         + Send
         + Sync,
 >;
+
+#[cfg(test)]
+type OrchestrationAsyncSpawner =
+    Box<dyn Fn(&OrchestrationRequest, &str) -> Result<u32> + Send + Sync>;
 
 pub struct McpServer {
     store: BatonStore,
@@ -77,6 +83,8 @@ pub struct McpServer {
     client_notice: Option<String>,
     #[cfg(test)]
     orchestration_runner: Option<OrchestrationRunner>,
+    #[cfg(test)]
+    orchestration_async_spawner: Option<OrchestrationAsyncSpawner>,
 }
 
 impl McpServer {
@@ -92,6 +100,8 @@ impl McpServer {
             client_notice: None,
             #[cfg(test)]
             orchestration_runner: None,
+            #[cfg(test)]
+            orchestration_async_spawner: None,
         }
     }
 
@@ -146,12 +156,8 @@ impl McpServer {
     }
 
     pub fn handle(&self, frame: Value) -> Option<Value> {
-        let id = frame.get("id").cloned();
+        let id = frame.get("id").cloned()?;
         let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-        if id.is_none() {
-            return None;
-        }
-        let id = id.unwrap_or(Value::Null);
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
         let result = match method {
             "initialize" => {
@@ -168,7 +174,7 @@ impl McpServer {
                     instructions
                         .push_str(" baton_orchestration_start is disabled on a read-only server.");
                 } else {
-                    instructions.push_str(" baton_orchestration_start starts a durable orchestration run over stdio; it requires confirm=true and waits for the settled report. Provider, model, and effort fields are ignored.");
+                    instructions.push_str(" baton_orchestration_start starts a durable orchestration run over stdio; it requires confirm=true and waits for the settled report unless async=true, which returns the run id immediately and leaves a detached baton process running it. Provider, model, and effort fields are ignored.");
                 }
                 if let Some(notice) = &self.client_notice {
                     instructions.push(' ');
@@ -317,19 +323,30 @@ impl McpServer {
             anyhow::bail!("timeout_seconds must be a positive number");
         }
         let timeout = Duration::from_secs_f64(timeout.min(600.0));
-        let run_id = orchestrate::resolve_run_id(&self.store, requested)?;
         let started = Instant::now();
+        let mut resolved: Option<String> = None;
         loop {
-            let run = self
-                .store
-                .find_orchestration_runs(&run_id)?
-                .into_iter()
-                .find(|run| run.id == run_id)
-                .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?;
-            let status = run.status.clone();
-            let settled = status != "running";
+            if resolved.is_none() {
+                resolved = orchestrate::resolve_run_id_opt(&self.store, requested)?;
+            }
+            let run = match &resolved {
+                Some(run_id) => Some(
+                    self.store
+                        .find_orchestration_runs(run_id)?
+                        .into_iter()
+                        .find(|run| run.id == *run_id)
+                        .ok_or_else(|| anyhow::anyhow!("run {run_id} disappeared"))?,
+                ),
+                None => None,
+            };
+            let status = run
+                .as_ref()
+                .map(|run| run.status.clone())
+                .unwrap_or_else(|| "starting".to_string());
+            let settled = run.as_ref().is_some_and(|run| run.status != "running");
             let remaining = timeout.saturating_sub(started.elapsed());
             if settled || remaining.is_zero() {
+                let run_id = resolved.clone().unwrap_or_else(|| requested.to_string());
                 let mut value = json!({
                     "schema_version": orchestrate::SCHEMA_VERSION,
                     "run_id": run_id,
@@ -367,6 +384,7 @@ impl McpServer {
         let model = orchestrate::role_model(role, &self.home);
         let request_id = uuid::Uuid::new_v4().to_string();
         let environment = crate::claim::ensure_installation_id(&self.home)?;
+        let async_run_id = args.asynchronous.then(|| uuid::Uuid::new_v4().to_string());
         let payload = json!({
             "goal": &args.goal,
             "cwd": args.cwd.display().to_string(),
@@ -374,6 +392,8 @@ impl McpServer {
             "plan_file": args.plan_file.as_ref().map(|path| path.display().to_string()),
             "timeout_seconds": args.timeout.as_secs(),
             "permission_mode": self.permission_mode.as_str(),
+            "async": args.asynchronous,
+            "run_id": async_run_id.as_deref(),
         });
         let audit = crate::audit::event_with_result(
             crate::audit::MCP_STDIO_ACTOR,
@@ -396,6 +416,18 @@ impl McpServer {
             permission_mode: self.permission_mode,
             timeout: args.timeout,
         };
+        if let Some(run_id) = async_run_id {
+            let pid = self.spawn_orchestration_child(&request, &run_id)?;
+            return Ok(json!({
+                "schema_version": 1,
+                "started_by": "mcp",
+                "async": true,
+                "run_id": run_id,
+                "status": "starting",
+                "pid": pid,
+                "audit_request_id": request_id,
+            }));
+        }
         let report = self.run_orchestration(&request)?;
         Ok(json!({
             "schema_version": 1,
@@ -403,6 +435,77 @@ impl McpServer {
             "audit_request_id": request_id,
             "report": orchestrate::to_json(&report),
         }))
+    }
+
+    /// Start a detached `baton orchestrate` process so the run outlives this
+    /// server. The child reuses the same home and working directory, writes
+    /// its progress to the store, and is reaped on a short-lived thread.
+    fn spawn_orchestration_child(
+        &self,
+        request: &OrchestrationRequest,
+        run_id: &str,
+    ) -> Result<u32> {
+        orchestrate::validate_run_id(run_id)?;
+        #[cfg(test)]
+        if let Some(spawner) = &self.orchestration_async_spawner {
+            return spawner(request, run_id);
+        }
+        let executable = std::env::current_exe().context("cannot find the baton executable")?;
+        let home = request
+            .home
+            .canonicalize()
+            .unwrap_or_else(|_| request.home.clone());
+        let mut command = std::process::Command::new(executable);
+        if let Some(flag) = child_permission_flag(request.permission_mode) {
+            command.arg(flag);
+        }
+        command
+            .arg("orchestrate")
+            .arg("--run-id")
+            .arg(run_id)
+            .arg("--max-tasks")
+            .arg(request.max_tasks.to_string())
+            .arg("--json");
+        if let Some(plan) = &request.plan_file {
+            command.arg("--plan-file").arg(plan);
+        }
+        command
+            .arg("--")
+            .arg(&request.goal)
+            .current_dir(&request.cwd)
+            .env("BATON_HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .context("cannot start the orchestration process")?;
+        let pid = child.id();
+        let reaper_home = home;
+        let reaper_goal = request.goal.clone();
+        let reaper_provider = request.provider;
+        let reaper_model = request.model.clone();
+        let reaper_run_id = run_id.to_string();
+        std::thread::spawn(move || {
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            if status.success() {
+                return;
+            }
+            if let Err(error) = record_failed_async_run(
+                &reaper_home,
+                &reaper_run_id,
+                pid,
+                &reaper_goal,
+                reaper_provider,
+                &reaper_model,
+                status,
+            ) {
+                eprintln!("baton mcp: cannot record the failed async run: {error}");
+            }
+        });
+        Ok(pid)
     }
 
     fn run_orchestration(&self, request: &OrchestrationRequest) -> Result<orchestrate::RunReport> {
@@ -478,6 +581,12 @@ impl McpServer {
                     })?,
             ),
         };
+        let asynchronous = match arguments.get("async") {
+            None | Some(Value::Null) => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("async must be a boolean"))?,
+        };
         let cwd = self.orchestration_cwd(arguments)?;
         let plan_file = self.orchestration_plan_file(&cwd, arguments)?;
         Ok(OrchestrationStart {
@@ -486,6 +595,7 @@ impl McpServer {
             max_tasks,
             plan_file,
             timeout,
+            asynchronous,
         })
     }
 
@@ -1210,6 +1320,95 @@ fn thread_schema() -> Value {
     })
 }
 
+fn child_permission_flag(mode: crate::types::PermissionMode) -> Option<&'static str> {
+    match mode {
+        crate::types::PermissionMode::Default => None,
+        crate::types::PermissionMode::AcceptEdits => Some("--full-auto"),
+        crate::types::PermissionMode::Plan => Some("--plan"),
+        crate::types::PermissionMode::BypassPermissions => Some("--dangerously-skip-permissions"),
+    }
+}
+
+/// A detached child that fails before it inserts its run row must still leave
+/// a terminal run, or every waiter would report `starting` until its timeout.
+/// A child that already created a running row is settled failed here too;
+/// a row the child already settled is left alone.
+fn record_failed_async_run(
+    home: &Path,
+    run_id: &str,
+    child_pid: u32,
+    goal: &str,
+    provider: crate::types::ProviderId,
+    model: &str,
+    status: std::process::ExitStatus,
+) -> Result<()> {
+    let database = home.join("baton.sqlite");
+    let store = BatonStore::open(&database)?;
+    let existing = store
+        .find_orchestration_runs(run_id)?
+        .into_iter()
+        .find(|run| run.id == run_id);
+    let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+    let summary = format!("orchestration process {status}");
+    let payload = json!({
+        "run_id": run_id,
+        "goal": goal,
+        "exit": status.to_string(),
+    });
+    let settle = crate::audit::event_with_result(
+        crate::audit::MCP_STDIO_ACTOR,
+        &environment,
+        Some(run_id),
+        None,
+        crate::audit::AuditAction::OrchestrationSettle,
+        &payload,
+        "failed",
+    )?;
+    match existing {
+        Some(run) if run.status != "running" => Ok(()),
+        Some(run) if run.owner_pid != Some(child_pid) => Ok(()),
+        Some(_) => {
+            store.settle_orchestration_run_with_audit(
+                run_id,
+                crate::store::RunVerdict::Failed,
+                false,
+                &settle,
+            )?;
+            Ok(())
+        }
+        None => {
+            let start = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                &environment,
+                Some(run_id),
+                None,
+                crate::audit::AuditAction::OrchestrationStart,
+                &payload,
+                "failed",
+            )?;
+            store.create_orchestration_run_owned_with_audit(
+                run_id,
+                goal,
+                provider,
+                model,
+                Some(&summary),
+                r#"{"summary":"orchestration process failed","tasks":[]}"#,
+                false,
+                Some(child_pid),
+                None,
+                &start,
+            )?;
+            store.settle_orchestration_run_with_audit(
+                run_id,
+                crate::store::RunVerdict::Failed,
+                true,
+                &settle,
+            )?;
+            Ok(())
+        }
+    }
+}
+
 fn tool_descriptors(access: McpAccess) -> Vec<Value> {
     let mut tools = vec![
         json!({
@@ -1391,7 +1590,7 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         json!({
             "name": "baton_orchestration_start",
             "description": format!(
-                "Start a durable orchestration run from a goal and wait for its settled report. Stdio only. Requires confirm=true. Uses roles.json for coordinator, implementor, and reviewer settings; provider, model, and effort fields are ignored. Goal is limited to {} bytes. The stdio server handles one request at a time, so this call blocks other tools until it returns. A retry starts a distinct run because there is no idempotency key, and the plan-file check does not protect against a concurrent local writer that swaps the file after validation.",
+                "Start a durable orchestration run from a goal. Stdio only. Requires confirm=true. Uses roles.json for coordinator, implementor, and reviewer settings; provider, model, and effort fields are ignored. Goal is limited to {} bytes. By default this waits for the settled report and blocks other stdio tools until it returns; async=true returns a run id immediately and a detached baton process continues the run, which baton_orchestration_wait observes. timeout_seconds bounds the synchronous wait only. A retry starts a distinct run because there is no idempotency key, and the plan-file check does not protect against a concurrent local writer that swaps the file after validation.",
                 orchestrate::MAX_ORCHESTRATION_GOAL_BYTES
             ),
             "inputSchema": {
@@ -1402,6 +1601,7 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
                     "max_tasks": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4 },
                     "plan_file": { "type": "string", "description": "Existing regular plan file under cwd." },
                     "confirm": { "type": "boolean", "description": "Must be true." },
+                    "async": { "type": "boolean", "default": false, "description": "Return a run id before the run settles and leave a detached process running it." },
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
                 },
                 "required": ["goal", "confirm"],
@@ -2337,18 +2537,279 @@ mod tests {
                 .contains("positive number"),
             "{mistyped}"
         );
-        let unknown = tool_json(
+        let pending = tool_json(
             &server,
             "baton_orchestration_wait",
-            json!({ "run": "not-a-run" }),
+            json!({ "run": "not-a-run", "timeout_seconds": 0.2 }),
         );
-        assert!(
-            unknown["error"]
-                .as_str()
+        assert_eq!(pending["settled"], false, "{pending}");
+        assert_eq!(pending["timed_out"], true, "{pending}");
+        assert_eq!(pending["status"], "starting", "{pending}");
+        assert_eq!(pending["run_id"], "not-a-run", "{pending}");
+    }
+
+    #[test]
+    fn orchestration_start_async_returns_a_run_id_before_the_run_exists() {
+        let (mut server, root) = start_server();
+        let project = root.path().join("project").canonicalize().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let recorder = recorded.clone();
+        server.orchestration_async_spawner = Some(Box::new(move |request, run_id| {
+            recorder
+                .lock()
                 .unwrap()
-                .contains("no orchestration run matches"),
-            "{unknown}"
+                .push((request.goal.clone(), run_id.to_string()));
+            Ok(4242)
+        }));
+        let response = tool_json(
+            &server,
+            "baton_orchestration_start",
+            json!({
+                "goal": "async work",
+                "cwd": project,
+                "confirm": true,
+                "async": true,
+            }),
         );
+        assert_eq!(response["async"], true, "{response}");
+        assert_eq!(response["status"], "starting", "{response}");
+        assert_eq!(response["pid"], 4242, "{response}");
+        let run_id = response["run_id"].as_str().unwrap().to_string();
+        crate::orchestrate::validate_run_id(&run_id).unwrap();
+        assert!(server.store.list_orchestration_runs(10).unwrap().is_empty());
+        let events = server.store.list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].action, "orchestration.start_request");
+        assert_eq!(events[0].payload_digest.len(), 64);
+        assert_eq!(
+            events[0].target.as_deref(),
+            response["audit_request_id"].as_str()
+        );
+        let recorded = recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "async work");
+        assert_eq!(recorded[0].1, run_id);
+    }
+
+    #[test]
+    fn async_child_maps_every_permission_mode() {
+        use crate::types::PermissionMode;
+        assert_eq!(child_permission_flag(PermissionMode::Default), None);
+        assert_eq!(
+            child_permission_flag(PermissionMode::AcceptEdits),
+            Some("--full-auto")
+        );
+        assert_eq!(child_permission_flag(PermissionMode::Plan), Some("--plan"));
+        assert_eq!(
+            child_permission_flag(PermissionMode::BypassPermissions),
+            Some("--dangerously-skip-permissions")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_records_a_failed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        assert!(!status.success());
+        record_failed_async_run(
+            dir.path(),
+            "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab",
+            4242,
+            "failed goal",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let run = store
+            .find_orchestration_runs("0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab")
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab")
+            .expect("the failed run row");
+        assert_eq!(run.status, "failed");
+        assert!(run.summary.unwrap_or_default().contains("exit"));
+        let actions = store
+            .list_audit_events(10)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect::<Vec<_>>();
+        assert!(actions.iter().any(|action| action == "orchestration.start"));
+        assert!(actions
+            .iter()
+            .any(|action| action == "orchestration.settle"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_does_not_settle_another_owners_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let id = "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab";
+        let event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(id),
+            None,
+            crate::audit::AuditAction::OrchestrationStart,
+            &json!({"run_id": id}),
+        )
+        .unwrap();
+        store
+            .create_orchestration_run_owned_with_audit(
+                id,
+                "another owner",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+                Some(9999),
+                None,
+                &event,
+            )
+            .unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        record_failed_async_run(
+            dir.path(),
+            id,
+            4242,
+            "another owner",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let run = store
+            .find_orchestration_runs(id)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == id)
+            .unwrap();
+        assert_eq!(run.status, "running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_settles_its_run_and_closes_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let id = "1f7c2f5e-1d2a-4c3b-8e9f-0123456789ab";
+        let event = crate::audit::event(
+            crate::audit::MCP_STDIO_ACTOR,
+            "test",
+            Some(id),
+            None,
+            crate::audit::AuditAction::OrchestrationStart,
+            &json!({"run_id": id}),
+        )
+        .unwrap();
+        store
+            .create_orchestration_run_owned_with_audit(
+                id,
+                "own run",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+                Some(4242),
+                None,
+                &event,
+            )
+            .unwrap();
+        store
+            .add_orchestration_task(
+                "task-own-1",
+                id,
+                1,
+                "worker",
+                &ProviderId::Codex.into(),
+                "model-1",
+                "do it",
+                None,
+                None,
+                None,
+                None,
+                "running",
+                None,
+                None,
+                "2026-12-02T00:00:00Z",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        record_failed_async_run(
+            dir.path(),
+            id,
+            4242,
+            "own run",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let run = store
+            .find_orchestration_runs(id)
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == id)
+            .unwrap();
+        assert_eq!(run.status, "failed");
+        let tasks = store.list_orchestration_tasks(id).unwrap();
+        assert_eq!(tasks[0].status, "failed");
+    }
+
+    #[test]
+    fn orchestration_wait_polls_until_a_pending_run_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.sqlite");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let server = McpServer::new(
+            BatonStore::open(&path).unwrap(),
+            dir.path().to_path_buf(),
+            cwd,
+        );
+        let writer = BatonStore::open(&path).unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            writer
+                .create_orchestration_run(
+                    "pending-run-1",
+                    "wait for me",
+                    ProviderId::Codex,
+                    "model-1",
+                    Some("waited"),
+                    r#"{"summary":"waited","reply":"done"}"#,
+                    false,
+                )
+                .unwrap();
+            writer
+                .finish_orchestration_run("pending-run-1", "completed")
+                .unwrap();
+        });
+        let value = tool_json(
+            &server,
+            "baton_orchestration_wait",
+            json!({ "run": "pending-run-1", "timeout_seconds": 5 }),
+        );
+        worker.join().unwrap();
+        assert_eq!(value["settled"], true, "{value}");
+        assert_eq!(value["timed_out"], false, "{value}");
+        assert_eq!(value["status"], "completed", "{value}");
+        assert_eq!(value["report"]["goal"], "wait for me", "{value}");
+        assert!(value["waited_ms"].as_u64().unwrap() >= 100, "{value}");
+        assert!(value["waited_ms"].as_u64().unwrap() < 4_000, "{value}");
     }
 
     #[test]
@@ -2601,6 +3062,8 @@ mod tests {
             "plan_file": expected_plan.display().to_string(),
             "timeout_seconds": 30,
             "permission_mode": "acceptEdits",
+            "async": false,
+            "run_id": null,
         });
         let expected_digest = crate::audit::payload_digest(&expected_payload).unwrap();
         let seen = Arc::new(Mutex::new(None));

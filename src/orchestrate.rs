@@ -3266,17 +3266,30 @@ pub fn integrate(
 }
 
 pub fn resolve_run_id(store: &BatonStore, run_id: &str) -> Result<String> {
+    resolve_run_id_opt(store, run_id)?
+        .ok_or_else(|| anyhow::anyhow!("no orchestration run matches {run_id}"))
+}
+
+/// Resolve a run id that may not have a row yet. An async start returns its
+/// id before the child creates the row, so a waiter treats None as pending
+/// instead of failing.
+pub fn resolve_run_id_opt(store: &BatonStore, run_id: &str) -> Result<Option<String>> {
     let runs = store.find_orchestration_runs(run_id)?;
     if let Some(exact) = runs.iter().find(|run| run.id == run_id) {
-        return Ok(exact.id.clone());
+        return Ok(Some(exact.id.clone()));
+    }
+    // A full UUID is a complete identity, and an async start may return it
+    // before its row exists. Never resolve it to a longer id by prefix.
+    if uuid::Uuid::parse_str(run_id).is_ok() {
+        return Ok(None);
     }
     let matches = runs
         .iter()
         .filter(|run| run.id.starts_with(run_id))
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [] => anyhow::bail!("no orchestration run matches {run_id}"),
-        [run] => Ok(run.id.clone()),
+        [] => Ok(None),
+        [run] => Ok(Some(run.id.clone())),
         _ => anyhow::bail!("run id {run_id} is ambiguous; use more characters"),
     }
 }
@@ -3310,7 +3323,7 @@ fn remote_name(root: &Path) -> Result<String> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>();
-    if remotes.iter().any(|remote| *remote == "origin") {
+    if remotes.contains(&"origin") {
         return Ok("origin".to_string());
     }
     match remotes.as_slice() {
@@ -3810,7 +3823,20 @@ pub fn run_with_progress(
         progress,
         cancel,
         None,
+        None,
     )
+}
+
+/// A caller-supplied run id must be a canonical UUID. The async start mints
+/// one, and a full UUID is exact-only in the waiter, so a pending id cannot
+/// resolve to a longer id that shares its first characters.
+pub fn validate_run_id(id: &str) -> Result<()> {
+    let parsed = uuid::Uuid::parse_str(id)
+        .map_err(|_| anyhow::anyhow!("run id must be a canonical UUID"))?;
+    if parsed.to_string() != id {
+        anyhow::bail!("run id must be a canonical lowercase UUID");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3827,6 +3853,7 @@ pub fn run_with_progress_and_context(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
     conversation_context: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<RunReport> {
     run_with_worker_bin_and_progress(
         goal,
@@ -3842,6 +3869,7 @@ pub fn run_with_progress_and_context(
         cancel,
         permission_mode,
         conversation_context,
+        run_id,
     )
 }
 
@@ -3873,6 +3901,7 @@ fn run_with_worker_bin(
         None,
         permission_mode,
         None,
+        None,
     )
 }
 
@@ -3891,9 +3920,13 @@ fn run_with_worker_bin_and_progress(
     cancel: Option<&AtomicBool>,
     permission_mode: PermissionMode,
     conversation_context: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<RunReport> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
+    }
+    if let Some(id) = run_id {
+        validate_run_id(id)?;
     }
     if is_cancelled(cancel) {
         anyhow::bail!(CANCELLED_ERROR);
@@ -3915,6 +3948,9 @@ fn run_with_worker_bin_and_progress(
         cancel,
         conversation_context,
     )?;
+    let run_id = run_id
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if plan.tasks.is_empty() {
         if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
@@ -3922,7 +3958,6 @@ fn run_with_worker_bin_and_progress(
         let Some(reply) = plan.reply.clone() else {
             anyhow::bail!("planner returned neither tasks nor a reply");
         };
-        let run_id = uuid::Uuid::new_v4().to_string();
         let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
         let start_audit = crate::audit::event(
             crate::audit::LOCAL_CLI_ACTOR,
@@ -4005,7 +4040,6 @@ fn run_with_worker_bin_and_progress(
         _ => None,
     };
     let setup_audits = Mutex::new(Vec::new());
-    let run_id = uuid::Uuid::new_v4().to_string();
     let summary = plan.summary.clone();
     let owner_pid = std::process::id();
     let owner_start = crate::process::current_process_start();
@@ -5822,6 +5856,45 @@ printf worker > worker.txt"#,
     }
 
     #[test]
+    fn validate_run_id_accepts_a_canonical_uuid_and_refuses_anything_else() {
+        assert!(validate_run_id("0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").is_ok());
+        for bad in [
+            "",
+            "run_1-alpha",
+            "abc-123",
+            "0F7C2F5E-1D2A-4C3B-8E9F-0123456789AB",
+            "{0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab}",
+        ] {
+            assert!(validate_run_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_full_uuid_resolves_exactly_and_a_short_prefix_still_resolves() {
+        let store = crate::store::BatonStore::memory().unwrap();
+        let longer = "0f7c2f5e-1d2a-4c3b-8e9f-0123456789abx";
+        store
+            .create_orchestration_run(
+                longer,
+                "longer",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_run_id_opt(&store, "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_run_id_opt(&store, "0f7c2f5e").unwrap().as_deref(),
+            Some(longer)
+        );
+    }
+
+    #[test]
     fn greeting_uses_the_orchestrator_role_without_implementor_normalization() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -7011,6 +7084,7 @@ exit 1
             None,
             PermissionMode::Default,
             None,
+            None,
         )
         .unwrap();
         (repo, home, store, report)
@@ -7051,6 +7125,7 @@ exit 1
             None,
             None,
             PermissionMode::Default,
+            None,
             None,
         )
         .unwrap();
@@ -7148,6 +7223,7 @@ exit 1
             progress,
             cancel.as_deref(),
             PermissionMode::Default,
+            None,
             None,
         )
         .unwrap();

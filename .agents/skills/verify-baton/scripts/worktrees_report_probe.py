@@ -55,36 +55,44 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         probe.pump(master, 1.0, transcript)
         os.write(master, b"/worktrees\r")
         needed = [
-            "worktree | task-probe",
+            "worktrees | 1 | ↑↓ select | enter new thread | esc close",
+            "worktree task-probe",
             "not a git worktree",
             str(managed),
-            "root:",
-            " ↑↓ scroll | esc close",
         ]
         deadline = time.time() + timeout
-        final = ""
+        picker_screen = ""
         while time.time() < deadline:
             data = probe.read_available(master)
             if data:
                 transcript.extend(data)
-            final = screen_text()
-            if all(needle in final for needle in needed):
+            picker_screen = screen_text()
+            if all(needle in picker_screen for needle in needed):
                 break
             time.sleep(0.1)
-        (evidence / "worktrees-report-screen.txt").write_text(final + "\n")
+        (evidence / "worktrees-picker-screen.txt").write_text(picker_screen + "\n")
+        os.write(master, b"\r")
+        probe.pump(master, 1.2, transcript)
+        after = screen_text()
+        after_needed = [
+            "new thread in task-probe, unsaved until you send a message",
+            "worktrees/run-probe/task-probe",
+        ]
+        (evidence / "worktrees-new-thread-screen.txt").write_text(after + "\n")
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
-        os.write(master, b"\x1b")
-        probe.pump(master, 0.3, transcript)
         os.write(master, b"/quit\r")
         probe.pump(master, 0.5, transcript)
         exit_code = probe.reap(pid, 5)
         pid = None
+        missing = [needle for needle in needed if needle not in picker_screen]
+        missing += [needle for needle in after_needed if needle not in after]
         return {
-            "screen": final,
-            "needed": needed,
-            "missing": [needle for needle in needed if needle not in final],
+            "picker_screen": picker_screen,
+            "new_thread_screen": after,
+            "needed": needed + after_needed,
+            "missing": missing,
             "exit_code": exit_code,
-            "passed": exit_code == 0 and all(needle in final for needle in needed),
+            "passed": exit_code == 0 and not missing,
         }
     finally:
         if pid is not None:

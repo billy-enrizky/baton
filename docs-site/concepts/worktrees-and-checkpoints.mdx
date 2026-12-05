@@ -18,7 +18,7 @@ The branch is `baton/<short-run>/<task-slug>`. Two workers can edit the same fil
 
 ## Thread worktrees
 
-`/worktree` starts a thread in a new worktree instead of the current checkout. `/worktrees` lists the managed worktrees and task folders in a picker with their branch, dirty or merged state, shipped marker, and path; Enter starts a new unsaved thread in the selected folder, and `c` cleans it when it is clean and merged or shipped.
+`/worktree` starts a thread in a new worktree instead of the current checkout. `/worktrees` lists the managed worktrees and task folders in a picker with their branch, dirty or merged state, shipped marker, and path; Enter starts a new unsaved thread in the selected folder, `s` switches the current thread into it when that thread has no turns, and `c` cleans it when it is clean and merged or shipped.
 
 - If the source checkout is clean, Baton creates the worktree and opens the thread there.
 - If the source checkout has uncommitted changes, Baton asks first. Enter snapshots tracked and untracked files that are not ignored into the new worktree. `s` runs one harness in the live checkout instead. Esc cancels.

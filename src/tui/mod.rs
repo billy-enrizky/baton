@@ -8940,6 +8940,18 @@ fn handle_key(
                         }
                     }
                 }
+                KeyCode::Char('s') => {
+                    if let Some(entry) = entries.get(selected) {
+                        match switch_thread_worktree(state, store, entry) {
+                            Ok(()) => {
+                                keep = false;
+                                let title = worktree_entry_title(entry);
+                                state.notice = Some(format!("switched to {title}"));
+                            }
+                            Err(error) => state.notice = Some(error),
+                        }
+                    }
+                }
                 _ => {}
             }
             if keep {
@@ -15968,6 +15980,51 @@ fn write_global_setting(
         Err(error) => format!(" | not recorded: {error}"),
     };
     Ok(format!("{notice}{note}"))
+}
+
+/// Switches an empty thread into a worktree. A thread with turns keeps its
+/// checkout because its checkpoints and provider context belong to it.
+fn switch_thread_worktree(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    entry: &crate::worktree::ManagedWorktree,
+) -> Result<(), String> {
+    if state.running || state.orchestration_pending || state.submit_pending {
+        return Err("wait for the current work to finish before switching worktrees".into());
+    }
+    if !state.history.is_empty() {
+        return Err(
+            "this thread already has turns; press Enter for a new thread or use /fork".into(),
+        );
+    }
+    let cwd = entry.path.to_string_lossy().to_string();
+    if state.thread.cwd == cwd {
+        return Err("the thread is already in that worktree".into());
+    }
+    if let Some(error) = entry.error.as_deref() {
+        return Err(format!("the worktree is not usable: {error}"));
+    }
+    let stored = store
+        .lock()
+        .unwrap()
+        .get_thread(&state.thread.id)
+        .unwrap_or(None)
+        .is_some();
+    if stored {
+        store
+            .lock()
+            .unwrap()
+            .set_thread_cwd(&state.thread.id, &cwd)
+            .map_err(|error| format!("cannot switch worktree: {error}"))?;
+    }
+    state.thread.cwd = cwd.clone();
+    state.branch_label = crate::handoff::git_branch_label(&entry.path);
+    clear_diff_views(state);
+    state.shell_output = None;
+    state.scroll_offset = 0;
+    refresh_cwd_state(state, store, &cwd);
+    state.sync_active_tab();
+    Ok(())
 }
 
 fn load_worktree_picker(
@@ -25902,7 +25959,7 @@ fn draw_worktree_picker(
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "worktrees | {} | ↑↓ select | enter new thread | c clean | esc close",
+            "worktrees | {} | ↑↓ select | enter new thread | s switch | c clean | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -39634,7 +39691,9 @@ JSON
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
 
         assert!(
-            text.contains("worktrees | 1 | ↑↓ select | enter new thread | c clean | esc close"),
+            text.contains(
+                "worktrees | 1 | ↑↓ select | enter new thread | s switch | c clean | esc close"
+            ),
             "{text}"
         );
         assert!(
@@ -39750,6 +39809,155 @@ JSON
             panic!("expected the worktree picker to stay open");
         };
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn worktrees_picker_s_switches_an_empty_thread_to_a_worktree() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let worktree =
+            crate::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
+        {
+            let guard = store.lock().unwrap();
+            ensure_persisted(&guard, &mut state.thread).unwrap();
+        }
+        let thread_id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()),
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.thread.cwd, worktree.path.display().to_string());
+        assert_eq!(state.notice.as_deref(), Some("switched to task-switch"));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&thread_id)
+                .unwrap()
+                .unwrap()
+                .cwd,
+            worktree.path.display().to_string()
+        );
+    }
+
+    #[test]
+    fn worktrees_picker_s_refuses_a_thread_with_turns() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        crate::worktree::create(&state.home, repo.path(), "run-switch", "task-switch").unwrap();
+        {
+            let guard = store.lock().unwrap();
+            ensure_persisted(&guard, &mut state.thread).unwrap();
+        }
+        record_user_message(&mut state, "already here".into());
+        let before = state.thread.cwd.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()),
+        );
+
+        assert_eq!(state.thread.cwd, before);
+        let notice = state.notice.as_deref().unwrap_or_default();
+        assert!(notice.contains("already has turns"), "{notice}");
+        assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
+    }
+
+    #[test]
+    fn worktrees_picker_s_refuses_the_current_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = managed.display().to_string();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()),
+        );
+
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("the thread is already in that worktree")
+        );
+        assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
+    }
+
+    #[test]
+    fn worktrees_picker_s_refuses_an_unusable_worktree() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let before = state.thread.cwd.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::empty()),
+        );
+
+        let notice = state.notice.as_deref().unwrap_or_default();
+        assert!(
+            notice.starts_with("the worktree is not usable: "),
+            "{notice}"
+        );
+        assert_eq!(state.thread.cwd, before);
+        assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
     }
 
     #[test]

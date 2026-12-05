@@ -932,9 +932,9 @@ baton orchestrate --open-prs <run-id> [--task N] [--json]
 baton orchestrate --archive <run-id> [--json]
 baton runs wait <run-id> [--timeout-seconds N] [--json]
 baton runs settle <run-id> --status <status> [--force] [--json]
-baton worktrees [--json] [--run <id>]
-baton worktrees --clean [--force] [--run <id>]
-baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json]
+baton worktrees [--ssh <host>] [--json] [--run <id>]
+baton worktrees --clean [--force] [--run <id>] [--ssh <host>]
+baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json] [--ssh <host>]
 ```
 
 `--run-id` accepts a canonical UUID for an async start that must return the id before its row exists.
@@ -1049,6 +1049,8 @@ Each provider child has a recorded owner, PID, command line, and start time. Bat
 ### 14.4 Worktrees
 
 `baton worktrees` lists managed worktrees and task folders. `baton worktrees --clean` removes clean worktrees whose branch is merged or recorded as shipped with a pull request. Dirty work, or a branch with no merged commit and no recorded pull request, needs `--force`.
+
+Add `--ssh <host>` to list, clean, or create on a remote host: the command runs through the remote Baton and the remote store, and the local process opens no store. The repository paths and the working directory are paths on the remote host.
 
 `baton worktrees create <title> --repo <path>...` creates one task folder with one checkout per repository, all on one branch. The checkouts live under `$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>`. Every source repository must be clean, and the branch must not already exist in any of them. A failure rolls back the checkouts and branches that call created; an interrupted folder keeps a `creating` marker so `baton worktrees --clean --force` can finish the removal. `/worktree <title> --repo <path> --repo <path>` creates the same folder and switches the thread into it, with the folder as the working directory.
 

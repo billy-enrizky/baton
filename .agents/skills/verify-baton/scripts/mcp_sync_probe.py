@@ -86,6 +86,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
                 break
             time.sleep(0.1)
         probe.pump(master, 0.5, transcript)
+        final = screen_text()
         (evidence / "mcp-sync-screen.txt").write_text(final + "\n")
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         if "MCP sync complete" not in final:
@@ -94,41 +95,42 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         os.write(master, b"/quit\r")
         probe.pump(master, 0.5, transcript)
         exit_code = probe.reap(pid, 5)
-        pid = None
+        if exit_code != -1:
+            pid = None
         result["exit_code"] = exit_code
 
         opencode_config = xdg / "opencode" / "opencode.json"
-        if opencode_config.is_file():
-            parsed = json.loads(opencode_config.read_text())
-            servers = parsed.get("mcp", {})
-            local = servers.get("stdio-probe", {})
-            remote = servers.get("remote-probe", {})
-            assert local.get("command") == ["/bin/echo", "ok"], local
-            assert local.get("type") == "local", local
-            assert remote.get("type") == "remote", remote
-            assert remote.get("url") == "http://127.0.0.1:1/mcp", remote
-            assert remote.get("headers", {}).get("Authorization") == "Bearer probe", remote
-            result["harnesses"]["opencode_config"] = "ok"
+        assert opencode_config.is_file(), opencode_config
+        parsed = json.loads(opencode_config.read_text())
+        servers = parsed.get("mcp", {}).get("servers", {})
+        local = servers.get("stdio-probe", {})
+        remote = servers.get("remote-probe", {})
+        assert local.get("command") == ["/bin/echo", "ok"], local
+        assert local.get("type") == "local", local
+        assert remote.get("type") == "remote", remote
+        assert remote.get("url") == "http://127.0.0.1:1/mcp", remote
+        assert remote.get("headers", {}).get("Authorization") == "Bearer probe", remote
+        result["harnesses"]["opencode_config"] = "ok"
 
         codex_config = codex_home / "config.toml"
-        if codex_config.is_file():
-            text = codex_config.read_text()
-            assert 'url = "http://127.0.0.1:1/mcp"' in text, text
-            assert "http_headers" in text, text
-            assert "Authorization" in text, text
-            result["harnesses"]["codex_config"] = "ok"
+        assert codex_config.is_file(), codex_config
+        text = codex_config.read_text()
+        assert 'url = "http://127.0.0.1:1/mcp"' in text, text
+        assert "http_headers" in text, text
+        assert "Authorization" in text, text
+        result["harnesses"]["codex_config"] = "ok"
 
         claude_config = claude_dir / ".claude.json"
-        if claude_config.is_file():
-            parsed = json.loads(claude_config.read_text())
-            servers = parsed.get("mcpServers", {})
-            assert servers["remote-probe"]["type"] == "http", servers
-            assert servers["remote-probe"]["url"] == "http://127.0.0.1:1/mcp", servers
-            assert (
-                servers["remote-probe"]["headers"]["Authorization"] == "Bearer probe"
-            ), servers
-            assert servers["stdio-probe"]["command"] == "/bin/echo", servers
-            result["harnesses"]["claude_config"] = "ok"
+        assert claude_config.is_file(), claude_config
+        parsed = json.loads(claude_config.read_text())
+        servers = parsed.get("mcpServers", {})
+        assert servers["remote-probe"]["type"] == "http", servers
+        assert servers["remote-probe"]["url"] == "http://127.0.0.1:1/mcp", servers
+        assert (
+            servers["remote-probe"]["headers"]["Authorization"] == "Bearer probe"
+        ), servers
+        assert servers["stdio-probe"]["command"] == "/bin/echo", servers
+        result["harnesses"]["claude_config"] = "ok"
 
         checks = {
             "codex": (["codex", "mcp", "list", "--json"], "stdio-probe", "remote-probe"),
@@ -143,15 +145,14 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
                 command, env=env, capture_output=True, text=True, timeout=30
             )
             output = completed.stdout + completed.stderr
+            assert completed.returncode == 0, output
             if command[0] == "codex":
                 names = [row["name"] for row in json.loads(completed.stdout)]
                 assert first in names and second in names, output
             else:
                 assert first in output and second in output, output
-                if command[0] == "opencode":
-                    assert completed.returncode == 0, output
             result["harnesses"][name] = "parsed"
-        result["passed"] = True
+        result["passed"] = exit_code == 0
         return result
     finally:
         if pid is not None:

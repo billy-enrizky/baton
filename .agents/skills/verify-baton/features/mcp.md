@@ -25,8 +25,8 @@
 - Unknown tools return a tool result with `isError: true` and `unknown baton tool <name>`
 - `/mcp` reads and writes `~/.baton/mcp.json`; a stdio entry carries `command`, `args`, `env`, and `enabled`, and a remote entry carries `url`, `headers`, and `enabled`
 - `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, env, url, and header values, skips disabled or incomplete servers, and names them in the notice
-- `/mcp add <name> --url <url> [--header 'Name: value']...` adds a remote HTTP server; `/mcp add <name> <command> [args...]` keeps the stdio form, and the completions offer both flags
-- Claude receives a remote server as `type: http` with `url` and `headers`; Codex receives `url` and `http_headers`; OpenCode receives `type: remote` with `url` and `headers`. An OpenCode stdio entry writes `command` as an argv array and `environment`, not `args` and `env`
+- `/mcp add <name> --url <url> [--header Name=value]...` adds a remote HTTP server; `/mcp add <name> <command> [args...]` keeps the stdio form, and the completions offer both flags
+- Claude receives a remote server as `type: http` with `url` and `headers`; Codex receives `url` and `http_headers`; OpenCode writes every server under `mcp.servers`, with a remote entry as `type: remote` and a stdio entry as `type: local` with `command` as an argv array and `environment`
 - With `CLAUDE_CONFIG_DIR` set, the Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json`; otherwise it is `~/.claude.json`
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 - `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
@@ -61,7 +61,7 @@ Harness projections:
 |---|---|---|
 | Claude | `command`, `args`, `env` | `type: http`, `url`, `headers` |
 | Codex | `command`, `args`, `env` | `url`, `http_headers` |
-| OpenCode | `type: local`, `command` argv array, `environment` | `type: remote`, `url`, `headers` |
+| OpenCode (under `mcp.servers`) | `type: local`, `command` argv array, `environment` | `type: remote`, `url`, `headers` |
 
 The Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json` when that variable
 is set, and `~/.claude.json` otherwise. OpenCode keeps `mcp.timeout` and any

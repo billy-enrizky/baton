@@ -5750,7 +5750,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ),
         ("/queue", _) => Some("queue [send <n> | edit <n> <text> | move <from> <to> | clear]"),
         ("/mcp", "add") => {
-            Some("mcp add <name> <command> [args...] | --url <url> [--header 'Name: value']...")
+            Some("mcp add <name> <command> [args...] | --url <url> [--header Name=value]...")
         }
         ("/mcp", "remove") => Some("mcp remove <name>"),
         ("/mcp", "toggle") => Some("mcp toggle <name>"),
@@ -6252,19 +6252,22 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 push_suggestion(&mut suggestions, command, action, description);
             }
             let rest = state.input.strip_prefix("/mcp ").unwrap_or_default();
-            if rest.starts_with("add ") {
-                push_suggestion(
-                    &mut suggestions,
-                    command,
-                    "add --url",
-                    "add a remote HTTP MCP server",
-                );
-                push_suggestion(
-                    &mut suggestions,
-                    command,
-                    "add --header",
-                    "send a header with the remote server",
-                );
+            if let Some(after_add) = rest.strip_prefix("add ") {
+                let mut tokens = after_add.split_whitespace();
+                if let (Some(name), None) = (tokens.next(), tokens.next()) {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("add {name} --url"),
+                        "add a remote HTTP MCP server",
+                    );
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("add {name} --header"),
+                        "send a header with the remote server",
+                    );
+                }
             }
             if let Ok(registry) = crate::sync::load_mcp_registry(&state.home) {
                 for name in registry.servers.keys().take(10) {
@@ -9711,7 +9714,7 @@ fn handle_key(
                 }
                 1 => {
                     state.notice = Some(
-                        "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header 'Name: value']..."
+                        "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]..."
                             .into(),
                     );
                 }
@@ -20006,7 +20009,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             }
         }
         "add" => {
-            let usage = "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header 'Name: value']...";
+            let usage = "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]...";
             if args.len() < 2 {
                 state.notice = Some(usage.into());
                 return;
@@ -20040,16 +20043,18 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                     }
                     "--header" => {
                         let Some(value) = args.get(index + 1) else {
-                            state.notice = Some("usage: --header 'Name: value'".into());
+                            state.notice = Some("usage: --header Name=value".into());
                             return;
                         };
-                        let Some((header, header_value)) = value.split_once(':') else {
-                            state.notice = Some("a header is 'Name: value'".into());
+                        let Some((header, header_value)) =
+                            value.split_once('=').or_else(|| value.split_once(':'))
+                        else {
+                            state.notice = Some("a header is Name=value".into());
                             return;
                         };
                         let header = header.trim();
-                        if header.is_empty() {
-                            state.notice = Some("a header needs a name".into());
+                        if !sync::valid_header_name(header) {
+                            state.notice = Some(format!("invalid MCP header name: {header}"));
                             return;
                         }
                         headers.insert(header.to_string(), header_value.trim_start().to_string());
@@ -31462,9 +31467,9 @@ mod tests {
                 "--url".to_string(),
                 "https://example.com/mcp".to_string(),
                 "--header".to_string(),
-                "Authorization: Bearer ${TOKEN}".to_string(),
+                "Authorization=Bearer-${TOKEN}".to_string(),
                 "--header".to_string(),
-                "X-Workspace: baton".to_string(),
+                "X-Workspace:baton".to_string(),
             ],
         );
         let notice = state.notice.clone().unwrap_or_default();
@@ -31472,7 +31477,7 @@ mod tests {
         let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
         let server = &registry.servers["remote"];
         assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
-        assert_eq!(server.headers["Authorization"], "Bearer ${TOKEN}");
+        assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
         assert_eq!(server.headers["X-Workspace"], "baton");
         assert!(server.command.is_empty());
 
@@ -31489,6 +31494,24 @@ mod tests {
         let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
         assert_eq!(registry.servers["flags"].command, "npx");
         assert_eq!(registry.servers["flags"].args, ["--yes", "pkg"]);
+    }
+
+    #[test]
+    fn mcp_add_remote_works_through_the_slash_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            "/mcp add remote --url https://example.com/mcp --header Authorization=Bearer-${TOKEN}",
+        );
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let server = &registry.servers["remote"];
+        assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
     }
 
     #[test]
@@ -31513,6 +31536,16 @@ mod tests {
                 vec!["unknown", "--url", "https://example.com/mcp", "--bogus"],
                 "unknown option",
             ),
+            (
+                vec![
+                    "bad-header",
+                    "--url",
+                    "https://example.com/mcp",
+                    "--header",
+                    "Bad@Name=1",
+                ],
+                "invalid MCP header name",
+            ),
         ] {
             let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
             handle_mcp_command(&mut state, "add", &args);
@@ -31528,17 +31561,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.input = "/mcp add ".to_string();
+        state.input = "/mcp add demo ".to_string();
         let offered = suggestions_for(&state)
             .into_iter()
             .map(|suggestion| suggestion.insert)
             .collect::<Vec<_>>();
         assert!(
-            offered.iter().any(|value| value.ends_with("--url")),
+            offered.iter().any(|value| value == "/mcp add demo --url"),
             "{offered:?}"
         );
         assert!(
-            offered.iter().any(|value| value.ends_with("--header")),
+            offered
+                .iter()
+                .any(|value| value == "/mcp add demo --header"),
             "{offered:?}"
         );
     }
@@ -31590,7 +31625,7 @@ mod tests {
         assert_eq!(
             composer_hint(&state).as_deref(),
             Some(
-                "/mcp add <name> <command> [args...] | --url <url> [--header 'Name: value']... | tab or enter completes the selected choice"
+                "/mcp add <name> <command> [args...] | --url <url> [--header Name=value]... | enter runs it"
             )
         );
     }

@@ -153,7 +153,7 @@ where
     Ok(output)
 }
 
-fn valid_header_name(name: &str) -> bool {
+pub(crate) fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -463,48 +463,55 @@ fn sync_mcp_to_codex_at(
         let section = servers
             .entry(name)
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-        if let toml_edit::Item::Table(table) = section {
-            if let Some(url) = &server.url {
-                for key in [
-                    "command",
-                    "args",
-                    "env",
-                    "bearer_token_env_var",
-                    "env_http_headers",
-                ] {
-                    table.remove(key);
-                }
-                table["url"] = toml_edit::value(url.clone());
-                if server.headers.is_empty() {
-                    table.remove("http_headers");
-                } else {
-                    let mut headers = toml_edit::Table::new();
-                    for (key, value) in &server.headers {
-                        headers[key] = toml_edit::value(value.clone());
-                    }
-                    table["http_headers"] = toml_edit::Item::Table(headers);
-                }
+        if section.is_inline_table() {
+            let owned = section.clone();
+            if let Ok(table) = owned.into_table() {
+                *section = toml_edit::Item::Table(table);
+            }
+        }
+        let Some(table) = section.as_table_mut() else {
+            anyhow::bail!("mcp_servers.{name} in {} is not a table", path.display());
+        };
+        if let Some(url) = &server.url {
+            for key in [
+                "command",
+                "args",
+                "env",
+                "bearer_token_env_var",
+                "env_http_headers",
+            ] {
+                table.remove(key);
+            }
+            table["url"] = toml_edit::value(url.clone());
+            if server.headers.is_empty() {
+                table.remove("http_headers");
             } else {
-                for key in [
-                    "url",
-                    "http_headers",
-                    "bearer_token_env_var",
-                    "env_http_headers",
-                ] {
-                    table.remove(key);
+                let mut headers = toml_edit::Table::new();
+                for (key, value) in &server.headers {
+                    headers[key] = toml_edit::value(value.clone());
                 }
-                table["command"] = toml_edit::value(server.command.clone());
-                let args: toml_edit::Array = server.args.iter().map(|arg| arg.as_str()).collect();
-                table["args"] = toml_edit::value(args);
-                if server.env.is_empty() {
-                    table.remove("env");
-                } else {
-                    let mut env = toml_edit::Table::new();
-                    for (key, value) in &server.env {
-                        env[key] = toml_edit::value(value.clone());
-                    }
-                    table["env"] = toml_edit::Item::Table(env);
+                table["http_headers"] = toml_edit::Item::Table(headers);
+            }
+        } else {
+            for key in [
+                "url",
+                "http_headers",
+                "bearer_token_env_var",
+                "env_http_headers",
+            ] {
+                table.remove(key);
+            }
+            table["command"] = toml_edit::value(server.command.clone());
+            let args: toml_edit::Array = server.args.iter().map(|arg| arg.as_str()).collect();
+            table["args"] = toml_edit::value(args);
+            if server.env.is_empty() {
+                table.remove("env");
+            } else {
+                let mut env = toml_edit::Table::new();
+                for (key, value) in &server.env {
+                    env[key] = toml_edit::value(value.clone());
                 }
+                table["env"] = toml_edit::Item::Table(env);
             }
         }
     }
@@ -592,7 +599,7 @@ fn sync_mcp_to_opencode_at(
         }
     }
     for (name, server) in &registry.servers {
-        next.insert(name.clone(), opencode_server_json(server));
+        nested.insert(name.clone(), opencode_server_json(server));
     }
     if !nested.is_empty() {
         next.insert("servers".to_string(), Value::Object(nested));
@@ -1098,7 +1105,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[mcp_servers.remote]\ncommand = \"old\"\nargs = [\"--stale\"]\n",
+            "mcp_servers.inline = { command = \"old-inline\" }\n\n[mcp_servers.remote]\ncommand = \"old\"\nargs = [\"--stale\"]\n",
         )
         .unwrap();
         let mut registry = BatonMcpRegistry::default();
@@ -1110,9 +1117,13 @@ mod tests {
             .headers
             .insert("Authorization".to_string(), "Bearer x".to_string());
         registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "inline".to_string(),
+            McpServerConfig::remote("https://example.com/inline"),
+        );
 
         let names = sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
-        assert_eq!(names, ["local", "remote"]);
+        assert_eq!(names, ["inline", "local", "remote"]);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("[mcp_servers.local]"), "{text}");
         assert!(text.contains("command = \"/bin/echo\""), "{text}");
@@ -1122,6 +1133,10 @@ mod tests {
         assert!(text.contains("Authorization = \"Bearer x\""), "{text}");
         assert!(!text.contains("old"), "{text}");
         assert!(!text.contains("--stale"), "{text}");
+        assert!(
+            text.contains("url = \"https://example.com/inline\""),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1146,7 +1161,7 @@ mod tests {
         let path = dir.path().join("opencode.json");
         std::fs::write(
             &path,
-            r#"{"mcp":{"keep":{"type":"local","command":["keep"]},"stale":{"type":"local","command":["stale"]},"timeout":{"startup":5000}}}"#,
+            r#"{"mcp":{"keep":{"type":"local","command":["keep"]},"stale":{"type":"local","command":["stale"]},"timeout":{"startup":5000},"servers":{"nested":{"type":"local","command":["nested"]}}}}"#,
         )
         .unwrap();
         let mut registry = BatonMcpRegistry::default();
@@ -1159,24 +1174,39 @@ mod tests {
             .headers
             .insert("Authorization".to_string(), "Bearer x".to_string());
         registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "timeout".to_string(),
+            McpServerConfig::remote("https://example.com/t"),
+        );
 
-        let preserve = BTreeSet::from(["keep".to_string()]);
+        let preserve = BTreeSet::from(["keep".to_string(), "nested".to_string()]);
         sync_mcp_to_opencode_at(&path, &registry, &preserve).unwrap();
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
-            config["mcp"]["local"]["command"],
+            config["mcp"]["servers"]["local"]["command"],
             serde_json::json!(["/bin/echo", "--flag"])
         );
-        assert_eq!(config["mcp"]["local"]["environment"]["TOKEN"], "value");
-        assert!(config["mcp"]["local"].get("args").is_none());
-        assert!(config["mcp"]["local"].get("env").is_none());
-        assert_eq!(config["mcp"]["remote"]["type"], "remote");
-        assert_eq!(config["mcp"]["remote"]["url"], "https://example.com/mcp");
         assert_eq!(
-            config["mcp"]["remote"]["headers"]["Authorization"],
+            config["mcp"]["servers"]["local"]["environment"]["TOKEN"],
+            "value"
+        );
+        assert!(config["mcp"]["servers"]["local"].get("args").is_none());
+        assert!(config["mcp"]["servers"]["local"].get("env").is_none());
+        assert_eq!(config["mcp"]["servers"]["remote"]["type"], "remote");
+        assert_eq!(
+            config["mcp"]["servers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            config["mcp"]["servers"]["remote"]["headers"]["Authorization"],
             "Bearer x"
         );
         assert_eq!(config["mcp"]["keep"]["command"][0], "keep");
+        assert_eq!(config["mcp"]["servers"]["nested"]["command"][0], "nested");
+        assert_eq!(
+            config["mcp"]["servers"]["timeout"]["url"],
+            "https://example.com/t"
+        );
         assert!(config["mcp"].get("stale").is_none());
         assert_eq!(config["mcp"]["timeout"]["startup"], 5000);
     }

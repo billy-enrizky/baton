@@ -5800,7 +5800,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
-        ("/sessions", _) => Some("sessions [claude|codex]"),
+        ("/sessions", _) => Some("sessions [claude|codex|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
@@ -6488,10 +6488,6 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 );
             }
             push_suggestion(&mut suggestions, command, "off", "clear the pinned role");
-        }
-        "/sessions" => {
-            push_suggestion(&mut suggestions, command, "claude", "Claude Code sessions");
-            push_suggestion(&mut suggestions, command, "codex", "Codex sessions");
         }
         "/archive" => {
             let threads = state
@@ -29742,6 +29738,18 @@ mod tests {
                 "{input:?} must keep completing"
             );
         }
+    }
+
+    #[test]
+    fn sessions_suggest_every_importable_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/sessions ".to_string();
+        assert_eq!(
+            first_args(&suggestions_for(&state), "/sessions"),
+            vec!["claude", "codex", "opencode"]
+        );
     }
 
     #[test]

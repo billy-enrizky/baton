@@ -169,8 +169,34 @@ LogLevel VERBOSE
         spawn_args = (
             remote_args_path.read_text().splitlines() if remote_args_path.exists() else []
         )
+        worktrees = subprocess.run(
+            [
+                str(binary),
+                "worktrees",
+                "--ssh",
+                "baton-probe",
+                "create",
+                "Probe Task",
+                "--repo",
+                str(work),
+                "--branch",
+                "probe/task",
+                "--json",
+            ],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        worktrees_args = (
+            remote_args_path.read_text().splitlines() if remote_args_path.exists() else []
+        )
 
         (evidence / "remote-args.txt").write_text("\n".join(remote_args) + "\n")
+        (evidence / "worktrees-args.txt").write_text("\n".join(worktrees_args) + "\n")
+        (evidence / "worktrees-stdout.txt").write_text(worktrees.stdout)
+        (evidence / "worktrees-stderr.txt").write_text(worktrees.stderr)
         (evidence / "spawn-args.txt").write_text("\n".join(spawn_args) + "\n")
         (evidence / "spawn-stdout.txt").write_text(spawn.stdout)
         (evidence / "spawn-stderr.txt").write_text(spawn.stderr)
@@ -210,6 +236,14 @@ LogLevel VERBOSE
             "spawn_argv_ok": spawn_args[:5]
             == ["spawn", "--cwd", str(work.resolve()), "--json", "--"]
             and spawn_args[-1:] == ["build the task"],
+            "worktrees_exit": worktrees.returncode,
+            "worktrees_stdout": worktrees.stdout.strip(),
+            "worktrees_remote_args": worktrees_args,
+            "worktrees_argv_ok": worktrees_args[:4]
+            == ["--cwd", str(work.resolve()), "worktrees", "create"]
+            and worktrees_args[4] == "Probe Task"
+            and "--repo" in worktrees_args
+            and worktrees_args[-1] == "--json",
             "sshd_started": True,
         }
         return result
@@ -256,6 +290,9 @@ def main() -> int:
             and result["spawn_exit"] == 0
             and result["spawn_stdout"] == "remote-ok"
             and result["spawn_argv_ok"]
+            and result["worktrees_exit"] == 0
+            and result["worktrees_stdout"] == "remote-ok"
+            and result["worktrees_argv_ok"]
             and result["sshd_cleaned"]
         )
     except Exception as error:  # noqa: BLE001

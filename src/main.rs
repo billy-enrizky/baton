@@ -275,6 +275,52 @@ fn main_result(started: Instant) -> Result<()> {
         let code = remote.run()?;
         std::process::exit(code);
     }
+    if let cli::Commands::Worktrees {
+        command,
+        clean,
+        force,
+        run,
+        json,
+        ssh: Some(host),
+    } = &command
+    {
+        if cli.host_id.is_some() {
+            anyhow::bail!("--host-id cannot be combined with --ssh");
+        }
+        let cwd_arg = cli
+            .cwd
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let create = command.as_ref().map(|command| match command {
+            cli::WorktreesCommand::Create {
+                title,
+                repo,
+                branch,
+                json,
+            } => baton::ssh_exec::SshWorktreeCreate {
+                title: title.clone(),
+                repo: repo
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect(),
+                branch: branch.clone(),
+                json: *json,
+            },
+        });
+        let remote = baton::ssh_exec::SshWorktrees {
+            host: host.clone(),
+            remote_baton: baton::ssh_exec::remote_baton(),
+            ssh_config: baton::ssh_exec::ssh_config(),
+            cwd: cwd_arg,
+            create,
+            clean: *clean,
+            force: *force,
+            run: run.clone(),
+            json: *json,
+        };
+        let code = remote.run()?;
+        std::process::exit(code);
+    }
     let home = paths::baton_home();
     config::validate_provider_overrides(&home)?;
     let requested_effort = match cli.effort.as_deref() {
@@ -1985,6 +2031,7 @@ fn main_result(started: Instant) -> Result<()> {
             force,
             run,
             json,
+            ssh: _,
         } => {
             if let Some(cli::WorktreesCommand::Create {
                 title,

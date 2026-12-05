@@ -343,6 +343,7 @@ fn question_prompts(params: &Value) -> Vec<QuestionPrompt> {
                                 .unwrap_or(label)
                                 .to_string();
                             Some(QuestionOption {
+                                id: String::new(),
                                 label: label.to_string(),
                                 description,
                             })
@@ -379,7 +380,12 @@ fn question_response(questions: &[QuestionPrompt], answers: &[QuestionAnswer]) -
     for prompt in questions {
         if let Some(answer) = answers.iter().find(|answer| answer.id == prompt.id) {
             if !answer.answers.is_empty() {
-                map.insert(prompt.id.clone(), json!({ "answers": answer.answers }));
+                let values: Vec<&str> = answer
+                    .answers
+                    .iter()
+                    .map(|value| prompt.answer_label(value))
+                    .collect();
+                map.insert(prompt.id.clone(), json!({ "answers": values }));
             }
         }
     }
@@ -1412,6 +1418,25 @@ mod tests {
         assert!(!questions[1].allow_custom);
         assert!(questions[1].secret);
         assert_eq!(questions[1].id, "question-2");
+    }
+
+    #[test]
+    fn user_input_response_resolves_a_stable_option_id() {
+        let questions = vec![QuestionPrompt {
+            id: "pick".into(),
+            header: "One".into(),
+            question: "Pick".into(),
+            options: vec![QuestionOption::with_id("option-0", "Strict", "Tight")],
+            allow_custom: false,
+            multi_select: false,
+            secret: false,
+        }];
+        let answers = vec![QuestionAnswer {
+            id: "pick".into(),
+            answers: vec!["option-0".into()],
+        }];
+        let response = question_response(&questions, &answers);
+        assert_eq!(response["answers"]["pick"]["answers"][0], "Strict");
     }
 
     #[test]

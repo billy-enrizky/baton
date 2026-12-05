@@ -380,8 +380,25 @@ impl ApprovalChoice {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct QuestionOption {
+    /// Stable per-prompt id. The TUI answers with this id; adapters map it
+    /// back to the provider's own value.
+    pub id: String,
     pub label: String,
     pub description: String,
+}
+
+impl QuestionOption {
+    pub fn with_id(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        description: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            description: description.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -396,8 +413,39 @@ pub struct QuestionPrompt {
 }
 
 impl QuestionPrompt {
-    /// A prompt accepts listed option labels and, when it allows custom text,
-    /// any other string. An empty answer is allowed so a prompt can be skipped.
+    /// Fills an empty option id with its stable index. Called once before the
+    /// question leaves the engine, so every client sees the same ids.
+    pub fn assign_option_ids(&mut self) {
+        for (index, option) in self.options.iter_mut().enumerate() {
+            if option.id.is_empty() {
+                option.id = format!("option-{index}");
+            }
+        }
+    }
+
+    /// The option an answer value names, by stable id or by its raw label.
+    /// A custom answer names no option.
+    pub fn option_for_answer(&self, value: &str) -> Option<&QuestionOption> {
+        if let Some(index) = value
+            .strip_prefix("option-")
+            .and_then(|value| value.parse::<usize>().ok())
+        {
+            return self.options.get(index);
+        }
+        self.options.iter().find(|option| option.label == value)
+    }
+
+    /// The provider label for one answer value. A custom value is returned
+    /// unchanged.
+    pub fn answer_label<'a>(&'a self, value: &'a str) -> &'a str {
+        self.option_for_answer(value)
+            .map(|option| option.label.as_str())
+            .unwrap_or(value)
+    }
+
+    /// A prompt accepts listed option ids or labels and, when it allows custom
+    /// text, any other string. An empty answer is allowed so a prompt can be
+    /// skipped.
     pub fn accepts(&self, answers: &[String]) -> bool {
         if answers.is_empty() {
             return true;
@@ -405,9 +453,9 @@ impl QuestionPrompt {
         if !self.multi_select && answers.len() > 1 {
             return false;
         }
-        answers.iter().all(|value| {
-            self.allow_custom || self.options.iter().any(|option| &option.label == value)
-        })
+        answers
+            .iter()
+            .all(|value| self.allow_custom || self.option_for_answer(value).is_some())
     }
 }
 
@@ -554,10 +602,12 @@ mod tests {
             question: "Which language?".into(),
             options: vec![
                 QuestionOption {
+                    id: String::new(),
                     label: "Rust".into(),
                     description: String::new(),
                 },
                 QuestionOption {
+                    id: String::new(),
                     label: "Go".into(),
                     description: String::new(),
                 },

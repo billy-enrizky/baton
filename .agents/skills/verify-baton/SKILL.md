@@ -111,7 +111,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 
 | All advertised harnesses with ICA or an explicit account block | `scripts/harness_matrix_probe.py` | four small ICA turns; the live Claude turn is opt-in and Cursor is capability-only |
 | Orchestrate dispatch visibility and worker deep dive | `scripts/orchestrate_worker_probe.py` | one small Codex worker turn; writes a plan file, runs one worker, and opens its thread with `/workers` |
-| Ordinary-conversation follow-up with prior context | `scripts/orchestrate_followup_probe.py` | six small Codex ICA turns; two coordinator-planned TUI runs, review disabled, checks the second planner names the first file and both worktrees contain their files |
+| Ordinary-conversation follow-up with prior context | `scripts/orchestrate_followup_probe.py` | six small Codex ICA turns, eight with `--review`; two coordinator-planned TUI runs, checks the second planner names the first file and both worktrees contain their files; `--review` also requires a non-skipped reviewer verdict |
 | Answer-to-screen sync for Codex, Claude, ACP, and OpenCode | `scripts/harness_reply_sync_probe.py` | zero; one fake harness per adapter family records the send time for `SYNC_OK` |
 | Idle CPU and redraw scheduling | `scripts/idle_cpu_probe.py` | zero; five two-second windows at the composer or with a quiet `/term` pane open |
 

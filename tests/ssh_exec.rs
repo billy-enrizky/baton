@@ -93,3 +93,58 @@ fn exec_ssh_refuses_a_host_that_looks_like_an_option() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn spawn_ssh_runs_the_remote_spawn_and_forwards_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let args_path = root.path().join("ssh-args");
+    let fake_ssh = bin.join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$BATON_SSH_ARGS\"\nexit 7\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let home = root.path().join("home");
+    let ssh_config = root.path().join("ssh-config");
+    std::fs::write(&ssh_config, "Host probe-host\n  HostName 127.0.0.1\n").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["spawn", "--ssh", "probe-host", "--json", "build it"])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("BATON_HOME", &home)
+        .env("BATON_SSH_ARGS", &args_path)
+        .env("BATON_SSH_BATON", "remote-baton")
+        .env("BATON_SSH_CONFIG", &ssh_config)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!home.exists(), "the local proxy must not create a store");
+    let recorded = std::fs::read_to_string(&args_path).unwrap();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines.len(), 4, "{recorded}");
+    assert_eq!(lines[0], "-F");
+    assert_eq!(lines[1], ssh_config.to_str().unwrap());
+    assert_eq!(lines[2], "probe-host");
+    assert!(lines[3].starts_with("remote-baton spawn"), "{recorded}");
+    assert!(lines[3].contains("--cwd"), "{recorded}");
+    assert!(lines[3].contains("--json"), "{recorded}");
+    assert!(lines[3].ends_with("'build it'"), "{recorded}");
+}

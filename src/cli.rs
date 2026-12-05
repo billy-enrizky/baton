@@ -119,6 +119,9 @@ pub enum Commands {
     /// Run one task in an isolated worktree and return the worker thread
     Spawn {
         prompt: Vec<String>,
+        /// Run this worker on a remote host over SSH (the host needs baton on PATH)
+        #[arg(long, value_name = "HOST")]
+        ssh: Option<String>,
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
@@ -1115,9 +1118,10 @@ mod tests {
     fn spawn_accepts_a_task() {
         let cli = Cli::try_parse_from(["baton", "spawn", "fix", "the", "test"]).unwrap();
         match cli.command {
-            Some(Commands::Spawn { prompt, json }) => {
+            Some(Commands::Spawn { prompt, json, ssh }) => {
                 assert_eq!(prompt, vec!["fix", "the", "test"]);
                 assert!(!json);
+                assert!(ssh.is_none());
             }
             _ => panic!("expected the spawn command"),
         }
@@ -1275,6 +1279,20 @@ mod tests {
                 assert_eq!(prompt, vec!["-hello".to_string()]);
             }
             _ => panic!("expected the exec command"),
+        }
+    }
+
+    #[test]
+    fn spawn_accepts_ssh() {
+        let cli =
+            Cli::try_parse_from(["baton", "spawn", "--ssh", "build-host", "--json", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Spawn { ssh, json, prompt }) => {
+                assert_eq!(ssh.as_deref(), Some("build-host"));
+                assert!(json);
+                assert_eq!(prompt, vec!["hi".to_string()]);
+            }
+            _ => panic!("expected the spawn command"),
         }
     }
 

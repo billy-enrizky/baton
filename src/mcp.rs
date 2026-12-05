@@ -221,8 +221,16 @@ impl McpServer {
     }
 
     fn require_thread_project(&self, thread: &ThreadRow) -> Result<()> {
-        if crate::grants::allows_project(&self.allowed_projects, std::path::Path::new(&thread.cwd))
-        {
+        let cwd = std::path::Path::new(&thread.cwd);
+        // A thread created with a relative -C path stores it verbatim, so it
+        // must resolve against this server's start directory, not the MCP
+        // process's inherited cwd.
+        let resolved = if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            self.cwd.join(cwd)
+        };
+        if crate::grants::allows_project(&self.allowed_projects, &resolved) {
             return Ok(());
         }
         anyhow::bail!(
@@ -3421,6 +3429,47 @@ mod tests {
         let init = request(&server, 1, "initialize", json!({}));
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("1 project root(s)"), "{instructions}");
+    }
+
+    #[test]
+    fn a_project_allowlist_resolves_a_relative_thread_cwd_against_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let make = |cwd: &str| {
+            store
+                .create_thread(NewThread {
+                    title: cwd.to_string(),
+                    cwd: cwd.to_string(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: Some("model-1".into()),
+                })
+                .unwrap()
+        };
+        let inside_thread = make("inside");
+        let outside_thread = make("outside");
+        let server = McpServer::new(store, dir.path().to_path_buf(), dir.path().to_path_buf())
+            .with_http()
+            .with_allowed_projects(crate::mcp::canonical_projects([inside.clone()]).unwrap());
+        let sent = tool_json(
+            &server,
+            "baton_send",
+            json!({ "thread": inside_thread.id, "text": "inside" }),
+        );
+        assert_eq!(sent["queued"], true, "{sent}");
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_send",
+            json!({ "thread": outside_thread.id, "text": "outside" }),
+        );
+        assert!(is_error, "{value}");
+        assert!(
+            value["error"].as_str().unwrap().contains("not_permitted"),
+            "{value}"
+        );
     }
 
     #[test]

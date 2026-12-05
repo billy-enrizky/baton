@@ -1,7 +1,7 @@
 # Orchestration
 
 ## Sub-features
-- Coordinator splits a goal into tasks
+- Coordinator splits a goal into tasks, or answers a follow-up with a reply-only plan and no worker
 - Per-task harness selection and optional reasoning effort (Codex/Claude)
 - One git worktree per worker
 - Trusted `baton.json` setup in every worker worktree before its implementor hook
@@ -25,7 +25,7 @@
 
 ## How to get to it (user POV)
 
-New interactive sessions start in orchestrate mode: type the goal in the composer. If the source checkout is dirty, baton asks first: Enter snapshots the working tree into each worker, `s` runs a single harness in the live checkout, Esc cancels. The startup banner shows the version, cwd, mode, model, reasoning effort when set, permissions, and billing. `/effort high` sets the current thread effort and `/effort default` clears it. Exact greetings run one normal turn; a plan with no tasks falls back to one worker. `/orchestrate --plan-only <goal>` previews the resolved plan in an overlay without creating a run; Enter starts that exact plan, Esc returns the goal to the composer.
+New interactive sessions start in orchestrate mode: type the goal in the composer. If the source checkout is dirty, baton asks first: Enter snapshots the working tree into each worker, `s` runs a single harness in the live checkout, Esc cancels. The startup banner shows the version, cwd, mode, model, reasoning effort when set, permissions, and billing. `/effort high` sets the current thread effort and `/effort default` clears it. Exact greetings run one normal turn. A reply-only plan settles a completed run with no worker or worktree; a plan with no tasks and no reply falls back to one worker after a retry. `/orchestrate --plan-only <goal>` previews the resolved plan in an overlay without creating a run; Enter starts that exact plan, Esc returns the goal to the composer.
 A bare `/orchestrate` opens a picker for orchestrate mode, single-harness mode, a plan-only goal, and recent runs. `/orchestrate off` or `/switch` moves to a single harness; `/orchestrate on` moves back. `/runs` lists recent runs, `/runs --all` includes archived runs, and `/runs <id>` reopens a stored worker report. MCP exposes the same durable history through `baton_orchestration_runs` and `baton_orchestration_report`.
 `baton --mode single` starts a single-harness session; `baton --mode orchestrate`
 forces orchestration. `baton --effort high` applies effort to an exec, new, or interactive thread; it is global only where the harness supports it. Set `"defaultMode": "single"` in `~/.baton/config.json` to opt out.
@@ -122,6 +122,7 @@ BATON_HOME="$home" target/debug/baton -C "$repo" --yolo orchestrate --max-tasks 
 - A follow-up turn that creates a new commit marks the task's review `pending`, clears the old verdict, and leaves the merge and PR markers cleared. The task is not integrable or shippable until the reviewer reads the new commit. In the TUI, a completed follow-up with a new commit starts the reviewer automatically when `roles.json` has review enabled. `baton exec -t` does the same for a worker answer; pass `--no-review` to skip it. Press `r` in the report and confirm, or run `baton orchestrate --review <run-id> [--task N]`, to do it manually. `--review` uses the reviewer role and the same diff and evidence caps; it prints the updated run report and exits non-zero when any reviewer turn failed.
 - `--open-prs` needs a git remote and `gh` on PATH. It uses `origin`, or the only remote when origin is absent, and bases each PR on the source checkout's current branch. Eligible tasks have a completed worker, a commit, a live branch, no merge marker, and no recorded PR. A retry skips recorded PRs and links an existing PR for the same head branch instead of creating a duplicate.
 - `--archive` is idempotent and refuses a run whose durable status is still `running`. Archived runs remain readable by id; they are hidden only from the default list, and `--list --all` includes them.
-- The coordinator retries once on invalid JSON. An empty plan, a second invalid plan, or an unusable coordinator response falls back to one direct worker instead of failing the run. Cancellation is the only pre-worker terminal outcome.
+- The coordinator retries once on invalid JSON. An empty or invalid plan, or an unusable coordinator response, retries once and then falls back to one direct worker instead of failing the run. A reply-only plan settles without a worker. Cancellation and a reply are the only pre-worker terminal outcomes.
 - Orchestration runs record their owner PID and process start time. Startup recovery settles a run only when that owner identity is gone. Ownerless rows from older builds are left running because their liveness cannot be proven.
+- A reply-only plan creates no worktree and completes with zero tasks; the planner reply is the run summary. A plan with both a reply and tasks is rejected, and a plan with neither retries once before the one-worker fallback.
 - The multi-harness path costs real provider turns; use `--plan-file` for smoke tests. Exact greetings use a direct plan and do not call the coordinator; `/orchestrate hi` in the TUI routes to a single normal turn.

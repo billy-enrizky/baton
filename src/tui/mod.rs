@@ -3980,6 +3980,14 @@ fn adopt_pending_user_message(
     true
 }
 
+fn last_orchestration_context(history: &[MessageRow]) -> Option<String> {
+    history
+        .iter()
+        .rev()
+        .find(|message| message.role == "orchestration")
+        .map(|message| message.text.clone())
+}
+
 fn record_orchestration_message(state: &mut TuiState, text: String) {
     let result = state.store.lock().unwrap().add_message(
         &state.thread.id,
@@ -4178,8 +4186,9 @@ fn start_orchestration_preview(
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
     let sender = state.orchestration_sender.clone();
+    let conversation_context = last_orchestration_context(&state.history);
     std::thread::spawn(move || {
-        let result = orchestrate::plan(
+        let result = orchestrate::plan_with_context(
             &effective_goal,
             std::path::Path::new(&cwd),
             &home,
@@ -4189,6 +4198,7 @@ fn start_orchestration_preview(
             plan_path.as_deref(),
             permission_mode,
             Some(cancel.as_ref()),
+            conversation_context.as_deref(),
         );
         let event = match result {
             Ok(plan) => OrchestrationEvent::Preview(Box::new(OrchestrationPreview {
@@ -4347,6 +4357,7 @@ fn start_orchestration(
         "orchestrating: coordinator planning...".into()
     });
     let sender = state.orchestration_sender.clone();
+    let conversation_context = last_orchestration_context(&state.history);
     std::thread::spawn(move || {
         let cancel_for_run = cancel.clone();
         let progress_sender = std::sync::Mutex::new(sender.clone());
@@ -4356,7 +4367,7 @@ fn start_orchestration(
             }
         };
         let result = BatonStore::open(&home.join("baton.sqlite")).and_then(|store| {
-            orchestrate::run_with_progress(
+            orchestrate::run_with_progress_and_context(
                 &effective_goal,
                 std::path::Path::new(&cwd),
                 &home,
@@ -4368,6 +4379,7 @@ fn start_orchestration(
                 permission_mode,
                 Some(&progress as &orchestrate::ProgressFn<'_>),
                 Some(cancel_for_run.as_ref()),
+                conversation_context.as_deref(),
             )
         });
         let event = match result {
@@ -15060,6 +15072,7 @@ fn parse_multi_args(args: &[String]) -> std::result::Result<MultiArgs, String> {
 fn multi_worktree_plan(providers: &[ProviderId], prompt: &str) -> orchestrate::Plan {
     orchestrate::Plan {
         summary: Some("multi fan-out across isolated worktrees".to_string()),
+        reply: None,
         role_defaults_applied: false,
         tasks: providers
             .iter()
@@ -17399,6 +17412,7 @@ fn handle_command(
             };
             let plan = orchestrate::Plan {
                 summary: Some(format!("thread worktree from {short_thread}")),
+                reply: None,
                 role_defaults_applied: false,
                 tasks: vec![orchestrate::PlanTask {
                     id: None,
@@ -19237,7 +19251,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SnoozePicker { .. } => 9,
             Overlay::SchedulePicker { rows, .. } => rows.len().min(8) + 6,
             Overlay::ScheduleAdd { .. } => 9,
-            Overlay::OrchestrationPreview { preview } => preview.plan.tasks.len().min(8) * 2 + 8,
+            Overlay::OrchestrationPreview { preview } => {
+                if preview.plan.reply.is_some() {
+                    12
+                } else {
+                    preview.plan.tasks.len().min(8) * 2 + 8
+                }
+            }
             Overlay::HandoffPreview { .. } => 14,
         }
     };
@@ -27343,10 +27363,17 @@ fn draw_orchestration_preview(
             Style::default().fg(COLORS.muted),
         ));
     }
-    lines.push(Line::styled(
-        format!("workers: {}", preview.plan.tasks.len()),
-        Style::default().fg(COLORS.text),
-    ));
+    if let Some(reply) = &preview.plan.reply {
+        lines.push(Line::styled(
+            format!("reply: {}", truncate_chars(reply, 400)),
+            Style::default().fg(COLORS.text),
+        ));
+    } else {
+        lines.push(Line::styled(
+            format!("workers: {}", preview.plan.tasks.len()),
+            Style::default().fg(COLORS.text),
+        ));
+    }
     for (index, task) in preview.plan.tasks.iter().enumerate().take(8) {
         let provider = ProviderId::parse(task.provider.trim()).unwrap_or(ProviderId::Codex);
         let effective_model = task
@@ -49583,6 +49610,7 @@ exit 1
             summary: Some("two independent workers".to_string()),
             plan: crate::orchestrate::Plan {
                 summary: Some("two independent workers".to_string()),
+                reply: None,
                 role_defaults_applied: false,
                 tasks: vec![
                     crate::orchestrate::PlanTask {
@@ -54415,6 +54443,63 @@ exit 1
             "notice: {:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn last_orchestration_context_uses_the_latest_answer() {
+        let row = |role: &str, text: &str| MessageRow {
+            id: 1,
+            thread_id: "thread".to_string(),
+            turn: 0,
+            role: role.to_string(),
+            provider: None,
+            model: None,
+            text: text.to_string(),
+            created_at: String::new(),
+        };
+        let history = vec![
+            row("user", "first"),
+            row("orchestration", "first answer"),
+            row("user", "follow-up"),
+            row("orchestration", "second answer"),
+            row("user", "another follow-up"),
+        ];
+        assert_eq!(
+            last_orchestration_context(&history).as_deref(),
+            Some("second answer")
+        );
+        assert!(last_orchestration_context(&[]).is_none());
+    }
+
+    #[test]
+    fn a_reply_only_run_records_the_reply_without_worker_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        let mut report = sample_report(None);
+        report.summary = Some("No change is needed; the earlier work still holds.".to_string());
+        report.plan.summary = None;
+        report.tasks.clear();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(report)),
+        );
+        let message = state.history.last().expect("orchestration message");
+        assert!(
+            message
+                .text
+                .starts_with("No change is needed; the earlier work still holds."),
+            "{}",
+            message.text
+        );
+        assert!(
+            message.text.contains("run abcdef12 | completed"),
+            "{}",
+            message.text
+        );
+        assert!(!message.text.contains("worker one"), "{}", message.text);
     }
 
     #[test]

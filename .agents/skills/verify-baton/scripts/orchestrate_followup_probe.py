@@ -94,19 +94,35 @@ def close_report(
 
 
 def submit(
-    master: int, prompt: str, transcript: bytearray, width: int, height: int
+    master: int,
+    prompt: str,
+    transcript: bytearray,
+    width: int,
+    height: int,
+    db: Path,
 ) -> bool:
     if not close_report(master, transcript, width, height):
         return False
-    for _attempt in range(3):
-        os.write(master, f"{prompt}\r".encode())
-        if wait_for(master, "Orchestrating", 10, transcript):
+    before = len(query(db, "SELECT id FROM orchestration_runs"))
+    os.write(master, f"{prompt}\r".encode())
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        pump(master, 0.2, transcript)
+        if len(query(db, "SELECT id FROM orchestration_runs")) > before:
             return True
-        pump(master, 1.0, transcript)
+    # The composer may still hold the text if Enter was missed. Press Enter
+    # once more; never retype the prompt, which could leak into an open report.
+    os.write(master, b"\r")
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        pump(master, 0.2, transcript)
+        if len(query(db, "SELECT id FROM orchestration_runs")) > before:
+            return True
     return False
 
 
 def wait_for_settled_runs(db: Path, count: int, timeout: float) -> list[tuple]:
+    terminal = {"completed", "partial", "failed", "cancelled", "needs_review", "needs_input"}
     deadline = time.time() + timeout
     last: list[tuple] = []
     while time.time() < deadline:
@@ -116,7 +132,11 @@ def wait_for_settled_runs(db: Path, count: int, timeout: float) -> list[tuple]:
                 "SELECT id, status, summary, plan_json FROM orchestration_runs "
                 "ORDER BY rowid",
             )
-            if len(last) >= count and all(row[1] != "running" for row in last[:count]):
+            ids = {row[0] for row in last}
+            if (
+                len(ids) >= count
+                and all(row[1] in terminal for row in last[:count])
+            ):
                 return last
         except sqlite3.Error:
             pass
@@ -178,21 +198,21 @@ def main() -> int:
         if not wait_for(master, "Ask anything", 30, transcript):
             raise RuntimeError("TUI did not show the composer")
         pump(master, 5.0, transcript)
-        if not submit(master, PROMPT_ONE, transcript, args.width, args.height):
+        if not submit(master, PROMPT_ONE, transcript, args.width, args.height, db):
             raise RuntimeError("the first prompt never started an orchestration")
         wait_for_settled_runs(db, 1, args.timeout)
         if not wait_for_screen(
-            master, "esc closes", 20, transcript, args.width, args.height
+            master, "esc closes", 60, transcript, args.width, args.height
         ):
             raise RuntimeError("the first run never reached the report UI")
         pump(master, 1.0, transcript)
         if not close_report(master, transcript, args.width, args.height):
             raise RuntimeError("the run report did not close")
-        if not submit(master, PROMPT_TWO, transcript, args.width, args.height):
+        if not submit(master, PROMPT_TWO, transcript, args.width, args.height, db):
             raise RuntimeError("the second prompt never started an orchestration")
         runs = wait_for_settled_runs(db, 2, args.timeout)
         if not wait_for_screen(
-            master, "esc closes", 20, transcript, args.width, args.height
+            master, "esc closes", 60, transcript, args.width, args.height
         ):
             raise RuntimeError("the second run never reached the report UI")
         pump(master, 1.0, transcript)
@@ -221,17 +241,16 @@ def main() -> int:
         plan_two_summary = (plan_two.get("summary") or "").lower()
         summary_one = (runs[0][2] or "").lower()
         summary_two = (runs[1][2] or "").lower()
-        allowed_statuses = {"completed", "needs_review"} if args.review else {"completed"}
         review_states = [
             row[4] for row in tasks if row[0] in {runs[0][0], runs[1][0]} and row[2] == "completed"
         ]
         checks = {
             "two_runs": len(runs) >= 2
-            and all(row[1] in allowed_statuses for row in runs[:2]),
+            and all(row[1] == "completed" for row in runs[:2]),
             "reviewer_ran": (not args.review)
             or (
                 len(review_states) >= 2
-                and all(state in {"approve", "request_changes", "failed"} for state in review_states)
+                and all(state == "approve" for state in review_states)
             ),
             "first_summary": "first.txt" in summary_one,
             "second_summary": "second.txt" in summary_two,
@@ -248,6 +267,17 @@ def main() -> int:
                     {"id": row[0], "status": row[1], "summary": row[2]} for row in runs
                 ],
                 "plan_two_summary": plan_two.get("summary"),
+                "review_states": review_states,
+                "task_rows": [
+                    {
+                        "run_id": row[0],
+                        "worktree": row[1],
+                        "status": row[2],
+                        "commit": row[3],
+                        "review": row[4],
+                    }
+                    for row in tasks
+                ],
                 "files": files,
                 "checks": checks,
                 "passed": all(checks.values()),

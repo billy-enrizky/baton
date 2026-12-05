@@ -29,11 +29,6 @@ fn planner_override() -> Option<PlannerOverride> {
     TEST_PLANNER.with(|slot| slot.borrow().clone())
 }
 
-#[cfg(not(test))]
-fn planner_override() -> Option<PlannerOverride> {
-    None
-}
-
 #[cfg(test)]
 fn set_planner_override(runner: PlannerOverride) {
     TEST_PLANNER.with(|slot| *slot.borrow_mut() = Some(runner));
@@ -1365,6 +1360,10 @@ fn run_coordinator(
     permission_mode: PermissionMode,
     cancel: Option<&AtomicBool>,
 ) -> Result<String> {
+    #[cfg(test)]
+    if let Some(runner) = planner_override() {
+        return runner(prompt);
+    }
     let temp_home = std::env::temp_dir().join(format!("baton-planner-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_home)?;
     let binary = std::env::current_exe()?;
@@ -3728,36 +3727,21 @@ pub fn plan_with_context(
     let mut plan = match plan_path {
         Some(path) => load_plan(path, max_tasks)?,
         None if greeting => fallback_plan_from_role(goal, orchestrator, home),
-        None => {
-            if let Some(runner) = planner_override() {
-                let prompt = planner_prompt(
-                    goal,
-                    cwd,
-                    max_tasks,
-                    &available,
-                    &registry,
-                    default_worker,
-                    conversation_context,
-                );
-                parse_plan(&runner(&prompt)?, max_tasks)?
-            } else {
-                run_planner(
-                    goal,
-                    cwd,
-                    home,
-                    coordinator_provider,
-                    coordinator_model,
-                    max_tasks,
-                    permission_mode,
-                    cancel,
-                    &available,
-                    &registry,
-                    planner.effort.as_deref(),
-                    default_worker,
-                    conversation_context,
-                )?
-            }
-        }
+        None => run_planner(
+            goal,
+            cwd,
+            home,
+            coordinator_provider,
+            coordinator_model,
+            max_tasks,
+            permission_mode,
+            cancel,
+            &available,
+            &registry,
+            planner.effort.as_deref(),
+            default_worker,
+            conversation_context,
+        )?,
     };
     if plan_path.is_none() && !greeting {
         // Planner output is untrusted metadata. Baton always applies the role

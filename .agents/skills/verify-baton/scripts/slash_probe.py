@@ -281,6 +281,20 @@ def main() -> int:
             raise RuntimeError("TUI did not show its composer")
         pump(master, 3.0, transcript)
 
+        os.write(master, b"/rename Probe title")
+        pump(master, 0.3, transcript)
+        os.write(master, b"\r")
+        pump(master, 0.6, transcript)
+        renamed = screen_text(transcript, args.width, args.height)
+        for value in ["Probe title", "renamed to Probe title"]:
+            if value not in renamed:
+                missing.append(f"rename: {value}")
+        (evidence / "rename-screen.txt").write_text(renamed + "\n")
+        # Later steps expect the starter title, so put it back after proving
+        # the rename reached both the banner and the notice.
+        os.write(master, b"/rename New thread\r")
+        pump(master, 0.4, transcript)
+
         os.write(master, b"/find ")
         pump(master, 0.5, transcript)
         hint_screen = screen_text(transcript, args.width, args.height)

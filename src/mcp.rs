@@ -451,9 +451,13 @@ impl McpServer {
             return spawner(request, run_id);
         }
         let executable = std::env::current_exe().context("cannot find the baton executable")?;
+        let home = request
+            .home
+            .canonicalize()
+            .unwrap_or_else(|_| request.home.clone());
         let mut command = std::process::Command::new(executable);
-        if self.permission_mode == crate::types::PermissionMode::BypassPermissions {
-            command.arg("--dangerously-skip-permissions");
+        if let Some(flag) = child_permission_flag(request.permission_mode) {
+            command.arg(flag);
         }
         command
             .arg("orchestrate")
@@ -469,7 +473,7 @@ impl McpServer {
             .arg("--")
             .arg(&request.goal)
             .current_dir(&request.cwd)
-            .env("BATON_HOME", &request.home)
+            .env("BATON_HOME", &home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -477,8 +481,28 @@ impl McpServer {
             .spawn()
             .context("cannot start the orchestration process")?;
         let pid = child.id();
+        let reaper_home = home;
+        let reaper_goal = request.goal.clone();
+        let reaper_provider = request.provider;
+        let reaper_model = request.model.clone();
+        let reaper_run_id = run_id.to_string();
         std::thread::spawn(move || {
-            let _ = child.wait();
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            if status.success() {
+                return;
+            }
+            if let Err(error) = record_failed_async_run(
+                &reaper_home,
+                &reaper_run_id,
+                &reaper_goal,
+                reaper_provider,
+                &reaper_model,
+                status,
+            ) {
+                eprintln!("baton mcp: cannot record the failed async run: {error}");
+            }
         });
         Ok(pid)
     }
@@ -1293,6 +1317,100 @@ fn thread_schema() -> Value {
         },
         "additionalProperties": false
     })
+}
+
+fn child_permission_flag(mode: crate::types::PermissionMode) -> Option<&'static str> {
+    match mode {
+        crate::types::PermissionMode::Default => None,
+        crate::types::PermissionMode::AcceptEdits => Some("--full-auto"),
+        crate::types::PermissionMode::Plan => Some("--plan"),
+        crate::types::PermissionMode::BypassPermissions => Some("--dangerously-skip-permissions"),
+    }
+}
+
+/// A detached child that fails before it inserts its run row must still leave
+/// a terminal run, or every waiter would report `starting` until its timeout.
+/// A child that already created a running row is settled failed here too;
+/// a row the child already settled is left alone.
+fn record_failed_async_run(
+    home: &Path,
+    run_id: &str,
+    goal: &str,
+    provider: crate::types::ProviderId,
+    model: &str,
+    status: std::process::ExitStatus,
+) -> Result<()> {
+    let database = home.join("baton.sqlite");
+    let store = BatonStore::open(&database)?;
+    let existing = store
+        .find_orchestration_runs(run_id)?
+        .into_iter()
+        .find(|run| run.id == run_id);
+    let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+    let summary = format!("orchestration process {status}");
+    let payload = json!({
+        "run_id": run_id,
+        "goal": goal,
+        "exit": status.to_string(),
+    });
+    match existing {
+        Some(run) if run.status != "running" => Ok(()),
+        Some(_) => {
+            let settle = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                &environment,
+                Some(run_id),
+                None,
+                crate::audit::AuditAction::OrchestrationSettle,
+                &payload,
+                "failed",
+            )?;
+            store.finish_orchestration_run_with_audit(
+                run_id,
+                crate::store::RunVerdict::Failed,
+                &settle,
+            )?;
+            Ok(())
+        }
+        None => {
+            let start = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                &environment,
+                Some(run_id),
+                None,
+                crate::audit::AuditAction::OrchestrationStart,
+                &payload,
+                "failed",
+            )?;
+            store.create_orchestration_run_owned_with_audit(
+                run_id,
+                goal,
+                provider,
+                model,
+                Some(&summary),
+                r#"{"summary":"orchestration process failed","tasks":[]}"#,
+                false,
+                None,
+                None,
+                &start,
+            )?;
+            let settle = crate::audit::event_with_result(
+                crate::audit::MCP_STDIO_ACTOR,
+                &environment,
+                Some(run_id),
+                None,
+                crate::audit::AuditAction::OrchestrationSettle,
+                &payload,
+                "failed",
+            )?;
+            store.finish_orchestration_run_with_audit(
+                run_id,
+                crate::store::RunVerdict::Failed,
+                &settle,
+            )?;
+            Ok(())
+        }
+    }
 }
 
 fn tool_descriptors(access: McpAccess) -> Vec<Value> {
@@ -2475,6 +2593,58 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert_eq!(recorded[0].0, "async work");
         assert_eq!(recorded[0].1, run_id);
+    }
+
+    #[test]
+    fn async_child_maps_every_permission_mode() {
+        use crate::types::PermissionMode;
+        assert_eq!(child_permission_flag(PermissionMode::Default), None);
+        assert_eq!(
+            child_permission_flag(PermissionMode::AcceptEdits),
+            Some("--full-auto")
+        );
+        assert_eq!(child_permission_flag(PermissionMode::Plan), Some("--plan"));
+        assert_eq!(
+            child_permission_flag(PermissionMode::BypassPermissions),
+            Some("--dangerously-skip-permissions")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_async_child_records_a_failed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("false").status().unwrap();
+        assert!(!status.success());
+        record_failed_async_run(
+            dir.path(),
+            "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab",
+            "failed goal",
+            ProviderId::Codex,
+            "model-1",
+            status,
+        )
+        .unwrap();
+        let database = dir.path().join("baton.sqlite");
+        let store = BatonStore::open(&database).unwrap();
+        let run = store
+            .find_orchestration_runs("0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab")
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab")
+            .expect("the failed run row");
+        assert_eq!(run.status, "failed");
+        assert!(run.summary.unwrap_or_default().contains("exit"));
+        let actions = store
+            .list_audit_events(10)
+            .unwrap()
+            .into_iter()
+            .map(|event| event.action)
+            .collect::<Vec<_>>();
+        assert!(actions.iter().any(|action| action == "orchestration.start"));
+        assert!(actions
+            .iter()
+            .any(|action| action == "orchestration.settle"));
     }
 
     #[test]

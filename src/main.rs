@@ -3547,7 +3547,7 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
     let store = BatonStore::open_read_only(&paths::baton_db_path())?;
     let mut resolved = orchestrate::resolve_run_id_opt(&store, run_id)?;
     let display_id = resolved.as_deref().unwrap_or(run_id);
-    let short = &display_id[..8.min(display_id.len())];
+    let short: String = display_id.chars().take(8).collect();
     if json {
         // Keep stdout as one JSON object; a watcher can use this line as a
         // readiness signal before it settles the run.
@@ -3599,11 +3599,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
                 }
                 println!("{}", serde_json::to_string_pretty(&value)?);
             } else if let Some(report) = &report {
-                println!(
-                    "run {}  {}",
-                    &full_id[..8.min(full_id.len())],
-                    report.status
-                );
+                let short: String = full_id.chars().take(8).collect();
+                println!("run {short}  {}", report.status);
                 println!("goal: {}", report.goal);
                 if let Some(summary) = report.summary.as_deref() {
                     println!("summary: {summary}");
@@ -3615,10 +3612,8 @@ fn wait_run(run_id: &str, timeout_seconds: u64, json: bool, cwd: &Path) -> Resul
                     );
                 }
             } else {
-                println!(
-                    "run {}  {status}; timed out after {timeout_seconds}s",
-                    &full_id[..8.min(full_id.len())]
-                );
+                let short: String = full_id.chars().take(8).collect();
+                println!("run {short}  {status}; timed out after {timeout_seconds}s");
             }
             if !settled {
                 std::process::exit(1);

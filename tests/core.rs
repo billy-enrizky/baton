@@ -4246,6 +4246,29 @@ fn runs_wait_times_out_on_a_pending_run() {
 }
 
 #[test]
+fn runs_wait_reports_a_non_ascii_pending_id_without_panicking() {
+    let home = tempfile::tempdir().unwrap();
+    drop(BatonStore::open(&home.path().join("baton.sqlite")).unwrap());
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "runs",
+            "wait",
+            "1234567é",
+            "--timeout-seconds",
+            "1",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["timed_out"], true, "{value}");
+    assert_eq!(value["status"], "starting", "{value}");
+    assert_eq!(value["run_id"], "1234567é", "{value}");
+}
+
+#[test]
 fn runs_wait_returns_when_a_pending_run_appears() {
     let home = tempfile::tempdir().unwrap();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))

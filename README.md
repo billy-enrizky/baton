@@ -587,7 +587,7 @@ A run started by the TUI or another client can be watched without owning the sto
 baton runs wait <run-id> [--timeout-seconds N] [--json]
 ```
 
-It opens the store read-only, polls until the run leaves `running`, then prints the report. `--timeout-seconds` defaults to 600 and accepts 1 to 3600. A timeout exits 1; the JSON form carries `timed_out: true` and the current status, and the text form prints `running; timed out after Ns`. With `--json`, a readiness line goes to stderr so stdout stays one JSON object; a caller can use that line before it settles or inspects the run. Inside the workspace, `/runs` opens a run report. Press `x`, choose a status with the arrow keys, and press Enter to settle the run without leaving the app.
+It opens the store read-only, polls until the run leaves `running`, then prints the report. An id with no row yet is pending: the wait reports `starting` and times out instead of failing. `--timeout-seconds` defaults to 600 and accepts 1 to 3600. A timeout exits 1; the JSON form carries `timed_out: true` and the current status, and the text form prints `running; timed out after Ns`. With `--json`, a readiness line goes to stderr so stdout stays one JSON object; a caller can use that line before it settles or inspects the run. Inside the workspace, `/runs` opens a run report. Press `x`, choose a status with the arrow keys, and press Enter to settle the run without leaving the app.
 
 Statuses are `completed`, `partial`, `failed`, `cancelled`, `needs_review`, and `needs_input`. `completed` is refused unless every task completed and no turn is open. Every other status closes queued and running tasks, marks their open turns unverified, and writes the final status in one transaction. A run whose recorded owner process is still alive is refused unless you pass `--force`. A short run id works when it is unambiguous.
 
@@ -911,7 +911,7 @@ baton rewind [-t id] --turn N [--native] [--json]
 ### 12.3 Orchestration
 
 ```sh
-baton orchestrate [--max-tasks N] [--plan-file path] [--plan-only] [--progress | --stream-json | --json] "goal"
+baton orchestrate [--max-tasks N] [--plan-file path] [--run-id uuid] [--plan-only] [--progress | --stream-json | --json] "goal"
 baton orchestrate --list [--all] [--json]
 baton orchestrate --run <run-id> [--json]
 baton orchestrate --review <run-id> [--task N] [--json]
@@ -923,6 +923,8 @@ baton runs settle <run-id> --status <status> [--force] [--json]
 baton worktrees [--json] [--run <id>]
 baton worktrees --clean [--force] [--run <id>]
 ```
+
+`--run-id` accepts a canonical UUID for an async start that must return the id before its row exists.
 
 ### 12.4 Data and maintenance
 

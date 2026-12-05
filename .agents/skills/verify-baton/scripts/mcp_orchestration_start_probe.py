@@ -178,6 +178,9 @@ def main() -> int:
         )
         rpc = Rpc(process)
         server_stopped = False
+        async_pid = None
+        settled = False
+        start_return_ms = None
         try:
             rpc.call("initialize", {"protocolVersion": "2025-06-18"})
             tools = rpc.call("tools/list")["result"]["tools"]
@@ -213,6 +216,8 @@ def main() -> int:
                 run_id = value.get("run_id")
                 if not isinstance(run_id, str) or not run_id:
                     raise RuntimeError(f"async start returned no run id: {value}")
+                pid = value.get("pid")
+                async_pid = pid if isinstance(pid, int) else None
                 # Stop the server before waiting. A detached child keeps the
                 # run alive; the store is the only authority.
                 if process.stdin and not process.stdin.closed:
@@ -242,8 +247,8 @@ def main() -> int:
                     raise RuntimeError(
                         f"detached run did not settle: rc={waited.returncode} {report}"
                     )
+                settled = True
             else:
-                start_return_ms = 0
                 report = value.get("report") or {}
             task = (report.get("tasks") or [{}])[0]
             worktree = ((task.get("worktree") or {}).get("path")) or ""
@@ -317,6 +322,19 @@ def main() -> int:
                 "evidence": str(evidence),
             }
         finally:
+            if args.asynchronous and async_pid and not settled:
+                # The probe is about to remove its temporary home and
+                # worktrees. Stop the detached child it started first.
+                try:
+                    os.kill(async_pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                else:
+                    time.sleep(0.5)
+                    try:
+                        os.kill(async_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
             if process.poll() is None:
                 try:
                     if process.stdin and not process.stdin.closed:

@@ -3278,6 +3278,11 @@ pub fn resolve_run_id_opt(store: &BatonStore, run_id: &str) -> Result<Option<Str
     if let Some(exact) = runs.iter().find(|run| run.id == run_id) {
         return Ok(Some(exact.id.clone()));
     }
+    // A full UUID is a complete identity, and an async start may return it
+    // before its row exists. Never resolve it to a longer id by prefix.
+    if uuid::Uuid::parse_str(run_id).is_ok() {
+        return Ok(None);
+    }
     let matches = runs
         .iter()
         .filter(|run| run.id.starts_with(run_id))
@@ -3822,22 +3827,19 @@ pub fn run_with_progress(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-/// A caller-supplied run id must be safe for the store, the audit target,
-/// and any path a later command derives from it.
+/// A caller-supplied run id must be a canonical UUID. The async start mints
+/// one, and a full UUID is exact-only in the waiter, so a pending id cannot
+/// resolve to a longer id that shares its first characters.
 pub fn validate_run_id(id: &str) -> Result<()> {
-    if id.is_empty() || id.len() > 64 {
-        anyhow::bail!("run id must be 1 to 64 characters");
-    }
-    if !id
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
-    {
-        anyhow::bail!("run id may contain only ASCII letters, digits, '-' and '_'");
+    let parsed = uuid::Uuid::parse_str(id)
+        .map_err(|_| anyhow::anyhow!("run id must be a canonical UUID"))?;
+    if parsed.to_string() != id {
+        anyhow::bail!("run id must be a canonical lowercase UUID");
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_with_progress_and_context(
     goal: &str,
     cwd: &Path,
@@ -5854,13 +5856,42 @@ printf worker > worker.txt"#,
     }
 
     #[test]
-    fn validate_run_id_accepts_safe_ids_and_refuses_unsafe_ones() {
+    fn validate_run_id_accepts_a_canonical_uuid_and_refuses_anything_else() {
         assert!(validate_run_id("0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").is_ok());
-        assert!(validate_run_id("run_1-alpha").is_ok());
-        let too_long = "x".repeat(65);
-        for bad in ["", "a b", "a/b", "a.b", too_long.as_str()] {
+        for bad in [
+            "",
+            "run_1-alpha",
+            "abc-123",
+            "0F7C2F5E-1D2A-4C3B-8E9F-0123456789AB",
+            "{0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab}",
+        ] {
             assert!(validate_run_id(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_full_uuid_resolves_exactly_and_a_short_prefix_still_resolves() {
+        let store = crate::store::BatonStore::memory().unwrap();
+        let longer = "0f7c2f5e-1d2a-4c3b-8e9f-0123456789abx";
+        store
+            .create_orchestration_run(
+                longer,
+                "longer",
+                ProviderId::Codex,
+                "model-1",
+                None,
+                "{}",
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            resolve_run_id_opt(&store, "0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_run_id_opt(&store, "0f7c2f5e").unwrap().as_deref(),
+            Some(longer)
+        );
     }
 
     #[test]

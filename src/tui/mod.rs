@@ -23780,7 +23780,7 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
                 format!("missing {env_name}")
             }
         } else {
-            "harness login".to_string()
+            "harness login (browser when it asks)".to_string()
         };
         let mode_label = if is_api { "api" } else { "subscription" };
         let cursor = if index == selected { "❯" } else { " " };
@@ -23820,8 +23820,8 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let detail = match crate::cli::login_command(*provider) {
-            Some(command) => format!("run {}", command.join(" ")),
-            None => "Google sign-in in browser or API key".to_string(),
+            Some(command) => format!("run {} (browser when it asks)", command.join(" ")),
+            None => "ACP Google sign-in (opens browser)".to_string(),
         };
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -24295,7 +24295,7 @@ fn draw_auth_provider_picker(
                 format!("missing {env_name}")
             }
         } else {
-            "harness login".to_string()
+            "harness login (browser when it asks)".to_string()
         };
         let label = if is_api { "api" } else { "subscription" };
         let cursor = if index == selected { "❯" } else { " " };
@@ -44617,6 +44617,10 @@ JSON
         let first = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(first.contains("billing mode | 1/12"), "{first}");
         assert!(first.contains("claude subscription"), "{first}");
+        assert!(
+            first.contains("harness login (browser when it asks)"),
+            "{first}"
+        );
         assert!(first.contains("cursor api"), "{first}");
         assert!(
             first.contains("antigravity api"),
@@ -46642,16 +46646,16 @@ JSON
             );
         }
         for command in [
-            "run claude auth login --claudeai",
-            "run codex login",
-            "run cursor-agent login",
-            "run grok login --oauth",
-            "run opencode auth login",
+            "run claude auth login --claudeai (browser when it asks)",
+            "run codex login (browser when it asks)",
+            "run cursor-agent login (browser when it asks)",
+            "run grok login --oauth (browser when it asks)",
+            "run opencode auth login (browser when it asks)",
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | Google sign-in in browser or API key"),
+            text.contains("antigravity | ACP Google sign-in (opens browser)"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");

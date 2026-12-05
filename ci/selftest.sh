@@ -453,6 +453,7 @@ fi
 bash "$root/shard-tests-selftest.sh"
 
 python3 "$repo_root/scripts/rss_probe.py" --self-test
+python3 "$repo_root/scripts/probe_majority.py" --self-test
 
 bash "$root/installer-selftest.sh" "$repo_root"
 

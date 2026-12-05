@@ -709,7 +709,7 @@ The token file must be a regular file with mode 0600 and a value of 32 to 512 ch
 
 Baton reads the token at startup. On Unix, replace the file and send SIGHUP to reload it without dropping the listener. An invalid file keeps the current token. On Windows, restart the server.
 
-Add `--read-only` to hide `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and to refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`.
+Add `--read-only` to hide `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and to refuse queue clearing. Read tools, including `baton_queue` without `clear`, stay available. Use repeatable `--allow-tool <name>` instead to expose only the named tools. You cannot combine it with `--read-only`. An HTTP token can be restricted with repeatable `--scope read|operate|admin`; `--scope` requires `--http`, the highest repeated scope wins, and `--read-only` cannot be combined with it. Read keeps read tools, operate adds `baton_fork` and `baton_send`, and admin adds queue clear and every HTTP-available mutating tool; `baton_orchestration_start` stays stdio-only. `baton_queue` stays visible to a read token, and `clear: true` is refused at call time.
 
 ### 11.2 Tools
 
@@ -742,7 +742,7 @@ On shutdown, the host does the following:
 4. Settles turns and runs whose owner process stopped.
 5. Releases the claim.
 
-Baton refuses a second host with exit code 3 and names the owning process. While a host is live, CLI clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. `baton mcp` starts read-only instead and names the live host in its initialize instructions, so a hosted agent keeps its read tools. An HTTP token can be restricted with repeatable `--scope read|operate|admin`: read keeps read tools, operate adds `baton_fork` and `baton_send`, and admin adds queue clear and `baton_orchestration_settle`; no scope means all scopes, and `--read-only` cannot be combined with `--scope`. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
+Baton refuses a second host with exit code 3 and names the owning process. While a host is live, CLI clients exit 4 and name the owning pid and the `baton host takeover --pid <pid>` hint. `baton mcp` starts read-only instead and names the live host in its initialize instructions, so a hosted agent keeps its read tools. The TUI opens read-only, shows the same ownership line, and refuses to send a prompt or change the store.
 
 ### 11.5 Stdio protocol
 
@@ -951,7 +951,7 @@ baton roles [--json]
 baton diff <id> [turn]
 baton restore <id> <turn> [--force]
 baton import [--dry-run]
-baton mcp [--read-only | [--allow-tool <name>]...] [--max-starts-per-day <N>] [--http <addr> --token-file <path> [--tls-cert <pem> --tls-key <pem> | --trusted-overlay]]
+baton mcp [--read-only | [--allow-tool <name>]...] [--max-starts-per-day <N>] [--scope read|operate|admin]... [--http <addr> --token-file <path> [--tls-cert <pem> --tls-key <pem> | --trusted-overlay]]
 baton bench startup [--json] [--repeat N]
 baton completions <shell>
 baton update

@@ -204,6 +204,13 @@ impl McpServer {
         self
     }
 
+    fn audit_actor(&self) -> &'static str {
+        match self.transport {
+            McpTransport::Stdio => crate::audit::MCP_STDIO_ACTOR,
+            McpTransport::Http => crate::audit::MCP_HTTP_ACTOR,
+        }
+    }
+
     fn mutation_audit(
         &self,
         thread_id: &str,
@@ -212,7 +219,7 @@ impl McpServer {
     ) -> Result<NewAuditEvent> {
         let environment = crate::claim::ensure_installation_id(&self.home)?;
         crate::audit::event(
-            crate::audit::MCP_STDIO_ACTOR,
+            self.audit_actor(),
             &environment,
             Some(thread_id),
             Some(thread_id),
@@ -237,10 +244,15 @@ impl McpServer {
                         " baton_orchestration_start is available only over stdio. baton_orchestration_wait runs outside the HTTP server lock, so other tools keep answering while it waits.",
                     );
                     match self.scope {
-                        Some(scope) => instructions.push_str(&format!(
-                            " This HTTP token allows {} scope.",
-                            scope.as_str()
-                        )),
+                        Some(McpScope::Read) => instructions.push_str(
+                            " This HTTP token allows read scope; baton_fork, baton_send, queue clear, and baton_orchestration_settle are blocked.",
+                        ),
+                        Some(McpScope::Operate) => instructions.push_str(
+                            " This HTTP token allows read and operate scope; baton_fork and baton_send are allowed, while queue clear and baton_orchestration_settle are blocked.",
+                        ),
+                        Some(McpScope::Admin) => instructions.push_str(
+                            " This HTTP token allows admin scope for every HTTP-available mutating tool; baton_orchestration_start remains stdio-only.",
+                        ),
                         None => instructions.push_str(" This HTTP token allows all scopes."),
                     }
                 } else if self.access == McpAccess::ReadOnly {
@@ -497,7 +509,7 @@ impl McpServer {
             "run_id": async_run_id.as_deref(),
         });
         let audit = crate::audit::event_with_result(
-            crate::audit::MCP_STDIO_ACTOR,
+            self.audit_actor(),
             &environment,
             Some(&request_id),
             None,
@@ -1185,7 +1197,7 @@ impl McpServer {
                 let run_id = orchestrate::resolve_run_id(&self.store, run)?;
                 let environment = crate::claim::ensure_installation_id(&self.home)?;
                 let audit = crate::audit::event(
-                    crate::audit::MCP_STDIO_ACTOR,
+                    self.audit_actor(),
                     &environment,
                     Some(&run_id),
                     None,
@@ -3227,6 +3239,7 @@ mod tests {
         for hidden in ["baton_fork", "baton_send", "baton_orchestration_settle"] {
             assert!(!read_names.iter().any(|name| name == hidden), "{hidden}");
         }
+        assert!(read_names.iter().any(|name| name == "baton_queue"));
         let refused = request(
             &read,
             1,
@@ -3282,6 +3295,20 @@ mod tests {
                 .contains("operate scope refuses"),
             "{settle}"
         );
+        let clear = request(
+            &operate,
+            5,
+            "tools/call",
+            json!({"name": "baton_queue", "arguments": {"thread": "x", "clear": true}}),
+        );
+        assert_eq!(clear["error"]["code"], -32003, "{clear}");
+        assert!(
+            clear["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("admin scope"),
+            "{clear}"
+        );
 
         let (server, _root) = start_server();
         let admin = server.with_http().with_scope(Some(McpScope::Admin));
@@ -3302,6 +3329,8 @@ mod tests {
         let init = request(&read, 1, "initialize", json!({}));
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert!(instructions.contains("read scope"), "{instructions}");
+        assert!(instructions.contains("baton_send"), "{instructions}");
+        assert!(instructions.contains("blocked"), "{instructions}");
         let (server, _root) = start_server();
         let all = server.with_http();
         let init = request(&all, 2, "initialize", json!({}));
@@ -4806,6 +4835,23 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         let exact = server.resolve_thread(Some(&second.id)).unwrap();
         assert_eq!(exact.id, second.id);
+    }
+
+    #[test]
+    fn an_http_mutation_is_audited_as_mcp_http() {
+        let server = server().with_http();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        let sent = tool_json(&server, "baton_send", json!({ "text": "http follow up" }));
+        assert_eq!(sent["queued"], true, "{sent}");
+        let audit = crate::audit::list(&server.store, 10).unwrap();
+        let row = audit
+            .iter()
+            .find(|event| event.action == "queue.add")
+            .expect("the queue.add row");
+        assert_eq!(row.actor, crate::audit::MCP_HTTP_ACTOR);
+        assert_eq!(row.confirmation, crate::audit::MCP_HTTP_CONFIRMATION);
+        assert_eq!(row.thread_id.as_deref(), Some(thread_id.as_str()));
     }
 
     #[test]

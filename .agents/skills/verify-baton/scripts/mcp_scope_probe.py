@@ -53,6 +53,10 @@ def run_scope(binary: str, scope: str, present: list[str], absent: list[str], re
     try:
         deadline = time.time() + 10
         while time.time() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(
+                    f"the HTTP server exited {process.returncode}: {process.stderr.read()}"
+                )
             try:
                 with socket.create_connection(("127.0.0.1", port), 0.2):
                     break

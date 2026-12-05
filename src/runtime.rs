@@ -484,12 +484,14 @@ fn persist_tool_records(
     Ok(())
 }
 
-/// Replaces a configured secret in every provider-originated text field before
-/// the event reaches the TUI, the `--json` stream, or the stored reply.
-/// Question options always get their stable ids first, and a question or
-/// approval label, description, header, and summary are scrubbed like any
-/// other text. Each answer still routes by id, so the adapter keeps the raw
-/// provider label and a redacted screen cannot change what a provider receives.
+/// Replaces a configured secret in every provider-originated display string
+/// before the event reaches the TUI, the `--json` stream, or the stored reply:
+/// text, tool names and details, approval and question text, plan text,
+/// subagent names and details, final text, and errors. Structural identifiers
+/// (ids, session ids, and paths) are not rewritten because routing and
+/// persistence depend on them. Question options always get their stable ids
+/// first, so an answer still routes by id and the adapter keeps the raw
+/// provider label.
 pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
     fn scrub(value: &mut String, secrets: &[String]) {
         if let std::borrow::Cow::Owned(clean) = crate::redact::redact(value, secrets) {
@@ -519,7 +521,9 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
     }
     match event {
         TurnEvent::TextDelta { text } | TurnEvent::AssistantText { text } => scrub(text, secrets),
-        TurnEvent::ToolStarted { detail, .. } | TurnEvent::ToolCompleted { detail, .. } => {
+        TurnEvent::ToolStarted { tool, detail, .. }
+        | TurnEvent::ToolCompleted { tool, detail, .. } => {
+            scrub(tool, secrets);
             scrub_option(detail, secrets)
         }
         TurnEvent::ApprovalRequest {
@@ -540,7 +544,9 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
                 scrub(&mut entry.content, secrets);
             }
         }
-        TurnEvent::SubagentStarted { detail, .. } | TurnEvent::SubagentFinished { detail, .. } => {
+        TurnEvent::SubagentStarted { name, detail, .. }
+        | TurnEvent::SubagentFinished { name, detail, .. } => {
+            scrub(name, secrets);
             scrub_option(detail, secrets)
         }
         TurnEvent::TurnCompleted { final_text, .. } => scrub(final_text, secrets),
@@ -2179,11 +2185,27 @@ mod tests {
             TurnEvent::TextDelta {
                 text: "key sk-live-abcdef123456".into(),
             },
+            TurnEvent::ToolStarted {
+                id: None,
+                tool: "shell sk-live-abcdef123456".into(),
+                detail: None,
+            },
             TurnEvent::ToolCompleted {
                 id: None,
                 tool: "shell".into(),
                 detail: Some("curl -H 'Authorization: sk-live-abcdef123456'".into()),
                 exit_code: Some(1),
+            },
+            TurnEvent::SubagentStarted {
+                id: None,
+                name: "reviewer sk-live-abcdef123456".into(),
+                detail: None,
+            },
+            TurnEvent::SubagentFinished {
+                id: None,
+                name: "reviewer sk-live-abcdef123456".into(),
+                status: "completed".into(),
+                detail: Some("sk-live-abcdef123456".into()),
             },
             TurnEvent::PlanUpdated {
                 provider: ProviderId::Codex.into(),

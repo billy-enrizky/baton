@@ -5,7 +5,7 @@
 - `initialize` echoes the requested protocol version and names `baton`
 - `tools/list` exposes 20 tools
 - Read-only tools: status, wait, threads, turns, agents, activity, queue, messages, search, latest diff, doctor, processes, memories, orchestration runs, orchestration wait, and orchestration report
-- `baton_orchestration_wait` blocks up to its `timeout_seconds` (positive, default 60, capped at 600) until a run leaves running status, returns `settled`, `timed_out`, `waited_ms`, the status, and the settled report; an id with no row yet is pending, so the wait reports `status: starting` and `timed_out: true` at expiry instead of failing; it is read-only, stays available on a read-only server, and is stdio-only because a blocking wait on HTTP would hold the shared server lock
+- `baton_orchestration_wait` blocks up to its `timeout_seconds` (positive, default 60, capped at 600) until a run leaves running status, returns `settled`, `timed_out`, `waited_ms`, the status, and the settled report; an id with no row yet is pending, so the wait reports `status: starting` and `timed_out: true` at expiry instead of failing; it is read-only and stays available on a read-only server; over HTTP it runs on a worker thread with a read-only store handle, so the shared server lock stays free and other tools keep answering
 - The call blocks the stdio loop, so other tools wait until it returns or times out
 - `baton_orchestration_start` starts one durable orchestration run over stdio, requires `confirm: true`, uses the role registry, ignores provider, model, and effort fields, applies the MCP server permission mode, writes an `orchestration.start_request` row whose digest includes that mode, and returns the settled report or a timeout cancellation; `async: true` returns the run id and `status: starting` after the audit, with a detached `baton orchestrate --run-id` process running it after the server exits
 - `baton_fork` creates a new thread or attaches a native Codex/OpenCode session
@@ -13,7 +13,7 @@
 - The mutating tools are fork, send, queue clear, orchestration start, and orchestration settle; every other tool reads state
 - A synchronous start blocks other stdio tools until it returns; an async start returns immediately and the run continues in its own process; `timeout_seconds` bounds only the synchronous wait. A retry starts a distinct run because there is no idempotency key; the plan-file check does not defend against a concurrent local writer that swaps the file after validation
 - `--read-only` hides `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and refuses queue clearing; queue listing and every other read tool stay available
-- HTTP hides `baton_orchestration_start` and `baton_orchestration_wait`; both tools are stdio-only
+- HTTP hides `baton_orchestration_start`; `baton_orchestration_wait` is available and runs outside the server lock
 - Repeatable `--allow-tool` exposes only the named tools and refuses every other name with `-32003`
 - `--tls-cert` and `--tls-key` serve HTTPS; the key must be mode 0600, and TLS conflicts with `--trusted-overlay`
 - An HTTP `initialize` returns an `Mcp-Session-Id`; later POSTs must send it, and `DELETE /mcp` ends it
@@ -82,7 +82,7 @@ counts match the seeded thread, doctor has a next action, the unknown tool is an
 error, stderr is empty, and the server exits 0. The probe also requires a
 missing-run wait to time out as `starting`. The read-only run lists 16 tools,
 hides start and settle, refuses both, and still serves queue listing. The HTTP
-probes list 18 tools because start and wait are stdio-only, and the token-reload probe
+probes list 19 tools because start is stdio-only, and the token-reload probe
 asserts that start is absent.
 
 The focused start probe spends one small Codex ICA turn:

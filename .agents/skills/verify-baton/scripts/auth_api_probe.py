@@ -109,6 +109,8 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
     cwd = Path(tempfile.mkdtemp(prefix="baton-auth-api-cwd-"))
     direct_key = "probe-direct-key-123"
     gateway_key = "gw-probe-456"
+    azure_key = "azure-probe-key-789"
+    third_party_key = "third-party-probe-key-321"
     steps: list[str] = []
     drive: Drive | None = None
     try:
@@ -212,6 +214,55 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError(f"bedrock flag not stored: {entry}")
         steps.append("bedrock")
 
+        azure_endpoint = "https://probe.openai.azure.com"
+        drive.write(b"/auth codex api\r", 0.6)
+        if not drive.wait_for("api credentials | codex", timeout):
+            raise RuntimeError("the picker did not reopen for azure")
+        drive.select("Azure OpenAI")
+        drive.write(b"\r", 0.4)
+        drive.write(azure_key.encode(), 0.4)
+        if azure_key in drive.screen():
+            raise RuntimeError("the raw azure key reached the terminal")
+        drive.write(b"\r", 0.4)
+        drive.write(azure_endpoint.encode(), 0.4)
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (Azure OpenAI)", timeout):
+            raise RuntimeError("the azure recipe was not saved")
+        entry = read_config(home).get("codex", {})
+        if entry.get("mode") != "api" or entry.get("api_key") != azure_key:
+            raise RuntimeError(f"azure entry is wrong: {entry}")
+        if entry.get("apiSource") != "azure":
+            raise RuntimeError(f"azure source not stored: {entry}")
+        azure_env = entry.get("apiEnv", {})
+        if azure_env.get("AZURE_OPENAI_ENDPOINT") != azure_endpoint:
+            raise RuntimeError(f"azure endpoint not stored: {entry}")
+        if azure_env.get("OPENAI_BASE_URL") != azure_endpoint:
+            raise RuntimeError(f"azure base url not stored: {entry}")
+        steps.append("azure")
+
+        third_party_endpoint = "https://probe.example.com/v1"
+        drive.write(b"/auth grok api\r", 0.6)
+        if not drive.wait_for("api credentials | grok", timeout):
+            raise RuntimeError("the picker did not reopen for third party")
+        drive.select("third-party endpoint")
+        drive.write(b"\r", 0.4)
+        drive.write(third_party_key.encode(), 0.4)
+        if third_party_key in drive.screen():
+            raise RuntimeError("the raw third-party key reached the terminal")
+        drive.write(b"\r", 0.4)
+        drive.write(third_party_endpoint.encode(), 0.4)
+        drive.write(b"\r", 0.6)
+        if not drive.wait_for("api credentials saved (third-party endpoint)", timeout):
+            raise RuntimeError("the third-party recipe was not saved")
+        entry = read_config(home).get("grok", {})
+        if entry.get("mode") != "api" or entry.get("api_key") != third_party_key:
+            raise RuntimeError(f"third-party entry is wrong: {entry}")
+        if entry.get("apiSource") != "third-party":
+            raise RuntimeError(f"third-party source not stored: {entry}")
+        if entry.get("api_base_url") != third_party_endpoint:
+            raise RuntimeError(f"third-party endpoint not stored: {entry}")
+        steps.append("third-party")
+
         drive.write(b"/profile codex\r", 0.6)
         if not drive.wait_for("codex profile", timeout):
             raise RuntimeError("the profile picker did not open")
@@ -235,7 +286,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError(f"profile recipe not stored: {work}")
         if work.get("apiSource") != "direct":
             raise RuntimeError(f"profile source not stored: {work}")
-        if config.get("codex", {}).get("api_key") != gateway_key:
+        if config.get("codex", {}).get("api_key") != azure_key:
             raise RuntimeError("the profile recipe touched the provider entry")
         steps.append("profile")
 
@@ -250,13 +301,26 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             "steps": steps,
             "exit_code": exit_code,
             "config_mode": oct(mode),
-            "raw_key_on_screen": direct_key in raw or gateway_key in raw,
+            "raw_key_on_screen": any(
+                key in raw for key in (direct_key, gateway_key, azure_key, third_party_key)
+            ),
             "passed": (
                 exit_code == 0
-                and steps == ["picker", "direct", "vercel", "bedrock", "profile"]
+                and steps
+                == [
+                    "picker",
+                    "direct",
+                    "vercel",
+                    "bedrock",
+                    "azure",
+                    "third-party",
+                    "profile",
+                ]
                 and mode == 0o600
-                and direct_key not in raw
-                and gateway_key not in raw
+                and all(
+                    key not in raw
+                    for key in (direct_key, gateway_key, azure_key, third_party_key)
+                )
             ),
         }
         return result

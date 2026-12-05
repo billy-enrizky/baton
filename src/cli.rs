@@ -657,14 +657,19 @@ pub enum ScheduleCommand {
     },
 }
 
-/// The interactive login command for a provider. Antigravity has no CLI
-/// login; it uses Google sign-in or an API key.
+/// The interactive login command for a provider. Every command starts the
+/// harness's own browser sign-in. Antigravity has no CLI login; it answers the
+/// ACP `authenticate` request instead.
 pub fn login_command(provider: ProviderId) -> Option<Vec<&'static str>> {
     match provider {
         ProviderId::Codex => Some(vec!["codex", "login"]),
-        ProviderId::Claude => Some(vec!["claude", "auth", "login"]),
+        // `--claudeai` pins the subscription page instead of the Console
+        // billing page, and stays explicit if the CLI default changes.
+        ProviderId::Claude => Some(vec!["claude", "auth", "login", "--claudeai"]),
         ProviderId::Cursor => Some(vec!["cursor-agent", "login"]),
-        ProviderId::Grok => Some(vec!["grok", "login"]),
+        // Without `--oauth` Grok may pick device-code authentication, which
+        // never opens a browser.
+        ProviderId::Grok => Some(vec!["grok", "login", "--oauth"]),
         ProviderId::OpenCode => Some(vec!["opencode", "auth", "login"]),
         ProviderId::Antigravity => None,
     }
@@ -914,10 +919,26 @@ mod tests {
     }
 
     #[test]
-    fn login_uses_the_installed_cursor_binary() {
+    fn login_commands_start_each_harness_browser_flow() {
+        assert_eq!(
+            login_command(ProviderId::Codex),
+            Some(vec!["codex", "login"])
+        );
+        assert_eq!(
+            login_command(ProviderId::Claude),
+            Some(vec!["claude", "auth", "login", "--claudeai"])
+        );
         assert_eq!(
             login_command(ProviderId::Cursor),
             Some(vec!["cursor-agent", "login"])
+        );
+        assert_eq!(
+            login_command(ProviderId::Grok),
+            Some(vec!["grok", "login", "--oauth"])
+        );
+        assert_eq!(
+            login_command(ProviderId::OpenCode),
+            Some(vec!["opencode", "auth", "login"])
         );
         assert_eq!(login_command(ProviderId::Antigravity), None);
     }

@@ -36,9 +36,9 @@ def run(binary: str, timeout: float, evidence: Path, provider: str, mode: str) -
     auth_log = shim / "auth-request"
     fake_command = {
         "codex": ("codex", ["login"]),
-        "claude": ("claude", ["auth", "login"]),
+        "claude": ("claude", ["auth", "login", "--claudeai"]),
         "cursor": ("cursor-agent", ["login"]),
-        "grok": ("grok", ["login"]),
+        "grok": ("grok", ["login", "--oauth"]),
         "opencode": ("opencode", ["auth", "login"]),
         "antigravity": ("agy", []),
     }[provider]

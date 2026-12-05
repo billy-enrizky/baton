@@ -34,9 +34,9 @@ Inside the workspace, `/login` opens the same choice as a picker. It runs the se
 | Provider | Command | Notes |
 |---|---|---|
 | Codex | `baton login codex` | Runs `codex login`. |
-| Claude Code | `baton login claude` | Runs `claude auth login`. |
+| Claude Code | `baton login claude` | Runs `claude auth login --claudeai`, the browser subscription page. |
 | Cursor | `baton login cursor` | Runs `cursor-agent login`. Cursor validates its own keys. |
-| Grok | `baton login grok` | Runs `grok login`. |
+| Grok | `baton login grok` | Runs `grok login --oauth`, the browser loopback flow. |
 | OpenCode | `baton login opencode` | Runs `opencode auth login`. |
 | Antigravity | `baton login antigravity` | Answers `agy`'s ACP Google sign-in. The harness opens the browser. |
 
@@ -44,7 +44,7 @@ Inside the workspace, `/login` opens the same choice as a picker. It runs the se
 
 Each provider can run on its harness login or an API key. `/auth` opens a scrollable picker with a subscription row and an API row for every harness. The API row names the key variable and says `key` or `missing`, so you can see what Baton will read before you switch.
 
-Choosing subscription saves the mode and then starts that harness's own sign-in. Codex runs `codex login`, Claude Code runs `claude auth login`, and Antigravity answers its ACP `authenticate` request for Google sign-in. Each harness opens its browser when its login needs one.
+Choosing subscription saves the mode and then starts that harness's own browser sign-in. Codex runs `codex login`, Claude Code runs `claude auth login --claudeai`, Cursor runs `cursor-agent login`, Grok runs `grok login --oauth`, OpenCode runs `opencode auth login`, and Antigravity answers its ACP `authenticate` request for Google sign-in.
 
 Choosing API opens a source picker. Every row is a guided form, so you never have to remember a variable name:
 

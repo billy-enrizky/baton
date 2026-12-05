@@ -4161,10 +4161,12 @@ mod tests {
                 question: "Which features?".into(),
                 options: vec![
                     QuestionOption {
+                        id: String::new(),
                         label: "CI".into(),
                         description: String::new(),
                     },
                     QuestionOption {
+                        id: String::new(),
                         label: "Installer".into(),
                         description: String::new(),
                     },

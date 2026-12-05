@@ -295,7 +295,7 @@ baton completions <shell>
 baton update
 ```
 
-`baton import` scans the Claude Code and Codex transcript directories for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same directories from a picker, and Enter imports the chosen session as a new thread and opens it.
+`baton import` scans the Claude Code and Codex transcript directories and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
 
 `baton doctor` reports provider readiness, tracked processes, host memory and disk pressure with how long a severe memory or disk condition has held across restarts, how long CPU load has stayed at or above one runnable thread per CPU, the one-minute load per CPU, and the heaviest tracked agents by resident memory. The text names each agent's provider, pid, memory, and CPU percent; the JSON carries the same rows in `agent_usage`.
 

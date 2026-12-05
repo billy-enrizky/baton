@@ -672,6 +672,59 @@ pub fn is_safe_agent_command(command: &str) -> bool {
     })
 }
 
+/// Validates one configured agent entry and returns its key and normalized
+/// model. `configured_agents` and the add flow share this rule set.
+fn validate_configured_agent_entry(
+    name: &str,
+    entry: &ConfiguredAgentFile,
+) -> anyhow::Result<(crate::types::ProviderKey, Option<String>)> {
+    let key = crate::types::ProviderKey::parse(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "agent {name:?} has an invalid name; use letters, digits, '-', '_', '.', or '/'"
+        )
+    })?;
+    if key.builtin().is_some() {
+        anyhow::bail!("agent {name} shadows a built-in harness; choose another name");
+    }
+    if !is_safe_agent_command(&entry.command) {
+        anyhow::bail!("agent {name} has an unsafe command; give a path or a bare program name");
+    }
+    if entry.args.len() > MAX_AGENT_ARGS {
+        anyhow::bail!("agent {name} has more than {MAX_AGENT_ARGS} arguments");
+    }
+    for arg in &entry.args {
+        if arg.len() > MAX_AGENT_ARG_BYTES || arg.contains('\0') {
+            anyhow::bail!("agent {name} has an argument that is too long or contains NUL");
+        }
+    }
+    for (variable, value) in &entry.env {
+        if !is_safe_environment_name(variable) {
+            anyhow::bail!("agent {name} has an invalid environment name {variable:?}");
+        }
+        if !is_safe_environment_value(value) {
+            anyhow::bail!("agent {name} has an invalid value for {variable}");
+        }
+    }
+    if let Some(model) = entry.model.as_deref() {
+        let model = model.trim();
+        if model.is_empty()
+            || model.len() > 200
+            || !model
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':'))
+        {
+            anyhow::bail!("agent {name} has an invalid model name");
+        }
+    }
+    let model = entry
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
+    Ok((key, model))
+}
+
 /// Reads and validates every configured agent in this home's config file.
 pub fn configured_agents(
     home: &Path,
@@ -681,48 +734,7 @@ pub fn configured_agents(
     };
     let mut agents = BTreeMap::new();
     for (name, entry) in file.agents {
-        let key = crate::types::ProviderKey::parse(&name).ok_or_else(|| {
-            anyhow::anyhow!(
-                "agent {name:?} has an invalid name; use letters, digits, '-', '_', '.', or '/'"
-            )
-        })?;
-        if key.builtin().is_some() {
-            anyhow::bail!("agent {name} shadows a built-in harness; choose another name");
-        }
-        if !is_safe_agent_command(&entry.command) {
-            anyhow::bail!("agent {name} has an unsafe command; give a path or a bare program name");
-        }
-        if entry.args.len() > MAX_AGENT_ARGS {
-            anyhow::bail!("agent {name} has more than {MAX_AGENT_ARGS} arguments");
-        }
-        for arg in &entry.args {
-            if arg.len() > MAX_AGENT_ARG_BYTES || arg.contains('\0') {
-                anyhow::bail!("agent {name} has an argument that is too long or contains NUL");
-            }
-        }
-        for (variable, value) in &entry.env {
-            if !is_safe_environment_name(variable) {
-                anyhow::bail!("agent {name} has an invalid environment name {variable:?}");
-            }
-            if !is_safe_environment_value(value) {
-                anyhow::bail!("agent {name} has an invalid value for {variable}");
-            }
-        }
-        if let Some(model) = entry.model.as_deref() {
-            let model = model.trim();
-            if model.is_empty()
-                || model.len() > 200
-                || !model.chars().all(|ch| {
-                    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':')
-                })
-            {
-                anyhow::bail!("agent {name} has an invalid model name");
-            }
-        }
-        let model = entry
-            .model
-            .map(|model| model.trim().to_string())
-            .filter(|model| !model.is_empty());
+        let (key, model) = validate_configured_agent_entry(&name, &entry)?;
         agents.insert(
             key.clone(),
             ConfiguredAgent {
@@ -735,6 +747,35 @@ pub fn configured_agents(
         );
     }
     Ok(agents)
+}
+
+/// Adds one configured ACP agent to `config.json` under the config lease.
+/// The add is normalized and validated with the same rules the reader uses.
+pub fn add_configured_agent(
+    home: &Path,
+    name: &str,
+    command: &str,
+    args: Vec<String>,
+    model: Option<String>,
+) -> anyhow::Result<()> {
+    let name = name.trim().to_string();
+    let entry = ConfiguredAgentFile {
+        command: command.trim().to_string(),
+        args,
+        env: BTreeMap::new(),
+        model: model
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty()),
+    };
+    validate_configured_agent_entry(&name, &entry)?;
+    update_config_file(home, true, |file| {
+        if file.agents.contains_key(&name) {
+            anyhow::bail!("agent {name} already exists");
+        }
+        file.agents.insert(name.clone(), entry);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2745,6 +2786,62 @@ mod tests {
             Some("k")
         );
         assert_eq!(agent.model.as_deref(), Some("gemini-3"));
+    }
+
+    #[test]
+    fn add_configured_agent_validates_and_saves() {
+        let home = tempfile::tempdir().unwrap();
+        add_configured_agent(
+            home.path(),
+            "my-agent",
+            "/usr/local/bin/my-agent",
+            vec!["--acp".to_string()],
+            Some("fast-1".to_string()),
+        )
+        .unwrap();
+        let agents = configured_agents(home.path()).unwrap();
+        let key = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agent = agents.get(&key).expect("the saved agent reads back");
+        assert_eq!(agent.command, "/usr/local/bin/my-agent");
+        assert_eq!(agent.args, vec!["--acp"]);
+        assert_eq!(agent.model.as_deref(), Some("fast-1"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(config_path(home.path()))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(
+            add_configured_agent(home.path(), "my-agent", "/bin/cat", vec![], None).is_err(),
+            "a duplicate name is refused"
+        );
+        assert!(
+            add_configured_agent(home.path(), "codex", "/bin/cat", vec![], None).is_err(),
+            "a built-in name is refused"
+        );
+        assert!(
+            add_configured_agent(home.path(), "bad agent", "/bin/cat", vec![], None).is_err(),
+            "an invalid name is refused"
+        );
+        assert!(
+            add_configured_agent(home.path(), "bad-agent", "cmd;rm", vec![], None).is_err(),
+            "an unsafe command is refused"
+        );
+        assert!(
+            add_configured_agent(
+                home.path(),
+                "bad-agent",
+                "/bin/cat",
+                vec!["a".repeat(513)],
+                None
+            )
+            .is_err(),
+            "an overlong argument is refused"
+        );
     }
 
     #[test]

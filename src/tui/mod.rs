@@ -1073,6 +1073,34 @@ fn auth_source_fields(source: crate::config::ApiSource) -> Vec<AuthField> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentAddStep {
+    Name,
+    Command,
+    Args,
+    Model,
+}
+
+impl AgentAddStep {
+    fn number(self) -> usize {
+        match self {
+            Self::Name => 1,
+            Self::Command => 2,
+            Self::Args => 3,
+            Self::Model => 4,
+        }
+    }
+}
+
+struct AgentAddForm {
+    step: AgentAddStep,
+    name: String,
+    command: String,
+    args: String,
+    model: String,
+    error: Option<String>,
+}
+
 enum Overlay {
     None,
     Terminal {
@@ -1213,6 +1241,7 @@ enum Overlay {
     AuthPicker {
         selected: usize,
     },
+    AgentAdd(AgentAddForm),
     AuthProviderPicker {
         provider: ProviderId,
         selected: usize,
@@ -1691,6 +1720,9 @@ pub struct TuiState {
     diff_pane_visible: std::cell::Cell<bool>,
     side_chat_of: Option<String>,
     adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
+    /// Configured agents added during this TUI session. The config file has
+    /// them, but the engine built its adapter map at startup.
+    new_agents: std::collections::HashSet<crate::types::ProviderKey>,
     history: Vec<MessageRow>,
     input: String,
     thread_drafts: std::collections::HashMap<String, String>,
@@ -1922,6 +1954,7 @@ pub fn run_tui(
         diff_pane_visible: std::cell::Cell::new(false),
         side_chat_of,
         adapter_lifecycles,
+        new_agents: std::collections::HashSet::new(),
         history,
         input: String::new(),
         thread_drafts: std::collections::HashMap::new(),
@@ -9445,6 +9478,16 @@ fn handle_key(
                     selected = (selected + 1) % count;
                     state.overlay = Overlay::SwitchPicker { selected };
                 }
+                KeyCode::Char('a') => {
+                    state.overlay = Overlay::AgentAdd(AgentAddForm {
+                        step: AgentAddStep::Name,
+                        name: String::new(),
+                        command: String::new(),
+                        args: "--acp".to_string(),
+                        model: String::new(),
+                        error: None,
+                    });
+                }
                 KeyCode::Enter => {
                     let target = targets.get(selected).cloned();
                     if let Some(target) =
@@ -9484,6 +9527,160 @@ fn handle_key(
                     state.overlay = Overlay::SwitchPicker { selected };
                 }
             }
+        }
+        Overlay::AgentAdd(AgentAddForm {
+            step,
+            mut name,
+            mut command,
+            mut args,
+            mut model,
+            error,
+        }) => {
+            let mut next_step = step;
+            let mut next_error = error;
+            match key.code {
+                KeyCode::Esc => {
+                    state.overlay = Overlay::SwitchPicker { selected: 0 };
+                    return;
+                }
+                KeyCode::Enter => {
+                    next_error = None;
+                    match step {
+                        AgentAddStep::Name => {
+                            let trimmed = name.trim().to_string();
+                            let existing = crate::config::configured_agents(&state.home)
+                                .map(|agents| agents.keys().any(|key| key.as_str() == trimmed))
+                                .unwrap_or(false);
+                            match crate::types::ProviderKey::parse(&trimmed) {
+                                Some(key) if key.builtin().is_none() && !existing => {
+                                    name = trimmed;
+                                    next_step = AgentAddStep::Command;
+                                }
+                                Some(key) if key.builtin().is_some() => {
+                                    next_error = Some(format!(
+                                        "{trimmed} is a built-in harness; choose another name"
+                                    ));
+                                }
+                                Some(_) => {
+                                    next_error = Some(format!("agent {trimmed} already exists"));
+                                }
+                                None => {
+                                    next_error = Some(
+                                        "use letters, digits, '-', '_', '.', or '/'".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        AgentAddStep::Command => {
+                            let trimmed = command.trim().to_string();
+                            if crate::config::is_safe_agent_command(&trimmed) {
+                                command = trimmed;
+                                next_step = AgentAddStep::Args;
+                            } else {
+                                next_error = Some(
+                                    "give a path or bare program name with no shell metacharacters"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        AgentAddStep::Args => {
+                            let parsed: Vec<String> =
+                                args.split_whitespace().map(str::to_string).collect();
+                            if parsed.len() > 32 {
+                                next_error = Some("use at most 32 arguments".to_string());
+                            } else if parsed.iter().any(|arg| arg.len() > 512) {
+                                next_error =
+                                    Some("each argument must be at most 512 bytes".to_string());
+                            } else {
+                                args = parsed.join(" ");
+                                next_step = AgentAddStep::Model;
+                            }
+                        }
+                        AgentAddStep::Model => {
+                            let model_value = model.trim();
+                            let model_opt = if model_value.is_empty() {
+                                None
+                            } else {
+                                Some(model_value.to_string())
+                            };
+                            let parsed_args: Vec<String> =
+                                args.split_whitespace().map(str::to_string).collect();
+                            match crate::config::add_configured_agent(
+                                &state.home,
+                                &name,
+                                &command,
+                                parsed_args,
+                                model_opt,
+                            ) {
+                                Ok(()) => {
+                                    state.banner_cache.borrow_mut().take();
+                                    let key = crate::types::ProviderKey::parse(&name).unwrap();
+                                    state.new_agents.insert(key);
+                                    state.notice = Some(format!(
+                                        "added configured agent {name}; restart Baton to load it"
+                                    ));
+                                    state.overlay = Overlay::None;
+                                    return;
+                                }
+                                Err(error) => next_error = Some(error.to_string()),
+                            }
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    match step {
+                        AgentAddStep::Name => {
+                            name.pop();
+                        }
+                        AgentAddStep::Command => {
+                            command.pop();
+                        }
+                        AgentAddStep::Args => {
+                            args.pop();
+                        }
+                        AgentAddStep::Model => {
+                            model.pop();
+                        }
+                    }
+                    next_error = None;
+                }
+                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                    match step {
+                        AgentAddStep::Name => name.clear(),
+                        AgentAddStep::Command => command.clear(),
+                        AgentAddStep::Args => args.clear(),
+                        AgentAddStep::Model => model.clear(),
+                    }
+                    next_error = None;
+                }
+                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let limit = match step {
+                        AgentAddStep::Name => 64,
+                        AgentAddStep::Command => 512,
+                        AgentAddStep::Args => 2048,
+                        AgentAddStep::Model => 200,
+                    };
+                    let target = match step {
+                        AgentAddStep::Name => &mut name,
+                        AgentAddStep::Command => &mut command,
+                        AgentAddStep::Args => &mut args,
+                        AgentAddStep::Model => &mut model,
+                    };
+                    if target.chars().count() < limit {
+                        target.push(character);
+                        next_error = None;
+                    }
+                }
+                _ => {}
+            }
+            state.overlay = Overlay::AgentAdd(AgentAddForm {
+                step: next_step,
+                name,
+                command,
+                args,
+                model,
+                error: next_error,
+            });
         }
         Overlay::MultiPicker {
             mut selected,
@@ -19354,6 +19551,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 let file = crate::config::load_config_file(&state.home).unwrap_or_default();
                 crate::config::profile_names(&file, *provider).len() + 5
             }
+            Overlay::AgentAdd(_) => 9,
             Overlay::ProfileName { .. } => 6,
             Overlay::ProfileDeleteConfirm { .. } => 5,
             Overlay::ProfileRename { .. } => 6,
@@ -19625,6 +19823,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::ProfilePicker { provider, selected } => {
                 draw_profile_picker(frame, chunks[2], state, *provider, *selected)
             }
+            Overlay::AgentAdd(form) => draw_agent_add(frame, chunks[2], form),
             Overlay::ProfileName {
                 provider,
                 template,
@@ -20438,6 +20637,11 @@ fn apply_switch_agent(
         state.overlay = Overlay::None;
         return;
     }
+    if state.new_agents.contains(key) {
+        state.notice = Some(format!("restart Baton to load the new agent {key}"));
+        state.overlay = Overlay::None;
+        return;
+    }
     let model = crate::config::configured_agents(&state.home)
         .ok()
         .and_then(|agents| agents.get(key).and_then(|agent| agent.model.clone()));
@@ -20558,7 +20762,7 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
     let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness | enter select | esc cancel",
+        "switch harness | a add | enter select | esc cancel",
         Style::default().fg(COLORS.muted),
     )];
     for (index, target) in switch_targets(state).into_iter().enumerate() {
@@ -20594,7 +20798,12 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
                     .get(&target)
                     .and_then(|agent| agent.model.clone())
                     .unwrap_or_else(|| "default".to_string());
-                format!("{} | {model} | configured agent", target)
+                let restart = if state.new_agents.contains(&target) {
+                    " | restart to load"
+                } else {
+                    ""
+                };
+                format!("{} | {model} | configured agent{restart}", target)
             }
         };
         lines.push(Line::styled(
@@ -24284,6 +24493,74 @@ fn draw_profile_delete_confirm(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.warning));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_agent_add(frame: &mut ratatui::Frame, area: Rect, form: &AgentAddForm) {
+    let AgentAddForm {
+        step,
+        name,
+        command,
+        args,
+        model,
+        error,
+    } = form;
+    let action = if *step == AgentAddStep::Model {
+        "enter save"
+    } else {
+        "enter next"
+    };
+    let mut lines = vec![
+        Line::styled(
+            format!(
+                "add a configured agent | step {}/4 | {action} | esc cancel",
+                step.number()
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "the command must speak ACP; args are space-separated; env goes in config.json",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    for (label, value, active, placeholder) in [
+        ("name", name, *step == AgentAddStep::Name, "my-agent"),
+        (
+            "command",
+            command,
+            *step == AgentAddStep::Command,
+            "/usr/local/bin/my-agent",
+        ),
+        ("args", args, *step == AgentAddStep::Args, "--acp"),
+        ("model", model, *step == AgentAddStep::Model, "(optional)"),
+    ] {
+        let shown = if value.is_empty() && !active {
+            format!("({placeholder})")
+        } else {
+            crate::sanitize::sanitize_terminal_text(value).into_owned()
+        };
+        let cursor = if active { "█" } else { "" };
+        let style = if active {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::from(vec![
+            Span::raw(format!("{label}: ")),
+            Span::styled(format!("{shown}{cursor}"), style),
+        ]));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -29219,6 +29496,7 @@ mod tests {
             diff_pane_visible: std::cell::Cell::new(false),
             side_chat_of: None,
             adapter_lifecycles: std::collections::HashMap::new(),
+            new_agents: std::collections::HashSet::new(),
             history,
             input: String::new(),
             thread_drafts: std::collections::HashMap::new(),
@@ -37942,6 +38220,115 @@ JSON
         );
     }
 
+    fn type_agent_field(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        text: &str,
+    ) {
+        for character in text.chars() {
+            handle_key(state, store, sender, key(KeyCode::Char(character)));
+        }
+        handle_key(state, store, sender, key(KeyCode::Enter));
+    }
+
+    #[test]
+    fn switch_picker_a_opens_the_agent_add_form() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SwitchPicker { selected: 0 };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        match state.overlay {
+            Overlay::AgentAdd(form) => {
+                assert_eq!(form.step, AgentAddStep::Name);
+                assert_eq!(form.args, "--acp");
+            }
+            _ => panic!("expected the agent add form"),
+        }
+    }
+
+    #[test]
+    fn agent_add_form_saves_and_asks_for_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SwitchPicker { selected: 0 };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        type_agent_field(&mut state, &store, &sender, "my-agent");
+        type_agent_field(&mut state, &store, &sender, "/bin/cat");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_agent_field(&mut state, &store, &sender, "m-1");
+
+        let agent_key = crate::types::ProviderKey::parse("my-agent").unwrap();
+        let agents = crate::config::configured_agents(home.path()).unwrap();
+        assert!(agents.contains_key(&agent_key), "the agent was saved");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("restart Baton to load it"),
+            "{:?}",
+            state.notice
+        );
+        assert!(state.new_agents.contains(&agent_key));
+        assert!(matches!(state.overlay, Overlay::None));
+        let before = state.thread.provider_key.clone();
+        apply_switch_agent(&mut state, &store, &agent_key);
+        assert_eq!(state.thread.provider_key, before);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("restart Baton to load the new agent my-agent"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn agent_add_form_refuses_a_builtin_name() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SwitchPicker { selected: 0 };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        type_agent_field(&mut state, &store, &sender, "codex");
+        match state.overlay {
+            Overlay::AgentAdd(form) => {
+                assert_eq!(form.step, AgentAddStep::Name);
+                let error = form.error.unwrap_or_default();
+                assert!(error.contains("built-in"), "{error}");
+            }
+            _ => panic!("expected the name step with an error"),
+        }
+    }
+
+    #[test]
+    fn agent_add_form_refuses_an_unsafe_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SwitchPicker { selected: 0 };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        type_agent_field(&mut state, &store, &sender, "my-agent");
+        type_agent_field(&mut state, &store, &sender, "cmd;rm");
+        match state.overlay {
+            Overlay::AgentAdd(form) => {
+                assert_eq!(form.step, AgentAddStep::Command);
+                let error = form.error.unwrap_or_default();
+                assert!(error.contains("shell metacharacters"), "{error}");
+            }
+            _ => panic!("expected the command step with an error"),
+        }
+    }
+
     #[test]
     fn switch_offers_and_applies_a_configured_agent() {
         let home = tempfile::tempdir().unwrap();
@@ -41192,7 +41579,11 @@ JSON
         };
 
         state.overlay = Overlay::SwitchPicker { selected: 1 };
-        check(&mut state, "switch", "switch harness | enter select");
+        check(
+            &mut state,
+            "switch",
+            "switch harness | a add | enter select",
+        );
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
         check(&mut state, "profiles", "profiles | 2/6");

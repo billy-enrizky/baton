@@ -369,6 +369,14 @@ pub enum Commands {
         /// Read a plan JSON file instead of asking the coordinator
         #[arg(long = "plan-file")]
         plan_file: Option<String>,
+        /// Use this run id instead of generating one; an async client mints
+        /// the id before the run row exists
+        #[arg(
+            long = "run-id",
+            value_name = "id",
+            conflicts_with_all = ["list", "run", "archive", "review", "integrate", "open_prs", "plan_only"]
+        )]
+        run_id: Option<String>,
         /// Print the resolved plan without creating a run or starting workers
         #[arg(long = "plan-only", conflicts_with_all = ["list", "run", "archive", "integrate", "open_prs"])]
         plan_only: bool,
@@ -904,6 +912,26 @@ mod tests {
             };
             assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
+    }
+
+    #[test]
+    fn orchestrate_accepts_a_run_id_and_refuses_it_with_list() {
+        let cli =
+            Cli::try_parse_from(["baton", "orchestrate", "--run-id", "abc-123", "do", "work"])
+                .unwrap();
+        match cli.command {
+            Some(Commands::Orchestrate { run_id, goal, .. }) => {
+                assert_eq!(run_id.as_deref(), Some("abc-123"));
+                assert_eq!(goal, vec!["do", "work"]);
+            }
+            _ => panic!("expected orchestrate"),
+        }
+        let error =
+            match Cli::try_parse_from(["baton", "orchestrate", "--run-id", "abc-123", "--list"]) {
+                Ok(_) => panic!("--run-id cannot mix with --list"),
+                Err(error) => error,
+            };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]

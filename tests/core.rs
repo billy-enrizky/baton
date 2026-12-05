@@ -4224,6 +4224,99 @@ fn runs_wait_times_out_on_a_running_run() {
 }
 
 #[test]
+fn runs_wait_times_out_on_a_pending_run() {
+    let home = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "runs",
+            "wait",
+            "run-pending-1",
+            "--timeout-seconds",
+            "1",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["timed_out"], true, "{value}");
+    assert_eq!(value["status"], "starting", "{value}");
+    assert_eq!(value["run_id"], "run-pending-1", "{value}");
+}
+
+#[test]
+fn runs_wait_returns_when_a_pending_run_appears() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "runs",
+            "wait",
+            "run-pending-2",
+            "--timeout-seconds",
+            "5",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut waiting = String::new();
+    std::io::BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut waiting)
+        .unwrap();
+    assert!(waiting.contains("waiting for run"), "{waiting}");
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    store
+        .create_orchestration_run(
+            "run-pending-2",
+            "pending me",
+            ProviderId::Codex,
+            "model-1",
+            Some("one worker"),
+            r#"{"summary":"one worker","tasks":[{"title":"worker","provider":"codex","prompt":"do it"}]}"#,
+            false,
+        )
+        .unwrap();
+    store
+        .add_orchestration_task(
+            "task-pending-2",
+            "run-pending-2",
+            1,
+            "worker",
+            &ProviderId::Codex.into(),
+            "model-1",
+            "do it",
+            None,
+            None,
+            None,
+            None,
+            "running",
+            None,
+            None,
+            "2026-12-02T00:00:00Z",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .update_orchestration_task_success("task-pending-2", Some("done"), None, true)
+        .unwrap();
+    store
+        .finish_orchestration_run("run-pending-2", "completed")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["timed_out"], false, "{value}");
+    assert_eq!(value["status"], "completed", "{value}");
+    assert_eq!(value["summary"], "one worker", "{value}");
+}
+
+#[test]
 fn runs_wait_returns_when_another_writer_settles_the_run() {
     let home = tempfile::tempdir().unwrap();
     seed_wait_run(home.path());

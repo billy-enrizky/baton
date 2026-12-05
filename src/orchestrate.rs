@@ -3266,17 +3266,25 @@ pub fn integrate(
 }
 
 pub fn resolve_run_id(store: &BatonStore, run_id: &str) -> Result<String> {
+    resolve_run_id_opt(store, run_id)?
+        .ok_or_else(|| anyhow::anyhow!("no orchestration run matches {run_id}"))
+}
+
+/// Resolve a run id that may not have a row yet. An async start returns its
+/// id before the child creates the row, so a waiter treats None as pending
+/// instead of failing.
+pub fn resolve_run_id_opt(store: &BatonStore, run_id: &str) -> Result<Option<String>> {
     let runs = store.find_orchestration_runs(run_id)?;
     if let Some(exact) = runs.iter().find(|run| run.id == run_id) {
-        return Ok(exact.id.clone());
+        return Ok(Some(exact.id.clone()));
     }
     let matches = runs
         .iter()
         .filter(|run| run.id.starts_with(run_id))
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [] => anyhow::bail!("no orchestration run matches {run_id}"),
-        [run] => Ok(run.id.clone()),
+        [] => Ok(None),
+        [run] => Ok(Some(run.id.clone())),
         _ => anyhow::bail!("run id {run_id} is ambiguous; use more characters"),
     }
 }
@@ -3810,10 +3818,26 @@ pub fn run_with_progress(
         progress,
         cancel,
         None,
+        None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A caller-supplied run id must be safe for the store, the audit target,
+/// and any path a later command derives from it.
+pub fn validate_run_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        anyhow::bail!("run id must be 1 to 64 characters");
+    }
+    if !id
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
+    {
+        anyhow::bail!("run id may contain only ASCII letters, digits, '-' and '_'");
+    }
+    Ok(())
+}
+
 pub fn run_with_progress_and_context(
     goal: &str,
     cwd: &Path,
@@ -3827,6 +3851,7 @@ pub fn run_with_progress_and_context(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
     conversation_context: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<RunReport> {
     run_with_worker_bin_and_progress(
         goal,
@@ -3842,6 +3867,7 @@ pub fn run_with_progress_and_context(
         cancel,
         permission_mode,
         conversation_context,
+        run_id,
     )
 }
 
@@ -3873,6 +3899,7 @@ fn run_with_worker_bin(
         None,
         permission_mode,
         None,
+        None,
     )
 }
 
@@ -3891,9 +3918,13 @@ fn run_with_worker_bin_and_progress(
     cancel: Option<&AtomicBool>,
     permission_mode: PermissionMode,
     conversation_context: Option<&str>,
+    run_id: Option<&str>,
 ) -> Result<RunReport> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
+    }
+    if let Some(id) = run_id {
+        validate_run_id(id)?;
     }
     if is_cancelled(cancel) {
         anyhow::bail!(CANCELLED_ERROR);
@@ -3915,6 +3946,9 @@ fn run_with_worker_bin_and_progress(
         cancel,
         conversation_context,
     )?;
+    let run_id = run_id
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if plan.tasks.is_empty() {
         if is_cancelled(cancel) {
             anyhow::bail!(CANCELLED_ERROR);
@@ -3922,7 +3956,6 @@ fn run_with_worker_bin_and_progress(
         let Some(reply) = plan.reply.clone() else {
             anyhow::bail!("planner returned neither tasks nor a reply");
         };
-        let run_id = uuid::Uuid::new_v4().to_string();
         let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
         let start_audit = crate::audit::event(
             crate::audit::LOCAL_CLI_ACTOR,
@@ -4005,7 +4038,6 @@ fn run_with_worker_bin_and_progress(
         _ => None,
     };
     let setup_audits = Mutex::new(Vec::new());
-    let run_id = uuid::Uuid::new_v4().to_string();
     let summary = plan.summary.clone();
     let owner_pid = std::process::id();
     let owner_start = crate::process::current_process_start();
@@ -5822,6 +5854,16 @@ printf worker > worker.txt"#,
     }
 
     #[test]
+    fn validate_run_id_accepts_safe_ids_and_refuses_unsafe_ones() {
+        assert!(validate_run_id("0f7c2f5e-1d2a-4c3b-8e9f-0123456789ab").is_ok());
+        assert!(validate_run_id("run_1-alpha").is_ok());
+        let too_long = "x".repeat(65);
+        for bad in ["", "a b", "a/b", "a.b", too_long.as_str()] {
+            assert!(validate_run_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn greeting_uses_the_orchestrator_role_without_implementor_normalization() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -7011,6 +7053,7 @@ exit 1
             None,
             PermissionMode::Default,
             None,
+            None,
         )
         .unwrap();
         (repo, home, store, report)
@@ -7051,6 +7094,7 @@ exit 1
             None,
             None,
             PermissionMode::Default,
+            None,
             None,
         )
         .unwrap();
@@ -7148,6 +7192,7 @@ exit 1
             progress,
             cancel.as_deref(),
             PermissionMode::Default,
+            None,
             None,
         )
         .unwrap();

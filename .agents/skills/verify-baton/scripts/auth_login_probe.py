@@ -3,11 +3,12 @@
 harness's own sign-in.
 
 A fake harness binary stands in for the real one, records the arguments it
-received, and exits cleanly. The probe drives the real TUI through a PTY,
-requires the finished notice on screen, and checks that the billing mode was
-written. Antigravity's fake `agy` speaks just enough ACP to answer `initialize`
-and `authenticate`, so the probe also proves the Google sign-in request names
-`oauth-personal`. It spends no tokens and never touches the real store.
+received, and exits cleanly. The probe drives the real TUI through a PTY and
+requires the finished notice on screen. `/auth` must also write the billing
+mode; `/login` must leave it absent. Antigravity's fake `agy` speaks just enough
+ACP to answer `initialize` and `authenticate`, so the probe also proves the
+Google sign-in request names `oauth-personal`. It spends no tokens and never
+touches the real store.
 """
 
 import argparse

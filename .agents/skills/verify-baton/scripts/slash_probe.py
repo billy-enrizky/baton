@@ -188,7 +188,7 @@ def main() -> int:
     )
     (codex_config / "skills" / "codex-demo").mkdir(parents=True)
     (codex_config / "skills" / "codex-demo" / "SKILL.md").write_text(
-        "---\nname: codex-demo\ndescription: Run the demo checks\n---\n"
+        "---\nname: codex-demo\ndescription: Run the demo checks # keep it short\n---\n"
     )
     (Path(home) / "roles.json").write_text(
         json.dumps(
@@ -354,6 +354,8 @@ def main() -> int:
         missing.extend(value for value in skills_required if value not in skills_picker)
         if "codex-demo (codex | global) | Run the demo checks" not in skills_picker:
             missing.append("codex skill row")
+        if "# keep it short" in skills_picker:
+            missing.append("skill description kept its inline comment")
         (evidence / "skills-picker-screen.txt").write_text(skills_picker + "\n")
         os.write(master, b"x")
         pump(master, 0.5, transcript)

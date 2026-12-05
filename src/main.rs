@@ -1003,6 +1003,7 @@ fn main_result(started: Instant) -> Result<()> {
             tls_key,
             read_only,
             allow_tool,
+            scope,
             max_starts_per_day,
         } => {
             // A live serve host owns the store. The MCP server still starts,
@@ -1011,7 +1012,8 @@ fn main_result(started: Instant) -> Result<()> {
             let permission_mode = permission_override.unwrap_or(PermissionMode::Default);
             let mut server = mcp::McpServer::new(store, home.clone(), cwd.clone())
                 .with_permission_mode(permission_mode)
-                .with_max_starts_per_day(max_starts_per_day);
+                .with_max_starts_per_day(max_starts_per_day)
+                .with_scope(scope.into_iter().max());
             if let Some(refusal) = client_refusal {
                 let notice = format!(
                     "The store is owned by the live host pid {} (started {}), so this server is read-only. Use baton attach against the host for mutations.",

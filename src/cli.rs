@@ -1,7 +1,13 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
+use crate::mcp::McpScope;
 use crate::types::ProviderId;
+
+fn parse_mcp_scope(value: &str) -> Result<McpScope, String> {
+    McpScope::parse(value)
+        .ok_or_else(|| format!("unknown MCP scope {value}; use read, operate, or admin"))
+}
 
 const QUICK_START: &str = "\
 Start here:
@@ -287,11 +293,14 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", requires_all = ["http", "tls_cert"], conflicts_with = "trusted_overlay")]
         tls_key: Option<PathBuf>,
         /// Hide fork and refuse queue clearing
-        #[arg(long)]
+        #[arg(long, conflicts_with = "scope")]
         read_only: bool,
         /// Allow only these MCP tools; repeat for several (default: all)
         #[arg(long = "allow-tool", value_name = "NAME", conflicts_with = "read_only", action = clap::ArgAction::Append)]
         allow_tool: Vec<String>,
+        /// Restrict the HTTP token to read, operate, or admin scope; repeat for a higher scope
+        #[arg(long = "scope", value_name = "SCOPE", value_parser = parse_mcp_scope, requires = "http", action = clap::ArgAction::Append)]
+        scope: Vec<McpScope>,
         /// Refuse orchestration starts after this many accepted starts per UTC day (1 to 1000)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
         max_starts_per_day: Option<u32>,
@@ -1000,6 +1009,53 @@ mod tests {
             _ => panic!("expected the MCP start budget"),
         }
         assert!(Cli::try_parse_from(["baton", "mcp", "--max-starts-per-day", "0"]).is_err());
+    }
+
+    #[test]
+    fn mcp_scopes_require_http_and_parse() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "token",
+            "--scope",
+            "read",
+            "--scope",
+            "admin",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp { scope, .. }) => {
+                assert_eq!(scope, vec![McpScope::Read, McpScope::Admin]);
+            }
+            _ => panic!("expected MCP scopes"),
+        }
+        assert!(Cli::try_parse_from(["baton", "mcp", "--scope", "read"]).is_err());
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "token",
+            "--scope",
+            "root",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--read-only",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "token",
+            "--scope",
+            "read",
+        ])
+        .is_err());
     }
 
     #[test]

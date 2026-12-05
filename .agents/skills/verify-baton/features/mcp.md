@@ -14,6 +14,7 @@
 - A synchronous start blocks other stdio tools until it returns; an async start returns immediately and the run continues in its own process; `timeout_seconds` bounds only the synchronous wait. A retry starts a distinct run because there is no idempotency key; the plan-file check does not defend against a concurrent local writer that swaps the file after validation
 - `--read-only` hides `baton_fork`, `baton_send`, `baton_orchestration_settle`, and `baton_orchestration_start`, and refuses queue clearing; queue listing and every other read tool stay available
 - HTTP hides `baton_orchestration_start`; `baton_orchestration_wait` is available and runs outside the server lock
+- HTTP tokens accept repeatable `--scope read|operate|admin`: read keeps read tools, operate adds fork and send, admin adds queue clear and settle; no scope means all, and `--read-only` conflicts with `--scope`
 - Repeatable `--allow-tool` exposes only the named tools and refuses every other name with `-32003`
 - `--tls-cert` and `--tls-key` serve HTTPS; the key must be mode 0600, and TLS conflicts with `--trusted-overlay`
 - An HTTP `initialize` returns an `Mcp-Session-Id`; later POSTs must send it, and `DELETE /mcp` ends it
@@ -96,6 +97,12 @@ The focused start probe spends one small Codex ICA turn:
 Add `--async` to start, stop the MCP server before waiting, and prove the
 detached process settles the run through `baton runs wait`. The async formal
 gate is `local_docs/verification/mcp-orchestration-async-state-machine`.
+
+The scope probe starts plain HTTP servers with `--scope read` and `--scope operate`, checks the visible tool lists, and requires the refused call to name the missing scope:
+
+```sh
+.agents/skills/verify-baton/scripts/mcp_scope_probe.py --binary target/debug/baton
+```
 
 ## Gotchas
 - MCP stdio is one JSON object per line, not Content-Length framing.

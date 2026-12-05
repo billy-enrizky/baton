@@ -23,8 +23,11 @@
 - A session expires after 30 minutes without a request; activity refreshes it, and expired sessions no longer block capacity
 - On Unix, SIGHUP reloads the token file; a valid replacement takes effect and an invalid one keeps the current token
 - Unknown tools return a tool result with `isError: true` and `unknown baton tool <name>`
-- `/mcp` reads and writes `~/.baton/mcp.json`; entries carry `command`, `args`, `env`, and `enabled`
-- `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, and env values, skips disabled or incomplete servers, and names them in the notice
+- `/mcp` reads and writes `~/.baton/mcp.json`; a stdio entry carries `command`, `args`, `env`, and `enabled`, and a remote entry carries `url`, `headers`, and `enabled`
+- `/mcp sync` expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args, env, url, and header values, skips disabled or incomplete servers, and names them in the notice
+- `/mcp add <name> --url <url> [--header Name=value]...` adds a remote HTTP server; `/mcp add <name> <command> [args...]` keeps the stdio form, and the completions offer both flags
+- Claude receives a remote server as `type: http` with `url` and `headers`; Codex receives `url` and `http_headers`; OpenCode writes every server under `mcp.servers`, with a remote entry as `type: remote` and a stdio entry as `type: local` with `command` as an argv array and `environment`
+- With `CLAUDE_CONFIG_DIR` set, the Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json`; otherwise it is `~/.claude.json`
 - MCP server names start with a lowercase ASCII letter and use at most 48 lowercase letters, digits, `-`, and `_`
 - `/mcp toggle <name>` and the picker flip an entry between enabled and disabled and save the registry
 
@@ -35,16 +38,36 @@ default thread for tools that omit `thread`.
 ## Registry sync
 
 `/mcp` manages the servers Baton copies into Claude, Codex, and OpenCode configs.
-The registry is `~/.baton/mcp.json`. Each server has `command`, `args`, `env`,
-and `enabled`; omitted `args` and `env` default to empty and omitted `enabled`
-defaults to true. Values expand `${NAME}`, `${NAME:-default}`, and `${env:NAME}`.
-A missing variable, an empty command after expansion, an unsafe name, or a
-disabled server is skipped and named in the `/mcp sync` report. Keep keys in
-the environment and reference them here; sync writes the expanded value into
-the harness config, so that config holds the key. A skipped entry that is not
-disabled keeps the harness entry the previous sync wrote. A malformed registry
-is an error, and `/mcp add`, `remove`, `list`, and `sync` refuse to overwrite
-it. A save is atomic and writes the file with mode 0600 on Unix.
+The registry is `~/.baton/mcp.json`. A server sets exactly one transport:
+
+- stdio: `command`, optional `args` and `env`
+- remote: `url`, optional `headers`
+
+Every entry accepts `enabled`, which defaults to true. Values expand `${NAME}`,
+`${NAME:-default}`, and `${env:NAME}`. A missing variable, an empty command or
+url after expansion, both transports at once, `args` or `env` on a remote
+entry, `headers` on a stdio entry, a url without `http://` or `https://`, an
+invalid header name, an unsafe name, or a disabled server is skipped and named
+in the `/mcp sync` report. Keep keys in the environment and reference them
+here; sync writes the expanded value into the harness config, so that config
+holds the key. A skipped entry that is not disabled keeps the harness entry
+the previous sync wrote. A malformed registry is an error, and `/mcp add`,
+`remove`, `list`, and `sync` refuse to overwrite it. A save is atomic and
+writes the file with mode 0600 on Unix.
+
+Harness projections:
+
+| Harness | stdio | remote |
+|---|---|---|
+| Claude | `command`, `args`, `env` | `type: http`, `url`, `headers` |
+| Codex | `command`, `args`, `env` | `url`, `http_headers` |
+| OpenCode (under `mcp.servers`) | `type: local`, `command` argv array, `environment` | `type: remote`, `url`, `headers` |
+
+The Claude state file is `$CLAUDE_CONFIG_DIR/.claude.json` when that variable
+is set, and `~/.claude.json` otherwise. OpenCode keeps `mcp.timeout` and any
+skipped entry's existing shape. A Codex update edits the existing
+`mcp_servers.<name>` table, so a second sync does not append a duplicate
+section.
 
 The unit tests are:
 
@@ -53,11 +76,19 @@ cargo test --locked --lib sync::tests::mcp_registry_expands_environment_referenc
 cargo test --locked --lib sync::tests::mcp_registry_skips_disabled_missing_and_unsafe_servers
 cargo test --locked --lib sync::tests::mcp_registry_defaults_omitted_fields_and_round_trips_enabled
 cargo test --locked --lib sync::tests::mcp_sync_json_carries_only_the_harness_fields
+cargo test --locked --lib sync::tests::mcp_registry_requires_exactly_one_transport
+cargo test --locked --lib sync::tests::mcp_registry_validates_remote_urls_and_header_names
+cargo test --locked --lib sync::tests::mcp_sync_codex_writes_remote_url_and_headers
+cargo test --locked --lib sync::tests::mcp_sync_opencode_writes_a_command_array_and_remote_entries
+cargo test --locked --lib sync::tests::claude_state_path_follows_the_config_directory
 cargo test --locked --lib sync::tests::mcp_registry_refuses_malformed_json_instead_of_loading_an_empty_registry
 cargo test --locked --lib sync::tests::mcp_registry_is_saved_with_private_permissions
 cargo test --locked --lib mcp_list_names_disabled_and_incomplete_servers
 cargo test --locked --lib mcp_toggle_flips_enabled_and_persists
 cargo test --locked --lib mcp_toggle_picker_flips_the_selected_server
+cargo test --locked --lib mcp_add_records_a_remote_url_and_headers
+cargo test --locked --lib mcp_add_refuses_ambiguous_or_invalid_servers
+cargo test --locked --lib mcp_add_completion_offers_a_remote_url_and_header
 ```
 
 The TUI test writes a registry with one disabled server and one missing
@@ -97,6 +128,12 @@ The focused start probe spends one small Codex ICA turn:
 Add `--async` to start, stop the MCP server before waiting, and prove the
 detached process settles the run through `baton runs wait`. The async formal
 gate is `local_docs/verification/mcp-orchestration-async-state-machine`.
+
+The sync probe seeds a stdio server and a remote server, drives `/mcp sync` in the real TUI, and then asks the installed Codex, Claude Code, and OpenCode CLIs to read their own config. A missing CLI is reported as skipped:
+
+```sh
+.agents/skills/verify-baton/scripts/mcp_sync_probe.py --binary target/debug/baton
+```
 
 The scope probe starts plain HTTP servers with `--scope read` and `--scope operate`, checks the visible tool lists, and requires the refused call to name the missing scope:
 

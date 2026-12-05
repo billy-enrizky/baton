@@ -12,13 +12,45 @@ fn mcp_enabled_default() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
+    /// A stdio server runs this command. Empty when `url` names a remote
+    /// server.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A remote HTTP MCP server. Exactly one of `command` or `url` is set.
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     #[serde(default = "mcp_enabled_default")]
     pub enabled: bool,
+}
+
+impl McpServerConfig {
+    pub fn stdio(command: impl Into<String>) -> Self {
+        Self {
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    pub fn remote(url: impl Into<String>) -> Self {
+        Self {
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -121,6 +153,27 @@ where
     Ok(output)
 }
 
+pub(crate) fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+pub(crate) fn validate_remote_url(url: &str) -> std::result::Result<(), String> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err("url must start with http:// or https://".to_string());
+    };
+    if scheme != "http" && scheme != "https" {
+        return Err("url must start with http:// or https://".to_string());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("url must name a host".to_string());
+    }
+    Ok(())
+}
+
 fn resolve_mcp_registry_with<F>(registry: &BatonMcpRegistry, lookup: F) -> McpSyncPlan
 where
     F: Fn(&str) -> Option<String>,
@@ -146,23 +199,64 @@ where
         }
         let expanded = (|| -> std::result::Result<McpServerConfig, String> {
             let command = expand_mcp_value(&server.command, &lookup)?;
-            if command.trim().is_empty() {
-                return Err("command is empty after environment expansion".to_string());
+            let url = match &server.url {
+                Some(url) => Some(expand_mcp_value(url, &lookup)?),
+                None => None,
+            };
+            let has_command = !command.trim().is_empty();
+            let has_url = url.as_deref().is_some_and(|value| !value.trim().is_empty());
+            match (has_command, has_url) {
+                (true, true) => Err("set command or url, not both".to_string()),
+                (false, false) => {
+                    Err("command or url is required after environment expansion".to_string())
+                }
+                (true, false) => {
+                    if server.url.is_some() {
+                        return Err("url is empty after environment expansion".to_string());
+                    }
+                    if !server.headers.is_empty() {
+                        return Err("headers require url".to_string());
+                    }
+                    let mut args = Vec::with_capacity(server.args.len());
+                    for arg in &server.args {
+                        args.push(expand_mcp_value(arg, &lookup)?);
+                    }
+                    let mut env = BTreeMap::new();
+                    for (key, value) in &server.env {
+                        env.insert(key.clone(), expand_mcp_value(value, &lookup)?);
+                    }
+                    Ok(McpServerConfig {
+                        command,
+                        args,
+                        env,
+                        url: None,
+                        headers: BTreeMap::new(),
+                        enabled: true,
+                    })
+                }
+                (false, true) => {
+                    if !server.args.is_empty() || !server.env.is_empty() {
+                        return Err("args and env require command".to_string());
+                    }
+                    let url = url.unwrap_or_default();
+                    validate_remote_url(&url)?;
+                    let mut headers = BTreeMap::new();
+                    for (key, value) in &server.headers {
+                        if !valid_header_name(key) {
+                            return Err(format!("invalid header name {key}"));
+                        }
+                        headers.insert(key.clone(), expand_mcp_value(value, &lookup)?);
+                    }
+                    Ok(McpServerConfig {
+                        command: String::new(),
+                        args: Vec::new(),
+                        env: BTreeMap::new(),
+                        url: Some(url),
+                        headers,
+                        enabled: true,
+                    })
+                }
             }
-            let mut args = Vec::with_capacity(server.args.len());
-            for arg in &server.args {
-                args.push(expand_mcp_value(arg, &lookup)?);
-            }
-            let mut env = BTreeMap::new();
-            for (key, value) in &server.env {
-                env.insert(key.clone(), expand_mcp_value(value, &lookup)?);
-            }
-            Ok(McpServerConfig {
-                command,
-                args,
-                env,
-                enabled: true,
-            })
         })();
         match expanded {
             Ok(server) => {
@@ -179,8 +273,8 @@ where
 }
 
 /// Expands `${NAME}`, `${NAME:-default}`, and `${env:NAME}` in command, args,
-/// and env values. A disabled, unsafe, or incomplete server is left out and
-/// named in `skipped`.
+/// env, url, and header values. A disabled, unsafe, ambiguous, or incomplete
+/// server is left out and named in `skipped`.
 pub fn resolve_mcp_registry(registry: &BatonMcpRegistry) -> McpSyncPlan {
     resolve_mcp_registry_with(registry, |name| std::env::var(name).ok())
 }
@@ -236,10 +330,18 @@ pub fn save_mcp_registry(home: &Path, registry: &BatonMcpRegistry) -> Result<()>
 }
 
 fn claude_global_state_path() -> PathBuf {
-    crate::paths::claude_global_settings_dir()
-        .parent()
-        .map(|parent| parent.join(".claude.json"))
-        .unwrap_or_else(|| PathBuf::from(".claude.json"))
+    claude_state_path(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref())
+}
+
+/// Claude keeps its state next to the default `~/.claude` directory, but
+/// inside an explicit `CLAUDE_CONFIG_DIR`.
+fn claude_state_path(config_dir: Option<&str>) -> PathBuf {
+    match config_dir.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(".claude.json"),
+        None => dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".claude.json"),
+    }
 }
 
 fn preserved_json_servers(
@@ -259,6 +361,13 @@ fn preserved_json_servers(
 }
 
 fn mcp_server_json(server: &McpServerConfig) -> Value {
+    if let Some(url) = &server.url {
+        let mut value = serde_json::json!({ "type": "http", "url": url });
+        if !server.headers.is_empty() {
+            value["headers"] = serde_json::json!(server.headers);
+        }
+        return value;
+    }
     serde_json::json!({
         "command": server.command,
         "args": server.args,
@@ -286,6 +395,9 @@ pub fn sync_mcp_to_claude(
     if let Value::Object(map) = &mut state {
         map.insert("mcpServers".to_string(), serde_json::to_value(mcp_json)?);
     }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(
         &path,
         format!("{}\n", serde_json::to_string_pretty(&state)?),
@@ -311,9 +423,20 @@ pub fn sync_mcp_to_codex(
     registry: &BatonMcpRegistry,
     disabled: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let path = crate::paths::codex_global_home().join("config.toml");
+    sync_mcp_to_codex_at(
+        &crate::paths::codex_global_home().join("config.toml"),
+        registry,
+        disabled,
+    )
+}
+
+fn sync_mcp_to_codex_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    disabled: &BTreeSet<String>,
+) -> Result<Vec<String>> {
     let contents = if path.is_file() {
-        std::fs::read_to_string(&path)?
+        std::fs::read_to_string(path)?
     } else {
         String::new()
     };
@@ -324,27 +447,76 @@ pub fn sync_mcp_to_codex(
     for name in disabled {
         remove_codex_server(&mut document, name);
     }
+    let servers_item = document
+        .entry("mcp_servers")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    if servers_item.is_inline_table() {
+        let owned = servers_item.clone();
+        if let Ok(table) = owned.into_table() {
+            *servers_item = toml_edit::Item::Table(table);
+        }
+    }
+    let Some(servers) = servers_item.as_table_mut() else {
+        anyhow::bail!("mcp_servers in {} is not a table", path.display());
+    };
     for (name, server) in &registry.servers {
-        let section = document
-            .entry(format!("mcp_servers.{name}").as_str())
+        let section = servers
+            .entry(name)
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-        if let toml_edit::Item::Table(table) = section {
+        if section.is_inline_table() {
+            let owned = section.clone();
+            if let Ok(table) = owned.into_table() {
+                *section = toml_edit::Item::Table(table);
+            }
+        }
+        let Some(table) = section.as_table_mut() else {
+            anyhow::bail!("mcp_servers.{name} in {} is not a table", path.display());
+        };
+        if let Some(url) = &server.url {
+            for key in [
+                "command",
+                "args",
+                "env",
+                "bearer_token_env_var",
+                "env_http_headers",
+            ] {
+                table.remove(key);
+            }
+            table["url"] = toml_edit::value(url.clone());
+            if server.headers.is_empty() {
+                table.remove("http_headers");
+            } else {
+                let mut headers = toml_edit::Table::new();
+                for (key, value) in &server.headers {
+                    headers[key] = toml_edit::value(value.clone());
+                }
+                table["http_headers"] = toml_edit::Item::Table(headers);
+            }
+        } else {
+            for key in [
+                "url",
+                "http_headers",
+                "bearer_token_env_var",
+                "env_http_headers",
+            ] {
+                table.remove(key);
+            }
             table["command"] = toml_edit::value(server.command.clone());
             let args: toml_edit::Array = server.args.iter().map(|arg| arg.as_str()).collect();
             table["args"] = toml_edit::value(args);
-            if !server.env.is_empty() {
-                let env_table = toml_edit::Table::new();
-                table["env"] = toml_edit::Item::Table(env_table);
-                if let Some(toml_edit::Item::Table(env)) = table.get_mut("env") {
-                    for (key, value) in &server.env {
-                        env[key] = toml_edit::value(value.clone());
-                    }
+            if server.env.is_empty() {
+                table.remove("env");
+            } else {
+                let mut env = toml_edit::Table::new();
+                for (key, value) in &server.env {
+                    env[key] = toml_edit::value(value.clone());
                 }
+                table["env"] = toml_edit::Item::Table(env);
             }
         }
     }
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(&path, document.to_string())?;
+    std::fs::write(path, document.to_string())?;
     Ok(server_names)
 }
 
@@ -365,35 +537,81 @@ pub fn sync_mcp_to_opencode(
     registry: &BatonMcpRegistry,
     preserve: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
-    let path = opencode_config_path();
+    sync_mcp_to_opencode_at(&opencode_config_path(), registry, preserve)
+}
+
+/// OpenCode reads a command as an argv array and the environment under
+/// `environment`. A remote server uses type `remote` with `headers`.
+fn opencode_server_json(server: &McpServerConfig) -> Value {
+    match &server.url {
+        Some(url) => {
+            let mut value = serde_json::json!({ "type": "remote", "url": url });
+            if !server.headers.is_empty() {
+                value["headers"] = serde_json::json!(server.headers);
+            }
+            value
+        }
+        None => {
+            let mut command = vec![server.command.clone()];
+            command.extend(server.args.iter().cloned());
+            let mut value = serde_json::json!({ "type": "local", "command": command });
+            if !server.env.is_empty() {
+                value["environment"] = serde_json::json!(server.env);
+            }
+            value
+        }
+    }
+}
+
+fn sync_mcp_to_opencode_at(
+    path: &Path,
+    registry: &BatonMcpRegistry,
+    preserve: &BTreeSet<String>,
+) -> Result<Vec<String>> {
     let mut config: Value = if path.is_file() {
-        std::fs::read_to_string(&path)
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|contents| serde_json::from_str(&contents).ok())
             .unwrap_or_else(|| serde_json::json!({}))
     } else {
         serde_json::json!({})
     };
-    let mut mcp_json = preserved_json_servers(&config, "mcp", preserve);
+    let existing = config
+        .get("mcp")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut next = serde_json::Map::new();
+    if let Some(timeout) = existing.get("timeout") {
+        next.insert("timeout".to_string(), timeout.clone());
+    }
+    // Keep the entry a skipped server already has, whichever shape it uses.
+    for name in preserve {
+        if let Some(entry) = existing.get(name) {
+            next.insert(name.clone(), entry.clone());
+        }
+    }
+    let mut nested = serde_json::Map::new();
+    if let Some(servers) = existing.get("servers").and_then(Value::as_object) {
+        for name in preserve {
+            if let Some(entry) = servers.get(name) {
+                nested.insert(name.clone(), entry.clone());
+            }
+        }
+    }
     for (name, server) in &registry.servers {
-        mcp_json.insert(
-            name.clone(),
-            serde_json::json!({
-                "type": "local",
-                "command": server.command,
-                "args": server.args,
-                "env": server.env,
-            }),
-        );
+        nested.insert(name.clone(), opencode_server_json(server));
+    }
+    if !nested.is_empty() {
+        next.insert("servers".to_string(), Value::Object(nested));
     }
     if let Value::Object(map) = &mut config {
-        map.insert("mcp".to_string(), serde_json::to_value(mcp_json)?);
+        map.insert("mcp".to_string(), Value::Object(next));
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(
-        &path,
+        path,
         format!("{}\n", serde_json::to_string_pretty(&config)?),
     )?;
     Ok(registry.servers.keys().cloned().collect())
@@ -635,12 +853,7 @@ mod tests {
     use super::*;
 
     fn server(command: &str) -> McpServerConfig {
-        McpServerConfig {
-            command: command.to_string(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            enabled: true,
-        }
+        McpServerConfig::stdio(command)
     }
 
     #[test]
@@ -651,7 +864,6 @@ mod tests {
         registry.servers.insert(
             "demo".to_string(),
             McpServerConfig {
-                command: "${BIN}".to_string(),
                 args: vec![
                     "--token".to_string(),
                     "${TOKEN}".to_string(),
@@ -660,7 +872,17 @@ mod tests {
                     "${env:ROOT}".to_string(),
                 ],
                 env,
-                enabled: true,
+                ..server("${BIN}")
+            },
+        );
+        registry.servers.insert(
+            "remote".to_string(),
+            McpServerConfig {
+                headers: BTreeMap::from([
+                    ("Authorization".to_string(), "Bearer ${TOKEN}".to_string()),
+                    ("X-Workspace".to_string(), "${ROOT}".to_string()),
+                ]),
+                ..McpServerConfig::remote("${ENDPOINT}")
             },
         );
         let values = BTreeMap::from([
@@ -668,6 +890,10 @@ mod tests {
             ("TOKEN".to_string(), "secret".to_string()),
             ("EMPTY".to_string(), String::new()),
             ("ROOT".to_string(), "/work".to_string()),
+            (
+                "ENDPOINT".to_string(),
+                "https://gateway.example.com/mcp".to_string(),
+            ),
         ]);
         let plan = resolve_mcp_registry_with(&registry, |name| values.get(name).cloned());
         assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
@@ -678,6 +904,111 @@ mod tests {
             ["--token", "secret", "fallback", "empty-fallback", "/work"]
         );
         assert_eq!(server.env["AUTH"], "Bearer secret");
+        let remote = plan.servers.get("remote").unwrap();
+        assert_eq!(
+            remote.url.as_deref(),
+            Some("https://gateway.example.com/mcp")
+        );
+        assert_eq!(remote.headers["Authorization"], "Bearer secret");
+        assert_eq!(remote.headers["X-Workspace"], "/work");
+    }
+
+    #[test]
+    fn mcp_registry_requires_exactly_one_transport() {
+        let mut registry = BatonMcpRegistry::default();
+        registry.servers.insert(
+            "both".to_string(),
+            McpServerConfig {
+                url: Some("https://example.com/mcp".to_string()),
+                ..server("npx")
+            },
+        );
+        registry.servers.insert("neither".to_string(), server(""));
+        registry.servers.insert(
+            "empty-url".to_string(),
+            McpServerConfig {
+                url: Some(String::new()),
+                ..server("npx")
+            },
+        );
+        registry.servers.insert(
+            "args-with-url".to_string(),
+            McpServerConfig {
+                args: vec!["--flag".to_string()],
+                ..McpServerConfig::remote("https://example.com/mcp")
+            },
+        );
+        registry.servers.insert(
+            "env-with-url".to_string(),
+            McpServerConfig {
+                env: BTreeMap::from([("K".to_string(), "V".to_string())]),
+                ..McpServerConfig::remote("https://example.com/mcp")
+            },
+        );
+        registry.servers.insert(
+            "headers-with-command".to_string(),
+            McpServerConfig {
+                headers: BTreeMap::from([("X".to_string(), "1".to_string())]),
+                ..server("npx")
+            },
+        );
+        let plan = resolve_mcp_registry_with(&registry, |_| None);
+        assert!(plan.servers.is_empty(), "{:?}", plan.servers);
+        let reasons: BTreeMap<_, _> = plan
+            .skipped
+            .iter()
+            .map(|row| (row.name.as_str(), row.reason.as_str()))
+            .collect();
+        assert_eq!(reasons["both"], "set command or url, not both");
+        assert_eq!(
+            reasons["neither"],
+            "command or url is required after environment expansion"
+        );
+        assert_eq!(
+            reasons["empty-url"],
+            "url is empty after environment expansion"
+        );
+        assert_eq!(reasons["args-with-url"], "args and env require command");
+        assert_eq!(reasons["env-with-url"], "args and env require command");
+        assert_eq!(reasons["headers-with-command"], "headers require url");
+    }
+
+    #[test]
+    fn mcp_registry_validates_remote_urls_and_header_names() {
+        let mut registry = BatonMcpRegistry::default();
+        for (name, url) in [
+            ("no-scheme", "example.com/mcp"),
+            ("wrong-scheme", "ftp://example.com/mcp"),
+            ("no-host", "https:///mcp"),
+        ] {
+            registry
+                .servers
+                .insert(name.to_string(), McpServerConfig::remote(url));
+        }
+        registry.servers.insert(
+            "bad-header".to_string(),
+            McpServerConfig {
+                headers: BTreeMap::from([("Bad Header".to_string(), "1".to_string())]),
+                ..McpServerConfig::remote("https://example.com/mcp")
+            },
+        );
+        let plan = resolve_mcp_registry_with(&registry, |_| None);
+        assert!(plan.servers.is_empty(), "{:?}", plan.servers);
+        let reasons: BTreeMap<_, _> = plan
+            .skipped
+            .iter()
+            .map(|row| (row.name.as_str(), row.reason.as_str()))
+            .collect();
+        assert_eq!(
+            reasons["no-scheme"],
+            "url must start with http:// or https://"
+        );
+        assert_eq!(
+            reasons["wrong-scheme"],
+            "url must start with http:// or https://"
+        );
+        assert_eq!(reasons["no-host"], "url must name a host");
+        assert_eq!(reasons["bad-header"], "invalid header name Bad Header");
     }
 
     #[test]
@@ -756,6 +1087,128 @@ mod tests {
         assert_eq!(value["args"][0], "demo");
         assert_eq!(value["env"]["TOKEN"], "expanded");
         assert!(value.get("enabled").is_none());
+
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        let value = mcp_server_json(&remote);
+        assert_eq!(value["type"], "http");
+        assert_eq!(value["url"], "https://example.com/mcp");
+        assert_eq!(value["headers"]["Authorization"], "Bearer x");
+        assert!(value.get("command").is_none());
+    }
+
+    #[test]
+    fn mcp_sync_codex_writes_remote_url_and_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "mcp_servers.inline = { command = \"old-inline\" }\n\n[mcp_servers.remote]\ncommand = \"old\"\nargs = [\"--stale\"]\n",
+        )
+        .unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        let mut local = server("/bin/echo");
+        local.args.push("--flag".to_string());
+        registry.servers.insert("local".to_string(), local);
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "inline".to_string(),
+            McpServerConfig::remote("https://example.com/inline"),
+        );
+
+        let names = sync_mcp_to_codex_at(&path, &registry, &BTreeSet::new()).unwrap();
+        assert_eq!(names, ["inline", "local", "remote"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[mcp_servers.local]"), "{text}");
+        assert!(text.contains("command = \"/bin/echo\""), "{text}");
+        assert_eq!(text.matches("[mcp_servers.remote]").count(), 1, "{text}");
+        assert!(text.contains("url = \"https://example.com/mcp\""), "{text}");
+        assert!(text.contains("http_headers]"), "{text}");
+        assert!(text.contains("Authorization = \"Bearer x\""), "{text}");
+        assert!(!text.contains("old"), "{text}");
+        assert!(!text.contains("--stale"), "{text}");
+        assert!(
+            text.contains("url = \"https://example.com/inline\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn claude_state_path_follows_the_config_directory() {
+        assert_eq!(
+            claude_state_path(Some("/tmp/probe/.claude")),
+            PathBuf::from("/tmp/probe/.claude/.claude.json")
+        );
+        assert_eq!(
+            claude_state_path(Some("   ")),
+            dirs::home_dir().unwrap().join(".claude.json")
+        );
+        assert_eq!(
+            claude_state_path(None),
+            dirs::home_dir().unwrap().join(".claude.json")
+        );
+    }
+
+    #[test]
+    fn mcp_sync_opencode_writes_a_command_array_and_remote_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(
+            &path,
+            r#"{"mcp":{"keep":{"type":"local","command":["keep"]},"stale":{"type":"local","command":["stale"]},"timeout":{"startup":5000},"servers":{"nested":{"type":"local","command":["nested"]}}}}"#,
+        )
+        .unwrap();
+        let mut registry = BatonMcpRegistry::default();
+        let mut local = server("/bin/echo");
+        local.args.push("--flag".to_string());
+        local.env.insert("TOKEN".to_string(), "value".to_string());
+        registry.servers.insert("local".to_string(), local);
+        let mut remote = McpServerConfig::remote("https://example.com/mcp");
+        remote
+            .headers
+            .insert("Authorization".to_string(), "Bearer x".to_string());
+        registry.servers.insert("remote".to_string(), remote);
+        registry.servers.insert(
+            "timeout".to_string(),
+            McpServerConfig::remote("https://example.com/t"),
+        );
+
+        let preserve = BTreeSet::from(["keep".to_string(), "nested".to_string()]);
+        sync_mcp_to_opencode_at(&path, &registry, &preserve).unwrap();
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            config["mcp"]["servers"]["local"]["command"],
+            serde_json::json!(["/bin/echo", "--flag"])
+        );
+        assert_eq!(
+            config["mcp"]["servers"]["local"]["environment"]["TOKEN"],
+            "value"
+        );
+        assert!(config["mcp"]["servers"]["local"].get("args").is_none());
+        assert!(config["mcp"]["servers"]["local"].get("env").is_none());
+        assert_eq!(config["mcp"]["servers"]["remote"]["type"], "remote");
+        assert_eq!(
+            config["mcp"]["servers"]["remote"]["url"],
+            "https://example.com/mcp"
+        );
+        assert_eq!(
+            config["mcp"]["servers"]["remote"]["headers"]["Authorization"],
+            "Bearer x"
+        );
+        assert_eq!(config["mcp"]["keep"]["command"][0], "keep");
+        assert_eq!(config["mcp"]["servers"]["nested"]["command"][0], "nested");
+        assert_eq!(
+            config["mcp"]["servers"]["timeout"]["url"],
+            "https://example.com/t"
+        );
+        assert!(config["mcp"].get("stale").is_none());
+        assert_eq!(config["mcp"]["timeout"]["startup"], 5000);
     }
 
     #[test]

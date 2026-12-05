@@ -436,7 +436,7 @@ fn sync_mcp_to_codex_at(
     disabled: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
     let contents = if path.is_file() {
-        std::fs::read_to_string(&path)?
+        std::fs::read_to_string(path)?
     } else {
         String::new()
     };
@@ -604,7 +604,7 @@ fn sync_mcp_to_opencode_at(
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(
-        &path,
+        path,
         format!("{}\n", serde_json::to_string_pretty(&config)?),
     )?;
     Ok(registry.servers.keys().cloned().collect())

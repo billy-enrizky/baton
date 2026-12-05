@@ -1,4 +1,9 @@
-use baton::{activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files, grants, grep, inbox, mcp, orchestrate, paths, process, project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree};
+use baton::{
+    activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files,
+    grants, grep, host, inbox, mcp, orchestrate, paths, process, project_config, project_setup,
+    provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status,
+    store, tasks, tui, types, usage, worktree,
+};
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser};
@@ -4640,6 +4645,39 @@ fn revoke_grant(home: &Path, grant_id: &str, json: bool) -> Result<()> {
 fn run_host(home: &Path, command: cli::HostCommand) -> Result<()> {
     match command {
         cli::HostCommand::Takeover { pid } => takeover_host(home, pid),
+        cli::HostCommand::Start { json } => {
+            let status = host::start(home)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status.to_json())?);
+            } else {
+                println!("{}", status.line());
+            }
+            Ok(())
+        }
+        cli::HostCommand::Status { json } => {
+            let status = host::status(home)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status.to_json())?);
+            } else {
+                println!("{}", status.line());
+            }
+            if !status.running {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        cli::HostCommand::Stop { json } => {
+            let was_running = host::status(home)?.pid.is_some();
+            let status = host::stop(home)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status.to_json())?);
+            } else if was_running {
+                println!("host stopped");
+            } else {
+                println!("host not running");
+            }
+            Ok(())
+        }
     }
 }
 

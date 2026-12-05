@@ -2545,6 +2545,17 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Replaces the starter title with a derived one only when the stored
+    /// title is still the placeholder, so an explicit rename made after the
+    /// turn-start snapshot wins. Returns whether the row changed.
+    pub fn rename_thread_if_placeholder(&self, id: &str, title: &str) -> Result<bool> {
+        let changed = self.write_execute(
+            "UPDATE threads SET title = ?, updated_at = ? WHERE id = ? AND title = 'New thread'",
+            params![title, now_iso(), id],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Records a snooze in one write, so a thread never has one timestamp
     /// without the other. The end time comes from `snooze::SnoozePreset`.
     pub fn set_thread_snoozed(&self, id: &str, until: &str) -> Result<()> {
@@ -9064,6 +9075,29 @@ CREATE TABLE audit_events (
             spend: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
+    }
+
+    #[test]
+    fn a_derived_title_does_not_overwrite_an_explicit_rename() {
+        let store = BatonStore::memory().unwrap();
+        let thread = thread_for_archive(&store, "New thread");
+        assert!(store
+            .rename_thread_if_placeholder(&thread.id, "Derived title")
+            .unwrap());
+        assert_eq!(
+            store.get_thread(&thread.id).unwrap().unwrap().title,
+            "Derived title"
+        );
+
+        let second = thread_for_archive(&store, "New thread");
+        store.rename_thread(&second.id, "Explicit title").unwrap();
+        assert!(!store
+            .rename_thread_if_placeholder(&second.id, "Derived title")
+            .unwrap());
+        assert_eq!(
+            store.get_thread(&second.id).unwrap().unwrap().title,
+            "Explicit title"
+        );
     }
 
     #[test]

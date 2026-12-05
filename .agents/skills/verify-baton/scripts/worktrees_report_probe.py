@@ -55,7 +55,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         probe.pump(master, 1.0, transcript)
         os.write(master, b"/worktrees\r")
         needed = [
-            "worktrees | 1 | ↑↓ select | enter new thread | c clean | esc close",
+            "worktrees | 1 | ↑↓ select | enter new thread | s switch | c clean | esc close",
             "worktree task-probe",
             "not a git worktree",
             str(managed),

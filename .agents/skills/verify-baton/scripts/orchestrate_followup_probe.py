@@ -100,12 +100,15 @@ def submit(
     width: int,
     height: int,
     db: Path,
+    timeout: float,
 ) -> bool:
     if not close_report(master, transcript, width, height):
         return False
     before = len(query(db, "SELECT id FROM orchestration_runs"))
     os.write(master, f"{prompt}\r".encode())
-    deadline = time.time() + 25
+    # The run row is created only after planning returns, so the wait must
+    # cover a slow real coordinator turn.
+    deadline = time.time() + timeout
     while time.time() < deadline:
         pump(master, 0.2, transcript)
         if len(query(db, "SELECT id FROM orchestration_runs")) > before:
@@ -113,7 +116,7 @@ def submit(
     # The composer may still hold the text if Enter was missed. Press Enter
     # once more; never retype the prompt, which could leak into an open report.
     os.write(master, b"\r")
-    deadline = time.time() + 15
+    deadline = time.time() + min(timeout, 60)
     while time.time() < deadline:
         pump(master, 0.2, transcript)
         if len(query(db, "SELECT id FROM orchestration_runs")) > before:
@@ -198,7 +201,9 @@ def main() -> int:
         if not wait_for(master, "Ask anything", 30, transcript):
             raise RuntimeError("TUI did not show the composer")
         pump(master, 5.0, transcript)
-        if not submit(master, PROMPT_ONE, transcript, args.width, args.height, db):
+        if not submit(
+            master, PROMPT_ONE, transcript, args.width, args.height, db, args.timeout
+        ):
             raise RuntimeError("the first prompt never started an orchestration")
         wait_for_settled_runs(db, 1, args.timeout)
         if not wait_for_screen(
@@ -208,7 +213,9 @@ def main() -> int:
         pump(master, 1.0, transcript)
         if not close_report(master, transcript, args.width, args.height):
             raise RuntimeError("the run report did not close")
-        if not submit(master, PROMPT_TWO, transcript, args.width, args.height, db):
+        if not submit(
+            master, PROMPT_TWO, transcript, args.width, args.height, db, args.timeout
+        ):
             raise RuntimeError("the second prompt never started an orchestration")
         runs = wait_for_settled_runs(db, 2, args.timeout)
         if not wait_for_screen(

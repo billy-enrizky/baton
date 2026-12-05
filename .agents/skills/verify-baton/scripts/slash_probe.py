@@ -824,7 +824,7 @@ def main() -> int:
         login_picker = screen_text(transcript, args.width, args.height)
         for value in [
             "sign in |",
-            "claude | run claude auth login",
+            "claude | run claude auth login --claudeai",
             "codex | run codex login",
             "antigravity | Google sign-in in browser or API key",
             "enter run",

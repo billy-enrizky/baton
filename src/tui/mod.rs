@@ -45572,10 +45572,10 @@ mod tests {
             );
         }
         for command in [
-            "run claude auth login",
+            "run claude auth login --claudeai",
             "run codex login",
             "run cursor-agent login",
-            "run grok login",
+            "run grok login --oauth",
             "run opencode auth login",
         ] {
             assert!(text.contains(command), "{command} missing: {text}");

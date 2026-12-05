@@ -158,8 +158,22 @@ LogLevel VERBOSE
             text=True,
             timeout=timeout,
         )
+        spawn = subprocess.run(
+            [str(binary), "spawn", "--ssh", "baton-probe", "--json", "build the task"],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        spawn_args = (
+            remote_args_path.read_text().splitlines() if remote_args_path.exists() else []
+        )
 
         (evidence / "remote-args.txt").write_text("\n".join(remote_args) + "\n")
+        (evidence / "spawn-args.txt").write_text("\n".join(spawn_args) + "\n")
+        (evidence / "spawn-stdout.txt").write_text(spawn.stdout)
+        (evidence / "spawn-stderr.txt").write_text(spawn.stderr)
         (evidence / "first-stdout.txt").write_text(first.stdout)
         (evidence / "first-stderr.txt").write_text(first.stderr)
         (evidence / "refusal-stdout.txt").write_text(refusal.stdout)
@@ -190,6 +204,12 @@ LogLevel VERBOSE
             "empty_usage": "usage: baton exec [--ssh <host>] <prompt>" in empty.stderr,
             "option_host_exit": option.returncode,
             "option_host_rejected": "must not start with '-'" in option.stderr,
+            "spawn_exit": spawn.returncode,
+            "spawn_stdout": spawn.stdout.strip(),
+            "spawn_remote_args": spawn_args,
+            "spawn_argv_ok": spawn_args[:5]
+            == ["spawn", "--cwd", str(work.resolve()), "--json", "--"]
+            and spawn_args[-1:] == ["build the task"],
             "sshd_started": True,
         }
         return result
@@ -233,6 +253,9 @@ def main() -> int:
             and result["empty_usage"]
             and result["option_host_exit"] == 1
             and result["option_host_rejected"]
+            and result["spawn_exit"] == 0
+            and result["spawn_stdout"] == "remote-ok"
+            and result["spawn_argv_ok"]
             and result["sshd_cleaned"]
         )
     except Exception as error:  # noqa: BLE001

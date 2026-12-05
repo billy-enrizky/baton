@@ -452,6 +452,8 @@ fi
 
 bash "$root/shard-tests-selftest.sh"
 
+python3 "$repo_root/scripts/rss_probe.py" --self-test
+
 bash "$root/installer-selftest.sh" "$repo_root"
 
 echo "ci selftest passed"

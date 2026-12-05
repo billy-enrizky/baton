@@ -18,7 +18,7 @@ use crate::config::resolve_config;
 use crate::orchestrate;
 use crate::process;
 use crate::status::{self, ThreadStatus, TurnStatus};
-use crate::store::{BatonStore, MessageRow, NewAuditEvent, ThreadRow, TurnRow};
+use crate::store::{BatonStore, MessageRow, NewAuditEvent, StartBudgetAppend, ThreadRow, TurnRow};
 use crate::usage::{format_usage_line, sum_usage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,10 +205,12 @@ impl McpServer {
                 } else {
                     instructions.push_str(" baton_orchestration_start starts a durable orchestration run over stdio; it requires confirm=true and waits for the settled report unless async=true, which returns the run id immediately and leaves a detached baton process running it. Provider, model, and effort fields are ignored.");
                 }
-                if let Ok(Some(cap)) = self.effective_max_starts_per_day() {
-                    instructions.push_str(&format!(
-                        " Orchestration starts are limited to {cap} accepted runs per UTC day."
-                    ));
+                if self.transport == McpTransport::Stdio && self.access != McpAccess::ReadOnly {
+                    if let Ok(Some(cap)) = self.effective_max_starts_per_day() {
+                        instructions.push_str(&format!(
+                            " Orchestration starts are limited to {cap} accepted runs per UTC day."
+                        ));
+                    }
                 }
                 if let Some(notice) = &self.client_notice {
                     instructions.push(' ');
@@ -417,9 +419,6 @@ impl McpServer {
             anyhow::bail!("read-only MCP server refuses baton_orchestration_start");
         }
         let args = self.orchestration_start_args(arguments)?;
-        if let Some(reason) = self.start_budget_refusal()? {
-            anyhow::bail!(reason);
-        }
         let registry = crate::roles::load(&self.home)?;
         let role = registry.get(orchestrate::coordinator_role_for(
             &args.goal,
@@ -449,7 +448,22 @@ impl McpServer {
             &payload,
             "accepted",
         )?;
-        self.store.append_audit_event(&audit)?;
+        if let Some(cap) = self.effective_max_starts_per_day()? {
+            let since = utc_day_start(chrono::Utc::now());
+            match self.store.append_start_request_within_budget(
+                &audit,
+                "orchestration.start_request",
+                &since,
+                cap,
+            )? {
+                StartBudgetAppend::Accepted(_) => {}
+                StartBudgetAppend::Refused { used, cap } => anyhow::bail!(
+                    "orchestration start budget exhausted: {used}/{cap} accepted today; raise mcp.maxStartsPerDay or retry after 00:00 UTC"
+                ),
+            }
+        } else {
+            self.store.append_audit_event(&audit)?;
+        }
         let request = OrchestrationRequest {
             goal: args.goal,
             cwd: args.cwd,
@@ -593,22 +607,6 @@ impl McpServer {
             return Ok(self.max_starts_per_day);
         }
         crate::config::mcp_max_starts_per_day(&self.home)
-    }
-
-    fn start_budget_refusal(&self) -> Result<Option<String>> {
-        let Some(cap) = self.effective_max_starts_per_day()? else {
-            return Ok(None);
-        };
-        let since = utc_day_start(chrono::Utc::now());
-        let used = self
-            .store
-            .count_accepted_audit_events_since("orchestration.start_request", &since)?;
-        if used >= u64::from(cap) {
-            return Ok(Some(format!(
-                "orchestration start budget exhausted: {used}/{cap} accepted today; raise mcp.maxStartsPerDay or retry after 00:00 UTC"
-            )));
-        }
-        Ok(None)
     }
 
     fn orchestration_start_args(&self, arguments: &Value) -> Result<OrchestrationStart> {

@@ -292,7 +292,7 @@ pub enum Commands {
         /// Allow only these MCP tools; repeat for several (default: all)
         #[arg(long = "allow-tool", value_name = "NAME", conflicts_with = "read_only", action = clap::ArgAction::Append)]
         allow_tool: Vec<String>,
-        /// Refuse orchestration starts after this many accepted starts per UTC day
+        /// Refuse orchestration starts after this many accepted starts per UTC day (1 to 1000)
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=1000))]
         max_starts_per_day: Option<u32>,
     },

@@ -137,7 +137,11 @@ pub enum Commands {
     /// Update baton to the latest version
     Update,
     /// Open the interactive workspace (default)
-    Chat,
+    Chat {
+        /// Run the interactive workspace on a remote host over SSH
+        #[arg(long, value_name = "HOST")]
+        ssh: Option<String>,
+    },
     /// Claim the local store as the host and idle until stopped
     Serve {
         /// Serve the spawner pipe instead of the local socket
@@ -1256,6 +1260,22 @@ mod tests {
                 assert_eq!(text, vec!["Use", "tabs"]);
             }
             _ => panic!("expected memories add"),
+        }
+    }
+
+    #[test]
+    fn chat_accepts_a_prompt_after_the_separator() {
+        let cli = Cli::try_parse_from(["baton", "--", "-hello"]).unwrap();
+        assert_eq!(cli.prompt.as_deref(), Some("-hello"));
+        assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn chat_accepts_ssh() {
+        let cli = Cli::try_parse_from(["baton", "chat", "--ssh", "build-host"]).unwrap();
+        match cli.command {
+            Some(Commands::Chat { ssh }) => assert_eq!(ssh.as_deref(), Some("build-host")),
+            _ => panic!("expected the chat command"),
         }
     }
 

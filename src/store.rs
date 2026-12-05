@@ -4175,7 +4175,6 @@ impl BatonStore {
     pub fn append_start_request_within_budget(
         &self,
         event: &NewAuditEvent,
-        action: &str,
         since: &str,
         cap: u32,
     ) -> Result<StartBudgetAppend> {
@@ -4183,7 +4182,7 @@ impl BatonStore {
         let tx = self.write()?;
         let used: u64 = tx.query_row(
             "SELECT COUNT(*) FROM audit_events WHERE action = ? AND result = 'accepted' AND created_at >= ?",
-            params![action, since],
+            params![event.action, since],
             |row| row.get(0),
         )?;
         if used >= u64::from(cap) {
@@ -8526,12 +8525,7 @@ CREATE TABLE audit_events (
                 .unwrap();
                 barrier.wait();
                 store
-                    .append_start_request_within_budget(
-                        &event,
-                        "orchestration.start_request",
-                        "1970-01-01T00:00:00.000Z",
-                        1,
-                    )
+                    .append_start_request_within_budget(&event, "1970-01-01T00:00:00.000Z", 1)
                     .unwrap()
             }));
         }

@@ -450,16 +450,21 @@ impl McpServer {
         )?;
         if let Some(cap) = self.effective_max_starts_per_day()? {
             let since = utc_day_start(chrono::Utc::now());
-            match self.store.append_start_request_within_budget(
-                &audit,
-                "orchestration.start_request",
-                &since,
-                cap,
-            )? {
+            match self
+                .store
+                .append_start_request_within_budget(&audit, &since, cap)?
+            {
                 StartBudgetAppend::Accepted(_) => {}
-                StartBudgetAppend::Refused { used, cap } => anyhow::bail!(
-                    "orchestration start budget exhausted: {used}/{cap} accepted today; raise mcp.maxStartsPerDay or retry after 00:00 UTC"
-                ),
+                StartBudgetAppend::Refused { used, cap } => {
+                    let source = if self.max_starts_per_day.is_some() {
+                        "--max-starts-per-day"
+                    } else {
+                        "mcp.maxStartsPerDay"
+                    };
+                    anyhow::bail!(
+                        "orchestration start budget exhausted: {used}/{cap} accepted today; raise {source} or retry after 00:00 UTC"
+                    );
+                }
             }
         } else {
             self.store.append_audit_event(&audit)?;
@@ -603,10 +608,10 @@ impl McpServer {
     }
 
     fn effective_max_starts_per_day(&self) -> Result<Option<u32>> {
-        if self.max_starts_per_day.is_some() {
-            return Ok(self.max_starts_per_day);
-        }
-        crate::config::mcp_max_starts_per_day(&self.home)
+        // Validate the config even when the CLI overrides the value, so a
+        // malformed budget cannot be hidden by a flag.
+        let config_cap = crate::config::mcp_max_starts_per_day(&self.home)?;
+        Ok(self.max_starts_per_day.or(config_cap))
     }
 
     fn orchestration_start_args(&self, arguments: &Value) -> Result<OrchestrationStart> {
@@ -3200,13 +3205,9 @@ mod tests {
             json!({ "goal": "over budget", "confirm": true }),
         );
         assert!(is_error, "{value}");
-        assert!(
-            value["error"]
-                .as_str()
-                .unwrap()
-                .contains("budget exhausted"),
-            "{value}"
-        );
+        let error = value["error"].as_str().unwrap();
+        assert!(error.contains("budget exhausted"), "{error}");
+        assert!(error.contains("--max-starts-per-day"), "{error}");
         assert_eq!(server.store.list_audit_events(10).unwrap().len(), 2);
     }
 
@@ -3225,11 +3226,23 @@ mod tests {
             json!({ "goal": "over budget", "confirm": true }),
         );
         assert!(is_error, "{value}");
+        let error = value["error"].as_str().unwrap();
+        assert!(error.contains("budget exhausted"), "{error}");
+        assert!(error.contains("mcp.maxStartsPerDay"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_config_refuses_even_with_a_flag() {
+        let (server, dir, _path) = start_budget_server(Some(1));
+        std::fs::write(dir.path().join("config.json"), "{broken").unwrap();
+        let (is_error, value) = tool_result(
+            &server,
+            "baton_orchestration_start",
+            json!({ "goal": "must fail", "confirm": true }),
+        );
+        assert!(is_error, "{value}");
         assert!(
-            value["error"]
-                .as_str()
-                .unwrap()
-                .contains("budget exhausted"),
+            value["error"].as_str().unwrap().contains("cannot parse"),
             "{value}"
         );
     }

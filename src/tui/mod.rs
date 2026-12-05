@@ -1121,6 +1121,11 @@ enum Overlay {
         lines: Vec<String>,
         scroll: usize,
     },
+    WorktreePicker {
+        selected: usize,
+        entries: Vec<crate::worktree::ManagedWorktree>,
+        shipped: Vec<String>,
+    },
     PlanView {
         scroll: usize,
     },
@@ -8871,6 +8876,49 @@ fn handle_key(
                 state.overlay = Overlay::UsagePicker { selected };
             }
         },
+        Overlay::WorktreePicker {
+            mut selected,
+            entries,
+            shipped,
+        } => {
+            let mut keep = true;
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => keep = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !entries.is_empty() {
+                        selected = (selected + entries.len() - 1) % entries.len();
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !entries.is_empty() {
+                        selected = (selected + 1) % entries.len();
+                    }
+                }
+                KeyCode::Enter => {
+                    keep = false;
+                    if let Some(entry) = entries.get(selected) {
+                        let title = entry
+                            .task_folder
+                            .as_ref()
+                            .map(|folder| folder.title.clone())
+                            .unwrap_or_else(|| entry.task.clone());
+                        let cwd = entry.path.to_string_lossy().to_string();
+                        start_draft_thread(state, store, title.clone(), cwd);
+                        state.notice = Some(format!(
+                            "new thread in {title}, unsaved until you send a message"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            if keep {
+                state.overlay = Overlay::WorktreePicker {
+                    selected,
+                    entries,
+                    shipped,
+                };
+            }
+        }
         Overlay::UsageReport {
             title,
             lines,
@@ -15891,6 +15939,47 @@ fn write_global_setting(
     Ok(format!("{notice}{note}"))
 }
 
+/// Starts an unsaved draft thread in `cwd`. The draft becomes durable on the
+/// first send, so opening a worktree never writes a thread by itself.
+fn start_draft_thread(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    title: String,
+    cwd: String,
+) {
+    state.stash_composer();
+    state.save_run_state();
+    state.thread = {
+        let guard = store.lock().unwrap();
+        guard.draft_thread(NewThread {
+            title,
+            cwd,
+            provider_key: None,
+            current_provider: state.thread.current_provider,
+            current_model: None,
+        })
+    };
+    state.thread.session_mode = crate::config::get_default_session_mode(&state.home);
+    state.thread.permission_mode = state.permission_mode;
+    state.history.clear();
+    state.queued_messages.clear();
+    state.thread.reasoning_effort = None;
+    state.goal = None;
+    state.goal_paused = false;
+    state.thread.goal = None;
+    state.thread.goal_paused = false;
+    state.branch_label = None;
+    clear_diff_views(state);
+    state.shell_output = None;
+    state.scroll_offset = 0;
+    state.restore_composer();
+    state.restore_run_state();
+    let cwd = state.thread.cwd.clone();
+    refresh_cwd_state(state, store, &cwd);
+    let thread = state.thread.clone();
+    remember_open_thread(state, &thread);
+}
+
 fn handle_command(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -17341,37 +17430,8 @@ fn handle_command(
             } else {
                 args.join(" ")
             };
-            state.stash_composer();
-            state.save_run_state();
-            state.thread = {
-                let guard = store.lock().unwrap();
-                guard.draft_thread(NewThread {
-                    title,
-                    cwd: state.thread.cwd.clone(),
-                    provider_key: None,
-                    current_provider: state.thread.current_provider,
-                    current_model: None,
-                })
-            };
-            state.thread.session_mode = crate::config::get_default_session_mode(&state.home);
-            state.thread.permission_mode = state.permission_mode;
-            state.history.clear();
-            state.queued_messages.clear();
-            state.thread.reasoning_effort = None;
-            state.goal = None;
-            state.goal_paused = false;
-            state.thread.goal = None;
-            state.thread.goal_paused = false;
-            state.branch_label = None;
-            clear_diff_views(state);
-            state.shell_output = None;
-            state.scroll_offset = 0;
-            state.restore_composer();
-            state.restore_run_state();
             let cwd = state.thread.cwd.clone();
-            refresh_cwd_state(state, store, &cwd);
-            let thread = state.thread.clone();
-            remember_open_thread(state, &thread);
+            start_draft_thread(state, store, title, cwd);
             state.notice = Some("new thread, unsaved until you send a message".into());
         }
         "/worktrees" => {
@@ -17392,60 +17452,10 @@ fn handle_command(
                 .unwrap()
                 .shipped_worktree_branches()
                 .unwrap_or_default();
-            let mut lines = Vec::new();
-            if entries.is_empty() {
-                lines.push("no managed worktrees".to_string());
-                lines.push(
-                    "create one with /worktree <title> or baton worktrees create <title> --repo <path>"
-                        .to_string(),
-                );
-            }
-            for entry in &entries {
-                let kind = if entry.task_folder.is_some() {
-                    "task folder"
-                } else {
-                    "worktree"
-                };
-                let title = entry
-                    .task_folder
-                    .as_ref()
-                    .map(|folder| folder.title.clone())
-                    .unwrap_or_else(|| entry.task.clone());
-                let branch = entry.branch.as_deref().unwrap_or("detached");
-                let mut labels = Vec::new();
-                if entry.dirty {
-                    labels.push("dirty");
-                }
-                if entry.merged {
-                    labels.push("merged");
-                }
-                if entry
-                    .branch
-                    .as_ref()
-                    .is_some_and(|branch| shipped.iter().any(|shipped| shipped == branch))
-                {
-                    labels.push("shipped");
-                }
-                if let Some(error) = entry.error.as_deref() {
-                    labels.push(error);
-                }
-                if labels.is_empty() {
-                    labels.push("clean");
-                }
-                lines.push(format!(
-                    "{kind} | {title} | {branch} | {}",
-                    labels.join(", ")
-                ));
-                if let Some(folder) = entry.task_folder.as_ref() {
-                    lines.push(format!("  {} repositories", folder.repositories.len()));
-                }
-                lines.push(format!("  {}", entry.path.display()));
-            }
-            lines.push(format!("root: {}", state.home.join("worktrees").display()));
-            state.overlay = Overlay::UsageReport {
-                title: "worktrees".into(),
-                lines,
-                scroll: 0,
+            state.overlay = Overlay::WorktreePicker {
+                selected: 0,
+                entries,
+                shipped,
             };
         }
         "/fork" => {
@@ -19550,6 +19560,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
+            Overlay::WorktreePicker { entries, .. } => entries.len().min(9) + 5,
             Overlay::PlanView { .. } => current_plan(state)
                 .map(|plan| plan_preview_rows(plan) + 4 + usize::from(plan.explanation.is_some()))
                 .unwrap_or(4),
@@ -20234,6 +20245,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 lines,
                 scroll,
             } => draw_usage_report(frame, chunks[2], title, lines, *scroll),
+            Overlay::WorktreePicker {
+                selected,
+                entries,
+                shipped,
+            } => draw_worktree_picker(frame, chunks[2], entries, shipped, *selected),
             Overlay::PlanView { scroll } => draw_plan_view(frame, chunks[2], state, *scroll),
             Overlay::ChangesView { scroll, turn } => {
                 draw_changes_view(frame, chunks[2], state, *scroll, *turn)
@@ -25803,6 +25819,97 @@ fn draw_usage_report(
         ));
     }
     frame.render_widget(Paragraph::new(rendered), inner);
+}
+
+fn worktree_state_labels(entry: &crate::worktree::ManagedWorktree, shipped: &[String]) -> String {
+    let mut labels = Vec::new();
+    if entry.dirty {
+        labels.push("dirty");
+    }
+    if entry.merged {
+        labels.push("merged");
+    }
+    if entry
+        .branch
+        .as_ref()
+        .is_some_and(|branch| shipped.iter().any(|shipped| shipped == branch))
+    {
+        labels.push("shipped");
+    }
+    if let Some(error) = entry.error.as_deref() {
+        labels.push(error);
+    }
+    if labels.is_empty() {
+        labels.push("clean");
+    }
+    labels.join(", ")
+}
+
+fn draw_worktree_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    entries: &[crate::worktree::ManagedWorktree],
+    shipped: &[String],
+    selected: usize,
+) {
+    let width = area.width.saturating_sub(2) as usize;
+    let mut lines = vec![Line::styled(
+        format!(
+            "worktrees | {} | ↑↓ select | enter new thread | esc close",
+            entries.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    if entries.is_empty() {
+        lines.push(Line::styled(
+            "no managed worktrees",
+            Style::default().fg(COLORS.text),
+        ));
+        lines.push(Line::styled(
+            "create one with /worktree <title> or baton worktrees create <title> --repo <path>",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let (start, visible) = picker_window(entries.len(), selected, 8);
+    for (index, entry) in entries.iter().enumerate().skip(start).take(visible) {
+        let kind = if entry.task_folder.is_some() {
+            "task folder"
+        } else {
+            "worktree"
+        };
+        let title = entry
+            .task_folder
+            .as_ref()
+            .map(|folder| folder.title.as_str())
+            .unwrap_or(entry.task.as_str());
+        let branch = entry.branch.as_deref().unwrap_or("detached");
+        let labels = worktree_state_labels(entry, shipped);
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            truncate_chars(
+                &format!("{cursor} {kind} {title} | {branch} | {labels}"),
+                width,
+            ),
+            style,
+        ));
+        if index == selected {
+            lines.push(Line::styled(
+                truncate_chars(&format!("  {}", entry.path.display()), width),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_help(frame: &mut ratatui::Frame, area: Rect, scroll: usize) {
@@ -39365,7 +39472,7 @@ JSON
     }
 
     #[test]
-    fn worktrees_command_opens_the_managed_report() {
+    fn worktrees_command_opens_the_managed_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -39373,20 +39480,17 @@ JSON
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
 
-        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
-            panic!("expected the worktree report");
+        let Overlay::WorktreePicker {
+            selected,
+            entries,
+            shipped,
+        } = &state.overlay
+        else {
+            panic!("expected the worktree picker");
         };
-        assert_eq!(title, "worktrees");
-        assert!(
-            lines.iter().any(|line| line == "no managed worktrees"),
-            "{lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("baton worktrees create")),
-            "{lines:?}"
-        );
+        assert_eq!(*selected, 0);
+        assert!(entries.is_empty());
+        assert!(shipped.is_empty());
     }
 
     #[test]
@@ -39400,14 +39504,102 @@ JSON
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
 
-        let Overlay::UsageReport { lines, .. } = &state.overlay else {
-            panic!("expected the worktree report");
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker");
         };
-        let text = lines.join("\n");
-        assert!(text.contains("worktree | task-456"), "{text}");
-        assert!(text.contains("not a git worktree"), "{text}");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.task, "task-456");
+        assert_eq!(entry.path, managed);
+        assert!(entry
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not a git worktree")));
+    }
+
+    #[test]
+    fn worktrees_picker_enter_starts_a_draft_thread_in_the_selected_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(std::path::Path::new(&state.thread.cwd), managed.as_path());
+        assert_eq!(state.thread.title, "task-456");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("new thread in task-456, unsaved until you send a message")
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn worktrees_picker_moves_the_selection_and_opens_the_second_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("worktrees/run-1/task-a");
+        let second = home.path().join("worktrees/run-2/task-b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+
+        assert_eq!(state.thread.cwd, second.display().to_string());
+        assert_eq!(state.thread.title, "task-b");
+    }
+
+    #[test]
+    fn worktrees_picker_paints_one_cursor_and_the_selected_path() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+
+        assert!(
+            text.contains("worktrees | 1 | ↑↓ select | enter new thread | esc close"),
+            "{text}"
+        );
+        assert!(
+            text.contains("task folder") || text.contains("worktree task-456"),
+            "{text}"
+        );
         assert!(text.contains(&managed.display().to_string()), "{text}");
-        assert!(text.contains("root:"), "{text}");
+        assert_eq!(text.matches('❯').count(), 1, "{text}");
     }
 
     #[test]

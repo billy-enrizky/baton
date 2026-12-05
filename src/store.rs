@@ -5354,6 +5354,18 @@ impl BatonStore {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
         if total_tasks == 0 {
+            let plan_json: String = tx.query_row(
+                "SELECT plan_json FROM orchestration_runs WHERE id = ?",
+                params![run_id],
+                |row| row.get(0),
+            )?;
+            let has_reply = serde_json::from_str::<crate::orchestrate::Plan>(&plan_json)
+                .ok()
+                .and_then(|plan| plan.reply)
+                .is_some_and(|reply| !reply.trim().is_empty());
+            if has_reply {
+                return Ok(());
+            }
             anyhow::bail!("cannot settle run {short} as completed because it has no tasks");
         }
         if open_tasks > 0 {

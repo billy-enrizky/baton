@@ -1,7 +1,7 @@
 # Orchestration
 
 ## Sub-features
-- Coordinator splits a goal into tasks
+- Coordinator splits a goal into tasks, or answers a follow-up with a reply-only plan and no worker
 - Per-task harness selection and optional reasoning effort (Codex/Claude)
 - One git worktree per worker
 - Trusted `baton.json` setup in every worker worktree before its implementor hook

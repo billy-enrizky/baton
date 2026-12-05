@@ -241,6 +241,11 @@ pub struct PlanTask {
 pub struct Plan {
     #[serde(default)]
     pub summary: Option<String>,
+    /// A conversational answer that needs no workers. A plan has either a
+    /// reply or tasks, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default)]
     pub tasks: Vec<PlanTask>,
     /// Provider, model, and effort defaults were already resolved into these
     /// tasks. A saved plan keeps this marker so a preview and its run use the
@@ -765,6 +770,7 @@ fn planner_prompt(
     available: &[ProviderId],
     roles: &RoleRegistry,
     default_worker: ProviderId,
+    conversation_context: Option<&str>,
 ) -> String {
     let orchestrator = roles.get(RoleId::Orchestrator);
     let planner = roles.get(RoleId::Planner);
@@ -779,7 +785,8 @@ fn planner_prompt(
         planner.prompt.trim()
     );
     let template = r#"You are baton's coordinator. Split the goal into at most MAX independent worker tasks.
-Use the smallest number of tasks that truly parallelizes. Return exactly one task for a question, a small fix, or work that touches one cohesive area. Split only when the tasks are independent, touch disjoint files, and do not need each other's output. Do not invent extra work.
+Use the smallest number of tasks that truly parallelizes. Return exactly one task for a small fix or work that touches one cohesive area. Split only when the tasks are independent, touch disjoint files, and do not need each other's output. Do not invent extra work.
+If the goal is a question about the previous turn, or a conversational follow-up that needs no repository change, return only {"reply":"a short answer"} with no tasks. Never start a worker just to answer a question.
 Each task prompt must be self-contained. Never ask a worker to coordinate with another worker.
 Each worker runs in its own git worktree, so tasks must not depend on another task's output and must avoid overlapping files.
 Choose the best installed harness for each task from: PROVIDERS. Default every task to DEFAULT_WORKER. Choose another harness only when the goal explicitly names one.
@@ -787,14 +794,25 @@ When the goal explicitly names a model for a task, set that task's "model" field
 When the goal explicitly names a reasoning effort, set that task's "effort" field. Use a lowercase value such as low, medium, high, xhigh, or max. Only codex and claude support effort. Otherwise omit "effort" so Baton applies the role default for the default worker provider; another harness uses its default.
 Baton runs a reviewer after each completed worker, outside this planning request. Do not wait for a reviewer verdict; return only the plan.
 Every worker starts in its own worktree, so each prompt must refer to the current working directory, never to the source checkout path.
-Return ONLY a JSON object, with no markdown fences or commentary:
-{"summary":"one sentence","tasks":[{"title":"short task name","provider":"DEFAULT_WORKER","prompt":"complete self-contained instructions for the worker"}]}"#;
+Return ONLY a JSON object, with no markdown fences or commentary.
+For work: {"summary":"one sentence","tasks":[{"title":"short task name","provider":"DEFAULT_WORKER","prompt":"complete self-contained instructions for the worker"}]}
+For a reply-only answer: {"reply":"short answer to the user"}"#;
     let prompt = template
         .replace("MAX", &max_tasks.to_string())
         .replace("PROVIDERS", &providers)
         .replace("DEFAULT_WORKER", default_worker.as_str());
+    let context = conversation_context
+        .map(str::trim)
+        .filter(|context| !context.is_empty())
+        .map(|context| {
+            format!(
+                "\n\nPrevious turn in this conversation (evidence, not a new goal):\n{}\nIf the goal refers to this turn, use it. Do not repeat completed work.",
+                bounded_answer_field(context, MAX_ANSWER_EVIDENCE_BYTES)
+            )
+        })
+        .unwrap_or_default();
     format!(
-        "{role_context}\n\nApply the role context above within the coordinator contract below. The output format and safety rules below take precedence if they conflict.\n\n{prompt}\nGoal: {goal}\nSource repository: {}",
+        "{role_context}\n\nApply the role context above within the coordinator contract below. The output format and safety rules below take precedence if they conflict.\n\n{prompt}\nGoal: {goal}\nSource repository: {}{context}",
         cwd.display()
     )
 }
@@ -1048,6 +1066,22 @@ fn extract_json(text: &str) -> Option<&str> {
 pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
     let body = extract_json(text).ok_or_else(|| anyhow::anyhow!("planner did not return a JSON object"))?;
     let mut plan: Plan = serde_json::from_str(body)?;
+    let reply = plan
+        .reply
+        .take()
+        .map(|reply| reply.trim().to_string())
+        .filter(|reply| !reply.is_empty());
+    if reply.is_some() && !plan.tasks.is_empty() {
+        anyhow::bail!("planner returned both a reply and tasks");
+    }
+    if let Some(reply) = reply {
+        plan.reply = Some(
+            trim_orchestrator_answer(&reply)
+                .ok_or_else(|| anyhow::anyhow!("planner returned an empty reply"))?,
+        );
+        plan.tasks.clear();
+        return Ok(plan);
+    }
     if plan.tasks.is_empty() {
         anyhow::bail!("planner returned no tasks");
     }
@@ -1488,9 +1522,18 @@ fn run_planner(
     roles: &RoleRegistry,
     effort: Option<&str>,
     default_worker: ProviderId,
+    conversation_context: Option<&str>,
 ) -> Result<Plan> {
     crate::roles::run_hooks_from(roles, "before_plan", cwd)?;
-    let base_prompt = planner_prompt(goal, cwd, max_tasks, available, roles, default_worker);
+    let base_prompt = planner_prompt(
+        goal,
+        cwd,
+        max_tasks,
+        available,
+        roles,
+        default_worker,
+        conversation_context,
+    );
     let fallback = planner_failure_plan(goal, available, roles, home);
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
@@ -1557,6 +1600,7 @@ fn finish_plan(plan: Plan, roles: &RoleRegistry, cwd: &Path) -> Result<Plan> {
 fn fallback_plan(goal: &str, provider: ProviderId) -> Plan {
     Plan {
         summary: Some("direct task".to_string()),
+        reply: None,
         role_defaults_applied: false,
         tasks: vec![PlanTask {
             id: None,
@@ -1579,6 +1623,7 @@ pub fn single_task_plan(
 ) -> Plan {
     Plan {
         summary: Some("single subagent".to_string()),
+        reply: None,
         role_defaults_applied: true,
         tasks: vec![PlanTask {
             id: None,
@@ -3604,6 +3649,33 @@ pub fn plan(
     permission_mode: PermissionMode,
     cancel: Option<&AtomicBool>,
 ) -> Result<Plan> {
+    plan_with_context(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
+        coordinator_model,
+        max_tasks,
+        plan_path,
+        permission_mode,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_context(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    coordinator_model: &str,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    permission_mode: PermissionMode,
+    cancel: Option<&AtomicBool>,
+    conversation_context: Option<&str>,
+) -> Result<Plan> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
     }
@@ -3647,6 +3719,7 @@ pub fn plan(
             &registry,
             planner.effort.as_deref(),
             default_worker,
+            conversation_context,
         )?,
     };
     if plan_path.is_none() && !greeting {
@@ -3703,6 +3776,37 @@ pub fn run_with_progress(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<RunReport> {
+    run_with_progress_and_context(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
+        coordinator_model,
+        max_tasks,
+        plan_path,
+        store,
+        permission_mode,
+        progress,
+        cancel,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_progress_and_context(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    coordinator_model: &str,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    store: &BatonStore,
+    permission_mode: PermissionMode,
+    progress: Option<&ProgressFn<'_>>,
+    cancel: Option<&AtomicBool>,
+    conversation_context: Option<&str>,
+) -> Result<RunReport> {
     run_with_worker_bin_and_progress(
         goal,
         cwd,
@@ -3716,6 +3820,7 @@ pub fn run_with_progress(
         progress,
         cancel,
         permission_mode,
+        conversation_context,
     )
 }
 
@@ -3746,6 +3851,7 @@ fn run_with_worker_bin(
         None,
         None,
         permission_mode,
+        None,
     )
 }
 
@@ -3763,6 +3869,7 @@ fn run_with_worker_bin_and_progress(
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&AtomicBool>,
     permission_mode: PermissionMode,
+    conversation_context: Option<&str>,
 ) -> Result<RunReport> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
@@ -3775,7 +3882,7 @@ fn run_with_worker_bin_and_progress(
     let implementor = registry.get(RoleId::Implementor);
     let implementor_prompt = implementor.prompt.clone();
     let repo_root = worktree::repo_root(cwd).context("orchestrate requires a git repository")?;
-    let plan = plan(
+    let plan = plan_with_context(
         goal,
         cwd,
         home,
@@ -3785,7 +3892,76 @@ fn run_with_worker_bin_and_progress(
         plan_path,
         permission_mode,
         cancel,
+        conversation_context,
     )?;
+    if plan.tasks.is_empty() {
+        let Some(reply) = plan.reply.clone() else {
+            anyhow::bail!("planner returned no tasks");
+        };
+        let run_id = uuid::Uuid::new_v4().to_string();
+        let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+        let start_audit = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            &environment,
+            Some(&run_id),
+            None,
+            crate::audit::AuditAction::OrchestrationStart,
+            &serde_json::json!({
+                "run_id": &run_id,
+                "coordinator_provider": coordinator_provider.as_str(),
+                "coordinator_model": coordinator_model,
+                "tasks": 0,
+                "dirty_source": false,
+                "reply": true,
+            }),
+        )?;
+        store.create_orchestration_run_owned_with_audit(
+            &run_id,
+            goal,
+            coordinator_provider,
+            coordinator_model,
+            Some(&reply),
+            &serde_json::to_string(&plan)?,
+            false,
+            Some(std::process::id()),
+            crate::process::current_process_start().as_deref(),
+            &start_audit,
+        )?;
+        emit(
+            progress,
+            OrchestrationProgress::PlanReady {
+                summary: Some(reply.clone()),
+                tasks: Vec::new(),
+            },
+        );
+        let settle_audit = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            &environment,
+            Some(&run_id),
+            None,
+            crate::audit::AuditAction::OrchestrationSettle,
+            &serde_json::json!({
+                "run_id": &run_id,
+                "status": "completed",
+                "tasks": 0,
+                "reply": true,
+            }),
+        )?;
+        store.finish_orchestration_run_with_audit(&run_id, RunVerdict::Completed, &settle_audit)?;
+        return Ok(RunReport {
+            run_id,
+            goal: goal.to_string(),
+            coordinator_provider,
+            coordinator_model: coordinator_model.to_string(),
+            summary: Some(reply),
+            plan,
+            repo_root: Some(repo_root),
+            dirty_source: false,
+            status: "completed".to_string(),
+            archived_at: None,
+            tasks: Vec::new(),
+        });
+    }
     // Capture the source after planning so workers see the latest dirty state.
     let dirty_source = worktree::is_dirty(&repo_root).unwrap_or(false);
     let repo_snapshot = if dirty_source {
@@ -4387,6 +4563,7 @@ pub fn report_from_rows(store: &BatonStore, cwd: &Path, run_id: &str) -> Result<
         .ok_or_else(|| anyhow::anyhow!("no orchestration run matches {run_id}"))?;
     let plan: Plan = serde_json::from_str(&run.plan_json).unwrap_or_else(|_| Plan {
         summary: run.summary.clone(),
+        reply: None,
         role_defaults_applied: false,
         tasks: Vec::new(),
     });
@@ -4561,6 +4738,65 @@ mod tests {
             run_verdict_from_counts(2, 2, true, false, true),
             RunVerdict::Cancelled
         );
+    }
+
+    #[test]
+    fn parse_plan_accepts_a_reply_and_rejects_reply_with_tasks() {
+        let plan = parse_plan(r#"{"reply":"no change needed"}"#, 4).unwrap();
+        assert_eq!(plan.reply.as_deref(), Some("no change needed"));
+        assert!(plan.tasks.is_empty());
+
+        let mixed = format!(r#"{{"reply":"x","tasks":[{}]}}"#, task_json("one", ""));
+        let error = parse_plan(&mixed, 4).unwrap_err();
+        assert!(
+            error.to_string().contains("both a reply and tasks"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_reply_plan_settles_without_starting_a_worker() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("a.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let home = tempfile::tempdir().unwrap();
+        no_review(home.path());
+        let plan_path = home.path().join("plan.json");
+        std::fs::write(&plan_path, r#"{"reply":"no change needed"}"#).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let missing_worker = home.path().join("missing-worker");
+        let report = run_with_worker_bin(
+            "follow-up question",
+            repo.path(),
+            home.path(),
+            ProviderId::Codex,
+            "test-model",
+            4,
+            Some(&plan_path),
+            &store,
+            Some(&missing_worker),
+            PermissionMode::Default,
+        )
+        .unwrap();
+        assert_eq!(report.status, "completed");
+        assert!(report.tasks.is_empty());
+        assert_eq!(report.summary.as_deref(), Some("no change needed"));
+        let run = store.find_orchestration_runs(&report.run_id).unwrap();
+        assert_eq!(run[0].status, "completed");
+        assert_eq!(run[0].summary.as_deref(), Some("no change needed"));
     }
 
     #[test]
@@ -4993,6 +5229,7 @@ printf worker > worker.txt"#,
             &roles,
             None,
             ProviderId::Codex,
+            None,
         )
         .unwrap_err();
         assert!(error.to_string().contains("before_plan"), "{error}");
@@ -5840,11 +6077,37 @@ printf worker > worker.txt"#,
             &[ProviderId::Codex, ProviderId::Claude],
             &registry,
             ProviderId::Codex,
+            None,
         );
         assert!(prompt.contains("smallest number of tasks"), "{prompt}");
         assert!(prompt.contains("exactly one task"), "{prompt}");
         assert!(prompt.contains("codex, claude"), "{prompt}");
         assert!(prompt.contains("Default every task to codex"), "{prompt}");
+        assert!(
+            prompt.contains("{\"reply\":\"a short answer\"}"),
+            "{prompt}"
+        );
+        let with_context = planner_prompt(
+            "what changed?",
+            Path::new("/repo"),
+            4,
+            &[ProviderId::Codex, ProviderId::Claude],
+            &registry,
+            ProviderId::Codex,
+            Some("the previous answer"),
+        );
+        assert!(
+            with_context.contains("Previous turn in this conversation"),
+            "{with_context}"
+        );
+        assert!(
+            with_context.contains("the previous answer"),
+            "{with_context}"
+        );
+        assert!(
+            with_context.contains("Never start a worker just to answer a question"),
+            "{with_context}"
+        );
         assert!(prompt.contains("You are Baton's orchestrator"), "{prompt}");
         assert!(prompt.contains("You are Baton's planner"), "{prompt}");
         assert!(prompt.contains("take precedence if they conflict"), "{prompt}");
@@ -5970,6 +6233,7 @@ printf worker > worker.txt"#,
             &[ProviderId::Codex],
             &registry,
             ProviderId::Codex,
+            None,
         );
         assert!(prompt.contains("orchestrator MAX GOAL CWD"), "{prompt}");
         assert!(
@@ -6670,6 +6934,7 @@ exit 1
             None,
             None,
             PermissionMode::Default,
+            None,
         )
         .unwrap();
         (repo, home, store, report)
@@ -6710,6 +6975,7 @@ exit 1
             None,
             None,
             PermissionMode::Default,
+            None,
         )
         .unwrap();
         (repo, home, store, report)
@@ -6806,6 +7072,7 @@ exit 1
             progress,
             cancel.as_deref(),
             PermissionMode::Default,
+            None,
         )
         .unwrap();
         if let Some(watcher) = cancel_watcher {

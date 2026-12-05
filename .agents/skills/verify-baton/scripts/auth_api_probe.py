@@ -111,6 +111,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
     gateway_key = "gw-probe-456"
     azure_key = "azure-probe-key-789"
     third_party_key = "third-party-probe-key-321"
+    profile_key = "profile-probe-key"
     steps: list[str] = []
     drive: Drive | None = None
     try:
@@ -276,13 +277,15 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError("the profile API source picker did not open")
         drive.select("direct API key")
         drive.write(b"\r", 0.3)
-        drive.write(b"profile-probe-key", 0.3)
+        drive.write(profile_key.encode(), 0.3)
+        if profile_key in drive.screen():
+            raise RuntimeError("the raw profile key reached the terminal")
         drive.write(b"\r", 0.6)
         if not drive.wait_for("api credentials saved (direct API key)", timeout):
             raise RuntimeError("the profile recipe was not saved")
         config = read_config(home)
         work = config.get("profiles", {}).get("codex", {}).get("work", {})
-        if work.get("mode") != "api" or work.get("api_key") != "profile-probe-key":
+        if work.get("mode") != "api" or work.get("api_key") != profile_key:
             raise RuntimeError(f"profile recipe not stored: {work}")
         if work.get("apiSource") != "direct":
             raise RuntimeError(f"profile source not stored: {work}")
@@ -302,7 +305,14 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             "exit_code": exit_code,
             "config_mode": oct(mode),
             "raw_key_on_screen": any(
-                key in raw for key in (direct_key, gateway_key, azure_key, third_party_key)
+                key in raw
+                for key in (
+                    direct_key,
+                    gateway_key,
+                    azure_key,
+                    third_party_key,
+                    profile_key,
+                )
             ),
             "passed": (
                 exit_code == 0
@@ -319,7 +329,13 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
                 and mode == 0o600
                 and all(
                     key not in raw
-                    for key in (direct_key, gateway_key, azure_key, third_party_key)
+                    for key in (
+                        direct_key,
+                        gateway_key,
+                        azure_key,
+                        third_party_key,
+                        profile_key,
+                    )
                 )
             ),
         }

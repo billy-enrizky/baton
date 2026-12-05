@@ -68,6 +68,11 @@ Approval requests also accept `y` for allow once, `a` for allow for the session,
 | Ctrl+T | Expand or collapse every long diff (rebind with `/keymap`) |
 | Drag | Select text across wrapped rows |
 | Ctrl+K | Open the command palette (rebind with `/keymap`) |
+| Ctrl+P | Open the model picker (rebind with `/keymap`) |
+| Ctrl+E | Open the harness switch picker (rebind with `/keymap`) |
+| Ctrl+R | Open the thread picker (rebind with `/keymap`) |
+| Ctrl+N | Start a new thread (rebind with `/keymap`) |
+| Ctrl+B | Open or focus the terminal pane (rebind with `/keymap`) |
 
 The transcript follows the bottom while a turn streams. Scroll up to stop following, and press End to return to the bottom.
 
@@ -95,7 +100,7 @@ The transcript follows the bottom while a turn streams. Scroll up to stop follow
 
 ## Custom keys
 
-`/keymap` rebinds two global keys: expand or collapse long diffs, and open the command palette. Enter on a row starts key capture; press `ctrl+<letter>` to bind it, or Esc to cancel. Bindings are limited to Ctrl plus a letter, and a key already used by another action or by a fixed shortcut such as Ctrl+C is refused. The diff hint uses the live binding. The choice is stored under `keymap` in `config.json`.
+`/keymap` rebinds seven global keys: expand or collapse long diffs, open the command palette, open or focus the terminal pane, open the model picker, open the harness switch picker, open the thread picker, and start a new thread. Enter on a row starts key capture; press `ctrl+<letter>` to bind it, or Esc to cancel. Bindings are limited to Ctrl plus a letter, and a key already used by another action or by a fixed shortcut such as Ctrl+C is refused. Adding an action never breaks an older config: an unconfigured default moves to a free letter when a configured binding takes its key. The diff hint uses the live binding. The choice is stored under `keymap` in `config.json`.
 
 ## Next
 

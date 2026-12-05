@@ -113,7 +113,12 @@ impl SshExec {
         if self.cwd.trim().is_empty() {
             bail!("--ssh needs a working directory");
         }
-        run_remote(&self.host, self.ssh_config.as_deref(), &self.remote_argv())
+        run_remote(
+            &self.host,
+            self.ssh_config.as_deref(),
+            &self.remote_argv(),
+            false,
+        )
     }
 }
 
@@ -170,7 +175,75 @@ impl SshSpawn {
         if self.cwd.trim().is_empty() {
             bail!("--ssh needs a working directory");
         }
-        run_remote(&self.host, self.ssh_config.as_deref(), &self.remote_argv())
+        run_remote(
+            &self.host,
+            self.ssh_config.as_deref(),
+            &self.remote_argv(),
+            false,
+        )
+    }
+}
+
+/// The flags the full TUI forwards to a remote host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshChat {
+    pub host: String,
+    pub remote_baton: String,
+    pub ssh_config: Option<String>,
+    pub cwd: String,
+    pub thread: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub mode: Option<String>,
+    pub yolo: bool,
+    pub full_auto: bool,
+    pub plan: bool,
+    pub claude_home: Option<String>,
+    pub codex_home: Option<String>,
+    pub prompt: Option<String>,
+}
+
+impl SshChat {
+    pub fn remote_argv(&self) -> Vec<String> {
+        let mut argv = vec![
+            self.remote_baton.clone(),
+            "--cwd".to_string(),
+            self.cwd.clone(),
+        ];
+        push_option(&mut argv, "--thread", self.thread.as_deref());
+        push_option(&mut argv, "--provider", self.provider.as_deref());
+        push_option(&mut argv, "--model", self.model.as_deref());
+        push_option(&mut argv, "--effort", self.effort.as_deref());
+        push_option(&mut argv, "--mode", self.mode.as_deref());
+        if self.yolo {
+            argv.push("--yolo".to_string());
+        }
+        if self.full_auto {
+            argv.push("--full-auto".to_string());
+        }
+        if self.plan {
+            argv.push("--plan".to_string());
+        }
+        push_option(&mut argv, "--claude-home", self.claude_home.as_deref());
+        push_option(&mut argv, "--codex-home", self.codex_home.as_deref());
+        if let Some(prompt) = self.prompt.as_deref() {
+            argv.push("--".to_string());
+            argv.push(prompt.to_string());
+        }
+        argv
+    }
+
+    pub fn run(&self) -> Result<i32> {
+        if self.cwd.trim().is_empty() {
+            bail!("--ssh needs a working directory");
+        }
+        run_remote(
+            &self.host,
+            self.ssh_config.as_deref(),
+            &self.remote_argv(),
+            true,
+        )
     }
 }
 
@@ -182,10 +255,13 @@ pub fn remote_command(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn run_remote(host: &str, ssh_config: Option<&str>, argv: &[String]) -> Result<i32> {
+fn run_remote(host: &str, ssh_config: Option<&str>, argv: &[String], tty: bool) -> Result<i32> {
     validate_host(host)?;
     let command = remote_command(argv);
     let mut ssh = Command::new("ssh");
+    if tty {
+        ssh.arg("-t");
+    }
     if let Some(config) = ssh_config {
         ssh.arg("-F").arg(config);
     }
@@ -367,6 +443,71 @@ mod tests {
                 "--",
                 "build it",
             ]
+        );
+    }
+
+    fn chat(prompt: Option<&str>) -> SshChat {
+        SshChat {
+            host: "build-host".to_string(),
+            remote_baton: "baton".to_string(),
+            ssh_config: None,
+            cwd: "/srv/project".to_string(),
+            thread: None,
+            provider: None,
+            model: None,
+            effort: None,
+            mode: None,
+            yolo: false,
+            full_auto: false,
+            plan: false,
+            claude_home: None,
+            codex_home: None,
+            prompt: prompt.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn ssh_chat_forwards_the_tui_contract() {
+        let chat = SshChat {
+            thread: Some("abc".to_string()),
+            provider: Some("codex".to_string()),
+            model: Some("gpt-6".to_string()),
+            effort: Some("high".to_string()),
+            mode: Some("single".to_string()),
+            yolo: true,
+            claude_home: Some("/home/u/.claude".to_string()),
+            ..chat(Some("say hi"))
+        };
+        assert_eq!(
+            chat.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "--thread",
+                "abc",
+                "--provider",
+                "codex",
+                "--model",
+                "gpt-6",
+                "--effort",
+                "high",
+                "--mode",
+                "single",
+                "--yolo",
+                "--claude-home",
+                "/home/u/.claude",
+                "--",
+                "say hi",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_chat_without_a_prompt_has_no_separator() {
+        assert_eq!(
+            chat(None).remote_argv(),
+            vec!["baton", "--cwd", "/srv/project"]
         );
     }
 

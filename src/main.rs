@@ -148,7 +148,10 @@ fn main_result(started: Instant) -> Result<()> {
         .clone()
         .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    let command = cli.command.clone().unwrap_or(cli::Commands::Chat);
+    let command = cli
+        .command
+        .clone()
+        .unwrap_or(cli::Commands::Chat { ssh: None });
     if let cli::Commands::Exec {
         ssh: Some(host),
         prompt,
@@ -244,6 +247,34 @@ fn main_result(started: Instant) -> Result<()> {
         let code = remote.run()?;
         std::process::exit(code);
     }
+    if let cli::Commands::Chat { ssh: Some(host) } = &command {
+        if cli.host_id.is_some() {
+            anyhow::bail!("--host-id cannot be combined with --ssh");
+        }
+        let cwd_arg = cli
+            .cwd
+            .clone()
+            .unwrap_or_else(|| cwd.to_string_lossy().to_string());
+        let remote = baton::ssh_exec::SshChat {
+            host: host.clone(),
+            remote_baton: baton::ssh_exec::remote_baton(),
+            ssh_config: baton::ssh_exec::ssh_config(),
+            cwd: cwd_arg,
+            thread: cli.thread.clone(),
+            provider: cli.provider.clone(),
+            model: cli.model.clone(),
+            effort: cli.effort.clone(),
+            mode: cli.mode.clone(),
+            yolo: cli.yolo,
+            full_auto: cli.full_auto,
+            plan: cli.plan,
+            claude_home: cli.claude_home.clone(),
+            codex_home: cli.codex_home.clone(),
+            prompt: cli.prompt.clone(),
+        };
+        let code = remote.run()?;
+        std::process::exit(code);
+    }
     let home = paths::baton_home();
     config::validate_provider_overrides(&home)?;
     let requested_effort = match cli.effort.as_deref() {
@@ -273,7 +304,7 @@ fn main_result(started: Instant) -> Result<()> {
         && !read_only_client
         && !matches!(
             &command,
-            cli::Commands::Chat | cli::Commands::Serve { .. } | cli::Commands::Runs { .. }
+            cli::Commands::Chat { .. } | cli::Commands::Serve { .. } | cli::Commands::Runs { .. }
         )
     {
         reconcile_startup_orchestrations();
@@ -1044,7 +1075,7 @@ fn main_result(started: Instant) -> Result<()> {
             json,
             repeat,
         } => return run_bench(&home, started, &target, json, repeat),
-        cli::Commands::Chat => run_chat(
+        cli::Commands::Chat { ssh: None } => run_chat(
             cli,
             &home,
             &cwd,
@@ -1052,6 +1083,9 @@ fn main_result(started: Instant) -> Result<()> {
             cli_prompt,
             requested_effort,
         ),
+        cli::Commands::Chat { ssh: Some(_) } => {
+            unreachable!("chat --ssh is handled before the local store")
+        }
         cli::Commands::Serve { stdio, socket } => run_serve(&home, stdio, socket.as_deref()),
         cli::Commands::Attach {
             url,

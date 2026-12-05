@@ -15,6 +15,30 @@ use std::time::Duration;
 use crate::config::resolve_config;
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
 use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict};
+
+type PlannerOverride = std::sync::Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PLANNER: std::cell::RefCell<Option<PlannerOverride>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn planner_override() -> Option<PlannerOverride> {
+    TEST_PLANNER.with(|slot| slot.borrow().clone())
+}
+
+#[cfg(test)]
+fn set_planner_override(runner: PlannerOverride) {
+    TEST_PLANNER.with(|slot| *slot.borrow_mut() = Some(runner));
+}
+
+#[cfg(test)]
+fn clear_planner_override() {
+    TEST_PLANNER.with(|slot| *slot.borrow_mut() = None);
+}
+
 use crate::types::{PermissionMode, ProviderId, TurnPhase};
 use crate::worktree::{self, WorktreeInfo};
 
@@ -1336,6 +1360,10 @@ fn run_coordinator(
     permission_mode: PermissionMode,
     cancel: Option<&AtomicBool>,
 ) -> Result<String> {
+    #[cfg(test)]
+    if let Some(runner) = planner_override() {
+        return runner(prompt);
+    }
     let temp_home = std::env::temp_dir().join(format!("baton-planner-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_home)?;
     let binary = std::env::current_exe()?;
@@ -6058,6 +6086,60 @@ printf worker > worker.txt"#,
         .unwrap();
         assert_eq!(reloaded.tasks[0].model.as_deref(), Some("orch-model"));
         assert_eq!(reloaded.tasks[0].effort, None);
+    }
+
+    #[test]
+    fn a_follow_up_planner_prompt_carries_the_previous_answer() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_planner_override();
+            }
+        }
+        let _clear = ClearOnDrop;
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = prompts.clone();
+        set_planner_override(std::sync::Arc::new(move |prompt: &str| {
+            captured.lock().unwrap().push(prompt.to_string());
+            Ok(r#"{"reply":"first answer"}"#.to_string())
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let first = plan_with_context(
+            "first goal",
+            Path::new("/repo"),
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            None,
+            PermissionMode::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first.reply.as_deref(), Some("first answer"));
+        let second = plan_with_context(
+            "follow up",
+            Path::new("/repo"),
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            None,
+            PermissionMode::Default,
+            None,
+            Some("first answer"),
+        )
+        .unwrap();
+        assert_eq!(second.reply.as_deref(), Some("first answer"));
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains("Previous turn in this conversation"),
+            "{}",
+            prompts[1]
+        );
+        assert!(prompts[1].contains("first answer"), "{}", prompts[1]);
     }
 
     #[test]

@@ -117,7 +117,7 @@ Each thread pins the profile it first used for a provider. The pin wins over `ac
 
 An entry starts an ACP server under a name you choose. The name may not shadow a built-in harness and uses letters, digits, `-`, `_`, `.`, or `/`. Baton spawns `command` directly, never through a shell, so shell metacharacters are refused; `args` is capped at 32 entries, each at most 512 bytes. `env` values are passed to the agent, and `model` is the model its sessions start with.
 
-`/switch` lists every configured agent with its model and pins a thread to it, `/model` names the agent's configured model, and `baton exec -p <name>` runs the agent non-interactively. `baton doctor` reports each configured agent, and a bad entry fails the read with a named error instead of being skipped silently.
+`/switch` lists every configured agent with its model and pins a thread to it, `/model` names the agent's configured model, and `baton exec -p <name>` runs the agent non-interactively. Press `a` in `/switch` to add an entry from the TUI. The form writes the name, command, space-separated arguments, and optional model; the command is spawned directly and must speak ACP. The current TUI marks the new agent `restart to load` and refuses to switch to it, and the next Baton start loads it. Use `config.json` for environment variables or arguments with spaces. `baton doctor` reports each configured agent, and a bad entry fails the read with a named error instead of being skipped silently.
 
 ## Key lookup
 

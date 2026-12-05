@@ -186,6 +186,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "fork this conversation into an isolated git worktree",
     ),
     (
+        "/worktrees",
+        "list managed worktrees and task folders",
+    ),
+    (
         "/task",
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
@@ -5785,6 +5789,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/worktree", _) => {
             Some("worktree [title] | worktree <title> --repo <path> [--branch <name>]")
         }
+        ("/worktrees", _) => Some("worktrees (no arguments; opens the managed-worktree report)"),
         ("/task", _) => Some("task [issue number]"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
@@ -17369,6 +17374,80 @@ fn handle_command(
             remember_open_thread(state, &thread);
             state.notice = Some("new thread, unsaved until you send a message".into());
         }
+        "/worktrees" => {
+            if !args.is_empty() {
+                state.notice = Some("use /worktrees with no arguments".into());
+                return;
+            }
+            let mut entries = match crate::worktree::list_managed(&state.home) {
+                Ok(entries) => entries,
+                Err(error) => {
+                    state.notice = Some(format!("cannot list worktrees: {error}"));
+                    return;
+                }
+            };
+            entries.sort_by(|left, right| left.path.cmp(&right.path));
+            let shipped = store
+                .lock()
+                .unwrap()
+                .shipped_worktree_branches()
+                .unwrap_or_default();
+            let mut lines = Vec::new();
+            if entries.is_empty() {
+                lines.push("no managed worktrees".to_string());
+                lines.push(
+                    "create one with /worktree <title> or baton worktrees create <title> --repo <path>"
+                        .to_string(),
+                );
+            }
+            for entry in &entries {
+                let kind = if entry.task_folder.is_some() {
+                    "task folder"
+                } else {
+                    "worktree"
+                };
+                let title = entry
+                    .task_folder
+                    .as_ref()
+                    .map(|folder| folder.title.clone())
+                    .unwrap_or_else(|| entry.task.clone());
+                let branch = entry.branch.as_deref().unwrap_or("detached");
+                let mut labels = Vec::new();
+                if entry.dirty {
+                    labels.push("dirty");
+                }
+                if entry.merged {
+                    labels.push("merged");
+                }
+                if entry
+                    .branch
+                    .as_ref()
+                    .is_some_and(|branch| shipped.iter().any(|shipped| shipped == branch))
+                {
+                    labels.push("shipped");
+                }
+                if let Some(error) = entry.error.as_deref() {
+                    labels.push(error);
+                }
+                if labels.is_empty() {
+                    labels.push("clean");
+                }
+                lines.push(format!(
+                    "{kind} | {title} | {branch} | {}",
+                    labels.join(", ")
+                ));
+                if let Some(folder) = entry.task_folder.as_ref() {
+                    lines.push(format!("  {} repositories", folder.repositories.len()));
+                }
+                lines.push(format!("  {}", entry.path.display()));
+            }
+            lines.push(format!("root: {}", state.home.join("worktrees").display()));
+            state.overlay = Overlay::UsageReport {
+                title: "worktrees".into(),
+                lines,
+                scroll: 0,
+            };
+        }
         "/fork" => {
             let exists = match store.lock().unwrap().get_thread(&state.thread.id) {
                 Ok(Some(_)) => true,
@@ -24051,7 +24130,7 @@ fn open_usage_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, choic
         ));
     }
     state.overlay = Overlay::UsageReport {
-        title: title.to_string(),
+        title: format!("usage | {title}"),
         lines,
         scroll: 0,
     };
@@ -25718,7 +25797,7 @@ fn draw_usage_report(
         scroll.min(lines.len() - visible)
     };
     let mut rendered = vec![Line::styled(
-        format!("usage | {title} | ↑↓ scroll | esc close"),
+        format!("{title} | ↑↓ scroll | esc close"),
         Style::default().fg(COLORS.muted),
     )];
     for line in lines.iter().skip(start).take(visible) {
@@ -39291,6 +39370,68 @@ JSON
     }
 
     #[test]
+    fn worktrees_command_opens_the_managed_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+
+        let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
+            panic!("expected the worktree report");
+        };
+        assert_eq!(title, "worktrees");
+        assert!(
+            lines.iter().any(|line| line == "no managed worktrees"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("baton worktrees create")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn worktrees_command_lists_a_managed_folder_and_its_state() {
+        let home = tempfile::tempdir().unwrap();
+        let managed = home.path().join("worktrees/run-123/task-456");
+        std::fs::create_dir_all(&managed).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+
+        let Overlay::UsageReport { lines, .. } = &state.overlay else {
+            panic!("expected the worktree report");
+        };
+        let text = lines.join("\n");
+        assert!(text.contains("worktree | task-456"), "{text}");
+        assert!(text.contains("not a git worktree"), "{text}");
+        assert!(text.contains(&managed.display().to_string()), "{text}");
+        assert!(text.contains("root:"), "{text}");
+    }
+
+    #[test]
+    fn worktrees_command_rejects_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees all");
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("use /worktrees with no arguments")
+        );
+    }
+
+    #[test]
     fn worktree_command_skips_an_untrusted_setup_config() {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -51460,7 +51601,7 @@ exit 1
         let Overlay::UsageReport { title, lines, .. } = &state.overlay else {
             panic!("expected the usage report");
         };
-        assert_eq!(title, "this thread | by model");
+        assert_eq!(title, "usage | this thread | by model");
         let report = lines.join("\n");
         assert!(report.contains("gpt-6.1-sol"), "{report}");
         assert!(report.contains("1 turns"), "{report}");

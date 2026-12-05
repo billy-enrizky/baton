@@ -93,6 +93,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` | `scripts/auth_login_probe.py` | zero, uses a fake harness binary |
+| Remote exec over SSH | `scripts/ssh_exec_probe.py` | zero, starts a temporary local sshd and a fake remote Baton |
 | Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |

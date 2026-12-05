@@ -1,0 +1,284 @@
+//! Forwards one non-interactive exec turn to a remote host over the system
+//! OpenSSH client.
+//!
+//! The remote host owns its own store, claim, and provider children. The local
+//! process starts no provider, opens no local store, and forwards only stdio
+//! and the exit code. The remote shell is assumed to be POSIX.
+
+use anyhow::{bail, Context, Result};
+use std::process::Command;
+
+/// The remote executable. A nonstandard install can set `BATON_SSH_BATON`.
+pub fn remote_baton() -> String {
+    remote_baton_from(std::env::var("BATON_SSH_BATON").ok())
+}
+
+/// A non-default local SSH config file, passed to the ssh client with `-F`.
+pub fn ssh_config() -> Option<String> {
+    std::env::var("BATON_SSH_CONFIG")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn remote_baton_from(value: Option<String>) -> String {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "baton".to_string())
+}
+
+/// The flags one `exec --ssh` turn forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshExec {
+    pub host: String,
+    pub remote_baton: String,
+    /// A local ssh config passed with `-F`. It is not part of the remote argv.
+    pub ssh_config: Option<String>,
+    pub cwd: String,
+    pub thread: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub yolo: bool,
+    pub full_auto: bool,
+    pub plan: bool,
+    pub json: bool,
+    pub stream_json: bool,
+    pub no_review: bool,
+    pub no_handoff: bool,
+    pub preview_handoff: bool,
+    pub yes: bool,
+    pub claude_home: Option<String>,
+    pub codex_home: Option<String>,
+    pub prompt: String,
+}
+
+impl SshExec {
+    /// Flags stay before the prompt so the remote parser never has to decide
+    /// whether a prompt word is an option.
+    pub fn remote_argv(&self) -> Vec<String> {
+        let mut argv = vec![
+            self.remote_baton.clone(),
+            "exec".to_string(),
+            "--cwd".to_string(),
+            self.cwd.clone(),
+        ];
+        push_option(&mut argv, "--thread", self.thread.as_deref());
+        push_option(&mut argv, "--provider", self.provider.as_deref());
+        push_option(&mut argv, "--model", self.model.as_deref());
+        push_option(&mut argv, "--effort", self.effort.as_deref());
+        if self.yolo {
+            argv.push("--yolo".to_string());
+        }
+        if self.full_auto {
+            argv.push("--full-auto".to_string());
+        }
+        if self.plan {
+            argv.push("--plan".to_string());
+        }
+        if self.json {
+            argv.push("--json".to_string());
+        }
+        if self.stream_json {
+            argv.push("--stream-json".to_string());
+        }
+        if self.no_review {
+            argv.push("--no-review".to_string());
+        }
+        if self.no_handoff {
+            argv.push("--no-handoff".to_string());
+        }
+        if self.preview_handoff {
+            argv.push("--preview-handoff".to_string());
+        }
+        if self.yes {
+            argv.push("--yes".to_string());
+        }
+        push_option(&mut argv, "--claude-home", self.claude_home.as_deref());
+        push_option(&mut argv, "--codex-home", self.codex_home.as_deref());
+        argv.push("--".to_string());
+        argv.push(self.prompt.clone());
+        argv
+    }
+
+    /// The single string OpenSSH hands to the remote shell.
+    pub fn remote_command(&self) -> String {
+        self.remote_argv()
+            .iter()
+            .map(|value| crate::resume::shell_quote(value))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Runs the system `ssh` client with inherited stdio. On success the code
+    /// is the remote command's exit code because ssh exits with it.
+    pub fn run(&self) -> Result<i32> {
+        validate_host(&self.host)?;
+        if self.cwd.trim().is_empty() {
+            bail!("--ssh needs a working directory");
+        }
+        let command = self.remote_command();
+        let mut ssh = Command::new("ssh");
+        if let Some(config) = self.ssh_config.as_deref() {
+            ssh.arg("-F").arg(config);
+        }
+        let status = ssh
+            .arg(&self.host)
+            .arg(&command)
+            .status()
+            .with_context(|| format!("cannot run ssh for host {}", self.host))?;
+        Ok(status.code().unwrap_or(1))
+    }
+}
+
+fn push_option(argv: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        argv.push(flag.to_string());
+        argv.push(value.to_string());
+    }
+}
+
+/// Rejects an empty host, an option-looking host, and any host with
+/// whitespace or a control character. An SSH destination is one token.
+pub fn validate_host(host: &str) -> Result<()> {
+    if host.trim().is_empty() {
+        bail!("--ssh needs a host");
+    }
+    if host.starts_with('-') {
+        bail!("--ssh host must not start with '-': {host}");
+    }
+    if host.chars().any(char::is_whitespace) {
+        bail!("--ssh host must be one token without whitespace");
+    }
+    if host.chars().any(char::is_control) {
+        bail!("--ssh host contains a control character");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exec(prompt: &str) -> SshExec {
+        SshExec {
+            host: "build-host".to_string(),
+            remote_baton: "baton".to_string(),
+            ssh_config: None,
+            cwd: "/srv/project".to_string(),
+            thread: None,
+            provider: None,
+            model: None,
+            effort: None,
+            yolo: false,
+            full_auto: false,
+            plan: false,
+            json: false,
+            stream_json: false,
+            no_review: false,
+            no_handoff: false,
+            preview_handoff: false,
+            yes: false,
+            claude_home: None,
+            codex_home: None,
+            prompt: prompt.to_string(),
+        }
+    }
+
+    #[test]
+    fn remote_argv_forwards_the_exec_contract() {
+        let exec = SshExec {
+            thread: Some("abc".to_string()),
+            provider: Some("codex".to_string()),
+            model: Some("gpt-6".to_string()),
+            effort: Some("high".to_string()),
+            yolo: true,
+            json: true,
+            no_review: true,
+            no_handoff: true,
+            yes: true,
+            claude_home: Some("/home/u/.claude".to_string()),
+            ..exec("say hi")
+        };
+        assert_eq!(
+            exec.remote_argv(),
+            vec![
+                "baton",
+                "exec",
+                "--cwd",
+                "/srv/project",
+                "--thread",
+                "abc",
+                "--provider",
+                "codex",
+                "--model",
+                "gpt-6",
+                "--effort",
+                "high",
+                "--yolo",
+                "--json",
+                "--no-review",
+                "--no-handoff",
+                "--yes",
+                "--claude-home",
+                "/home/u/.claude",
+                "--",
+                "say hi",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_command_quotes_every_argument() {
+        let exec = SshExec {
+            remote_baton: "remote baton".to_string(),
+            cwd: "/srv/a b".to_string(),
+            ..exec("say \"hi\" and 'bye'")
+        };
+        let command = exec.remote_command();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(format!("set -- {command}; printf '%s\\n' \"$@\""))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let lines: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines, exec.remote_argv());
+    }
+
+    #[test]
+    fn ssh_config_stays_local() {
+        let exec = SshExec {
+            ssh_config: Some("/tmp/probe-config".to_string()),
+            ..exec("hi")
+        };
+        assert!(!exec.remote_argv().iter().any(|value| value == "-F"));
+        assert!(!exec.remote_command().contains("/tmp/probe-config"));
+    }
+
+    #[test]
+    fn host_validation_refuses_option_like_and_whitespace() {
+        assert!(validate_host("build-host").is_ok());
+        assert!(validate_host("user@host").is_ok());
+        assert!(validate_host("[::1]").is_ok());
+        assert!(validate_host("-oProxyCommand=bad").is_err());
+        assert!(validate_host("build host").is_err());
+        assert!(validate_host("").is_err());
+    }
+
+    #[test]
+    fn remote_baton_defaults_and_overrides() {
+        assert_eq!(remote_baton_from(None), "baton");
+        assert_eq!(remote_baton_from(Some("  ".to_string())), "baton");
+        assert_eq!(
+            remote_baton_from(Some("/opt/baton".to_string())),
+            "/opt/baton"
+        );
+    }
+}

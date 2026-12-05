@@ -906,6 +906,7 @@ In a directory with no threads, `baton status` still exits 0. The text form says
 
 ```sh
 baton exec -p <provider> [--effort level] [--no-handoff] [--yes] [--json | --stream-json] "prompt"
+baton exec --ssh <host> [flags] "prompt"
 baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] [--yes] "answer"
 baton exec -t <thread> --preview-handoff "prompt"
 baton spawn [-p provider] [--json] "task"
@@ -913,6 +914,8 @@ baton resume [-t id] [--fork] [--print] [--force]
 baton fork [-t id] [--turn n] [--native] [--json] [title]
 baton rewind [-t id] --turn N [--native] [--json]
 ```
+
+`baton exec --ssh <host>` runs the turn through the remote host's own Baton. The local process forwards stdio and the remote exit code, never opens the local store, and does not reap local processes. The remote host needs `baton` on its non-interactive PATH; set `BATON_SSH_BATON` to name a different remote executable. Baton forwards the working directory unless `-C` names another path, so that path must exist on the remote host. The user, port, and identity come from the SSH config; `BATON_SSH_CONFIG` passes a non-default config with `-F`. The remote shell must be POSIX. A remote turn's provider children belong to the remote Baton, so local `baton ps` and shutdown cannot see or reap them.
 
 ### 12.3 Orchestration
 

@@ -222,15 +222,11 @@ def main() -> int:
         summary_two = (runs[1][2] or "").lower()
         checks = {
             "two_runs": len(runs) >= 2 and all(row[1] == "completed" for row in runs[:2]),
-            "first_summary": "first" in summary_one or "one" in summary_one,
-            "second_summary": "second" in summary_two or "two" in summary_two,
+            "first_summary": "first.txt" in summary_one,
+            "second_summary": "second.txt" in summary_two,
             "second_plan_names_first": "first.txt" in plan_two_summary,
-            "first_worktree_file": any(
-                key.endswith(":first.txt") and value == "one" for key, value in files.items()
-            ),
-            "second_worktree_file": any(
-                key.endswith(":second.txt") and value == "two" for key, value in files.items()
-            ),
+            "first_worktree_file": files.get(f"{runs[0][0]}:first.txt") == "one",
+            "second_worktree_file": files.get(f"{runs[1][0]}:second.txt") == "two",
             "second_run_has_worker": any(
                 row[0] == runs[1][0] and row[2] == "completed" for row in tasks
             ),
@@ -251,6 +247,8 @@ def main() -> int:
         exit_code = reap(pid, 10)
         result["exit_code"] = exit_code
         result["passed"] = result["passed"] and exit_code == 0
+    except Exception as error:  # noqa: BLE001 - a probe reports, it does not raise
+        result["error"] = str(error)
     finally:
         try:
             os.write(master, b"/quit\r")
@@ -260,6 +258,12 @@ def main() -> int:
             os.close(master)
         except OSError:
             pass
+        if exit_code is None:
+            try:
+                exit_code = reap(pid, 10)
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
+            result["exit_code"] = exit_code
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         failure_screen = Screen(args.width, args.height)
         failure_screen.feed(bytes(transcript).decode("utf-8", "replace"))

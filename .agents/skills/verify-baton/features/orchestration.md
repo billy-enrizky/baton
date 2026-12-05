@@ -18,7 +18,7 @@
 - Worker questions, `needs_input`, and integration/PR decision gates
 - Reviewer verdict per completed worker, with the `needs_review` run verdict
 - One read-only orchestrator answer turn after a coordinator-planned run, stored as the run summary and shown first in the thread reply; plan-file, cancelled, and failed runs keep the planner summary
-- The TUI passes the previous orchestration answer into the planner for a follow-up; a live follow-up probe proves the second planner summary names the file from the first run and both worker worktrees contain their files
+- The TUI passes the previous orchestration answer into the planner for a follow-up; a live follow-up probe proves the second planner summary names the file from the first run and both worker worktrees contain their files; the probe runs with the reviewer disabled, and the reviewer loop is covered by the `review_fixture` tests
 - Worker follow-ups from `baton exec -t`, with `worker_followup` in the JSON result
 - `/multi --worktrees` fan-out through a generated plan, one isolated worker per provider
 - `/worktree` conversation fork bound to a one-task orchestration run

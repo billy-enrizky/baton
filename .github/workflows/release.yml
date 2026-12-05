@@ -33,6 +33,15 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
           persist-credentials: false
+      - name: Require an annotated tag
+        run: |
+          set -euo pipefail
+          type=$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || true)
+          if [ "$type" != "tag" ]; then
+            echo "release tag $TAG must be annotated; create it with git tag -a" >&2
+            exit 1
+          fi
+
       - name: Verify tag and package version
         id: tag
         run: |

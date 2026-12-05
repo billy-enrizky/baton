@@ -5749,7 +5749,9 @@ fn command_usage(input: &str) -> Option<&'static str> {
             "git status|commit [--staged] [message]|push|checks|pr [title]|review [action] [body]|merge [method]",
         ),
         ("/queue", _) => Some("queue [send <n> | edit <n> <text> | move <from> <to> | clear]"),
-        ("/mcp", "add") => Some("mcp add <name> <command> [args...]"),
+        ("/mcp", "add") => {
+            Some("mcp add <name> <command> [args...] | --url <url> [--header Name=value]...")
+        }
         ("/mcp", "remove") => Some("mcp remove <name>"),
         ("/mcp", "toggle") => Some("mcp toggle <name>"),
         ("/mcp", _) => Some("mcp list|add|remove|toggle|sync"),
@@ -6248,6 +6250,24 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ("sync", "sync to all harnesses"),
             ] {
                 push_suggestion(&mut suggestions, command, action, description);
+            }
+            let rest = state.input.strip_prefix("/mcp ").unwrap_or_default();
+            if let Some(after_add) = rest.strip_prefix("add ") {
+                let mut tokens = after_add.split_whitespace();
+                if let (Some(name), None) = (tokens.next(), tokens.next()) {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("add {name} --url"),
+                        "add a remote HTTP MCP server",
+                    );
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &format!("add {name} --header"),
+                        "send a header with the remote server",
+                    );
+                }
             }
             if let Ok(registry) = crate::sync::load_mcp_registry(&state.home) {
                 for name in registry.servers.keys().take(10) {
@@ -9680,9 +9700,8 @@ fn handle_key(
                             .iter()
                             .map(|(name, server)| {
                                 format!(
-                                    "  {name}: {} {}{}",
-                                    server.command,
-                                    server.args.join(" "),
+                                    "  {name}: {}{}",
+                                    mcp_server_summary(server),
                                     if server.enabled { "" } else { " | disabled" }
                                 )
                             })
@@ -9694,8 +9713,10 @@ fn handle_key(
                     state.notice = Some(format!("MCP servers:\n{}", lines.join("\n")));
                 }
                 1 => {
-                    state.notice =
-                        Some("usage: /mcp add <name> <command> [args...] (typed command)".into());
+                    state.notice = Some(
+                        "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]..."
+                            .into(),
+                    );
                 }
                 2 => {
                     state.notice = Some("usage: /mcp remove <name> (typed command)".into());
@@ -9710,7 +9731,7 @@ fn handle_key(
                     };
                     if registry.servers.is_empty() {
                         state.notice = Some(
-                            "no MCP servers configured. Use /mcp add <name> <command> [args...]"
+                            "no MCP servers configured. Use /mcp add <name> <command> [args...] or /mcp add <name> --url <url>"
                                 .into(),
                         );
                     } else {
@@ -19945,6 +19966,15 @@ fn mcp_skipped_summary(skipped: &[sync::SkippedMcpServer]) -> String {
         .join(", ")
 }
 
+fn mcp_server_summary(server: &sync::McpServerConfig) -> String {
+    match &server.url {
+        Some(url) => format!("{url} (remote)"),
+        None => format!("{} {}", server.command, server.args.join(" "))
+            .trim_end()
+            .to_string(),
+    }
+}
+
 fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
     let mut registry = match sync::load_mcp_registry(&state.home) {
         Ok(registry) => registry,
@@ -19958,7 +19988,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             let plan = sync::resolve_mcp_registry(&registry);
             if registry.servers.is_empty() {
                 state.notice = Some(
-                    "no MCP servers configured. Use /mcp add <name> <command> [args...]".into(),
+                    "no MCP servers configured. Use /mcp add <name> <command> [args...] or /mcp add <name> --url <url>".into(),
                 );
             } else {
                 let mut lines: Vec<String> = registry
@@ -19966,9 +19996,8 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                     .iter()
                     .map(|(name, server)| {
                         format!(
-                            "  {name}: {} {}{}",
-                            server.command,
-                            server.args.join(" "),
+                            "  {name}: {}{}",
+                            mcp_server_summary(server),
                             if server.enabled { "" } else { " | disabled" }
                         )
                     })
@@ -19980,8 +20009,9 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             }
         }
         "add" => {
+            let usage = "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]...";
             if args.len() < 2 {
-                state.notice = Some("usage: /mcp add <name> <command> [args...]".into());
+                state.notice = Some(usage.into());
                 return;
             }
             let name = args[0].clone();
@@ -19989,21 +20019,88 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                 state.notice = Some(format!("invalid MCP server name: {error}"));
                 return;
             }
-            let command = args[1].clone();
-            if command.trim().is_empty() {
-                state.notice = Some("MCP command cannot be empty".into());
+            let mut command = String::new();
+            let mut server_args: Vec<String> = Vec::new();
+            let mut url: Option<String> = None;
+            let mut headers = std::collections::BTreeMap::new();
+            let mut index = 1;
+            while index < args.len() {
+                if !command.is_empty() {
+                    server_args.extend(args[index..].iter().cloned());
+                    break;
+                }
+                match args[index].as_str() {
+                    "--url" => {
+                        let Some(value) = args.get(index + 1) else {
+                            state.notice = Some(usage.into());
+                            return;
+                        };
+                        if url.replace(value.clone()).is_some() {
+                            state.notice = Some("use one --url per server".into());
+                            return;
+                        }
+                        index += 2;
+                    }
+                    "--header" => {
+                        let Some(value) = args.get(index + 1) else {
+                            state.notice = Some("usage: --header Name=value".into());
+                            return;
+                        };
+                        let Some((header, header_value)) =
+                            value.split_once('=').or_else(|| value.split_once(':'))
+                        else {
+                            state.notice = Some("a header is Name=value".into());
+                            return;
+                        };
+                        let header = header.trim();
+                        if !sync::valid_header_name(header) {
+                            state.notice = Some(format!("invalid MCP header name: {header}"));
+                            return;
+                        }
+                        headers.insert(header.to_string(), header_value.trim_start().to_string());
+                        index += 2;
+                    }
+                    value if value.starts_with("--") => {
+                        state.notice =
+                            Some(format!("unknown option {value}; use --url or --header"));
+                        return;
+                    }
+                    value => {
+                        if url.is_some() {
+                            state.notice =
+                                Some("a remote server takes no command arguments".into());
+                            return;
+                        }
+                        command = value.to_string();
+                        index += 1;
+                    }
+                }
+            }
+            if url.is_none() && command.is_empty() {
+                state.notice = Some(usage.into());
                 return;
             }
-            let server_args: Vec<String> = args[2..].to_vec();
-            registry.servers.insert(
-                name.clone(),
-                sync::McpServerConfig {
-                    command,
-                    args: server_args,
-                    env: Default::default(),
-                    enabled: true,
-                },
-            );
+            if url.is_none() && !headers.is_empty() {
+                state.notice = Some("--header needs --url".into());
+                return;
+            }
+            let server = match url {
+                Some(url) => {
+                    if let Err(error) = sync::validate_remote_url(&url) {
+                        state.notice = Some(format!("invalid MCP url: {error}"));
+                        return;
+                    }
+                    let mut server = sync::McpServerConfig::remote(url);
+                    server.headers = headers;
+                    server
+                }
+                None => {
+                    let mut server = sync::McpServerConfig::stdio(command);
+                    server.args = server_args;
+                    server
+                }
+            };
+            registry.servers.insert(name.clone(), server);
             match sync::save_mcp_registry(&state.home, &registry) {
                 Ok(()) => {
                     state.notice = Some(format!(
@@ -31358,6 +31455,130 @@ mod tests {
     }
 
     #[test]
+    fn mcp_add_records_a_remote_url_and_headers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        handle_mcp_command(
+            &mut state,
+            "add",
+            &[
+                "remote".to_string(),
+                "--url".to_string(),
+                "https://example.com/mcp".to_string(),
+                "--header".to_string(),
+                "Authorization=Bearer-${TOKEN}".to_string(),
+                "--header".to_string(),
+                "X-Workspace:baton".to_string(),
+            ],
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("added MCP server remote"), "{notice}");
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let server = &registry.servers["remote"];
+        assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
+        assert_eq!(server.headers["X-Workspace"], "baton");
+        assert!(server.command.is_empty());
+
+        handle_mcp_command(
+            &mut state,
+            "add",
+            &[
+                "flags".to_string(),
+                "npx".to_string(),
+                "--yes".to_string(),
+                "pkg".to_string(),
+            ],
+        );
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert_eq!(registry.servers["flags"].command, "npx");
+        assert_eq!(registry.servers["flags"].args, ["--yes", "pkg"]);
+    }
+
+    #[test]
+    fn mcp_add_remote_works_through_the_slash_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            "/mcp add remote --url https://example.com/mcp --header Authorization=Bearer-${TOKEN}",
+        );
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        let server = &registry.servers["remote"];
+        assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(server.headers["Authorization"], "Bearer-${TOKEN}");
+    }
+
+    #[test]
+    fn mcp_add_refuses_ambiguous_or_invalid_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        for (args, expected) in [
+            (
+                vec!["both", "--url", "https://example.com/mcp", "echo"],
+                "a remote server takes no command arguments",
+            ),
+            (
+                vec!["bad-url", "--url", "ftp://example.com/mcp"],
+                "invalid MCP url",
+            ),
+            (
+                vec!["no-url", "--header", "X: 1", "echo"],
+                "--header needs --url",
+            ),
+            (
+                vec!["unknown", "--url", "https://example.com/mcp", "--bogus"],
+                "unknown option",
+            ),
+            (
+                vec![
+                    "bad-header",
+                    "--url",
+                    "https://example.com/mcp",
+                    "--header",
+                    "Bad@Name=1",
+                ],
+                "invalid MCP header name",
+            ),
+        ] {
+            let args = args.into_iter().map(str::to_string).collect::<Vec<_>>();
+            handle_mcp_command(&mut state, "add", &args);
+            let notice = state.notice.clone().unwrap_or_default();
+            assert!(notice.contains(expected), "{args:?}: {notice}");
+        }
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert!(registry.servers.is_empty(), "{:?}", registry.servers);
+    }
+
+    #[test]
+    fn mcp_add_completion_offers_a_remote_url_and_header() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/mcp add demo ".to_string();
+        let offered = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(
+            offered.iter().any(|value| value == "/mcp add demo --url"),
+            "{offered:?}"
+        );
+        assert!(
+            offered
+                .iter()
+                .any(|value| value == "/mcp add demo --header"),
+            "{offered:?}"
+        );
+    }
+
+    #[test]
     fn transcript_render_never_emits_child_control_sequences() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -31403,7 +31624,9 @@ mod tests {
         state.input = "/mcp add ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
-            Some("/mcp add <name> <command> [args...] | enter runs it")
+            Some(
+                "/mcp add <name> <command> [args...] | --url <url> [--header Name=value]... | enter runs it"
+            )
         );
     }
 

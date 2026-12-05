@@ -738,6 +738,22 @@ pub fn configured_agents(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct McpConfig {
+    /// Accepted orchestration starts allowed per UTC day. Missing or zero
+    /// leaves the server unlimited.
+    #[serde(
+        default,
+        rename = "maxStartsPerDay",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_starts_per_day: Option<u32>,
+    /// Unknown keys survive a save so a misspelled budget is visible and not
+    /// silently dropped.
+    #[serde(default, flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
     #[serde(default)]
     pub notifications: NotificationsConfig,
@@ -745,6 +761,8 @@ pub struct BatonConfigFile {
     pub terminal: TerminalConfig,
     #[serde(default)]
     pub schedule: ScheduleConfig,
+    #[serde(default)]
+    pub mcp: McpConfig,
     /// Global key overrides, `action -> ctrl+<letter>`. Unknown actions are
     /// ignored; an invalid spec falls back to the defaults in `keymap.rs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -783,6 +801,21 @@ pub struct BatonConfigFile {
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
+
+/// The configured MCP orchestration start budget. A malformed config is an
+/// error so a start cannot silently ignore a budget the user tried to set.
+pub fn mcp_max_starts_per_day(home: &Path) -> Result<Option<u32>> {
+    let Some(file) = load_config_file_strict(home)? else {
+        return Ok(None);
+    };
+    match file.mcp.max_starts_per_day {
+        None | Some(0) => Ok(None),
+        Some(cap) if cap <= 1000 => Ok(Some(cap)),
+        Some(cap) => anyhow::bail!(
+            "mcp.maxStartsPerDay must be between 1 and 1000, or 0 for no limit; got {cap}"
+        ),
+    }
+}
 
 /// Reads a configured context window. A non-positive or oversized value is
 /// ignored instead of being trusted as a percentage denominator.
@@ -2610,6 +2643,10 @@ mod tests {
                 missed_run: Some(json!("coalesce")),
                 extra: BTreeMap::new(),
             },
+            mcp: McpConfig {
+                max_starts_per_day: Some(50),
+                extra: BTreeMap::new(),
+            },
             keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
             profiles: BTreeMap::from([(
                 "codex".to_string(),
@@ -2665,6 +2702,28 @@ mod tests {
             registered, documented,
             "docs-site/reference/configuration.mdx must list every top-level config key and nothing else"
         );
+    }
+
+    #[test]
+    fn mcp_start_budget_bounds_and_extra_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let write = |value: serde_json::Value| {
+            std::fs::write(config_path(home.path()), value.to_string()).unwrap();
+        };
+        write(serde_json::json!({"mcp":{"maxStartsPerDay":5,"future":true}}));
+        assert_eq!(mcp_max_starts_per_day(home.path()).unwrap(), Some(5));
+        let file = load_config_file_strict(home.path()).unwrap().unwrap();
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains("\"future\":true"), "{text}");
+        write(serde_json::json!({"mcp":{"maxStartsPerDay":0}}));
+        assert_eq!(mcp_max_starts_per_day(home.path()).unwrap(), None);
+        write(serde_json::json!({"mcp":{"maxStartsPerDay":1001}}));
+        assert!(mcp_max_starts_per_day(home.path())
+            .unwrap_err()
+            .to_string()
+            .contains("between 1 and 1000"));
+        write(serde_json::json!({"mcp":{"maxStartsPerDay":"five"}}));
+        assert!(mcp_max_starts_per_day(home.path()).is_err());
     }
 
     #[test]

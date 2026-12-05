@@ -27,6 +27,34 @@ pub enum McpAccess {
     ReadOnly,
 }
 
+/// A transport scope on the HTTP bearer token. Operate includes read, and
+/// admin includes operate and read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum McpScope {
+    Read,
+    Operate,
+    Admin,
+}
+
+impl McpScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read" => Some(Self::Read),
+            "operate" => Some(Self::Operate),
+            "admin" => Some(Self::Admin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Operate => "operate",
+            Self::Admin => "admin",
+        }
+    }
+}
+
 pub fn known_tool_names() -> Vec<String> {
     tool_descriptors(McpAccess::ReadWrite)
         .iter()
@@ -84,6 +112,7 @@ pub struct McpServer {
     transport: McpTransport,
     permission_mode: crate::types::PermissionMode,
     allowed_tools: Option<BTreeSet<String>>,
+    scope: Option<McpScope>,
     /// Why the server fell back to read-only, when a live host owns the store.
     client_notice: Option<String>,
     #[cfg(test)]
@@ -106,6 +135,7 @@ impl McpServer {
             transport: McpTransport::Stdio,
             permission_mode: crate::types::PermissionMode::Default,
             allowed_tools: None,
+            scope: None,
             client_notice: None,
             #[cfg(test)]
             orchestration_runner: None,
@@ -154,6 +184,13 @@ impl McpServer {
         self
     }
 
+    /// Restricts the transport to read, operate, or admin scope. None keeps
+    /// every mutating tool available, matching the pre-scope behavior.
+    pub fn with_scope(mut self, scope: Option<McpScope>) -> Self {
+        self.scope = scope;
+        self
+    }
+
     /// Records the host that forced read-only access, so the initialize
     /// instructions explain why mutations are unavailable.
     pub fn with_client_notice(mut self, notice: String) -> Self {
@@ -167,6 +204,13 @@ impl McpServer {
         self
     }
 
+    fn audit_actor(&self) -> &'static str {
+        match self.transport {
+            McpTransport::Stdio => crate::audit::MCP_STDIO_ACTOR,
+            McpTransport::Http => crate::audit::MCP_HTTP_ACTOR,
+        }
+    }
+
     fn mutation_audit(
         &self,
         thread_id: &str,
@@ -175,7 +219,7 @@ impl McpServer {
     ) -> Result<NewAuditEvent> {
         let environment = crate::claim::ensure_installation_id(&self.home)?;
         crate::audit::event(
-            crate::audit::MCP_STDIO_ACTOR,
+            self.audit_actor(),
             &environment,
             Some(thread_id),
             Some(thread_id),
@@ -199,6 +243,18 @@ impl McpServer {
                     instructions.push_str(
                         " baton_orchestration_start is available only over stdio. baton_orchestration_wait runs outside the HTTP server lock, so other tools keep answering while it waits.",
                     );
+                    match self.scope {
+                        Some(McpScope::Read) => instructions.push_str(
+                            " This HTTP token allows read scope; baton_fork, baton_send, queue clear, and baton_orchestration_settle are blocked.",
+                        ),
+                        Some(McpScope::Operate) => instructions.push_str(
+                            " This HTTP token allows read and operate scope; baton_fork and baton_send are allowed, while queue clear and baton_orchestration_settle are blocked.",
+                        ),
+                        Some(McpScope::Admin) => instructions.push_str(
+                            " This HTTP token allows admin scope for every HTTP-available mutating tool; baton_orchestration_start remains stdio-only.",
+                        ),
+                        None => instructions.push_str(" This HTTP token allows all scopes."),
+                    }
                 } else if self.access == McpAccess::ReadOnly {
                     instructions
                         .push_str(" baton_orchestration_start is disabled on a read-only server.");
@@ -273,6 +329,14 @@ impl McpServer {
                 return Some(format!("MCP server does not allow {name}"));
             }
         }
+        if !scope_allows(self.scope, name, params) {
+            let required = required_scope(name, params);
+            let allowed = self.scope.map(McpScope::as_str).unwrap_or("all");
+            return Some(format!(
+                "{allowed} scope refuses {name}; it requires {} scope",
+                required.as_str()
+            ));
+        }
         if name == "baton_orchestration_start" && self.transport == McpTransport::Http {
             return Some("baton_orchestration_start is available only over stdio".to_string());
         }
@@ -315,6 +379,11 @@ impl McpServer {
                     .is_some_and(|name| allowed.contains(name))
             });
         }
+        tools.retain(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| scope_allows(self.scope, name, &json!({})))
+        });
         tools
     }
 
@@ -440,7 +509,7 @@ impl McpServer {
             "run_id": async_run_id.as_deref(),
         });
         let audit = crate::audit::event_with_result(
-            crate::audit::MCP_STDIO_ACTOR,
+            self.audit_actor(),
             &environment,
             Some(&request_id),
             None,
@@ -1128,7 +1197,7 @@ impl McpServer {
                 let run_id = orchestrate::resolve_run_id(&self.store, run)?;
                 let environment = crate::claim::ensure_installation_id(&self.home)?;
                 let audit = crate::audit::event(
-                    crate::audit::MCP_STDIO_ACTOR,
+                    self.audit_actor(),
                     &environment,
                     Some(&run_id),
                     None,
@@ -1329,6 +1398,30 @@ fn argument_thread(arguments: &Value) -> Option<&str> {
         .get("thread")
         .and_then(Value::as_str)
         .filter(|thread| !thread.trim().is_empty())
+}
+
+fn required_scope(name: &str, params: &Value) -> McpScope {
+    match name {
+        "baton_fork" | "baton_send" => McpScope::Operate,
+        "baton_orchestration_settle" => McpScope::Admin,
+        "baton_queue"
+            if params
+                .get("arguments")
+                .and_then(|arguments| arguments.get("clear"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false) =>
+        {
+            McpScope::Admin
+        }
+        _ => McpScope::Read,
+    }
+}
+
+fn scope_allows(scope: Option<McpScope>, name: &str, params: &Value) -> bool {
+    match scope {
+        None => true,
+        Some(scope) => scope >= required_scope(name, params),
+    }
 }
 
 fn utc_day_start(now: chrono::DateTime<chrono::Utc>) -> String {
@@ -3135,6 +3228,117 @@ mod tests {
     }
 
     #[test]
+    fn http_scopes_limit_the_tool_list_and_refuse_by_name() {
+        let (server, _root) = start_server();
+        let read = server.with_http().with_scope(Some(McpScope::Read));
+        let read_names = read
+            .visible_tools()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        for hidden in ["baton_fork", "baton_send", "baton_orchestration_settle"] {
+            assert!(!read_names.iter().any(|name| name == hidden), "{hidden}");
+        }
+        assert!(read_names.iter().any(|name| name == "baton_queue"));
+        let refused = request(
+            &read,
+            1,
+            "tools/call",
+            json!({"name": "baton_send", "arguments": {"thread": "x", "text": "y"}}),
+        );
+        assert_eq!(refused["error"]["code"], -32003, "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("read scope refuses baton_send"),
+            "{refused}"
+        );
+        let clear = request(
+            &read,
+            2,
+            "tools/call",
+            json!({"name": "baton_queue", "arguments": {"thread": "x", "clear": true}}),
+        );
+        assert_eq!(clear["error"]["code"], -32003, "{clear}");
+        let status = request(
+            &read,
+            3,
+            "tools/call",
+            json!({"name": "baton_status", "arguments": {}}),
+        );
+        assert!(status.get("error").is_none(), "{status}");
+
+        let (server, _root) = start_server();
+        let operate = server.with_http().with_scope(Some(McpScope::Operate));
+        let operate_names = operate
+            .visible_tools()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        assert!(operate_names.iter().any(|name| name == "baton_send"));
+        assert!(operate_names.iter().any(|name| name == "baton_fork"));
+        assert!(!operate_names
+            .iter()
+            .any(|name| name == "baton_orchestration_settle"));
+        let settle = request(
+            &operate,
+            4,
+            "tools/call",
+            json!({"name": "baton_orchestration_settle", "arguments": {"run": "x", "status": "cancelled"}}),
+        );
+        assert_eq!(settle["error"]["code"], -32003, "{settle}");
+        assert!(
+            settle["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("operate scope refuses"),
+            "{settle}"
+        );
+        let clear = request(
+            &operate,
+            5,
+            "tools/call",
+            json!({"name": "baton_queue", "arguments": {"thread": "x", "clear": true}}),
+        );
+        assert_eq!(clear["error"]["code"], -32003, "{clear}");
+        assert!(
+            clear["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("admin scope"),
+            "{clear}"
+        );
+
+        let (server, _root) = start_server();
+        let admin = server.with_http().with_scope(Some(McpScope::Admin));
+        let admin_names = admin
+            .visible_tools()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect::<Vec<_>>();
+        for name in ["baton_fork", "baton_send", "baton_orchestration_settle"] {
+            assert!(admin_names.iter().any(|visible| visible == name), "{name}");
+        }
+    }
+
+    #[test]
+    fn http_initialize_names_the_scope() {
+        let (server, _root) = start_server();
+        let read = server.with_http().with_scope(Some(McpScope::Read));
+        let init = request(&read, 1, "initialize", json!({}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("read scope"), "{instructions}");
+        assert!(instructions.contains("baton_send"), "{instructions}");
+        assert!(instructions.contains("blocked"), "{instructions}");
+        let (server, _root) = start_server();
+        let all = server.with_http();
+        let init = request(&all, 2, "initialize", json!({}));
+        let instructions = init["result"]["instructions"].as_str().unwrap();
+        assert!(instructions.contains("all scopes"), "{instructions}");
+    }
+
+    #[test]
     fn orchestration_start_refuses_http_and_read_only_before_writing() {
         let (http_server, _http_root) = start_server();
         let http = http_server.with_http();
@@ -4631,6 +4835,23 @@ mod tests {
         assert!(error.contains("ambiguous"), "{error}");
         let exact = server.resolve_thread(Some(&second.id)).unwrap();
         assert_eq!(exact.id, second.id);
+    }
+
+    #[test]
+    fn an_http_mutation_is_audited_as_mcp_http() {
+        let server = server().with_http();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        let sent = tool_json(&server, "baton_send", json!({ "text": "http follow up" }));
+        assert_eq!(sent["queued"], true, "{sent}");
+        let audit = crate::audit::list(&server.store, 10).unwrap();
+        let row = audit
+            .iter()
+            .find(|event| event.action == "queue.add")
+            .expect("the queue.add row");
+        assert_eq!(row.actor, crate::audit::MCP_HTTP_ACTOR);
+        assert_eq!(row.confirmation, crate::audit::MCP_HTTP_CONFIRMATION);
+        assert_eq!(row.thread_id.as_deref(), Some(thread_id.as_str()));
     }
 
     #[test]

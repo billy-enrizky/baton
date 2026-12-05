@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove a live host refuses CLI clients and shows the owner notice in the TUI."""
+"""Prove a live host refuses CLI commands, starts MCP read-only, and shows the owner notice in the TUI."""
 
 from __future__ import annotations
 
@@ -118,7 +118,6 @@ def main() -> int:
 
         for command, command_args in (
             ("threads", []),
-            ("mcp", []),
             ("worktrees", ["--clean"]),
         ):
             output = subprocess.run(
@@ -148,6 +147,24 @@ def main() -> int:
             }
             if not passed:
                 failures.append(f"{label} did not refuse with exit 4 and the owner message")
+
+        mcp = subprocess.run(
+            [str(binary), "mcp"],
+            env=env,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=args.timeout,
+        )
+        checks["mcp"] = {
+            "exit": mcp.returncode,
+            "stderr": mcp.stderr.strip(),
+            "starts_read_only": mcp.returncode == 0,
+        }
+        if mcp.returncode != 0 or "owns this store" in mcp.stderr:
+            failures.append(
+                "baton mcp did not start read-only under a live host"
+            )
 
         before = thread_count(home)
         tui_pid, master = pty.fork()

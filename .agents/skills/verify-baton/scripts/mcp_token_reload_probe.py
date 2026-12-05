@@ -131,22 +131,36 @@ def run(binary: str, evidence: Path) -> dict:
             kept_status, _, _ = post(
                 port, second, "initialize", {"protocolVersion": "2025-06-18"}
             )
+            def tool_names(response):
+                return {
+                    tool.get("name")
+                    for tool in response.get("result", {}).get("tools", [])
+                }
+
+            first_names = tool_names(first_tools)
+            new_names = tool_names(new_tools)
+            required = {
+                "baton_status",
+                "baton_threads",
+                "baton_messages",
+                "baton_send",
+            }
             result = {
                 "first_status": first_status,
                 "first_session_present": bool(first_session),
                 "first_protocol": first_init.get("result", {}).get("protocolVersion"),
                 "first_tools_status": first_tools_status,
-                "first_tool_count": len(first_tools.get("result", {}).get("tools", [])),
+                "first_tool_count": len(first_names),
+                "first_required_tools_present": required <= first_names,
                 "old_status_after_reload": old_status,
                 "new_status_after_reload": new_status,
                 "new_session_present": bool(new_session),
                 "new_protocol": new_init.get("result", {}).get("protocolVersion"),
                 "new_tools_status": new_tools_status,
-                "new_tool_count": len(new_tools.get("result", {}).get("tools", [])),
-                "new_start_hidden": all(
-                    tool.get("name") != "baton_orchestration_start"
-                    for tool in new_tools.get("result", {}).get("tools", [])
-                ),
+                "new_tool_count": len(new_names),
+                "new_required_tools_present": required <= new_names,
+                "same_tool_set": first_names == new_names,
+                "new_start_hidden": "baton_orchestration_start" not in new_names,
                 "kept_status_after_invalid_reload": kept_status,
                 "stderr_has_reload": any("reloaded the MCP bearer token" in line for line in lines),
                 "stderr_has_failure": any("MCP token reload failed" in line for line in lines),
@@ -156,13 +170,14 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["first_session_present"]
                 and result["first_protocol"] == "2025-06-18"
                 and result["first_tools_status"] == 200
-                and result["first_tool_count"] == 19
+                and result["first_required_tools_present"]
                 and result["old_status_after_reload"] == 401
                 and result["new_status_after_reload"] == 200
                 and result["new_session_present"]
                 and result["new_protocol"] == "2025-06-18"
                 and result["new_tools_status"] == 200
-                and result["new_tool_count"] == 19
+                and result["new_required_tools_present"]
+                and result["same_tool_set"]
                 and result["new_start_hidden"]
                 and result["kept_status_after_invalid_reload"] == 200
                 and result["stderr_has_reload"]

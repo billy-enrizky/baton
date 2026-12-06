@@ -203,7 +203,7 @@ Every editing turn leaves a checkpoint. `/rewind` restores the conversation and 
 
 ### 2.4 A complete git loop
 
-`/git` covers status, commit, push, pull request checks, opening a pull request, approving or requesting changes, and squash, merge-commit, or rebase merges. Every remote action has a preview and a recheck before it runs.
+`/git` covers status, commit, push, pull request checks, opening a pull request, approving or requesting changes, and squash, merge-commit, or rebase merges. Every remote action has a preview and a recheck before it runs. Inside a task folder, `/git` first lists the checkouts with their branch and dirty state, and the chosen checkout gets the full git picker, so commit, push, and pull request actions run against that repository.
 
 ### 2.5 Agent-readable state
 

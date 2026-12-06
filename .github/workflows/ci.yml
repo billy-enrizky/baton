@@ -590,8 +590,12 @@ jobs:
           key: baton-incremental-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: |
             baton-incremental-${{ runner.os }}-${{ runner.arch }}-
+      - name: Enable incremental compilation
+        run: echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
       - name: Report incremental cache size
-        run: du -sh target/debug/incremental 2>/dev/null || true
+        run: |
+          set -euo pipefail
+          if [ -d target/debug/incremental ]; then du -sh target/debug/incremental; fi
       - name: Test
         run: |
           set -euo pipefail
@@ -629,7 +633,9 @@ jobs:
           cat "$log"
           exit "$status"
       - name: Report incremental cache size after the test
-        run: du -sh target/debug/incremental 2>/dev/null || true
+        run: |
+          set -euo pipefail
+          if [ -d target/debug/incremental ]; then du -sh target/debug/incremental; fi
       - name: Save incremental cache
         if: github.event_name == 'workflow_dispatch' && steps.incremental-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9

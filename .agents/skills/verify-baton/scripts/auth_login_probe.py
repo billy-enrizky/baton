@@ -119,6 +119,9 @@ def run(
                 time.sleep(0.05)
             if exit_code is None:
                 raise RuntimeError("CLI login did not exit before the timeout")
+            # The child can write its last notice and exit between the loop
+            # read and waitpid. Drain the buffered output before checking it.
+            transcript.extend(probe.read_available(master))
             final = bytes(transcript).decode("utf-8", "replace")
             (evidence / "auth-login-screen.txt").write_text(final + "\n")
             (evidence / "transcript.raw").write_bytes(bytes(transcript))

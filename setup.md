@@ -198,7 +198,7 @@ The update manifest has one asset for the running target:
 }
 ```
 
-The archive contains one regular `baton` file. Relative asset URLs resolve against the manifest URL. The feed and every redirect must use HTTPS, except for a loopback HTTP test feed. A checksum or version mismatch leaves the current binary untouched. A custom feed replaces the Unix executable directly, so use it only on installs the administrator owns; Windows uses the installer.
+The archive contains one regular `baton` file. Relative asset URLs resolve against the manifest URL. The feed and every redirect must use HTTPS, except for a loopback HTTP test feed. A checksum or version mismatch leaves the current binary untouched, and a manifest older than the running version is refused. A custom feed replaces the Unix executable directly, so use it only on installs the administrator owns; Windows uses the installer.
 
 ## Roles
 

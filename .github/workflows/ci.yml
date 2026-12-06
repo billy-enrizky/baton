@@ -582,6 +582,16 @@ jobs:
         with:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Restore incremental cache
+        id: incremental-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug/incremental
+          key: baton-incremental-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            baton-incremental-${{ runner.os }}-${{ runner.arch }}-
+      - name: Report incremental cache size
+        run: du -sh target/debug/incremental 2>/dev/null || true
       - name: Test
         run: |
           set -euo pipefail
@@ -618,6 +628,14 @@ jobs:
           fi
           cat "$log"
           exit "$status"
+      - name: Report incremental cache size after the test
+        run: du -sh target/debug/incremental 2>/dev/null || true
+      - name: Save incremental cache
+        if: github.event_name == 'workflow_dispatch' && steps.incremental-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: target/debug/incremental
+          key: ${{ steps.incremental-cache.outputs.cache-primary-key }}
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail

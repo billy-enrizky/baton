@@ -929,7 +929,7 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
 fn antigravity_failure_notice(text: &str) -> Option<&str> {
     let notice = text.trim();
     let body = notice.strip_prefix('\u{26a0}')?.strip_prefix(' ')?;
-    if notice.contains("\n\n") || notice.contains("\r\n\r\n") {
+    if notice.lines().any(|line| line.trim().is_empty()) {
         return None;
     }
     const NETWORK_ISSUE: &str =
@@ -937,11 +937,17 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
     if body == NETWORK_ISSUE {
         return Some(notice);
     }
-    let valid_code = |code: &str| {
+    let valid_rpc_code = |code: &str| {
         code.bytes().all(|byte| byte.is_ascii_digit())
             && code
                 .parse::<u32>()
                 .is_ok_and(|code| (400..=599).contains(&code) || (1..=16).contains(&code))
+    };
+    let valid_http_code = |code: &str| {
+        code.bytes().all(|byte| byte.is_ascii_digit())
+            && code
+                .parse::<u32>()
+                .is_ok_and(|code| (400..=599).contains(&code))
     };
     const RPC_STATUSES: [&str; 16] = [
         "CANCELLED",
@@ -975,7 +981,7 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
         let Some(tail) = rest[digits.len()..].strip_prefix(')') else {
             continue;
         };
-        if !valid_code(&digits) {
+        if !valid_rpc_code(&digits) {
             continue;
         }
         if tail.is_empty() {
@@ -1010,7 +1016,7 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
     }
     if let Some(tail) = body.strip_prefix("request failed (code ") {
         if let Some((code, rest)) = tail.split_once(')') {
-            if valid_code(code) {
+            if valid_http_code(code) {
                 if let Some(after) = rest.strip_prefix(':') {
                     if after.is_empty()
                         || after.starts_with(' ')
@@ -1025,7 +1031,7 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
     }
     if let Some(tail) = body.strip_prefix("request failed with status ") {
         if let Some((code, after)) = tail.split_once(':') {
-            if valid_code(code)
+            if valid_http_code(code)
                 && (after.is_empty()
                     || after.starts_with(' ')
                     || after.starts_with('\n')
@@ -1037,7 +1043,7 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
     }
     if let Some(tail) = body.strip_prefix("request failed with empty body (code ") {
         if let Some(code) = tail.strip_suffix(')') {
-            if valid_code(code) {
+            if valid_http_code(code) {
                 return Some(notice);
             }
         }
@@ -2042,6 +2048,9 @@ mod tests {
             "> \u{26a0} INVALID_ARGUMENT (code 400): bad request",
             "\u{26a0} not a provider failure",
             "\u{26a0} NOT_FOUND (code 200): wrong range",
+            "\u{26a0} request failed with status 5: not an HTTP status",
+            "\u{26a0} request failed (code 5): not an HTTP status",
+            "\u{26a0} NOT_FOUND (code 404): first line\n \nsecond paragraph",
         ] {
             assert!(antigravity_failure_notice(reply).is_none(), "{reply:?}");
         }

@@ -132,6 +132,120 @@ where
     }
 }
 
+/// One checkout in a task folder that may carry its own repository setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepositorySetup {
+    pub label: String,
+    pub source_root: std::path::PathBuf,
+    pub run_dir: std::path::PathBuf,
+}
+
+/// What one repository in a task folder did, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepositoryOutcome {
+    NoConfig,
+    Untrusted {
+        sha256: String,
+    },
+    Unavailable {
+        message: String,
+    },
+    Trusted {
+        sha256: String,
+        report: SetupReport,
+        audit_warning: Option<String>,
+    },
+    NotRun,
+}
+
+/// Runs each repository's automatic setup in its own checkout, in order. A
+/// failed, cancelled, or unreadable trust decision stops the sequence, so a
+/// later repository is `NotRun`; a repository with no config or an untrusted
+/// config is skipped and the sequence continues. The caller owns the trust
+/// read and the audit write so the CLI and the TUI share this order and stop
+/// rule without sharing a store handle.
+pub fn run_repositories<F, T, A>(
+    shell_bin: &Path,
+    targets: &[RepositorySetup],
+    mut progress: F,
+    mut trust: T,
+    mut audit: A,
+) -> Vec<(RepositorySetup, RepositoryOutcome)>
+where
+    F: FnMut(&RepositorySetup, SetupProgress),
+    T: FnMut(&RepositorySetup) -> Result<SetupDecision>,
+    A: FnMut(&RepositorySetup, &SetupReport) -> Option<String>,
+{
+    let mut outcomes = Vec::with_capacity(targets.len());
+    let mut stopped = false;
+    for target in targets {
+        if stopped {
+            outcomes.push((target.clone(), RepositoryOutcome::NotRun));
+            continue;
+        }
+        let decision = match trust(target) {
+            Ok(decision) => decision,
+            Err(error) => {
+                outcomes.push((
+                    target.clone(),
+                    RepositoryOutcome::Unavailable {
+                        message: format!("{error:#}"),
+                    },
+                ));
+                stopped = true;
+                continue;
+            }
+        };
+        match decision {
+            SetupDecision::NoConfig => outcomes.push((target.clone(), RepositoryOutcome::NoConfig)),
+            SetupDecision::Untrusted { sha256 } => {
+                outcomes.push((target.clone(), RepositoryOutcome::Untrusted { sha256 }))
+            }
+            SetupDecision::Trusted(setup) => {
+                let report = run(shell_bin, &target.run_dir, &setup, |event| {
+                    progress(target, event)
+                });
+                stopped = report.status != "completed";
+                let audit_warning = audit(target, &report);
+                outcomes.push((
+                    target.clone(),
+                    RepositoryOutcome::Trusted {
+                        sha256: setup.sha256,
+                        report,
+                        audit_warning,
+                    },
+                ));
+            }
+        }
+    }
+    outcomes
+}
+
+/// The run-level status of a repository sequence. `skipped` means no
+/// repository had a trusted config, so nothing ran.
+pub fn repositories_status(outcomes: &[(RepositorySetup, RepositoryOutcome)]) -> &'static str {
+    let mut trusted = 0;
+    for (_, outcome) in outcomes {
+        match outcome {
+            RepositoryOutcome::Unavailable { .. } => return "failed",
+            RepositoryOutcome::Trusted { report, .. } => {
+                trusted += 1;
+                if report.status != "completed" {
+                    return report.status;
+                }
+            }
+            RepositoryOutcome::NoConfig
+            | RepositoryOutcome::Untrusted { .. }
+            | RepositoryOutcome::NotRun => {}
+        }
+    }
+    if trusted == 0 {
+        "skipped"
+    } else {
+        "completed"
+    }
+}
+
 /// Writes one `project.setup` audit row. The target is the repository identity
 /// root; a worktree path, when present, is recorded separately. An audit
 /// failure is returned as a warning because the setup already ran.
@@ -308,5 +422,183 @@ mod tests {
             "cancellation waited for the command: {:?}",
             started.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    fn repository_target(root: &Path, checkout: &Path, label: &str) -> RepositorySetup {
+        RepositorySetup {
+            label: label.to_string(),
+            source_root: root.to_path_buf(),
+            run_dir: checkout.to_path_buf(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_setup_runs_each_trusted_checkout_in_order() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        for (root, name) in [(first.path(), "first"), (second.path(), "second")] {
+            std::fs::write(
+                root.join(crate::project_config::CONFIG_FILE),
+                format!(r#"{{"worktree":{{"setup":["printf {name} > setup.txt"]}}}}"#),
+            )
+            .unwrap();
+        }
+        let first_setup = crate::project_config::read(first.path()).unwrap();
+        let second_setup = crate::project_config::read(second.path()).unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust(&store, first.path(), &first_setup);
+        trust(&store, second.path(), &second_setup);
+        let first_checkout = tempfile::tempdir().unwrap();
+        let second_checkout = tempfile::tempdir().unwrap();
+        let targets = [
+            repository_target(first.path(), first_checkout.path(), "first"),
+            repository_target(second.path(), second_checkout.path(), "second"),
+        ];
+        let mut audits = Vec::new();
+
+        let outcomes = run_repositories(
+            Path::new("/bin/sh"),
+            &targets,
+            |_, _| {},
+            |target| trusted_setup(&store, &target.source_root),
+            |target, report| {
+                audits.push((target.label.clone(), report.status.to_string()));
+                None
+            },
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(first_checkout.path().join("setup.txt")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second_checkout.path().join("setup.txt")).unwrap(),
+            "second"
+        );
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0].0, "first");
+        assert_eq!(audits[1].0, "second");
+        assert!(outcomes
+            .iter()
+            .all(|(_, outcome)| matches!(outcome, RepositoryOutcome::Trusted { .. })));
+        assert_eq!(repositories_status(&outcomes), "completed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_setup_stops_after_a_failed_checkout() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(
+            first.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["exit 7"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            second.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf second > setup.txt"]}}"#,
+        )
+        .unwrap();
+        let first_setup = crate::project_config::read(first.path()).unwrap();
+        let second_setup = crate::project_config::read(second.path()).unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust(&store, first.path(), &first_setup);
+        trust(&store, second.path(), &second_setup);
+        let first_checkout = tempfile::tempdir().unwrap();
+        let second_checkout = tempfile::tempdir().unwrap();
+        let targets = [
+            repository_target(first.path(), first_checkout.path(), "first"),
+            repository_target(second.path(), second_checkout.path(), "second"),
+        ];
+
+        let outcomes = run_repositories(
+            Path::new("/bin/sh"),
+            &targets,
+            |_, _| {},
+            |target| trusted_setup(&store, &target.source_root),
+            |_, _| None,
+        );
+
+        assert_eq!(repositories_status(&outcomes), "failed");
+        assert!(matches!(&outcomes[1].1, RepositoryOutcome::NotRun));
+        assert!(!second_checkout.path().join("setup.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_setup_skips_an_untrusted_config_and_continues() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(
+            first.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf first > setup.txt"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            second.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["printf second > setup.txt"]}}"#,
+        )
+        .unwrap();
+        let second_setup = crate::project_config::read(second.path()).unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust(&store, second.path(), &second_setup);
+        let first_checkout = tempfile::tempdir().unwrap();
+        let second_checkout = tempfile::tempdir().unwrap();
+        let targets = [
+            repository_target(first.path(), first_checkout.path(), "first"),
+            repository_target(second.path(), second_checkout.path(), "second"),
+        ];
+
+        let outcomes = run_repositories(
+            Path::new("/bin/sh"),
+            &targets,
+            |_, _| {},
+            |target| trusted_setup(&store, &target.source_root),
+            |_, _| None,
+        );
+
+        assert!(matches!(outcomes[0].1, RepositoryOutcome::Untrusted { .. }));
+        assert!(matches!(outcomes[1].1, RepositoryOutcome::Trusted { .. }));
+        assert!(!first_checkout.path().join("setup.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(second_checkout.path().join("setup.txt")).unwrap(),
+            "second"
+        );
+        assert_eq!(repositories_status(&outcomes), "completed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_setup_stops_when_a_trust_read_fails() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let first_checkout = tempfile::tempdir().unwrap();
+        let second_checkout = tempfile::tempdir().unwrap();
+        let targets = [
+            repository_target(first.path(), first_checkout.path(), "first"),
+            repository_target(second.path(), second_checkout.path(), "second"),
+        ];
+        let mut seen = 0;
+
+        let outcomes = run_repositories(
+            Path::new("/bin/sh"),
+            &targets,
+            |_, _| {},
+            |_| {
+                seen += 1;
+                Err(anyhow::anyhow!("store unavailable"))
+            },
+            |_, _| None,
+        );
+
+        assert_eq!(seen, 1, "the trust read must stop the sequence");
+        assert!(matches!(
+            outcomes[0].1,
+            RepositoryOutcome::Unavailable { .. }
+        ));
+        assert!(matches!(outcomes[1].1, RepositoryOutcome::NotRun));
+        assert_eq!(repositories_status(&outcomes), "failed");
     }
 }

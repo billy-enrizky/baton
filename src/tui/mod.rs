@@ -1686,10 +1686,12 @@ struct SetupRun {
 enum SetupEvent {
     Started {
         request: u64,
+        repository: Option<String>,
         command: String,
     },
     Finished {
         request: u64,
+        repository: Option<String>,
         result: crate::shell::ShellResult,
     },
     Done {
@@ -19006,6 +19008,8 @@ fn handle_command(
                     std::path::Path::new(&cwd),
                     &format!("worktree {short_run}"),
                 );
+            } else if let WorktreeTarget::TaskFolder(record) = &target {
+                spawn_task_folder_setup(state, store, record, &format!("task folder {short_run}"));
             }
         }
         "/pane" => match (args.first().map(String::as_str), args.len()) {
@@ -27694,6 +27698,104 @@ fn spawn_worktree_setup(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// One trusted setup ready to run. `label` names the checkout when a task
+/// folder holds more than one repository.
+struct PreparedSetup {
+    label: Option<String>,
+    project_root: std::path::PathBuf,
+    run_dir: std::path::PathBuf,
+    worktree: Option<std::path::PathBuf>,
+    setup: crate::project_config::ProjectSetup,
+}
+
+fn setup_row_prefix(repository: Option<&str>) -> String {
+    repository
+        .map(|label| format!("[{}] ", crate::sanitize::sanitize_single_line(label)))
+        .unwrap_or_default()
+}
+
+/// Prepares every repository's trusted setup before the overlay opens, so the
+/// overlay counts are exact and the exact trusted commands are what run.
+fn spawn_task_folder_setup(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    record: &crate::worktree::TaskFolderRecord,
+    name: &str,
+) {
+    if state.setup_run.as_ref().is_some_and(|run| run.running) {
+        state.notice = Some("another setup is still running".into());
+        return;
+    }
+    let mut prepared = Vec::new();
+    let mut skipped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+    for repository in &record.repositories {
+        let source = std::path::PathBuf::from(&repository.source);
+        let source_root = crate::worktree::project_identity_root(&source).unwrap_or(source);
+        let label = std::path::Path::new(&repository.path)
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| repository.source.clone());
+        let decision = {
+            let guard = store.lock().unwrap();
+            crate::project_setup::trusted_setup(&guard, &source_root)
+        };
+        match decision {
+            Ok(crate::project_setup::SetupDecision::Trusted(setup)) => {
+                prepared.push(PreparedSetup {
+                    label: Some(label),
+                    project_root: source_root,
+                    run_dir: std::path::PathBuf::from(&repository.path),
+                    worktree: Some(std::path::PathBuf::from(&repository.path)),
+                    setup,
+                });
+            }
+            Ok(crate::project_setup::SetupDecision::Untrusted { .. }) => skipped += 1,
+            Ok(crate::project_setup::SetupDecision::NoConfig) => {}
+            Err(error) => errors.push(format!(
+                "{label}: {}",
+                crate::sanitize::sanitize_single_line(&error.to_string())
+            )),
+        }
+    }
+    let prior = state
+        .notice
+        .clone()
+        .unwrap_or_else(|| crate::sanitize::sanitize_single_line(name));
+    if !errors.is_empty() {
+        state.notice = Some(format!(
+            "{prior} | cannot check repository setup trust: {}",
+            errors.join("; ")
+        ));
+        return;
+    }
+    if prepared.is_empty() {
+        let reason = if skipped == 0 {
+            "no repository setup config".to_string()
+        } else {
+            format!(
+                "{skipped} repository setup{} skipped: config not trusted",
+                if skipped == 1 { "" } else { "s" }
+            )
+        };
+        state.notice = Some(format!("{prior} | {reason}"));
+        return;
+    }
+    let skipped_note = if skipped == 0 {
+        String::new()
+    } else {
+        format!(" | {skipped} skipped: config not trusted")
+    };
+    let count = prepared.len();
+    state.notice = Some(
+        format!(
+            "{prior} | running trusted setup for {count} repositor{}",
+            if count == 1 { "y" } else { "ies" }
+        ) + &skipped_note,
+    );
+    spawn_prepared_setups(state, store.clone(), name.to_string(), prepared);
+}
+
 fn spawn_setup_run(
     state: &mut TuiState,
     store: Arc<Mutex<BatonStore>>,
@@ -27703,49 +27805,118 @@ fn spawn_setup_run(
     setup: crate::project_config::ProjectSetup,
     worktree: Option<std::path::PathBuf>,
 ) {
+    let prepared = vec![PreparedSetup {
+        label: None,
+        project_root,
+        run_dir,
+        worktree,
+        setup,
+    }];
+    spawn_prepared_setups(state, store, name, prepared);
+}
+
+/// Runs trusted setups in order in one overlay. A failed or cancelled report
+/// stops the sequence so a later checkout keeps its `not run` state, and each
+/// report writes its own audit row against its own repository root.
+fn spawn_prepared_setups(
+    state: &mut TuiState,
+    store: Arc<Mutex<BatonStore>>,
+    name: String,
+    prepared: Vec<PreparedSetup>,
+) {
+    if prepared.is_empty() {
+        state.notice = Some("no trusted setup to run".into());
+        return;
+    }
+    let total: usize = prepared.iter().map(|item| item.setup.commands.len()).sum();
     let request = state.setup_request.wrapping_add(1);
     state.setup_request = request;
+    let mut lines = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        let short = &item.setup.sha256[..12];
+        lines.push(match item.label.as_deref() {
+            Some(label) => format!(
+                "setup | {} | {} | config {short}",
+                crate::sanitize::sanitize_single_line(&name),
+                crate::sanitize::sanitize_single_line(label)
+            ),
+            None => format!(
+                "setup | {} | config {short}",
+                crate::sanitize::sanitize_single_line(&name)
+            ),
+        });
+    }
     state.setup_run = Some(SetupRun {
         request,
-        name: name.clone(),
-        total: setup.commands.len(),
+        name,
+        total,
         completed: 0,
         running: true,
         status: None,
-        lines: vec![format!(
-            "setup | {} | config {}",
-            crate::sanitize::sanitize_single_line(&name),
-            &setup.sha256[..12]
-        )],
+        lines,
     });
     state.overlay = Overlay::ProjectSetup { scroll: 0 };
     let sender = state.setup_sender.clone();
     let home = state.home.clone();
     let shell = state.shell_bin.clone();
     std::thread::spawn(move || {
-        let report = crate::project_setup::run(&shell, &run_dir, &setup, |event| match event {
-            crate::project_setup::SetupProgress::Started { command, .. } => {
-                let _ = sender.send(SetupEvent::Started { request, command });
+        let mut status = "completed";
+        let mut warnings: Vec<String> = Vec::new();
+        for item in &prepared {
+            let repository = item.label.clone();
+            let started = repository.clone();
+            let report =
+                crate::project_setup::run(
+                    &shell,
+                    &item.run_dir,
+                    &item.setup,
+                    |event| match event {
+                        crate::project_setup::SetupProgress::Started { command, .. } => {
+                            let _ = sender.send(SetupEvent::Started {
+                                request,
+                                repository: started.clone(),
+                                command,
+                            });
+                        }
+                        crate::project_setup::SetupProgress::Finished { result, .. } => {
+                            let _ = sender.send(SetupEvent::Finished {
+                                request,
+                                repository: repository.clone(),
+                                result,
+                            });
+                        }
+                    },
+                );
+            let warning = {
+                let guard = store.lock().unwrap();
+                crate::project_setup::write_audit(
+                    &guard,
+                    &home,
+                    crate::audit::TUI_ACTOR,
+                    &item.project_root,
+                    &report,
+                    item.worktree.as_deref(),
+                )
+            };
+            if let Some(warning) = warning {
+                warnings.push(match item.label.as_deref() {
+                    Some(label) => format!("{label}: {warning}"),
+                    None => warning,
+                });
             }
-            crate::project_setup::SetupProgress::Finished { result, .. } => {
-                let _ = sender.send(SetupEvent::Finished { request, result });
+            if report.status != "completed" {
+                status = report.status;
+                break;
             }
-        });
-        let warning = {
-            let guard = store.lock().unwrap();
-            crate::project_setup::write_audit(
-                &guard,
-                &home,
-                crate::audit::TUI_ACTOR,
-                &project_root,
-                &report,
-                worktree.as_deref(),
-            )
-        };
+        }
         let _ = sender.send(SetupEvent::Done {
             request,
-            status: report.status.to_string(),
-            audit_warning: warning,
+            status: status.to_string(),
+            audit_warning: if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("; "))
+            },
         });
     });
 }
@@ -27755,23 +27926,34 @@ fn apply_setup_event(state: &mut TuiState, event: SetupEvent) {
         return;
     };
     match event {
-        SetupEvent::Started { request, command } if request == run.request => {
+        SetupEvent::Started {
+            request,
+            repository,
+            command,
+        } if request == run.request => {
             run.lines.push(format!(
-                "$ {}",
+                "{}$ {}",
+                setup_row_prefix(repository.as_deref()),
                 crate::sanitize::sanitize_single_line(&command)
             ));
         }
-        SetupEvent::Finished { request, result } if request == run.request => {
+        SetupEvent::Finished {
+            request,
+            repository,
+            result,
+        } if request == run.request => {
+            let prefix = setup_row_prefix(repository.as_deref());
             let total = result.output.lines().count();
             for line in result.output.lines().take(40) {
-                run.lines.push(line.to_string());
+                run.lines.push(format!("{prefix}{line}"));
             }
             if total > 40 {
                 run.lines
-                    .push(format!("… {} more lines", total.saturating_sub(40)));
+                    .push(format!("{prefix}… {} more lines", total.saturating_sub(40)));
             }
             run.lines.push(format!(
-                "exit {}",
+                "{}exit {}",
+                prefix,
                 result
                     .exit_code
                     .map(|code| code.to_string())
@@ -41323,6 +41505,128 @@ JSON
             Some(state.thread.cwd.as_str())
         );
         assert_eq!(tasks[0].branch.as_deref(), Some(record.branch.as_str()));
+    }
+
+    #[test]
+    fn task_folder_runs_each_trusted_repository_setup_in_its_checkout() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path, name: &str| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "test@test"]);
+            run(&["config", "user.name", "test"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            std::fs::write(
+                repo.join(crate::project_config::CONFIG_FILE),
+                format!(r#"{{"worktree":{{"setup":["printf {name} > setup-{name}.txt"]}}}}"#),
+            )
+            .unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path(), "first");
+        init(second.path(), "second");
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut roots = Vec::new();
+        for repo in [first.path(), second.path()] {
+            let setup = crate::project_config::read(repo).unwrap();
+            let root = crate::worktree::project_identity_root(repo)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let event = crate::audit::event(
+                crate::audit::LOCAL_CLI_ACTOR,
+                "test",
+                Some(&root),
+                None,
+                crate::audit::AuditAction::ProjectTrust,
+                &serde_json::json!({ "config_sha256": setup.sha256 }),
+            )
+            .unwrap();
+            store
+                .lock()
+                .unwrap()
+                .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+                .unwrap();
+            roots.push(root);
+        }
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Cross repo --repo {} --repo {}",
+                first.path().display(),
+                second.path().display()
+            ),
+        );
+        assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
+        drain_setup_events(&mut state);
+
+        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            .expect("task folder marker")
+            .expect("valid marker");
+        assert_eq!(
+            std::fs::read_to_string(
+                std::path::Path::new(&record.repositories[0].path).join("setup-first.txt")
+            )
+            .unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                std::path::Path::new(&record.repositories[1].path).join("setup-second.txt")
+            )
+            .unwrap(),
+            "second"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup completed"));
+        let lines = state
+            .setup_run
+            .as_ref()
+            .map(|run| run.lines.join("\n"))
+            .unwrap_or_default();
+        for repository in &record.repositories {
+            let label = std::path::Path::new(&repository.path)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert!(lines.contains(&format!("[{label}]")), "{label}: {lines}");
+        }
+        let audit = store.lock().unwrap().list_audit_events(20).unwrap();
+        for root in &roots {
+            assert!(
+                audit.iter().any(|event| {
+                    event.action == "project.setup"
+                        && event.actor == crate::audit::TUI_ACTOR
+                        && event.result == "completed"
+                        && event.target.as_deref() == Some(root.as_str())
+                }),
+                "{root}: {audit:?}"
+            );
+        }
     }
 
     #[test]

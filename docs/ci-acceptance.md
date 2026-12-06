@@ -1,3 +1,24 @@
+## 2026-12-06 Integration shard split
+
+The single integration job was the pull-request tail: 51 seconds on PR 47715413172 while Build took 45, so the run finished at 65 seconds. The six pull-request runs before the split took 65, 71, 72, 74, 79, and 80 seconds, a 73-second median.
+
+The 18 integration targets now run as two matrix shards, balanced by source size and binary count at nine targets each. Each shard names its targets explicitly, keeps one cargo build and run, and has its own inventory floor. The floors are 154 and 96, the Linux counts from run 47718030601, and they sum above the existing 213 aggregate floor. The workflow guard accepted the matrix change without any step, runner, timeout, or needs change.
+
+| Job | Before, PR 47715413172 | First cold main, 47718030601 | Warm dispatch, 47718223360 |
+|---|---:|---:|---:|
+| Build | 45s | 34s | 41s |
+| Check | 36s | 42s | 32s |
+| Library shards | 37 to 49s | 44 to 50s | 47 to 75s |
+| Integration-1 | 51s, all targets | 84s | 38s |
+| Integration-2 | not present | 81s | 43s |
+| Whole run | 65s | 101s | 90s |
+
+A new matrix key is cold until main saves its cache, so the first main push paid one cold dependency build in each shard. The warm dispatch restores those caches: integration-1 is 38 seconds and integration-2 is 43, both below the 51-second single job and at or below Build. The dispatch also runs the per-test timing pass and artifact upload on lib-1, so its 75 seconds is not a pull-request number; ordinary pull requests skip that pass.
+
+Three warm pull requests measured the split. Runs [47718503828](https://github.com/billy-enrizky/baton/actions/runs/47718503828), [47718791014](https://github.com/billy-enrizky/baton/actions/runs/47718791014), and [47718977272](https://github.com/billy-enrizky/baton/actions/runs/47718977272) finished in 69, 75, and 68 seconds, a 69-second median against the 73-second pre-split median. Their longest integration shard was 44, 47, and 52 seconds, a 47-second median against the 51-second single job. The library shards were the tail in two of the three runs at 56 and 57 seconds.
+
+Decision rule: keep while the median longest integration shard stays below the 51-second single-job baseline across at least five warm runs. Revert if the five-run median reaches 51 seconds. Three runs so far sit at 47 seconds, so the split stays while two more warm runs accumulate on later pull requests. The 65-second whole run and the one-minute median remain open. The remaining no-spend tail is the library shard compile, about 20 seconds per shard in front of a 5-second run, plus the fixed job setup; a larger runner stays the listed spend item, and a crate split that lets a shard compile less than the whole TUI is the structural alternative.
+
 # Baton CI acceptance record
 
 ## 2026-12-06 Incremental cache revert

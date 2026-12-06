@@ -288,6 +288,7 @@ fn main_result(started: Instant) -> Result<()> {
     }
     if let cli::Commands::Worktrees {
         command,
+        restore,
         clean,
         force,
         run,
@@ -324,6 +325,9 @@ fn main_result(started: Instant) -> Result<()> {
             ssh_config: baton::ssh_exec::ssh_config(),
             cwd: cwd_arg,
             create,
+            restore: restore
+                .as_ref()
+                .map(|folder| folder.to_string_lossy().to_string()),
             clean: *clean,
             force: *force,
             run: run.clone(),
@@ -2024,7 +2028,10 @@ fn main_result(started: Instant) -> Result<()> {
                 value["type"] = serde_json::json!("result");
                 println!("{}", serde_json::to_string(&value)?);
             } else if json {
-                println!("{}", serde_json::to_string_pretty(&orchestrate::to_json(&report))?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&orchestrate::to_json(&report))?
+                );
             } else {
                 println!("{}", orchestrate::render(&report));
             }
@@ -2038,12 +2045,36 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::Worktrees {
             command,
+            restore,
             clean,
             force,
             run,
             json,
             ssh: _,
         } => {
+            if let Some(folder) = restore {
+                let outcome = worktree::restore_task_folder(&folder)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "folder": folder.display().to_string(),
+                            "restored": outcome.restored,
+                            "existing": outcome.existing,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "restored {} checkout(s) in {}",
+                        outcome.restored.len(),
+                        folder.display()
+                    );
+                    for path in &outcome.restored {
+                        println!("  {path}");
+                    }
+                }
+                return Ok(());
+            }
             if let Some(cli::WorktreesCommand::Create {
                 title,
                 repo,

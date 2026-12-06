@@ -223,14 +223,29 @@ fn env_path() -> Result<Option<PathBuf>> {
 /// installed but unreadable, invalid, or symlinked file is an error so Baton
 /// fails closed instead of running without the administrator's cap.
 pub fn load() -> Result<Option<LoadedPolicy>> {
-    if let Some(path) = env_path()? {
-        return load_from(&path).map(Some);
-    }
-    let path = platform_path();
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => load_from(&path).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
+    let override_path = env_path()?;
+    load_with(&platform_path(), override_path.as_deref())
+}
+
+/// Loads one policy source. The platform file is authoritative when it exists;
+/// an override is used only when no platform file is installed. Two sources are
+/// refused so a user cannot shadow an administrator file with a weaker one.
+fn load_with(platform: &Path, override_path: Option<&Path>) -> Result<Option<LoadedPolicy>> {
+    let platform_exists = match std::fs::symlink_metadata(platform) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", platform.display()))
+        }
+    };
+    match (platform_exists, override_path) {
+        (true, Some(_)) => bail!(
+            "both {} and {POLICY_ENV} are installed; use one policy source",
+            platform.display()
+        ),
+        (true, None) => load_from(platform).map(Some),
+        (false, Some(path)) => load_from(path).map(Some),
+        (false, None) => Ok(None),
     }
 }
 
@@ -540,5 +555,33 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("single or orchestrate"));
+    }
+
+    #[test]
+    fn policy_uses_the_platform_file_and_refuses_a_second_source() {
+        let root = tempfile::tempdir().unwrap();
+        let platform = write(
+            root.path(),
+            "platform.json",
+            r#"{"schemaVersion":1,"organization":"Platform Corp","limits":{}}"#,
+        );
+        let override_path = write(
+            root.path(),
+            "override.json",
+            r#"{"schemaVersion":1,"organization":"Override Corp","limits":{}}"#,
+        );
+        let loaded = load_with(&platform, None).unwrap().unwrap();
+        assert_eq!(loaded.organization(), "Platform Corp");
+        let loaded = load_with(&root.path().join("missing.json"), Some(&override_path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.organization(), "Override Corp");
+        assert!(load_with(&platform, Some(&override_path))
+            .unwrap_err()
+            .to_string()
+            .contains("use one policy source"));
+        assert!(load_with(&root.path().join("missing.json"), None)
+            .unwrap()
+            .is_none());
     }
 }

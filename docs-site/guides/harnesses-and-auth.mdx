@@ -30,7 +30,7 @@ Choosing subscription saves the mode and starts the harness's own browser sign-i
 |---|---|
 | Claude Code | `claude auth login --claudeai` opens the subscription page. |
 | Codex | `codex login` opens the browser. |
-| Cursor | `cursor-agent login` opens the browser unless `NO_OPEN_BROWSER` disables it. |
+| Cursor | `cursor-agent login` opens the browser. Baton clears `NO_OPEN_BROWSER` for this sign-in. |
 | Grok | `grok login --oauth` forces the browser loopback flow. |
 | OpenCode | `opencode auth login` opens its provider picker first, then the browser. |
 | Antigravity | Baton answers the ACP Google sign-in request; the harness opens the browser. |
@@ -48,7 +48,7 @@ Choosing API opens an interactive source picker with `direct API key`, `Amazon B
 
 A missing key keeps the picker open with the exact variable name. `/auth` stays readable while a turn runs, and a mode change waits until the turn or orchestration ends.
 
-From a shell, run `baton auth <provider> api`.
+From a shell, run `baton auth <provider> api` for the API mode. `baton auth <provider> subscription` from an interactive terminal saves the mode and starts the same browser sign-in; a script or pipe gets the printed handoff instead.
 
 ## Sign in
 
@@ -56,7 +56,7 @@ From a shell, run `baton auth <provider> api`.
 /login
 ```
 
-`/login` runs the same browser sign-in as a subscription choice, without changing the billing mode. `/login` opens a picker for every harness; `/login <provider>` runs one directly. Baton hands the terminal to the harness, the harness opens its browser, and Baton resumes when the login exits. From a shell, run `baton login <provider>`.
+`/login` runs the same browser sign-in as a subscription choice, without changing the billing mode. `/login` opens a picker for every harness; `/login <provider>` runs one directly. Baton hands the terminal to the harness, the harness opens its browser, and Baton resumes when the login exits. From a shell, run `baton login <provider>`, or run `baton auth <provider> subscription` in an interactive terminal to save the mode and start the same sign-in.
 
 ## Find the key Baton will use
 

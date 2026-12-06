@@ -140,6 +140,29 @@ A key resolves in this order:
 
 Baton passes these modes to Claude and Codex. Cursor, Grok, OpenCode, and Antigravity keep their own permission flow.
 
+## Managed policy
+
+A machine-wide policy caps the permission mode for every user on the machine. Put one JSON file at the platform path, or set `BATON_POLICY_FILE` for a portable install:
+
+- Linux: `/etc/baton/policy.json`
+- macOS: `/Library/Application Support/Baton/policy.json`
+- Windows: `C:\ProgramData\Baton\policy.json`
+
+```json
+{
+  "schemaVersion": 1,
+  "organization": "Example Corp",
+  "supportUrl": "https://it.example.com/baton",
+  "limits": {
+    "maxPermissionMode": "acceptEdits"
+  }
+}
+```
+
+`schemaVersion` and `organization` are required. `maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. A policy without that key allows every mode. Unknown keys, an unknown schema version, an invalid cap, an empty organization, a non-http support URL, a symlink, a non-regular file, or a file over 64 KiB is refused. Baton loads the policy at startup and stops with an error instead of running without it.
+
+`/mode`, `--yolo`, and `--full-auto` cannot exceed the cap. A refused change keeps the current mode and names the organization and cap. A stored thread above the cap starts at the cap. `/mode` marks capped rows as managed. `baton policy check <file>` validates a policy and `baton policy show` prints the installed source, fingerprint, organization, and cap. The policy file is readable by local users, so do not put secrets in it.
+
 ## Roles
 
 ```json

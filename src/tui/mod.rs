@@ -729,6 +729,11 @@ enum RegistryPickerEvent {
         request: u64,
         result: Result<Vec<crate::acp_registry::RegistryAgent>, String>,
     },
+    Installed {
+        request: u64,
+        agent_id: String,
+        result: Result<crate::acp_registry::InstalledBinary, String>,
+    },
 }
 
 enum IssuePickerEvent {
@@ -1163,6 +1168,12 @@ enum Overlay {
         filtered: Vec<usize>,
         loading: bool,
         request: u64,
+        error: Option<String>,
+    },
+    RegistryInstalling {
+        request: u64,
+        agent_id: String,
+        target: String,
         error: Option<String>,
     },
     MultiPicker {
@@ -9774,38 +9785,71 @@ fn handle_key(
                     .cloned();
                 let mut next_error = None;
                 if let Some(agent) = chosen {
-                    let result = agent.config_name().and_then(|name| {
-                        agent.command().and_then(|command| {
-                            crate::config::add_configured_agent_with_env(
-                                &state.home,
-                                name,
-                                &command.program,
-                                command.args.clone(),
-                                command.env.clone(),
-                                None,
-                            )
-                            .map_err(|error| error.to_string())
-                            .map(|_| (name.to_string(), command))
-                        })
-                    });
-                    match result {
-                        Ok((name, command)) => {
-                            if let Some(key) = crate::types::ProviderKey::parse(&name) {
-                                state.new_agents.insert(key);
+                    if matches!(
+                        agent.distribution,
+                        crate::acp_registry::Distribution::Binary { .. }
+                    ) {
+                        match agent.binary_problem() {
+                            Ok((target_key, _)) => {
+                                state.registry_request = state.registry_request.wrapping_add(1);
+                                let request = state.registry_request;
+                                let agent_id = agent.id.clone();
+                                let home = state.home.clone();
+                                state.overlay = Overlay::RegistryInstalling {
+                                    request,
+                                    agent_id: agent_id.clone(),
+                                    target: target_key.to_string(),
+                                    error: None,
+                                };
+                                let sender = state.registry_picker_sender.clone();
+                                std::thread::spawn(move || {
+                                    let result =
+                                        crate::acp_registry::install_configured(&agent, &home)
+                                            .map_err(|error| error.to_string());
+                                    let _ = sender.send(RegistryPickerEvent::Installed {
+                                        request,
+                                        agent_id,
+                                        result,
+                                    });
+                                });
+                                return;
                             }
-                            state.overlay = Overlay::None;
-                            let mut preview = command.program;
-                            if !command.args.is_empty() {
-                                preview.push(' ');
-                                preview.push_str(&command.args.join(" "));
-                            }
-                            state.notice = Some(format!(
-                                "agent {name} added; restart to load\n   {}",
-                                crate::sanitize::sanitize_single_line(&preview)
-                            ));
-                            return;
+                            Err(message) => next_error = Some(message),
                         }
-                        Err(message) => next_error = Some(message),
+                    } else {
+                        let result = agent.config_name().and_then(|name| {
+                            agent.command().and_then(|command| {
+                                crate::config::add_configured_agent_with_env(
+                                    &state.home,
+                                    name,
+                                    &command.program,
+                                    command.args.clone(),
+                                    command.env.clone(),
+                                    None,
+                                )
+                                .map_err(|error| error.to_string())
+                                .map(|_| (name.to_string(), command))
+                            })
+                        });
+                        match result {
+                            Ok((name, command)) => {
+                                if let Some(key) = crate::types::ProviderKey::parse(&name) {
+                                    state.new_agents.insert(key);
+                                }
+                                state.overlay = Overlay::None;
+                                let mut preview = command.program;
+                                if !command.args.is_empty() {
+                                    preview.push(' ');
+                                    preview.push_str(&command.args.join(" "));
+                                }
+                                state.notice = Some(format!(
+                                    "agent {name} added; restart to load\n   {}",
+                                    crate::sanitize::sanitize_single_line(&preview)
+                                ));
+                                return;
+                            }
+                            Err(message) => next_error = Some(message),
+                        }
                     }
                 }
                 state.overlay = Overlay::RegistryPicker {
@@ -9830,6 +9874,24 @@ fn handle_key(
                 };
             }
         },
+        Overlay::RegistryInstalling {
+            request,
+            agent_id,
+            target,
+            error,
+        } => {
+            if error.is_some() && matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!("agent {agent_id} was not installed"));
+            } else {
+                state.overlay = Overlay::RegistryInstalling {
+                    request,
+                    agent_id,
+                    target,
+                    error,
+                };
+            }
+        }
         Overlay::AgentAdd(AgentAddForm {
             step,
             mut name,
@@ -13746,35 +13808,71 @@ fn apply_grep_picker_event(state: &mut TuiState, event: GrepPickerEvent) {
 }
 
 fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent) {
-    let RegistryPickerEvent::Loaded { request, result } = event;
-    let Overlay::RegistryPicker {
-        request: current,
-        agents,
-        filtered,
-        selected,
-        loading,
-        error,
-        ..
-    } = &mut state.overlay
-    else {
-        return;
-    };
-    if *current != request {
-        return;
-    }
-    *loading = false;
-    match result {
-        Ok(loaded) => {
-            *filtered = crate::acp_registry::search_indices(
-                &loaded,
-                "",
-                crate::acp_registry::MAX_SEARCH_LIMIT,
-            );
-            *selected = 0;
-            *agents = loaded;
-            *error = None;
+    match event {
+        RegistryPickerEvent::Loaded { request, result } => {
+            let Overlay::RegistryPicker {
+                request: current,
+                agents,
+                filtered,
+                selected,
+                loading,
+                error,
+                ..
+            } = &mut state.overlay
+            else {
+                return;
+            };
+            if *current != request {
+                return;
+            }
+            *loading = false;
+            match result {
+                Ok(loaded) => {
+                    *filtered = crate::acp_registry::search_indices(
+                        &loaded,
+                        "",
+                        crate::acp_registry::MAX_SEARCH_LIMIT,
+                    );
+                    *selected = 0;
+                    *agents = loaded;
+                    *error = None;
+                }
+                Err(message) => *error = Some(message),
+            }
         }
-        Err(message) => *error = Some(message),
+        RegistryPickerEvent::Installed {
+            request,
+            agent_id,
+            result,
+        } => {
+            let Overlay::RegistryInstalling {
+                request: current,
+                agent_id: current_id,
+                error,
+                ..
+            } = &mut state.overlay
+            else {
+                return;
+            };
+            if *current != request || *current_id != agent_id {
+                return;
+            }
+            match result {
+                Ok(installed) => {
+                    if let Some(key) = crate::types::ProviderKey::parse(&agent_id) {
+                        state.new_agents.insert(key);
+                    }
+                    let program = crate::sanitize::sanitize_single_line(
+                        &installed.program.display().to_string(),
+                    );
+                    state.overlay = Overlay::None;
+                    state.notice = Some(format!(
+                        "agent {agent_id} installed; restart to load\n   {program}"
+                    ));
+                }
+                Err(message) => *error = Some(message),
+            }
+        }
     }
 }
 
@@ -20064,6 +20162,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => switch_targets(state).len() + 4,
             Overlay::RegistryPicker { filtered, .. } => filtered.len().min(8) + 6,
+            Overlay::RegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
             Overlay::MultiPicker { prompt, .. } => {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
@@ -20285,6 +20384,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 draw_switch_picker(frame, chunks[2], state, *selected)
             }
             Overlay::RegistryPicker { .. } => draw_registry_picker(frame, chunks[2], state),
+            Overlay::RegistryInstalling {
+                agent_id,
+                target,
+                error,
+                ..
+            } => draw_registry_installing(frame, chunks[2], agent_id, target, error.as_deref()),
             Overlay::MultiPicker {
                 selected,
                 chosen,
@@ -21409,7 +21514,7 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
         return;
     };
     let mut lines: Vec<Line> = vec![Line::styled(
-        "ACP Registry | type to filter | enter add | esc close",
+        "ACP Registry | type to filter | enter add or install | esc close",
         Style::default().fg(COLORS.muted),
     )];
     lines.push(Line::from(vec![
@@ -21452,9 +21557,15 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
                 continue;
             };
             let cursor = if row == *selected { "❯" } else { " " };
-            let status = match agent.command() {
-                Ok(_) => "importable".to_string(),
-                Err(problem) => format!("not importable: {problem}"),
+            let status = match &agent.distribution {
+                crate::acp_registry::Distribution::Binary { .. } => match agent.binary_problem() {
+                    Ok((key, _)) => format!("binary {key}: enter installs"),
+                    Err(problem) => format!("not importable: {problem}"),
+                },
+                _ => match agent.command() {
+                    Ok(_) => "importable".to_string(),
+                    Err(problem) => format!("not importable: {problem}"),
+                },
             };
             let style = if row == *selected {
                 Style::default()
@@ -21477,9 +21588,57 @@ fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
         }
     }
     lines.push(Line::styled(
-        "npx/uvx entries add a configured agent; binary entries need an installer",
+        "npx/uvx entries add a configured agent; binary entries install after SHA-256",
         Style::default().fg(COLORS.muted),
     ));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_registry_installing(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    agent_id: &str,
+    target: &str,
+    error: Option<&str>,
+) {
+    let mut lines = vec![
+        Line::styled(
+            "ACP Registry install | verifies SHA-256 before extraction",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!(
+                "{} | {}",
+                crate::sanitize::sanitize_single_line(agent_id),
+                crate::sanitize::sanitize_single_line(target)
+            ),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+        lines.push(Line::styled(
+            "esc closes; no configured agent was added",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "downloading, verifying, and extracting...",
+            Style::default().fg(COLORS.text),
+        ));
+        lines.push(Line::styled(
+            "the TUI stays live; please wait",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -39220,7 +39379,12 @@ JSON
                     env,
                 },
             ),
-            sample_registry_agent("binary-only", Distribution::Binary),
+            sample_registry_agent(
+                "binary-only",
+                Distribution::Binary {
+                    targets: std::collections::BTreeMap::new(),
+                },
+            ),
         ]);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         for character in "alp".chars() {
@@ -39265,20 +39429,152 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         state.overlay = registry_picker_for(vec![sample_registry_agent(
             "binary-only",
-            Distribution::Binary,
+            Distribution::Binary {
+                targets: std::collections::BTreeMap::new(),
+            },
         )]);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         match &state.overlay {
-            Overlay::RegistryPicker { error, .. } => assert!(error
-                .as_deref()
-                .unwrap_or("")
-                .contains("binary install is not supported")),
+            Overlay::RegistryPicker { error, .. } => {
+                assert!(error.as_deref().unwrap_or("").contains("no binary release"))
+            }
             _ => panic!("expected the registry picker to stay open"),
         }
         assert!(crate::config::configured_agents(home.path())
             .unwrap()
             .is_empty());
+    }
+
+    fn binary_registry_agent() -> crate::acp_registry::RegistryAgent {
+        use crate::acp_registry::{BinaryTarget, Distribution};
+        let key = crate::acp_registry::current_platform_target().unwrap();
+        let mut targets = std::collections::BTreeMap::new();
+        targets.insert(
+            key.to_string(),
+            BinaryTarget {
+                archive: "http://127.0.0.1:9/agent.tar.gz".to_string(),
+                cmd: "bin/agent".to_string(),
+                args: vec!["--acp".to_string()],
+                env: std::collections::BTreeMap::new(),
+                sha256: Some("0".repeat(64)),
+            },
+        );
+        sample_registry_agent("binary-agent", Distribution::Binary { targets })
+    }
+
+    #[test]
+    fn registry_picker_enter_starts_a_binary_install() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = registry_picker_for(vec![binary_registry_agent()]);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match state.overlay {
+            Overlay::RegistryInstalling {
+                agent_id,
+                target,
+                error: None,
+                ..
+            } => {
+                assert_eq!(agent_id, "binary-agent");
+                assert_eq!(
+                    target,
+                    crate::acp_registry::current_platform_target().unwrap()
+                );
+            }
+            _ => panic!("expected the install overlay"),
+        }
+    }
+
+    #[test]
+    fn registry_install_event_closes_the_overlay_and_marks_the_new_agent() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let key = crate::acp_registry::current_platform_target().unwrap();
+        let directory = home
+            .path()
+            .join("acp-registry/binary-agent/1.2.3")
+            .join(key);
+        state.overlay = Overlay::RegistryInstalling {
+            request: 4,
+            agent_id: "binary-agent".into(),
+            target: key.into(),
+            error: None,
+        };
+        apply_registry_picker_event(
+            &mut state,
+            RegistryPickerEvent::Installed {
+                request: 4,
+                agent_id: "binary-agent".into(),
+                result: Ok(crate::acp_registry::InstalledBinary {
+                    directory: directory.clone(),
+                    program: directory.join("bin/agent"),
+                    args: vec!["--acp".into()],
+                    env: std::collections::BTreeMap::new(),
+                    target: key,
+                }),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .new_agents
+            .contains(&crate::types::ProviderKey::parse("binary-agent").unwrap()));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent binary-agent installed"));
+    }
+
+    #[test]
+    fn registry_install_event_keeps_the_overlay_open_with_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::RegistryInstalling {
+            request: 4,
+            agent_id: "binary-agent".into(),
+            target: "linux-x86_64".into(),
+            error: None,
+        };
+        apply_registry_picker_event(
+            &mut state,
+            RegistryPickerEvent::Installed {
+                request: 4,
+                agent_id: "binary-agent".into(),
+                result: Err("archive sha256 mismatch".into()),
+            },
+        );
+        match state.overlay {
+            Overlay::RegistryInstalling { error, .. } => {
+                assert_eq!(error.as_deref(), Some("archive sha256 mismatch"))
+            }
+            _ => panic!("expected the install overlay"),
+        }
+    }
+
+    #[test]
+    fn registry_install_overlay_names_the_agent_and_the_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::RegistryInstalling {
+            request: 4,
+            agent_id: "binary-agent".into(),
+            target: "linux-x86_64".into(),
+            error: None,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("ACP Registry install"), "{text}");
+        assert!(text.contains("binary-agent"), "{text}");
+        assert!(
+            text.contains("downloading, verifying, and extracting"),
+            "{text}"
+        );
+        assert!(text.contains("TUI stays live"), "{text}");
     }
 
     #[test]

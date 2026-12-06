@@ -429,7 +429,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | Command | What it does |
 |---|---|
 | `/help` | Show common paths; `/help all` opens the full command list |
-| `/switch` | Pick a harness, then a model, for this thread; `a` adds a configured ACP agent and marks it `restart to load` |
+| `/switch` | Pick a harness, then a model, for this thread; `a` adds a configured ACP agent, `s` searches the ACP Registry, Enter imports an npx or uvx entry or installs a verified binary entry after SHA-256, and a new agent is marked `restart to load` |
 | `/model` | Pick a model for the current harness |
 | `/effort` | Pick a reasoning effort on Codex or Claude; `/effort default` clears it |
 | `/mode` | Pick a permission mode for harnesses that support it: `default`, `acceptEdits`, `bypassPermissions`, or `plan`. An ACP harness applies an explicit mode before the prompt, and a failed default reset after a known non-default mode is refused |

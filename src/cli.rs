@@ -741,6 +741,16 @@ pub fn login_command(provider: ProviderId) -> Option<Vec<&'static str>> {
     }
 }
 
+/// Environment variables a harness reads to suppress its own browser window.
+/// Baton removes them for the sign-in child, so a subscription choice always
+/// opens the browser the harness documents.
+pub fn login_env_removals(provider: ProviderId) -> &'static [&'static str] {
+    match provider {
+        ProviderId::Cursor => &["NO_OPEN_BROWSER"],
+        _ => &[],
+    }
+}
+
 /// The browser step each harness owns during sign-in. The TUI names this in
 /// `/auth` and `/login`, so a subscription choice never hides the handoff.
 pub fn login_browser_note(provider: ProviderId) -> &'static str {
@@ -1286,6 +1296,15 @@ mod tests {
             login_browser_note(ProviderId::OpenCode),
             "provider picker, then browser"
         );
+        assert_eq!(login_env_removals(ProviderId::Cursor), ["NO_OPEN_BROWSER"]);
+        for provider in ProviderId::all() {
+            if *provider != ProviderId::Cursor {
+                assert!(
+                    login_env_removals(*provider).is_empty(),
+                    "{provider} must keep its environment"
+                );
+            }
+        }
     }
 
     #[test]

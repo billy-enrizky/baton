@@ -195,7 +195,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
-    ("/sessions", "resume a Claude, Codex, or OpenCode session in a new thread"),
+    ("/sessions", "resume a Claude, Codex, Cursor, or OpenCode session in a new thread"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -5857,7 +5857,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
-        ("/sessions", _) => Some("sessions [claude|codex|opencode]"),
+        ("/sessions", _) => Some("sessions [claude|codex|cursor|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
@@ -6531,6 +6531,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             for (provider, description) in [
                 ("claude", "import a Claude Code session"),
                 ("codex", "import a Codex session"),
+                ("cursor", "import a Cursor session"),
                 ("opencode", "import an OpenCode session"),
             ] {
                 push_suggestion(&mut suggestions, command, provider, description);
@@ -18643,27 +18644,30 @@ fn handle_command(
                 (None, _) => None,
                 (Some("claude"), 1) => Some(ProviderId::Claude),
                 (Some("codex"), 1) => Some(ProviderId::Codex),
+                (Some("cursor"), 1) => Some(ProviderId::Cursor),
                 (Some("opencode"), 1) => Some(ProviderId::OpenCode),
                 (Some(other), 1) => {
                     state.notice = Some(format!(
-                        "use /sessions, /sessions claude, /sessions codex, or /sessions opencode, not {other}"
+                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, or /sessions opencode, not {other}"
                     ));
                     return;
                 }
                 _ => {
-                    state.notice = Some("use /sessions [claude|codex|opencode]".into());
+                    state.notice = Some("use /sessions [claude|codex|cursor|opencode]".into());
                     return;
                 }
             };
             let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
             let codex_sessions = crate::paths::codex_global_home().join("sessions");
+            let cursor_home = crate::paths::cursor_global_home();
             let scanned = {
                 let guard = store.lock().unwrap();
                 let opencode = crate::scanner::opencode_binary();
-                crate::scanner::recent_sessions_with_opencode(
+                crate::scanner::recent_sessions_with_native(
                     &guard,
                     &claude_projects,
                     &codex_sessions,
+                    Some(&cursor_home),
                     Some(opencode.as_str()),
                     provider,
                     SESSIONS_PICKER_LIMIT,
@@ -18671,7 +18675,7 @@ fn handle_command(
             };
             match scanned {
                 Ok(sessions) if sessions.is_empty() => {
-                    state.notice = Some("no unimported Claude or Codex sessions".into());
+                    state.notice = Some("no unimported sessions".into());
                 }
                 Ok(sessions) => {
                     state.overlay = Overlay::SessionsPicker {
@@ -30758,7 +30762,7 @@ mod tests {
         state.input = "/sessions ".to_string();
         assert_eq!(
             first_args(&suggestions_for(&state), "/sessions"),
-            vec!["claude", "codex", "opencode"]
+            vec!["claude", "codex", "cursor", "opencode"]
         );
     }
 

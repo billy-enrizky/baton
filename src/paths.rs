@@ -34,6 +34,18 @@ pub fn codex_global_home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex")
 }
 
+pub fn cursor_global_home() -> PathBuf {
+    if let Ok(cursor_home) = std::env::var("CURSOR_HOME") {
+        let trimmed = cursor_home.trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".cursor")
+}
+
 pub fn opencode_global_config_dir() -> PathBuf {
     if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = config_home.trim().to_string();

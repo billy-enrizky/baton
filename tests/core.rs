@@ -1248,6 +1248,116 @@ fn task_cli_runs_a_trusted_setup_in_the_new_worktree() {
 }
 
 #[cfg(unix)]
+fn setup_repository(command: &str) -> tempfile::TempDir {
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "task@example.com"]);
+    git(&["config", "user.name", "task"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("README.md"), "# task\n").unwrap();
+    std::fs::write(
+        repo.path().join("baton.json"),
+        serde_json::json!({ "worktree": { "setup": [command] } }).to_string(),
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    repo
+}
+
+#[cfg(unix)]
+fn run_worktrees_create(home: &Path, repos: &[&Path]) -> std::process::Output {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_baton"));
+    command.args(["worktrees", "create", "Task", "--json"]);
+    for repo in repos {
+        command.args(["--repo", repo.to_str().unwrap()]);
+    }
+    command.env("BATON_HOME", home).output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_create_runs_each_trusted_setup_in_its_checkout() {
+    let first = setup_repository("printf first > from-task-folder.txt");
+    let second = setup_repository("printf second > from-task-folder.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), first.path());
+    trust_task_project(home.path(), second.path());
+
+    let output = run_worktrees_create(home.path(), &[first.path(), second.path()]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let repositories = value["repositories"].as_array().unwrap();
+    for (index, expected) in ["first", "second"].iter().enumerate() {
+        let checkout = Path::new(repositories[index]["path"].as_str().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("from-task-folder.txt")).unwrap(),
+            *expected
+        );
+        assert_eq!(value["setup"][index]["status"], "completed");
+    }
+
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    for repo in [first.path(), second.path()] {
+        let root = baton::worktree::project_identity_root(repo)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            audit.iter().any(|event| {
+                event.action == "project.setup"
+                    && event.actor == "local_cli"
+                    && event.result == "completed"
+                    && event.target.as_deref() == Some(root.as_str())
+            }),
+            "{root}: {audit:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_create_stops_after_a_failed_repository_setup() {
+    let first = setup_repository("exit 7");
+    let second = setup_repository("printf second > from-task-folder.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), first.path());
+    trust_task_project(home.path(), second.path());
+
+    let output = run_worktrees_create(home.path(), &[first.path(), second.path()]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("repository setup failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let repositories = value["repositories"].as_array().unwrap();
+    assert_eq!(value["setup"][0]["status"], "failed");
+    assert_eq!(value["setup"][1]["status"], "skipped");
+    assert_eq!(value["setup"][1]["reason"], "not_run");
+    let second_checkout = Path::new(repositories[1]["path"].as_str().unwrap());
+    assert!(!second_checkout.join("from-task-folder.txt").exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn task_cli_skips_an_untrusted_setup_config() {
     let (repo, gh, _root) = task_cli_fixture("printf cli > should-not-run.txt");

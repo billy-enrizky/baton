@@ -19,7 +19,13 @@ Same commit, same workflow, first run cold and rerun warm:
 
 The earlier run [47588333948](https://github.com/billy-enrizky/baton/actions/runs/47588333948) measured the library shards at 49 to 62 seconds cold and 29 to 35 seconds warm, and the integration job at 47 seconds cold. The remaining variance is runner queue and setup. The warm critical path is about 45 seconds of job work plus Changes and Verify. The library test cache is about 353 MB.
 
-The cache is saved only by `lib-1`, `integration`, and `build`, so the shards do not race for one key. The keys are per kind, OS, architecture, and commit, with a rolling restore key. `ci/selftest.sh` passes with the new steps, and the workflow dispatch run [47588982469](https://github.com/billy-enrizky/baton/actions/runs/47588982469) passed every job on both the cold and warm run.
+The cache is saved only by `lib-1`, `integration`, `build`, and `check`, so the jobs do not race for one key. The keys are per kind, OS, architecture, and commit, with a rolling restore key. `ci/selftest.sh` passes with the new steps, and the workflow dispatch run [47588982469](https://github.com/billy-enrizky/baton/actions/runs/47588982469) passed every job on both the cold and warm run.
+
+The aggregate library floor now lives in four per-shard floors of 363 each. Each shard enforces its own floor in `test-inventory.sh`, the sum is checked by `ci/selftest.sh`, and the four sum to the existing aggregate floor of 1,452. The count upload, the `Verify` checkout, and the artifact download are gone. Dispatch run [47591553833](https://github.com/billy-enrizky/baton/actions/runs/47591553833) measured Changes at 5 seconds, Build at 25, Check at 40, the library shards at 35 to 45, integration at 35, and Verify at 5.
+
+The Check job now has its own incremental cache. Dispatch run [47592143736](https://github.com/billy-enrizky/baton/actions/runs/47592143736) measured Check at 53 seconds cold and 37 seconds warm on the same commit, with the warm test shards at 25 to 43 seconds and Build at 33.
+
+The first real code pull request after the shard change, run [47592630854](https://github.com/billy-enrizky/baton/actions/runs/47592630854), finished in 64 seconds with Changes 6, Build 36, Check 39, the library shards 31 to 46, integration 43, and Verify 4. Its only failure was the intentional `Selection guard` rejection of the workflow change. The job critical path is about 56 seconds, so the 60-second median is close but is not yet proven across a 20-run window; runner queue and the Changes job remain the remaining no-spend targets.
 
 ## Spend and account items not enabled
 

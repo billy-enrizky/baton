@@ -274,6 +274,7 @@ pub struct SshChat {
     pub claude_home: Option<String>,
     pub codex_home: Option<String>,
     pub cursor_home: Option<String>,
+    pub grok_home: Option<String>,
     pub prompt: Option<String>,
 }
 
@@ -301,6 +302,7 @@ impl SshChat {
         push_option(&mut argv, "--claude-home", self.claude_home.as_deref());
         push_option(&mut argv, "--codex-home", self.codex_home.as_deref());
         push_option(&mut argv, "--cursor-home", self.cursor_home.as_deref());
+        push_option(&mut argv, "--grok-home", self.grok_home.as_deref());
         if let Some(prompt) = self.prompt.as_deref() {
             argv.push("--".to_string());
             argv.push(prompt.to_string());
@@ -625,6 +627,7 @@ mod tests {
             claude_home: None,
             codex_home: None,
             cursor_home: None,
+            grok_home: None,
             prompt: prompt.map(str::to_string),
         }
     }
@@ -640,6 +643,7 @@ mod tests {
             yolo: true,
             claude_home: Some("/home/u/.claude".to_string()),
             cursor_home: Some("/home/u/.cursor".to_string()),
+            grok_home: Some("/home/u/.grok".to_string()),
             ..chat(Some("say hi"))
         };
         assert_eq!(
@@ -663,6 +667,8 @@ mod tests {
                 "/home/u/.claude",
                 "--cursor-home",
                 "/home/u/.cursor",
+                "--grok-home",
+                "/home/u/.grok",
                 "--",
                 "say hi",
             ]

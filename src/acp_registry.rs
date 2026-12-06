@@ -378,11 +378,20 @@ pub fn search<'a>(
     query: &str,
     limit: usize,
 ) -> Vec<&'a RegistryAgent> {
+    search_indices(agents, query, limit)
+        .into_iter()
+        .filter_map(|index| agents.get(index))
+        .collect()
+}
+
+/// Search results as indices into the input, for a picker that owns the rows.
+pub fn search_indices(agents: &[RegistryAgent], query: &str, limit: usize) -> Vec<usize> {
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
     let query = query.trim().to_ascii_lowercase();
-    let mut matches: Vec<(u8, &RegistryAgent)> = agents
+    let mut matches: Vec<(u8, usize)> = agents
         .iter()
-        .filter_map(|agent| {
+        .enumerate()
+        .filter_map(|(index, agent)| {
             let id = agent.id.to_ascii_lowercase();
             let name = agent.name.to_ascii_lowercase();
             let description = agent.description.to_ascii_lowercase();
@@ -401,10 +410,12 @@ pub fn search<'a>(
             } else {
                 return None;
             };
-            Some((rank, agent))
+            Some((rank, index))
         })
         .collect();
-    matches.sort_by(|(left_rank, left), (right_rank, right)| {
+    matches.sort_by(|(left_rank, left_index), (right_rank, right_index)| {
+        let left = &agents[*left_index];
+        let right = &agents[*right_index];
         left_rank
             .cmp(right_rank)
             .then_with(|| {
@@ -417,8 +428,14 @@ pub fn search<'a>(
     matches
         .into_iter()
         .take(limit)
-        .map(|(_, agent)| agent)
+        .map(|(_, index)| index)
         .collect()
+}
+
+/// The registry URL used by the TUI. The environment override exists for
+/// scripted probes; production uses the official HTTPS index.
+pub fn registry_url() -> String {
+    std::env::var("BATON_ACP_REGISTRY_URL").unwrap_or_else(|_| DEFAULT_REGISTRY_URL.to_string())
 }
 
 #[cfg(test)]
@@ -538,6 +555,9 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].name, "Alpha");
         assert_eq!(results[1].name, "Beta");
+        let indices = search_indices(&index.agents, "alpha", 10);
+        assert_eq!(indices.len(), 1);
+        assert_eq!(index.agents[indices[0]].id, "alpha-acp");
     }
 
     #[test]

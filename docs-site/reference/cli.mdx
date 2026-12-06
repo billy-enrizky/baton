@@ -46,6 +46,7 @@ baton status [-t id] [--json]
 baton activity [-t id] [--json]
 baton turns [-t id] [--json]
 baton agents -t <thread-id> [--json]
+baton registry [query] [--json] [--limit N] [--url <url>]
 baton usage [--by day|model|provider] [--json]
 baton search <query> [--all] [--json]
 baton doctor [--json]
@@ -299,6 +300,8 @@ baton bench startup [--json] [--repeat N]
 baton completions <shell>
 baton update
 ```
+
+`baton registry` searches the public ACP Registry for an agent. It reads at most 1 MiB, requires HTTPS except for a localhost test URL, accepts at most 512 agents, and refuses a package that does not name an exact version. `npx` and `uvx` entries show the exact command Baton would run; a binary-only entry stays listed with a named reason until binary installation exists. `--json` reports `id`, `name`, `version`, `description`, `distribution`, `importable`, `problem`, `command`, `args`, and `env`.
 
 `baton import` scans the Claude Code and Codex transcript directories and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
 

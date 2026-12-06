@@ -1535,6 +1535,171 @@ fn worktrees_ship_stops_before_later_checkouts_after_a_failure() {
 }
 
 #[cfg(unix)]
+fn fake_pr_gh(root: &Path, fail_marker: bool) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let gh = root.join("fake-gh-pr");
+    let create = if fail_marker {
+        r#"    if [ -f "$PWD/fail-here" ]; then printf 'create failed\n' >&2; exit 1; fi
+    printf 'https://github.com/example/repo/pull/42\n'
+    exit 0"#
+    } else {
+        r#"    printf 'https://github.com/example/repo/pull/42\n'
+    exit 0"#
+    };
+    std::fs::write(
+        &gh,
+        format!(
+            r#"#!/bin/sh
+set -eu
+case "$1 $2" in
+  "repo view")
+    printf '%s\n' '{{"defaultBranchRef":{{"name":"main"}},"nameWithOwner":"example/repo"}}'
+    exit 0
+    ;;
+  "pr view")
+    printf 'no pull requests found for branch\n' >&2
+    exit 1
+    ;;
+  "pr create")
+{create}
+    ;;
+esac
+exit 1
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    gh
+}
+
+#[cfg(unix)]
+fn create_pr_task_folder(
+    home: &Path,
+    first: &Path,
+    second: &Path,
+) -> (serde_json::Value, std::path::PathBuf) {
+    let created = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "worktrees",
+            "create",
+            "PR task",
+            "--repo",
+            first.to_str().unwrap(),
+            "--repo",
+            second.to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home)
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let folder = std::path::PathBuf::from(record["path"].as_str().unwrap());
+    let branch = record["branch"].as_str().unwrap().to_string();
+    for repository in record["repositories"].as_array().unwrap() {
+        let checkout = Path::new(repository["path"].as_str().unwrap());
+        std::fs::write(checkout.join("pr.txt"), "pr\n").unwrap();
+        for args in [
+            ["add", "."].as_slice(),
+            ["commit", "-qm", "Add pr"].as_slice(),
+        ] {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(checkout)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", checkout.display());
+        }
+        let output = std::process::Command::new("git")
+            .args(["push", "-q", "origin", branch.as_str()])
+            .current_dir(checkout)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", checkout.display());
+    }
+    (record, folder)
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_pr_opens_one_pull_request_per_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (first, _) = ship_repository(root.path(), "first");
+    let (second, _) = ship_repository(root.path(), "second");
+    let (record, folder) = create_pr_task_folder(home.path(), first.path(), second.path());
+    let gh = fake_pr_gh(root.path(), false);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "pr", folder.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .env("BATON_GH_BIN", &gh)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "created");
+    assert_eq!(value["repositories"].as_array().unwrap().len(), 2);
+    for row in value["repositories"].as_array().unwrap() {
+        assert_eq!(row["status"], "created");
+        assert_eq!(row["url"], "https://github.com/example/repo/pull/42");
+    }
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|event| event.action == "git.pr" && event.actor == "local_cli")
+            .count(),
+        2,
+        "{audit:?}"
+    );
+    assert_eq!(
+        record["branch"].as_str().unwrap(),
+        value["branch"].as_str().unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_pr_stops_after_a_failed_create() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (first, _) = ship_repository(root.path(), "first");
+    let (second, _) = ship_repository(root.path(), "second");
+    let (record, folder) = create_pr_task_folder(home.path(), first.path(), second.path());
+    let first_checkout = std::path::Path::new(record["repositories"][0]["path"].as_str().unwrap());
+    std::fs::write(first_checkout.join("fail-here"), "fail\n").unwrap();
+    let gh = fake_pr_gh(root.path(), true);
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "pr", folder.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .env("BATON_GH_BIN", &gh)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("pull request creation failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["repositories"][0]["status"], "failed");
+    assert_eq!(value["repositories"][1]["status"], "not run");
+}
+
+#[cfg(unix)]
 #[test]
 fn task_cli_skips_an_untrusted_setup_config() {
     let (repo, gh, _root) = task_cli_fixture("printf cli > should-not-run.txt");

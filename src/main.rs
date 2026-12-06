@@ -303,13 +303,13 @@ fn main_result(started: Instant) -> Result<()> {
             .cwd
             .clone()
             .unwrap_or_else(|| cwd.to_string_lossy().to_string());
-        let create = command.as_ref().map(|command| match command {
+        let create = command.as_ref().and_then(|command| match command {
             cli::WorktreesCommand::Create {
                 title,
                 repo,
                 branch,
                 json,
-            } => baton::ssh_exec::SshWorktreeCreate {
+            } => Some(baton::ssh_exec::SshWorktreeCreate {
                 title: title.clone(),
                 repo: repo
                     .iter()
@@ -317,7 +317,20 @@ fn main_result(started: Instant) -> Result<()> {
                     .collect(),
                 branch: branch.clone(),
                 json: *json,
-            },
+            }),
+            cli::WorktreesCommand::RenameBranch { .. } => None,
+        });
+        let rename = command.as_ref().and_then(|command| match command {
+            cli::WorktreesCommand::RenameBranch {
+                folder,
+                branch,
+                json,
+            } => Some(baton::ssh_exec::SshWorktreeRename {
+                folder: folder.to_string_lossy().to_string(),
+                branch: branch.clone(),
+                json: *json,
+            }),
+            cli::WorktreesCommand::Create { .. } => None,
         });
         let remote = baton::ssh_exec::SshWorktrees {
             host: host.clone(),
@@ -325,6 +338,7 @@ fn main_result(started: Instant) -> Result<()> {
             ssh_config: baton::ssh_exec::ssh_config(),
             cwd: cwd_arg,
             create,
+            rename,
             restore: restore
                 .as_ref()
                 .map(|folder| folder.to_string_lossy().to_string()),
@@ -2071,6 +2085,23 @@ fn main_result(started: Instant) -> Result<()> {
                     );
                     for path in &outcome.restored {
                         println!("  {path}");
+                    }
+                }
+                return Ok(());
+            }
+            if let Some(cli::WorktreesCommand::RenameBranch {
+                folder,
+                branch,
+                json,
+            }) = command
+            {
+                let record = worktree::rename_task_folder_branch(&folder, &branch)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&record)?);
+                } else {
+                    println!("renamed {} to {}", record.path, record.branch);
+                    for repository in &record.repositories {
+                        println!("  {} -> {}", repository.source, repository.path);
                     }
                 }
                 return Ok(());

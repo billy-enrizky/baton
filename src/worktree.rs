@@ -1299,6 +1299,113 @@ fn rollback_restored(created: &[TaskFolderRepository]) -> Vec<String> {
     failures
 }
 
+/// Renames the task branch in every checkout of a ready task folder and then
+/// records the new name in the marker. Every repository is checked before any
+/// rename, and a late failure renames the earlier checkouts back.
+pub fn rename_task_folder_branch(folder: &Path, branch: &str) -> Result<TaskFolderRecord> {
+    let folder = folder
+        .canonicalize()
+        .with_context(|| format!("task folder not found: {}", folder.display()))?;
+    let mut record = match read_task_folder(&folder) {
+        None => bail!("not a task folder: {}", folder.display()),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(record)) => record,
+    };
+    if record.state != TASK_FOLDER_READY {
+        bail!(
+            "task folder is {}; use worktrees --clean to remove it",
+            record.state
+        );
+    }
+    let recorded_path = Path::new(&record.path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&record.path));
+    if recorded_path != folder {
+        bail!("task folder moved; rename it from {}", record.path);
+    }
+    let branch = branch.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        bail!("new branch must be a non-empty branch name");
+    }
+    if branch == record.branch {
+        bail!("task folder is already on {branch}");
+    }
+    let first_source = record
+        .repositories
+        .first()
+        .map(|repository| Path::new(&repository.source))
+        .context("a task folder needs at least one repository")?;
+    git(first_source, &["check-ref-format", "--branch", branch])
+        .with_context(|| format!("invalid branch {branch:?}"))?;
+    for repository in &record.repositories {
+        let source = repo_root(Path::new(&repository.source))
+            .with_context(|| format!("source repository {}", repository.source))?;
+        let path = Path::new(&repository.path);
+        if !path.is_dir() {
+            bail!(
+                "checkout {} is missing; run worktrees --restore before renaming",
+                repository.path
+            );
+        }
+        let current = git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+        if current != record.branch {
+            bail!(
+                "checkout {} is on {current:?}, not {:?}; refusing to rename",
+                repository.path,
+                record.branch
+            );
+        }
+        if git(
+            &source,
+            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_ok()
+        {
+            bail!("branch {branch} already exists in {}", repository.source);
+        }
+    }
+    let old_branch = record.branch.clone();
+    let mut renamed: Vec<TaskFolderRepository> = Vec::new();
+    for repository in &record.repositories {
+        match git(Path::new(&repository.path), &["branch", "-m", branch]) {
+            Ok(_) => renamed.push(repository.clone()),
+            Err(error) => {
+                let failures = rollback_renamed(&old_branch, &renamed);
+                let note = if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("; rollback incomplete: {}", failures.join("; "))
+                };
+                bail!(
+                    "cannot rename the branch in {}: {error}{note}",
+                    repository.path
+                );
+            }
+        }
+    }
+    record.branch = branch.to_string();
+    if let Err(error) = write_task_folder_marker(&folder, &record) {
+        let failures = rollback_renamed(&old_branch, &renamed);
+        let note = if failures.is_empty() {
+            String::new()
+        } else {
+            format!("; rollback incomplete: {}", failures.join("; "))
+        };
+        bail!("cannot record the renamed branch: {error}{note}");
+    }
+    Ok(record)
+}
+
+fn rollback_renamed(old_branch: &str, renamed: &[TaskFolderRepository]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for repository in renamed {
+        if let Err(error) = git(Path::new(&repository.path), &["branch", "-m", old_branch]) {
+            failures.push(format!("{}: {error}", repository.path));
+        }
+    }
+    failures
+}
+
 /// Dirty and merged status for the whole task folder. A missing checkout, an
 /// unfinished marker, or a branch that is not an ancestor of its source's
 /// current branch makes the folder ineligible for an unforced clean.
@@ -1594,11 +1701,7 @@ mod tests {
             )
             .unwrap();
         }
-        git(
-            second.path(),
-            &["branch", "-D", &record.branch],
-        )
-        .unwrap();
+        git(second.path(), &["branch", "-D", &record.branch]).unwrap();
         let error = restore_task_folder(Path::new(&record.path))
             .unwrap_err()
             .to_string();
@@ -1610,6 +1713,153 @@ mod tests {
                 .matches("worktree ")
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn task_folder_branch_rename_updates_every_checkout_and_the_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-rename-1",
+            "Rename task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let old_branch = record.branch.clone();
+        let renamed = rename_task_folder_branch(Path::new(&record.path), "feat/renamed").unwrap();
+        assert_eq!(renamed.branch, "feat/renamed");
+        for repository in &renamed.repositories {
+            assert_eq!(
+                git(
+                    Path::new(&repository.path),
+                    &["rev-parse", "--abbrev-ref", "HEAD"]
+                )
+                .unwrap(),
+                "feat/renamed"
+            );
+            assert!(git(
+                Path::new(&repository.source),
+                &["rev-parse", "--verify", &format!("refs/heads/{old_branch}")],
+            )
+            .is_err());
+            assert_eq!(
+                git(
+                    Path::new(&repository.source),
+                    &["rev-parse", "--verify", "refs/heads/feat/renamed"]
+                )
+                .unwrap()
+                .trim(),
+                git(Path::new(&repository.path), &["rev-parse", "HEAD"])
+                    .unwrap()
+                    .trim()
+            );
+        }
+        let stored = read_task_folder(Path::new(&record.path)).unwrap().unwrap();
+        assert_eq!(stored.branch, "feat/renamed");
+        let error = rename_task_folder_branch(Path::new(&record.path), "feat/renamed").unwrap_err();
+        assert!(error.to_string().contains("already on"), "{error}");
+    }
+
+    #[test]
+    fn task_folder_branch_rename_refuses_a_missing_checkout_or_existing_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-rename-2",
+            "Refuse rename",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let old_branch = record.branch.clone();
+        let missing = record.repositories[1].clone();
+        git(
+            Path::new(&missing.source),
+            &["worktree", "remove", "--force", &missing.path],
+        )
+        .unwrap();
+        let error = rename_task_folder_branch(Path::new(&record.path), "feat/blocked")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("restore before renaming"), "{error}");
+        restore_task_folder(Path::new(&record.path)).unwrap();
+        git(first.path(), &["branch", "feat/taken"]).unwrap();
+        let error = rename_task_folder_branch(Path::new(&record.path), "feat/taken")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("already exists"), "{error}");
+        for repository in &record.repositories {
+            assert_eq!(
+                git(
+                    Path::new(&repository.path),
+                    &["rev-parse", "--abbrev-ref", "HEAD"]
+                )
+                .unwrap(),
+                old_branch
+            );
+        }
+        assert_eq!(
+            read_task_folder(Path::new(&record.path))
+                .unwrap()
+                .unwrap()
+                .branch,
+            old_branch
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_folder_branch_rename_rolls_back_a_late_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-rename-3",
+            "Rollback rename",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let old_branch = record.branch.clone();
+        let refs = second.path().join(".git").join("refs").join("heads");
+        let original = std::fs::metadata(&refs).unwrap().permissions();
+        std::fs::set_permissions(&refs, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = rename_task_folder_branch(Path::new(&record.path), "feat/late");
+        std::fs::set_permissions(&refs, original).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("cannot rename the branch"), "{error}");
+        for repository in &record.repositories {
+            assert_eq!(
+                git(
+                    Path::new(&repository.path),
+                    &["rev-parse", "--abbrev-ref", "HEAD"]
+                )
+                .unwrap(),
+                old_branch
+            );
+            assert!(git(
+                Path::new(&repository.source),
+                &["rev-parse", "--verify", "refs/heads/feat/late"],
+            )
+            .is_err());
+        }
+        assert_eq!(
+            read_task_folder(Path::new(&record.path))
+                .unwrap()
+                .unwrap()
+                .branch,
+            old_branch
         );
     }
 

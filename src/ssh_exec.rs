@@ -195,12 +195,19 @@ pub struct SshWorktreeCreate {
 
 /// The flags one `worktrees --ssh` call forwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshWorktreeRename {
+    pub folder: String,
+    pub branch: String,
+    pub json: bool,
+}
+
 pub struct SshWorktrees {
     pub host: String,
     pub remote_baton: String,
     pub ssh_config: Option<String>,
     pub cwd: String,
     pub create: Option<SshWorktreeCreate>,
+    pub rename: Option<SshWorktreeRename>,
     pub restore: Option<String>,
     pub clean: bool,
     pub force: bool,
@@ -218,6 +225,15 @@ impl SshWorktrees {
             self.cwd.clone(),
             "worktrees".to_string(),
         ];
+        if let Some(rename) = self.rename.as_ref() {
+            argv.push("rename-branch".to_string());
+            argv.push(rename.folder.clone());
+            argv.push(rename.branch.clone());
+            if rename.json {
+                argv.push("--json".to_string());
+            }
+            return argv;
+        }
         if let Some(create) = self.create.as_ref() {
             argv.push("create".to_string());
             argv.push(create.title.clone());
@@ -552,6 +568,7 @@ mod tests {
             ssh_config: None,
             cwd: "/srv/project".to_string(),
             create: None,
+            rename: None,
             restore: None,
             clean: false,
             force: false,
@@ -586,6 +603,31 @@ mod tests {
                 "/srv/lib",
                 "--branch",
                 "feat/ship",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktrees_rename_branch_forwards_the_folder_and_branch() {
+        let worktrees = SshWorktrees {
+            rename: Some(SshWorktreeRename {
+                folder: "/srv/task".to_string(),
+                branch: "feat/new".to_string(),
+                json: true,
+            }),
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "rename-branch",
+                "/srv/task",
+                "feat/new",
                 "--json",
             ]
         );

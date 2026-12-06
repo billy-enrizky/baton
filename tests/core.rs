@@ -1717,7 +1717,7 @@ fn policy_check_accepts_and_refuses_a_file() {
     let home = tempfile::tempdir().unwrap();
     let valid = policy_fixture(
         root.path(),
-        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"acceptEdits","allowedProviders":["codex"]}}"#,
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"acceptEdits","allowedProviders":["codex"],"updates":{"feedUrl":"https://updates.example.com/manifest.json"}}}"#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "check", valid.to_str().unwrap(), "--json"])
@@ -1735,6 +1735,10 @@ fn policy_check_accepts_and_refuses_a_file() {
     assert_eq!(value["settings"]["defaultMode"]["value"], "single");
     assert_eq!(value["allowedProviders"][0], "codex");
     assert_eq!(value["allowConfiguredAgents"], false);
+    assert_eq!(
+        value["updates"]["feedUrl"],
+        "https://updates.example.com/manifest.json"
+    );
 
     let text = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "check", valid.to_str().unwrap()])
@@ -1745,6 +1749,10 @@ fn policy_check_accepts_and_refuses_a_file() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("allowed providers | codex"), "{text}");
     assert!(text.contains("configured agents | denied"), "{text}");
+    assert!(
+        text.contains("updates | auto | https://updates.example.com/manifest.json"),
+        "{text}"
+    );
 
     let invalid = policy_fixture(
         root.path(),

@@ -392,6 +392,28 @@ fn main_result(started: Instant) -> Result<()> {
         anyhow::bail!("--host-id is reserved for internal child processes");
     }
 
+    if let cli::Commands::Policy {
+        command: cli::PolicyCommand::Check { file, json },
+    } = &command
+    {
+        let loaded = baton::policy::load_from(file)?;
+        if *json {
+            println!("{}", serde_json::to_string_pretty(&loaded.summary_json())?);
+        } else {
+            println!(
+                "policy ok | {} | {}",
+                loaded.source.display(),
+                loaded.fingerprint
+            );
+            println!("organization | {}", loaded.organization());
+            match loaded.max_permission_mode() {
+                Some(cap) => println!("max permission mode | {cap}"),
+                None => println!("max permission mode | none"),
+            }
+        }
+        return Ok(());
+    }
+    let policy = baton::policy::load()?;
     let serving = matches!(&command, cli::Commands::Serve { .. });
     let read_only_client = matches!(
         &command,
@@ -420,9 +442,55 @@ fn main_result(started: Instant) -> Result<()> {
     } else {
         None
     };
-    let permission_mode = permission_override.unwrap_or(PermissionMode::Default);
+    if let (Some(policy), Some(mode)) = (policy.as_ref(), permission_override) {
+        if !policy.within_cap(mode) {
+            let cap = policy
+                .max_permission_mode()
+                .map(|cap| cap.as_str())
+                .unwrap_or("default");
+            anyhow::bail!(
+                "{} policy caps permission mode at {cap}; {} is not available",
+                policy.organization(),
+                mode
+            );
+        }
+    }
+    let permission_mode = capped_permission_mode(
+        policy.as_ref(),
+        permission_override.unwrap_or(PermissionMode::Default),
+    );
 
     match command {
+        cli::Commands::Policy { command } => match command {
+            cli::PolicyCommand::Show { json } => {
+                match policy.as_ref() {
+                    Some(loaded) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&loaded.summary_json())?);
+                        } else {
+                            println!("source | {}", loaded.source.display());
+                            println!("fingerprint | {}", loaded.fingerprint);
+                            println!("organization | {}", loaded.organization());
+                            match loaded.max_permission_mode() {
+                                Some(cap) => println!("max permission mode | {cap}"),
+                                None => println!("max permission mode | none"),
+                            }
+                        }
+                    }
+                    None => {
+                        if json {
+                            println!("{}", serde_json::json!({ "installed": false }));
+                        } else {
+                            println!("no managed policy is installed");
+                        }
+                    }
+                }
+                Ok(())
+            }
+            cli::PolicyCommand::Check { .. } => {
+                unreachable!("policy check is handled before the installed policy load")
+            }
+        },
         cli::Commands::Roles { json } => {
             let registry = roles::load(&home)?;
             if json {
@@ -1181,6 +1249,7 @@ fn main_result(started: Instant) -> Result<()> {
             &home,
             &cwd,
             permission_override,
+            policy,
             cli_prompt,
             requested_effort,
         ),
@@ -1245,7 +1314,10 @@ fn main_result(started: Instant) -> Result<()> {
             // A live serve host owns the store. The MCP server still starts,
             // read-only, and names the owner so a hosted turn keeps its tools.
             let (store, client_refusal) = claim::open_tui_store(&paths::baton_db_path())?;
-            let permission_mode = permission_override.unwrap_or(PermissionMode::Default);
+            let permission_mode = capped_permission_mode(
+                policy.as_ref(),
+                permission_override.unwrap_or(PermissionMode::Default),
+            );
             let mut server = mcp::McpServer::new(store, home.clone(), cwd.clone())
                 .with_permission_mode(permission_mode)
                 .with_max_starts_per_day(max_starts_per_day)
@@ -4844,6 +4916,13 @@ fn write_ship_audit(
 /// Runs every trusted repository setup in its own checkout after a task
 /// folder is created, in marker order. A failure or an unreadable trust
 /// decision stops the sequence, mirroring the TUI overlay.
+fn capped_permission_mode(
+    policy: Option<&baton::policy::LoadedPolicy>,
+    mode: PermissionMode,
+) -> PermissionMode {
+    policy.map(|policy| policy.cap(mode)).unwrap_or(mode)
+}
+
 fn run_task_folder_setups(
     home: &Path,
     record: &worktree::TaskFolderRecord,
@@ -5789,6 +5868,7 @@ fn run_chat(
     home: &PathBuf,
     cwd: &PathBuf,
     permission_override: Option<PermissionMode>,
+    policy: Option<baton::policy::LoadedPolicy>,
     initial_prompt: Option<String>,
     requested_effort: Option<String>,
 ) -> Result<()> {
@@ -5969,6 +6049,7 @@ fn run_chat(
         turn_event_receiver,
         initial_prompt,
         permission_override,
+        policy,
         client_refusal,
     );
 

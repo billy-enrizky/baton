@@ -201,6 +201,7 @@ pub struct SshWorktrees {
     pub ssh_config: Option<String>,
     pub cwd: String,
     pub create: Option<SshWorktreeCreate>,
+    pub restore: Option<String>,
     pub clean: bool,
     pub force: bool,
     pub run: Option<String>,
@@ -229,6 +230,10 @@ impl SshWorktrees {
                 argv.push("--json".to_string());
             }
             return argv;
+        }
+        if let Some(folder) = self.restore.as_ref() {
+            argv.push("--restore".to_string());
+            argv.push(folder.clone());
         }
         if self.clean {
             argv.push("--clean".to_string());
@@ -547,6 +552,7 @@ mod tests {
             ssh_config: None,
             cwd: "/srv/project".to_string(),
             create: None,
+            restore: None,
             clean: false,
             force: false,
             run: None,
@@ -580,6 +586,27 @@ mod tests {
                 "/srv/lib",
                 "--branch",
                 "feat/ship",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktrees_restore_forwards_the_folder() {
+        let worktrees = SshWorktrees {
+            restore: Some("/srv/task".to_string()),
+            json: true,
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "--restore",
+                "/srv/task",
                 "--json",
             ]
         );

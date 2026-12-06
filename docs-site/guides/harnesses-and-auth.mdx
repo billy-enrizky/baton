@@ -24,6 +24,17 @@ To change only the model, run `/model`. To change the reasoning effort on Codex 
 
 The picker lists a subscription row and an API row for every harness. The API row names the key variable and shows `key` or `missing`, so you can see what Baton will read before you switch.
 
+Choosing subscription saves the mode and starts the harness's own browser sign-in:
+
+| Harness | Browser sign-in |
+|---|---|
+| Claude Code | `claude auth login --claudeai` opens the subscription page. |
+| Codex | `codex login` opens the browser. |
+| Cursor | `cursor-agent login` opens the browser unless `NO_OPEN_BROWSER` disables it. |
+| Grok | `grok login --oauth` forces the browser loopback flow. |
+| OpenCode | `opencode auth login` opens its provider picker first, then the browser. |
+| Antigravity | Baton answers the ACP Google sign-in request; the harness opens the browser. |
+
 | Harness | Key variable |
 |---|---|
 | Claude Code | `ANTHROPIC_API_KEY` |
@@ -32,6 +43,8 @@ The picker lists a subscription row and an API row for every harness. The API ro
 | Grok | `XAI_API_KEY` |
 | OpenCode | `OPENCODE_API_KEY` |
 | Antigravity | `GEMINI_API_KEY` |
+
+Choosing API opens an interactive source picker with `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`. A source that the harness cannot use stays visible with the reason. The next screen collects the key, region, profile, or endpoint the recipe needs, and the key stays masked. Baton writes the mode only after the form completes.
 
 A missing key keeps the picker open with the exact variable name. `/auth` stays readable while a turn runs, and a mode change waits until the turn or orchestration ends.
 
@@ -43,7 +56,7 @@ From a shell, run `baton auth <provider> api`.
 /login
 ```
 
-Baton starts the harness's own sign-in flow, or prints the steps when the harness has no CLI login. From a shell, run `baton login <provider>`.
+`/login` runs the same browser sign-in as a subscription choice, without changing the billing mode. `/login` opens a picker for every harness; `/login <provider>` runs one directly. Baton hands the terminal to the harness, the harness opens its browser, and Baton resumes when the login exits. From a shell, run `baton login <provider>`.
 
 ## Find the key Baton will use
 

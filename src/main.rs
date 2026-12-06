@@ -2117,13 +2117,21 @@ fn main_result(started: Instant) -> Result<()> {
                 let plan =
                     worktree::plan_task_folder(&home, &run_id, &title, &repo, branch.as_deref())?;
                 let record = worktree::create_task_folder(plan)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&record)?);
-                } else {
+                if !json {
                     println!("created task folder {} on {}", record.path, record.branch);
                     for repository in &record.repositories {
                         println!("  {} -> {}", repository.source, repository.path);
                     }
+                }
+                let (setup_rows, setup_failed) =
+                    run_task_folder_setups(&home, &record, json)?;
+                if json {
+                    let mut value = serde_json::to_value(&record)?;
+                    value["setup"] = serde_json::Value::Array(setup_rows);
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                if setup_failed {
+                    anyhow::bail!("repository setup failed; the task folder is created");
                 }
                 return Ok(());
             }
@@ -4610,6 +4618,137 @@ fn skipped_task_setup(reason: &str, message: &str, json: bool) -> TaskSetup {
         })),
         failed: false,
     }
+}
+
+/// Runs every trusted repository setup in its own checkout after a task
+/// folder is created, in marker order. A failure or an unreadable trust
+/// decision stops the sequence, mirroring the TUI overlay.
+fn run_task_folder_setups(
+    home: &Path,
+    record: &worktree::TaskFolderRecord,
+    json: bool,
+) -> Result<(Vec<serde_json::Value>, bool)> {
+    let shell_bin = shell::default_shell();
+    let store = match open_store(None) {
+        Ok(store) => store,
+        Err(error) => {
+            let rows = record
+                .repositories
+                .iter()
+                .map(|repository| {
+                    serde_json::json!({
+                        "repository": repository.source,
+                        "checkout": repository.path,
+                        "status": "skipped",
+                        "reason": "store_unavailable",
+                        "message": format!("{error:#}"),
+                    })
+                })
+                .collect();
+            if !json {
+                println!("setup skipped: cannot open the store: {error:#}");
+            }
+            return Ok((rows, false));
+        }
+    };
+    let targets: Vec<project_setup::RepositorySetup> = record
+        .repositories
+        .iter()
+        .map(|repository| {
+            let source = std::path::PathBuf::from(&repository.source);
+            let source_root = worktree::project_identity_root(&source).unwrap_or(source);
+            project_setup::RepositorySetup {
+                label: std::path::Path::new(&repository.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| repository.source.clone()),
+                source_root,
+                run_dir: std::path::PathBuf::from(&repository.path),
+            }
+        })
+        .collect();
+    let outcomes = project_setup::run_repositories(
+        &shell_bin,
+        &targets,
+        |target, event| match event {
+            project_setup::SetupProgress::Started { command, .. } => {
+                if !json {
+                    println!(
+                        "[{}] $ {}",
+                        target.label,
+                        sanitize::sanitize_single_line(&command)
+                    );
+                }
+            }
+            project_setup::SetupProgress::Finished { result, .. } => {
+                if !json {
+                    if !result.output.is_empty() {
+                        print!("{}", result.output);
+                        if !result.output.ends_with('\n') {
+                            println!();
+                        }
+                    }
+                    println!(
+                        "[{}] exit {}",
+                        target.label,
+                        result
+                            .exit_code
+                            .map(|code| code.to_string())
+                            .unwrap_or_else(|| "signal".to_string())
+                    );
+                }
+            }
+        },
+        |target| project_setup::trusted_setup(&store, &target.source_root),
+        |target, report| {
+            project_setup::write_audit(
+                &store,
+                home,
+                crate::audit::LOCAL_CLI_ACTOR,
+                &target.source_root,
+                report,
+                Some(&target.run_dir),
+            )
+        },
+    );
+    let mut rows = Vec::with_capacity(outcomes.len());
+    let mut failed = false;
+    for (target, outcome) in outcomes {
+        let (status, sha256, reason) = match &outcome {
+            project_setup::RepositoryOutcome::NoConfig => ("skipped", None, Some("no_config")),
+            project_setup::RepositoryOutcome::Untrusted { sha256 } => {
+                ("skipped", Some(sha256.clone()), Some("untrusted"))
+            }
+            project_setup::RepositoryOutcome::Unavailable { .. } => {
+                ("failed", None, Some("trust_check_failed"))
+            }
+            project_setup::RepositoryOutcome::Trusted { sha256, report, .. } => {
+                (report.status, Some(sha256.clone()), None)
+            }
+            project_setup::RepositoryOutcome::NotRun => ("skipped", None, Some("not_run")),
+        };
+        if status == "failed" || status == "cancelled" {
+            failed = true;
+        }
+        if !json {
+            let short = sha256
+                .as_deref()
+                .map(|sha256| format!(" config {}", &sha256[..12.min(sha256.len())]))
+                .unwrap_or_default();
+            let why = reason
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default();
+            println!("setup {}: {}{short}{why}", target.label, status);
+        }
+        rows.push(serde_json::json!({
+            "repository": target.source_root.to_string_lossy(),
+            "checkout": target.run_dir.to_string_lossy(),
+            "status": status,
+            "config_sha256": sha256,
+            "reason": reason,
+        }));
+    }
+    Ok((rows, failed))
 }
 
 fn run_task_setup(

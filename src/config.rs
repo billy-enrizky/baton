@@ -758,11 +758,24 @@ pub fn add_configured_agent(
     args: Vec<String>,
     model: Option<String>,
 ) -> anyhow::Result<()> {
+    add_configured_agent_with_env(home, name, command, args, BTreeMap::new(), model)
+}
+
+/// Adds a configured ACP agent with an environment recipe. The registry
+/// importer uses this path so its environment reaches the child exactly once.
+pub fn add_configured_agent_with_env(
+    home: &Path,
+    name: &str,
+    command: &str,
+    args: Vec<String>,
+    env: BTreeMap<String, String>,
+    model: Option<String>,
+) -> anyhow::Result<()> {
     let name = name.trim().to_string();
     let entry = ConfiguredAgentFile {
         command: command.trim().to_string(),
         args,
-        env: BTreeMap::new(),
+        env,
         model: model
             .map(|model| model.trim().to_string())
             .filter(|model| !model.is_empty()),
@@ -2786,6 +2799,44 @@ mod tests {
             Some("k")
         );
         assert_eq!(agent.model.as_deref(), Some("gemini-3"));
+    }
+
+    #[test]
+    fn add_configured_agent_with_env_saves_the_recipe_and_refuses_bad_names() {
+        let home = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("ALPHA_TOKEN".to_string(), "secret-value".to_string());
+        add_configured_agent_with_env(
+            home.path(),
+            "alpha-acp",
+            "npx",
+            vec!["-y".into(), "alpha@1.2.3".into()],
+            env,
+            None,
+        )
+        .unwrap();
+        let agents = configured_agents(home.path()).unwrap();
+        let agent = agents
+            .get(&crate::types::ProviderKey::parse("alpha-acp").unwrap())
+            .unwrap();
+        assert_eq!(agent.command, "npx");
+        assert_eq!(agent.args, vec!["-y", "alpha@1.2.3"]);
+        assert_eq!(
+            agent.env.get("ALPHA_TOKEN").map(String::as_str),
+            Some("secret-value")
+        );
+
+        let mut unsafe_env = BTreeMap::new();
+        unsafe_env.insert("BAD-NAME".to_string(), "value".to_string());
+        assert!(add_configured_agent_with_env(
+            home.path(),
+            "beta-acp",
+            "npx",
+            vec!["-y".into(), "beta@1.0.0".into()],
+            unsafe_env,
+            None,
+        )
+        .is_err());
     }
 
     #[test]

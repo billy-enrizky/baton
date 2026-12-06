@@ -35,10 +35,12 @@ Inside the workspace, `/login` opens the same choice as a picker. It runs the se
 |---|---|---|
 | Codex | `baton login codex` | Runs `codex login`; the harness opens the browser. |
 | Claude Code | `baton login claude` | Runs `claude auth login --claudeai`, the browser subscription page. |
-| Cursor | `baton login cursor` | Runs `cursor-agent login`; the harness opens the browser unless `NO_OPEN_BROWSER` disables it. |
+| Cursor | `baton login cursor` | Runs `cursor-agent login`; Baton clears `NO_OPEN_BROWSER` for this sign-in, so the browser window opens. |
 | Grok | `baton login grok` | Runs `grok login --oauth`, the browser loopback flow. |
 | OpenCode | `baton login opencode` | Runs `opencode auth login`; choose a provider, then finish in the browser. |
 | Antigravity | `baton login antigravity` | Answers `agy`'s ACP Google sign-in. The harness opens the browser. |
+
+`baton auth <provider> subscription` from an interactive terminal saves the mode and starts the same sign-in. In a script or pipe it prints the handoff instead of waiting for a browser flow.
 
 ## Add a configured ACP agent
 

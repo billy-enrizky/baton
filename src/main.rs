@@ -3915,9 +3915,16 @@ fn main_result(started: Instant) -> Result<()> {
                     })?;
                     println!("{provider} billing set to {}", mode.as_str());
                     if mode == config::AuthMode::Subscription {
-                        println!(
-                            "sign in from the TUI with /auth {provider} subscription, or run: baton login {provider}"
-                        );
+                        // An interactive shell gets the same browser handoff
+                        // as `/auth`. A script keeps the printed hint instead
+                        // of waiting on a login it did not ask for.
+                        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                            run_provider_login(&home, provider)?;
+                        } else {
+                            println!(
+                                "sign in from the TUI with /auth {provider} subscription, or run: baton login {provider}"
+                            );
+                        }
                     }
                 }
                 (Some(provider), None) => {
@@ -3942,8 +3949,12 @@ fn run_provider_login(home: &Path, provider: ProviderId) -> Result<()> {
         return Ok(());
     };
     println!("running: {}", command.join(" "));
-    let status = std::process::Command::new(command[0])
-        .args(&command[1..])
+    let mut child = std::process::Command::new(command[0]);
+    child.args(&command[1..]);
+    for name in cli::login_env_removals(provider) {
+        child.env_remove(name);
+    }
+    let status = child
         .status()
         .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", command.join(" ")))?;
     if !status.success() {

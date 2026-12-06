@@ -564,3 +564,73 @@ fn auth_cli_writes_the_active_profile_entry_and_reports_it() {
     let stdout = String::from_utf8_lossy(&queried.stdout);
     assert!(stdout.contains("[profile work]"), "{stdout}");
 }
+
+#[cfg(unix)]
+#[test]
+fn login_cli_clears_cursor_browser_suppression() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let shim = tempfile::tempdir().unwrap();
+    let args_log = shim.path().join("args");
+    let env_log = shim.path().join("env");
+    let cursor = shim.path().join("cursor-agent");
+    std::fs::write(
+        &cursor,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$BATON_LOG_ARGS\"\nprintf '%s\\n' \"${NO_OPEN_BROWSER-<unset>}\" > \"$BATON_LOG_ENV\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cursor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .env("BATON_LOG_ARGS", &args_log)
+        .env("BATON_LOG_ENV", &env_log)
+        .env("NO_OPEN_BROWSER", "1")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                shim.path().display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["login", "cursor"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&args_log).unwrap().trim(), "login");
+    assert_eq!(
+        std::fs::read_to_string(&env_log).unwrap().trim(),
+        "<unset>",
+        "the sign-in child must not inherit the browser suppressor"
+    );
+}
+
+#[test]
+fn auth_cli_subscription_without_a_tty_prints_the_handoff_hint() {
+    let home = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .args(["auth", "codex", "subscription"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("codex billing set to subscription"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("baton login codex"), "{stdout}");
+    let value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
+            .unwrap();
+    assert_eq!(value["codex"]["mode"], "subscription");
+}

@@ -38,6 +38,7 @@ def run(
     shim = Path(tempfile.mkdtemp(prefix="baton-auth-shim-"))
     args_log = shim / "harness-args"
     auth_log = shim / "auth-request"
+    env_log = shim / "harness-env"
     fake_command = {
         "codex": ("codex", ["login"]),
         "claude": ("claude", ["auth", "login", "--claudeai"]),
@@ -63,6 +64,7 @@ def run(
         fake.write_text(
             "#!/bin/sh\n"
             "printf '%s\\n' \"$@\" > \"$BATON_AUTH_ARGS\"\n"
+            "printf '%s\\n' \"${NO_OPEN_BROWSER-<unset>}\" > \"$BATON_AUTH_ENV\"\n"
             "echo 'fake harness login'\n"
             "exit 0\n"
         )
@@ -71,6 +73,8 @@ def run(
     env["BATON_HOME"] = str(home)
     env["BATON_AUTH_ARGS"] = str(args_log)
     env["BATON_AUTH_REQUEST"] = str(auth_log)
+    env["BATON_AUTH_ENV"] = str(env_log)
+    env["NO_OPEN_BROWSER"] = "1"
     env["PATH"] = f"{shim}:{env.get('PATH', '')}"
     result: dict = {
         "provider": provider,
@@ -86,7 +90,12 @@ def run(
             os.chdir(cwd)
             child_env = env.copy()
             child_env["TERM"] = "xterm-256color"
-            os.execvpe(binary, [binary], child_env)
+            argv = [binary]
+            if surface == "cli-auth":
+                argv += ["auth", provider, mode]
+            elif surface == "cli-login":
+                argv += ["login", provider]
+            os.execvpe(binary, argv, child_env)
 
         transcript = bytearray()
 
@@ -94,6 +103,72 @@ def run(
             screen = probe.Screen(120, 34)
             screen.feed(bytes(transcript).decode("utf-8", "replace"))
             return "\n".join(screen.lines())
+
+        if surface in ("cli-auth", "cli-login"):
+            deadline = time.time() + timeout
+            exit_code = None
+            while time.time() < deadline:
+                data = probe.read_available(master)
+                if data:
+                    transcript.extend(data)
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    exit_code = os.waitstatus_to_exitcode(status)
+                    pid = None
+                    break
+                time.sleep(0.05)
+            if exit_code is None:
+                raise RuntimeError("CLI login did not exit before the timeout")
+            final = bytes(transcript).decode("utf-8", "replace")
+            (evidence / "auth-login-screen.txt").write_text(final + "\n")
+            (evidence / "transcript.raw").write_bytes(bytes(transcript))
+            recorded = args_log.read_text().splitlines() if args_log.exists() else []
+            config = (
+                json.loads((home / "config.json").read_text())
+                if (home / "config.json").exists()
+                else {}
+            )
+            modes = config.get(provider, {})
+            if provider == "antigravity":
+                request = (
+                    json.loads(auth_log.read_text()) if auth_log.exists() else {}
+                )
+                command_ok = (
+                    recorded[:1] == ["acp"]
+                    and "--gemini-dir" in recorded
+                    and "--app-data-dir" in recorded
+                    and request.get("method") == "authenticate"
+                    and request.get("params", {}).get("methodId") == "oauth-personal"
+                )
+            else:
+                command_ok = recorded == expected_args
+            browser_env = env_log.read_text().strip() if env_log.exists() else ""
+            mode_ok = (
+                modes.get("mode") == mode
+                if surface == "cli-auth"
+                else modes.get("mode") is None
+            )
+            result.update(
+                {
+                    "recorded_args": recorded,
+                    "written_mode": modes.get("mode"),
+                    "exit_code": exit_code,
+                    "command_ok": command_ok,
+                    "mode_ok": mode_ok,
+                    "browser_suppression": browser_env,
+                    "billing_notice": f"{provider} billing set to {mode}" in final,
+                }
+            )
+            result["passed"] = (
+                exit_code == 0
+                and command_ok
+                and mode_ok
+                and (surface != "cli-auth" or result["billing_notice"])
+                and (provider != "cursor" or browser_env == "<unset>")
+            )
+            if not result["passed"]:
+                result["screen"] = final
+            return result
 
         probe.set_size(master, 120, 34)
         if not probe.wait_for(master, "Ask anything", 15, transcript):
@@ -143,6 +218,7 @@ def run(
             )
         else:
             command_ok = recorded == expected_args
+        browser_env = env_log.read_text().strip() if env_log.exists() else ""
         result.update(
             {
                 "recorded_args": recorded,
@@ -150,6 +226,7 @@ def run(
                 "notice_finished": "login finished" in final,
                 "exit_code": exit_code,
                 "command_ok": command_ok,
+                "browser_suppression": browser_env,
             }
         )
         # `/login` signs in only; it never writes a billing mode.
@@ -162,6 +239,7 @@ def run(
             and command_ok
             and mode_ok
             and "login finished" in final
+            and (provider != "cursor" or browser_env == "<unset>")
         )
         if not result["passed"]:
             result["screen"] = final
@@ -197,7 +275,11 @@ def main() -> int:
         choices=["codex", "claude", "cursor", "grok", "opencode", "antigravity"],
     )
     parser.add_argument("--mode", default="subscription")
-    parser.add_argument("--surface", default="auth", choices=["auth", "login"])
+    parser.add_argument(
+        "--surface",
+        default="auth",
+        choices=["auth", "login", "cli-auth", "cli-login"],
+    )
     args = parser.parse_args()
 
     binary = str(Path(args.binary).resolve())

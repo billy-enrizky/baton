@@ -39,7 +39,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/inbox` | List every thread that needs attention |
 | `/new`, `/fork` | Start a thread, or branch this conversation |
 | `/rename` | Rename the current thread; the title shows in the banner and the tab strip |
-| `/worktree`, `/worktrees`, `/task` | Start in a git worktree, open a managed worktree or task folder in a picker, start a new thread there, switch the current empty thread into it, clean the selected eligible worktree, or start from a GitHub issue. `/task` without a number loads the open issues, and a typed `/task ` then completes each one with its title. A trusted `baton.json` setup runs in the new checkout; an untrusted or changed config is skipped |
+| `/worktree`, `/worktrees`, `/task` | Start in a git worktree, open a managed worktree or task folder in a picker, start a new thread there, switch the current empty thread into it, restore missing checkouts in a task folder, clean the selected eligible worktree, or start from a GitHub issue. `/task` without a number loads the open issues, and a typed `/task ` then completes each one with its title. A trusted `baton.json` setup runs in the new checkout; an untrusted or changed config is skipped |
 | `/btw` | Open a side chat; the source thread is unchanged |
 | `/merge-back` | Append the side chat's new messages to its source |
 | `/files`, `/grep`, `/find` | Find a file, search the project, or search the conversation and jump to a matching message |

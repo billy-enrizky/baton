@@ -9045,6 +9045,41 @@ fn handle_key(
                         }
                     }
                 }
+                KeyCode::Char('r') => {
+                    if let Some(entry) = entries.get(selected).cloned() {
+                        let title = worktree_entry_title(&entry);
+                        if entry.task_folder.is_none() {
+                            state.notice = Some("restore applies to task folders".to_string());
+                        } else {
+                            match crate::worktree::restore_task_folder(&entry.path) {
+                                Ok(outcome) if outcome.restored.is_empty() => {
+                                    state.notice =
+                                        Some(format!("{title} already has every checkout"));
+                                }
+                                Ok(outcome) => {
+                                    state.notice = Some(format!(
+                                        "restored {} checkout(s) in {title}",
+                                        outcome.restored.len()
+                                    ));
+                                }
+                                Err(error) => {
+                                    state.notice = Some(format!("cannot restore {title}: {error}"))
+                                }
+                            }
+                            match load_worktree_picker(state, store) {
+                                Ok((fresh, fresh_shipped)) => {
+                                    entries = fresh;
+                                    shipped = fresh_shipped;
+                                }
+                                Err(error) => {
+                                    state.notice =
+                                        Some(format!("cannot refresh worktrees: {error}"))
+                                }
+                            }
+                            selected = selected.min(entries.len().saturating_sub(1));
+                        }
+                    }
+                }
                 KeyCode::Char('s') => {
                     if let Some(entry) = entries.get(selected) {
                         match switch_thread_worktree(state, store, entry) {
@@ -26968,7 +27003,7 @@ fn draw_worktree_picker(
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "worktrees | {} | ↑↓ select | enter new thread | s switch | c clean | esc close",
+            "worktrees | {} | ↑↓ select | enter new thread | s switch | r restore | c clean | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -41340,6 +41375,72 @@ JSON
         assert!(shipped.is_empty());
     }
 
+    fn init_restore_repo(path: &std::path::Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let hooks = std::env::temp_dir().join("baton-tui-restore-no-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "user.email", "test@test"]);
+        run(&["config", "user.name", "test"]);
+        std::fs::write(path.join("a.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+    }
+
+    #[test]
+    fn worktrees_picker_r_restores_a_missing_task_folder_checkout() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("repo-first");
+        let second = home.path().join("repo-second");
+        init_restore_repo(&first);
+        init_restore_repo(&second);
+        let plan = crate::worktree::plan_task_folder(
+            home.path(),
+            "run-restore-tui",
+            "Restore task",
+            &[first.clone(), second.clone()],
+            None,
+        )
+        .unwrap();
+        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let missing = record.repositories[1].clone();
+        let removed = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", &missing.path])
+            .current_dir(&missing.source)
+            .output()
+            .unwrap();
+        assert!(removed.status.success(), "{removed:?}");
+        assert!(!std::path::Path::new(&missing.path).exists());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::empty()),
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("restored 1 checkout(s)"), "{notice}");
+        assert!(std::path::Path::new(&missing.path).join("a.txt").is_file());
+        assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
+    }
+
     #[test]
     fn worktrees_command_lists_a_managed_folder_and_its_state() {
         let home = tempfile::tempdir().unwrap();
@@ -41439,7 +41540,7 @@ JSON
 
         assert!(
             text.contains(
-                "worktrees | 1 | ↑↓ select | enter new thread | s switch | c clean | esc close"
+                "worktrees | 1 | ↑↓ select | enter new thread | s switch | r restore | c clean | esc close"
             ),
             "{text}"
         );

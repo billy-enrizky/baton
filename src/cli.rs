@@ -642,6 +642,20 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Search the public ACP Registry for an agent
+    Registry {
+        /// Search text for the id, name, or description
+        query: Vec<String>,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+        /// Maximum number of matches (1-50)
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Registry JSON URL (https, or http on localhost)
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+    },
     /// Manage cron schedules owned by baton serve
     Schedule {
         #[command(subcommand)]
@@ -1131,6 +1145,36 @@ mod tests {
                 assert!(ssh.is_none());
             }
             _ => panic!("expected the spawn command"),
+        }
+    }
+
+    #[test]
+    fn registry_accepts_query_json_limit_and_url() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "registry",
+            "alpha",
+            "beta",
+            "--json",
+            "--limit",
+            "5",
+            "--url",
+            "https://example.com/registry.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Registry {
+                query,
+                json,
+                limit,
+                url,
+            }) => {
+                assert_eq!(query, vec!["alpha", "beta"]);
+                assert!(json);
+                assert_eq!(limit, Some(5));
+                assert_eq!(url.as_deref(), Some("https://example.com/registry.json"));
+            }
+            _ => panic!("expected the registry command"),
         }
     }
 

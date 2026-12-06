@@ -1047,3 +1047,20 @@ are removing the second checkout in each job, starting test jobs without the
 Changes dependency, and refreshing the recorded-time shard map. A larger runner
 is still the only measured way to shorten the compile materially, and it stays
 a spend item that is not enabled.
+
+## 2026-12-06 Refreshed per-test timing map
+
+Dispatch run [47673307123](https://github.com/billy-enrizky/baton/actions/runs/47673307123)
+recorded 1,752 test timings, replacing a map of 1,643 entries that predated
+108 tests. The refreshed map splits into four shards of 437 to 438 tests and
+20.4 recorded seconds each. The map commit `b5d667d` then ran main CI
+[47673748077](https://github.com/billy-enrizky/baton/actions/runs/47673748077)
+in 74 seconds, with Changes 3, Build 36, Check 38, library shards 50 to 59,
+integration 60, and Verify 2.
+
+The map removed the assignment imbalance but did not move the wall clock: the
+library shards still spend most of their time in setup and one compile of the
+crate, and the integration job reached 60 seconds on this run. The next
+no-spend lever remains a structural crate split that lets a shard compile less
+than the whole library. A larger runner is still the only measured way to
+shorten the compile materially, and it stays a spend item that is not enabled.

@@ -40,6 +40,10 @@ Inside the workspace, `/login` opens the same choice as a picker. It runs the se
 | OpenCode | `baton login opencode` | Runs `opencode auth login`; choose a provider, then finish in the browser. |
 | Antigravity | `baton login antigravity` | Answers `agy`'s ACP Google sign-in. The harness opens the browser. |
 
+## Add a configured ACP agent
+
+`/switch` lists the built-in harnesses and every configured agent. Press `a` to add a command, arguments, and optional model by hand. Press `s` to search the ACP Registry. Enter imports an npx or uvx entry with its exact command, args, and environment. Enter on a binary entry downloads the archive for this machine after checking its SHA-256, rejects a missing checksum, a zip, an unsafe path, a symlink, or a hard link, installs under `BATON_HOME/acp-registry/<id>/<version>/<target>/`, and writes the configured agent. A new agent is marked `restart to load` until the next Baton start. From a shell, `baton registry --install <id> [--json]` performs the same binary install and prints the target and configured command.
+
 ## API billing
 
 Each provider can run on its harness login or an API key. `/auth` opens a scrollable picker with a subscription row and an API row for every harness. The API row names the key variable and says `key` or `missing`, so you can see what Baton will read before you switch.

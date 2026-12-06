@@ -169,12 +169,14 @@ A machine administrator can cap the permission mode and lock global settings. Pu
     "scheduleMissedRun": { "value": "skip", "locked": true }
   },
   "limits": {
-    "maxPermissionMode": "acceptEdits"
+    "maxPermissionMode": "acceptEdits",
+    "allowedProviders": ["claude", "codex"],
+    "allowConfiguredAgents": false
   }
 }
 ```
 
-`maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` locks `defaultMode`, `notificationsBell`, and `scheduleMissedRun`; each entry must set `"locked": true`. `/settings` marks a locked row with the organization, refuses a change, and names the locked value. New sessions created without an explicit mode and `/new` use the locked default mode, the terminal bell uses the locked value, and the host schedule scan uses the locked missed-run policy. `baton new --mode <mode>` keeps its explicit mode, and `/task` starts single-harness unless the policy locks a different default mode. An invalid, unknown-key, unlocked, or symlinked policy stops Baton instead of running without it. `BATON_POLICY_FILE` is used only when no platform policy is installed; if both are present, Baton refuses to start. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, and locked settings. The policy file is readable by local users, so do not put secrets in it.
+`maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` locks `defaultMode`, `notificationsBell`, and `scheduleMissedRun`; each entry must set `"locked": true`. `/settings` marks a locked row with the organization, refuses a change, and names the locked value. New sessions created without an explicit mode and `/new` use the locked default mode, the terminal bell uses the locked value, and the host schedule scan uses the locked missed-run policy. `baton new --mode <mode>` keeps its explicit mode, and `/task` starts single-harness unless the policy locks a different default mode. `limits.allowedProviders` lists the built-in harnesses that may start a turn; absent means every harness. When it is set, configured ACP agents are denied unless `limits.allowConfiguredAgents` is true. `/switch` and `/multi` mark and refuse a denied harness, the planner sees only allowed harnesses, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. An invalid, unknown-key, unlocked, symlinked, empty, or duplicate provider allowlist stops Baton instead of running without it. `BATON_POLICY_FILE` is used only when no platform policy is installed; if both are present, Baton refuses to start. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, locked settings, allowed providers, and configured-agent state. The policy file is readable by local users, so do not put secrets in it.
 
 ## Roles
 

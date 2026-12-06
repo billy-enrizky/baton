@@ -10004,6 +10004,16 @@ fn handle_key(
                 }
                 KeyCode::Enter => {
                     let target = targets.get(selected).cloned();
+                    if let Some(reason) = target.as_ref().and_then(|target| {
+                        state
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.provider_denial(target))
+                    }) {
+                        state.notice = Some(reason);
+                        state.overlay = Overlay::SwitchPicker { selected };
+                        return;
+                    }
                     if let Some(target) =
                         target.as_ref().filter(|target| target.builtin().is_none())
                     {
@@ -10428,6 +10438,20 @@ fn handle_key(
             }
             KeyCode::Char(' ') => {
                 if let Some(provider) = PROVIDERS.get(selected).copied() {
+                    if let Some(reason) = state
+                        .policy
+                        .as_ref()
+                        .and_then(|policy| policy.provider_denial(&provider.into()))
+                    {
+                        state.notice = Some(reason);
+                        state.overlay = Overlay::MultiPicker {
+                            selected,
+                            chosen,
+                            worktrees,
+                            prompt: prompt.clone(),
+                        };
+                        return;
+                    }
                     match chosen.iter().position(|picked| *picked == provider) {
                         Some(index) => {
                             chosen.remove(index);
@@ -22146,6 +22170,15 @@ fn apply_switch_agent(
     store: &Arc<Mutex<BatonStore>>,
     key: &crate::types::ProviderKey,
 ) {
+    if let Some(reason) = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.provider_denial(key))
+    {
+        state.notice = Some(reason);
+        state.overlay = Overlay::None;
+        return;
+    }
     let turns = store
         .lock()
         .unwrap()
@@ -22200,6 +22233,14 @@ fn perform_switch(
     provider: ProviderId,
     model: Option<String>,
 ) {
+    if let Some(reason) = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.provider_denial(&provider.into()))
+    {
+        state.notice = Some(reason);
+        return;
+    }
     if let Some(hint) = crate::doctor::missing_provider_hint(provider) {
         state.notice = Some(hint);
         return;
@@ -22289,7 +22330,13 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         Style::default().fg(COLORS.muted),
     )];
     for (index, target) in switch_targets(state).into_iter().enumerate() {
-        let style = if index == selected {
+        let denial = state
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.provider_denial(&target));
+        let style = if denial.is_some() {
+            Style::default().fg(COLORS.warning)
+        } else if index == selected {
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
@@ -22329,8 +22376,13 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
                 format!("{} | {model} | configured agent{restart}", target)
             }
         };
+        let suffix = if denial.is_some() {
+            " | managed policy denies"
+        } else {
+            ""
+        };
         lines.push(Line::styled(
-            format!("{cursor} {marker} {description}"),
+            format!("{cursor} {marker} {description}{suffix}"),
             style,
         ));
     }
@@ -22506,7 +22558,13 @@ fn draw_multi_picker(
         } else {
             resolved.for_provider(*provider)
         };
-        let style = if index == selected {
+        let denial = state
+            .policy
+            .as_ref()
+            .and_then(|policy| policy.provider_denial(&(*provider).into()));
+        let style = if denial.is_some() {
+            Style::default().fg(COLORS.warning)
+        } else if index == selected {
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
@@ -22519,9 +22577,14 @@ fn draw_multi_picker(
             "[ ]"
         };
         let cursor = if index == selected { "❯" } else { " " };
+        let suffix = if denial.is_some() {
+            " | managed policy denies"
+        } else {
+            ""
+        };
         lines.push(Line::styled(
             format!(
-                "{cursor} {marker} {} | {} | {}",
+                "{cursor} {marker} {} | {} | {}{suffix}",
                 provider_label(*provider),
                 provider_config.model,
                 describe_auth_with_profile(provider_config)
@@ -36705,6 +36768,78 @@ mod tests {
             composer_row.contains("rits/zai-org/glm-5-3"),
             "composer must show the new model: {composer_row}"
         );
+    }
+
+    fn provider_allowlist_policy(root: &std::path::Path) -> crate::policy::LoadedPolicy {
+        let path = root.join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"]}}"#,
+        )
+        .unwrap();
+        crate::policy::load_from(&path).unwrap()
+    }
+
+    #[test]
+    fn switch_picker_refuses_a_provider_denied_by_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.policy = Some(provider_allowlist_policy(home.path()));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/switch");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("claude |"), "{text}");
+        assert!(text.contains("managed policy denies"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy allows codex"));
+        assert_eq!(state.thread.current_provider, ProviderId::Claude);
+        assert!(matches!(state.overlay, Overlay::SwitchPicker { .. }));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::ModelPicker {
+                provider: ProviderId::Codex,
+                switch_mode: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn multi_picker_refuses_a_provider_denied_by_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.policy = Some(provider_allowlist_policy(home.path()));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/multi");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char(' ')));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("policy allows codex"));
+        let Overlay::MultiPicker { chosen, .. } = &state.overlay else {
+            panic!("expected the multi picker");
+        };
+        assert!(chosen.is_empty());
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char(' ')));
+        let Overlay::MultiPicker { chosen, .. } = &state.overlay else {
+            panic!("expected the multi picker");
+        };
+        assert_eq!(chosen, &[ProviderId::Codex]);
     }
 
     #[test]

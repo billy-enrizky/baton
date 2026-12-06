@@ -1717,7 +1717,7 @@ fn policy_check_accepts_and_refuses_a_file() {
     let home = tempfile::tempdir().unwrap();
     let valid = policy_fixture(
         root.path(),
-        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"acceptEdits"}}"#,
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"acceptEdits","allowedProviders":["codex"]}}"#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "check", valid.to_str().unwrap(), "--json"])
@@ -1733,6 +1733,18 @@ fn policy_check_accepts_and_refuses_a_file() {
     assert_eq!(value["organization"], "Example Corp");
     assert_eq!(value["maxPermissionMode"], "acceptEdits");
     assert_eq!(value["settings"]["defaultMode"]["value"], "single");
+    assert_eq!(value["allowedProviders"][0], "codex");
+    assert_eq!(value["allowConfiguredAgents"], false);
+
+    let text = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", valid.to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("allowed providers | codex"), "{text}");
+    assert!(text.contains("configured agents | denied"), "{text}");
 
     let invalid = policy_fixture(
         root.path(),
@@ -1758,7 +1770,7 @@ fn policy_show_reports_the_installed_policy() {
     let home = tempfile::tempdir().unwrap();
     let policy = policy_fixture(
         root.path(),
-        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"default"}}"#,
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"default","allowedProviders":["codex"]}}"#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "show", "--json"])
@@ -1776,8 +1788,59 @@ fn policy_show_reports_the_installed_policy() {
     assert_eq!(value["maxPermissionMode"], "default");
     assert_eq!(value["settings"]["defaultMode"]["value"], "single");
     assert_eq!(value["settings"]["defaultMode"]["locked"], true);
+    assert_eq!(value["allowedProviders"][0], "codex");
+    assert_eq!(value["allowConfiguredAgents"], false);
     assert_eq!(value["source"], policy.to_string_lossy().as_ref());
     assert_eq!(value["fingerprint"].as_str().unwrap().len(), 64);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_provider_allowlist_refuses_exec_before_the_harness_starts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let work = root.path().join("work");
+    let bin = root.path().join("bin");
+    for path in [&home, &work, &bin] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let policy = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"]}}"#,
+    );
+    let marker = root.path().join("claude-ran");
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\nprintf 'ran\\n' > \"$BATON_CLAUDE_MARKER\"\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .current_dir(&work)
+        .env("BATON_HOME", &home)
+        .env("BATON_POLICY_FILE", &policy)
+        .env("BATON_CLAUDE_MARKER", &marker)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["exec", "-p", "claude", "hi"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Example Corp policy allows codex; claude is not available"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the denied harness must not start");
 }
 
 #[cfg(unix)]

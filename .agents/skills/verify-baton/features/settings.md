@@ -8,6 +8,7 @@
 - The selected category's full option list, with the pending value marked.
 - A machine policy can lock `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. A locked row shows the value plus `locked by <organization>`, Enter refuses the change and names the value, new sessions use the locked default mode, the live bell uses the locked value, and the host schedule scan uses the locked missed-run policy.
 - A machine policy can allow only named built-in providers with `limits.allowedProviders`. `/switch` and `/multi` mark a denied row `managed policy denies` and refuse it, the planner sees only allowed providers, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. Configured ACP agents are denied under an allowlist unless `limits.allowConfiguredAgents` is true.
+- A machine policy can disable the remote surfaces with `limits.allowRemote: false`. `serve`, `attach`, grants, MCP HTTP, detached host start, and every `--ssh` command are refused before they open a socket, start a process, or connect; the local TUI and local CLI stay available.
 
 ## Problem statement
 

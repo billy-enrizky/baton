@@ -1353,6 +1353,13 @@ enum Overlay {
         threads: Vec<ThreadChoice>,
         action: ThreadPickerAction,
     },
+    ThreadRename {
+        selected: usize,
+        threads: Vec<ThreadChoice>,
+        thread_id: String,
+        value: String,
+        error: Option<String>,
+    },
     SessionsPicker {
         selected: usize,
         sessions: Vec<crate::scanner::DiscoveredSession>,
@@ -11907,6 +11914,23 @@ fn handle_key(
                     }
                 }
             }
+            KeyCode::Char('r')
+                if action == ThreadPickerAction::Open
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                if let Some((thread_id, value)) = threads
+                    .get(selected)
+                    .map(|choice| (choice.full_id.clone(), choice.title.clone()))
+                {
+                    state.overlay = Overlay::ThreadRename {
+                        selected,
+                        threads,
+                        thread_id,
+                        value,
+                        error: None,
+                    };
+                }
+            }
             _ => {
                 state.overlay = Overlay::ThreadPicker {
                     selected,
@@ -11915,6 +11939,102 @@ fn handle_key(
                 };
             }
         },
+        Overlay::ThreadRename {
+            selected,
+            mut threads,
+            thread_id,
+            mut value,
+            error,
+        } => {
+            let back = |threads: Vec<ThreadChoice>| Overlay::ThreadPicker {
+                selected,
+                threads,
+                action: ThreadPickerAction::Open,
+            };
+            match key.code {
+                KeyCode::Esc => {
+                    state.overlay = back(threads);
+                }
+                KeyCode::Enter => {
+                    let title = crate::sanitize::sanitize_single_line(&value);
+                    let title: String = title.trim().chars().take(80).collect();
+                    let title = title.trim().to_string();
+                    if title.is_empty() {
+                        state.overlay = Overlay::ThreadRename {
+                            selected,
+                            threads,
+                            thread_id,
+                            value,
+                            error: Some("enter a title".into()),
+                        };
+                    } else if let Err(message) =
+                        store.lock().unwrap().rename_thread(&thread_id, &title)
+                    {
+                        state.overlay = Overlay::ThreadRename {
+                            selected,
+                            threads,
+                            thread_id,
+                            value,
+                            error: Some(format!("cannot rename the thread: {message}")),
+                        };
+                    } else {
+                        if let Some(choice) = threads.get_mut(selected) {
+                            choice.title = title.clone();
+                        }
+                        if state.thread.id == thread_id {
+                            state.thread.title = title.clone();
+                            let thread = state.thread.clone();
+                            remember_open_thread(state, &thread);
+                            state.banner_cache.borrow_mut().take();
+                        }
+                        state.overlay = back(threads);
+                        state.notice = Some(format!("renamed to {title}"));
+                    }
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    state.overlay = Overlay::ThreadRename {
+                        selected,
+                        threads,
+                        thread_id,
+                        value,
+                        error: None,
+                    };
+                }
+                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                    value.clear();
+                    state.overlay = Overlay::ThreadRename {
+                        selected,
+                        threads,
+                        thread_id,
+                        value,
+                        error: None,
+                    };
+                }
+                KeyCode::Char(character)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && value.chars().count() < 80 =>
+                {
+                    value.push(character);
+                    state.overlay = Overlay::ThreadRename {
+                        selected,
+                        threads,
+                        thread_id,
+                        value,
+                        error: None,
+                    };
+                }
+                _ => {
+                    state.overlay = Overlay::ThreadRename {
+                        selected,
+                        threads,
+                        thread_id,
+                        value,
+                        error,
+                    };
+                }
+            }
+        }
         Overlay::SessionsPicker { selected, sessions } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -19777,6 +19897,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 wanted.min((area.height as usize).saturating_sub(reserved).max(4))
             }
             Overlay::ThreadPicker { threads, .. } => threads.len().min(8) + 4,
+            Overlay::ThreadRename { .. } => 6,
             Overlay::CommandPalette { items, query, .. } => {
                 palette_filter_indices(items, query).len().min(10) + 5
             }
@@ -20135,6 +20256,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 threads,
                 action,
             } => draw_thread_picker(frame, chunks[2], threads, *selected, *action),
+            Overlay::ThreadRename { value, error, .. } => {
+                draw_thread_rename(frame, chunks[2], value, error.as_deref())
+            }
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
             }
@@ -25434,7 +25558,7 @@ fn draw_thread_picker(
     action: ThreadPickerAction,
 ) {
     let heading = match action {
-        ThreadPickerAction::Open => "threads | enter open | esc close",
+        ThreadPickerAction::Open => "threads | enter open | r rename | esc close",
         ThreadPickerAction::Pin => "pin | ctrl+↑/↓ move | enter toggle | esc close",
         ThreadPickerAction::Pane => "pane | enter show | esc close",
     };
@@ -25470,6 +25594,41 @@ fn draw_thread_picker(
                 choice.full_id, choice.title, choice.status, pinned, snoozed, archived,
             ),
             style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error: Option<&str>) {
+    let shown = crate::sanitize::sanitize_terminal_text(value);
+    let mut lines = vec![
+        Line::styled(
+            "rename thread | enter save | esc cancel",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "ctrl+u clears | 80 characters",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::from(vec![
+            Span::raw("title: "),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
         ));
     }
     let block = Block::default()
@@ -40254,6 +40413,225 @@ JSON
         assert!(
             text.contains("12345678-full  fix login  [failed]  pinned"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn thread_rename_overlay_renders_the_value_and_error() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ThreadRename {
+            selected: 0,
+            threads: Vec::new(),
+            thread_id: "thread".into(),
+            value: "renamed".into(),
+            error: Some("enter a title".into()),
+        };
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            text.contains("rename thread | enter save | esc cancel"),
+            "{text}"
+        );
+        assert!(text.contains("title: renamed"), "{text}");
+        assert!(text.contains("enter a title"), "{text}");
+    }
+
+    #[test]
+    fn threads_picker_r_renames_the_selected_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/threads");
+        let index = match &state.overlay {
+            Overlay::ThreadPicker { threads, .. } => threads
+                .iter()
+                .position(|choice| choice.full_id == second.id)
+                .expect("the second thread is in the picker"),
+            _ => panic!("expected the thread picker"),
+        };
+        if let Overlay::ThreadPicker { selected, .. } = &mut state.overlay {
+            *selected = index;
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('r')),
+        );
+        match &state.overlay {
+            Overlay::ThreadRename {
+                thread_id, value, ..
+            } => {
+                assert_eq!(thread_id, &second.id);
+                assert_eq!(value, "second");
+            }
+            _ => panic!("expected the rename input"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for character in "renamed".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&second.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "renamed"
+        );
+        match &state.overlay {
+            Overlay::ThreadPicker {
+                selected, threads, ..
+            } => assert_eq!(threads[*selected].title, "renamed"),
+            _ => panic!("expected the thread picker"),
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("renamed to renamed"));
+    }
+
+    #[test]
+    fn threads_picker_rename_updates_the_active_banner_and_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/threads");
+        let index = match &state.overlay {
+            Overlay::ThreadPicker { threads, .. } => threads
+                .iter()
+                .position(|choice| choice.full_id == id)
+                .expect("the active thread is in the picker"),
+            _ => panic!("expected the thread picker"),
+        };
+        if let Overlay::ThreadPicker { selected, .. } = &mut state.overlay {
+            *selected = index;
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('r')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for character in "active".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                key(KeyCode::Char(character)),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert_eq!(state.thread.title, "active");
+        assert_eq!(
+            state
+                .open_tabs
+                .iter()
+                .find(|tab| tab.id() == id)
+                .unwrap()
+                .title(),
+            "active"
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("active"), "{text}");
+    }
+
+    #[test]
+    fn threads_picker_rename_refuses_an_empty_title() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let id = state.thread.id.clone();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/threads");
+        let index = match &state.overlay {
+            Overlay::ThreadPicker { threads, .. } => threads
+                .iter()
+                .position(|choice| choice.full_id == id)
+                .unwrap(),
+            _ => panic!("expected the thread picker"),
+        };
+        if let Overlay::ThreadPicker { selected, .. } = &mut state.overlay {
+            *selected = index;
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('r')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        match &state.overlay {
+            Overlay::ThreadRename { error, .. } => {
+                assert_eq!(error.as_deref(), Some("enter a title"));
+            }
+            _ => panic!("expected the rename input"),
+        }
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "test"
         );
     }
 

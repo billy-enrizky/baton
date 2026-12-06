@@ -1437,6 +1437,32 @@ def main() -> int:
             ):
                 missing.append("grep ctrl+o line target")
 
+        os.write(master, b"/threads\r")
+        pump(master, 1.2, transcript)
+        threads_picker = screen_text(transcript, args.width, args.height)
+        if "threads | enter open | r rename | esc close" not in threads_picker:
+            missing.append("threads rename hint")
+        (evidence / "threads-picker-screen.txt").write_text(threads_picker + "\n")
+
+        os.write(master, b"r")
+        pump(master, 0.6, transcript)
+        rename_overlay = screen_text(transcript, args.width, args.height)
+        if "rename thread | enter save | esc cancel" not in rename_overlay:
+            missing.append("threads rename overlay")
+        os.write(master, b"\x15")
+        for character in b"Picker renamed":
+            os.write(master, bytes([character]))
+        os.write(master, b"\r")
+        pump(master, 0.8, transcript)
+        renamed_picker = screen_text(transcript, args.width, args.height)
+        if "Picker renamed" not in renamed_picker:
+            missing.append("threads rename result")
+        (evidence / "threads-rename-screen.txt").write_text(renamed_picker + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.3, transcript)
+        os.write(master, b"/rename New thread\r")
+        pump(master, 0.5, transcript)
+
         os.write(master, b"/pin\r")
         pump(master, 1.5, transcript)
         pin_picker = screen_text(transcript, args.width, args.height)

@@ -515,10 +515,14 @@ jobs:
             args: --lib
             partition: 4/4
             floor: test-inventory-floor-lib-4.txt
-          - shard: integration
-            args: ""
+          - shard: integration-1
+            args: --test core --test claude_adapter --test harness --test claim --test registry_cli --test schedule_cli --test grep_cli --test runs_settle --test host
             partition: ""
-            floor: test-inventory-floor-integration.txt
+            floor: test-inventory-floor-integration-1.txt
+          - shard: integration-2
+            args: --test acp_adapter --test serve --test codex_adapter --test opencode_adapter --test files_cli --test ssh_exec --test grants_cli --test audit_cli --test cli_bench
+            partition: ""
+            floor: test-inventory-floor-integration-2.txt
     steps:
       - name: Checkout head
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803

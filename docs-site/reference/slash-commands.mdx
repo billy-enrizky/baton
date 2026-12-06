@@ -78,7 +78,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 
 | Command | What it does |
 |---|---|
-| `/git` | Open the git picker; in a task folder, first pick a repository checkout, then the same picker runs against that checkout. Press `p` in the task folder picker to preview and ship every checkout: each changed checkout is committed, every checkout on the task branch is pushed to `origin`, and a failure stops the rest |
+| `/git` | Open the git picker; in a task folder, first pick a repository checkout, then the same picker runs against that checkout. Press `p` in the task folder picker to preview and ship every checkout: each changed checkout is committed, every checkout on the task branch is pushed to `origin`, and a failure stops the rest. Press `P` to preview and open one pull request for every checkout that is pushed and ahead of its base |
 | `/pane` | Show another open tab beside this one; `/pane open <tab>`, `/pane close`, `/pane focus`, `/pane wider`, `/pane narrower`, and `/pane reset` |
 | `/term` | Open an interactive terminal in the project; `--split` puts it beside the transcript; `/term <command>` runs one command there, `/term <agent-id>` launches a program from the `terminal.agents` config; the configured shell and every agent honor their `cwd` and `env`; shift+pageup and shift+pagedown browse scrollback, f6 copies from the pane (slash searches the scrollback), ctrl+y sends the screen to the composer, and ctrl+g closes it |
 | `/git status` | Show the branch, upstream, changes, and operation state |

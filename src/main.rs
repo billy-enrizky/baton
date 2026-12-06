@@ -438,7 +438,10 @@ fn main_result(started: Instant) -> Result<()> {
                     "disabled"
                 }
             );
-            println!("updates | {}", loaded.update_mode());
+            match loaded.update_feed_url() {
+                Some(feed) => println!("updates | {} | {feed}", loaded.update_mode()),
+                None => println!("updates | {}", loaded.update_mode()),
+            }
             for (key, setting) in &loaded.policy.settings {
                 println!("setting | {key}={}", setting.value.display());
             }
@@ -535,7 +538,12 @@ fn main_result(started: Instant) -> Result<()> {
                                     "disabled"
                                 }
                             );
-                            println!("updates | {}", loaded.update_mode());
+                            match loaded.update_feed_url() {
+                                Some(feed) => {
+                                    println!("updates | {} | {feed}", loaded.update_mode())
+                                }
+                                None => println!("updates | {}", loaded.update_mode()),
+                            }
                             for (key, setting) in &loaded.policy.settings {
                                 println!("setting | {key}={}", setting.value.display());
                             }
@@ -1305,8 +1313,13 @@ fn main_result(started: Instant) -> Result<()> {
             return Ok(());
         }
         cli::Commands::Update => {
-            println!("updating baton...");
             let exe = std::env::current_exe()?;
+            if let Some(feed) = policy.as_ref().and_then(|policy| policy.update_feed_url()) {
+                let outcome = baton::updater::update_from_feed(feed, &exe)?;
+                println!("{outcome}");
+                return Ok(());
+            }
+            println!("updating baton...");
             let home = dirs::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("cannot find the OS home directory"))?;
             return run_update(&exe, &home, &cwd);

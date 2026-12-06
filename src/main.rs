@@ -270,6 +270,7 @@ fn main_result(started: Instant) -> Result<()> {
             plan: cli.plan,
             claude_home: cli.claude_home.clone(),
             codex_home: cli.codex_home.clone(),
+            cursor_home: cli.cursor_home.clone(),
             prompt: cli.prompt.clone(),
         };
         let code = remote.run()?;
@@ -2278,19 +2279,30 @@ fn main_result(started: Instant) -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::codex_global_home)
                 .join("sessions");
-            let mut sessions = scanner::scan_claude_sessions(&claude_dir, cli.limit);
-            sessions.extend(scanner::scan_codex_sessions(&codex_home, cli.limit));
+            let mut sessions =
+                scanner::scan_claude_sessions(&claude_dir, scanner::SESSION_SCAN_LIMIT);
+            sessions.extend(scanner::scan_codex_sessions(
+                &codex_home,
+                scanner::SESSION_SCAN_LIMIT,
+            ));
             let cursor_home = cli
                 .cursor_home
                 .clone()
                 .map(PathBuf::from)
                 .unwrap_or_else(paths::cursor_global_home);
-            sessions.extend(scanner::scan_cursor_sessions(&cursor_home, cli.limit));
+            sessions.extend(scanner::scan_cursor_sessions(
+                &cursor_home,
+                scanner::SESSION_SCAN_LIMIT,
+            ));
             let opencode = scanner::opencode_binary();
-            sessions.extend(scanner::scan_opencode_sessions(&opencode, cli.limit));
-            let mut imported = 0;
+            sessions.extend(scanner::scan_opencode_sessions(
+                &opencode,
+                scanner::SESSION_SCAN_LIMIT,
+            ));
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.last_active_ms));
+            let mut unimported = Vec::new();
             let mut skipped = 0;
-            for mut session in sessions {
+            for session in sessions {
                 if store
                     .find_thread_by_native_session(session.provider, &session.native_session_id)?
                     .is_some()
@@ -2298,6 +2310,11 @@ fn main_result(started: Instant) -> Result<()> {
                     skipped += 1;
                     continue;
                 }
+                unimported.push(session);
+            }
+            unimported.truncate(cli.limit);
+            let mut imported = 0;
+            for mut session in unimported {
                 if cli.dry_run {
                     println!(
                         "[dry-run] {} {}  {}",
@@ -5339,6 +5356,11 @@ fn run_chat(
     let client_refusal = client_refusal.map(|refusal| refusal.to_string());
     let store = Arc::new(Mutex::new(store));
     let resolved = resolve_config(home, cwd);
+    let cursor_home = cli
+        .cursor_home
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(paths::cursor_global_home);
     let requested_mode = match cli.mode.as_deref() {
         Some(value) => Some(SessionMode::parse(value).ok_or_else(|| {
             anyhow::anyhow!("unknown mode \"{value}\"; use single or orchestrate")
@@ -5492,6 +5514,7 @@ fn run_chat(
     let result = tui::run_tui(
         store,
         home.clone(),
+        cursor_home,
         thread,
         adapter_lifecycles,
         engine_command_sender,

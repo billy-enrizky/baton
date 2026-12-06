@@ -965,7 +965,7 @@ baton completions <shell>
 baton update
 ```
 
-`baton import` scans the Claude Code and Codex transcript directories, the Cursor transcript and chat metadata directories, and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
+`baton import` scans the Claude Code and Codex transcript directories, the Cursor transcript and chat metadata directories, and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing, and `--limit` selects the newest sessions still missing from the store after it removes the ones already present. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it. `--cursor-home` applies to both paths.
 
 ### 12.5 Exit codes
 

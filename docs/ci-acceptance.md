@@ -1,5 +1,35 @@
 # Baton CI acceptance record
 
+## 2026-12-06 Incremental build and test caches
+
+`Swatinem/rust-cache` sets `CARGO_INCREMENTAL=0`, so every test and build job recompiled the whole `baton` crate from scratch. The workflow now restores a separate incremental cache, enables `CARGO_INCREMENTAL=1` after the rust-cache restore, and saves the cache only from `main`. The library shards share one cache saved by `lib-1`; the integration job and the Build job each own their cache. PRs can restore a main cache but cannot save one.
+
+Same commit, same workflow, first run cold and rerun warm:
+
+| Job | Cold | Warm |
+|---|---:|---:|
+| Build | 46s | 36s |
+| Test (lib-1) | 34s | 34s |
+| Test (lib-2) | 31s | 45s |
+| Test (lib-3) | 31s | 33s |
+| Test (lib-4) | 42s | 34s |
+| Test (integration) | 50s | 31s |
+| Check | 41s | 34s |
+| Verify | 13s | 7s |
+
+The earlier run [47588333948](https://github.com/billy-enrizky/baton/actions/runs/47588333948) measured the library shards at 49 to 62 seconds cold and 29 to 35 seconds warm, and the integration job at 47 seconds cold. The remaining variance is runner queue and setup. The warm critical path is about 45 seconds of job work plus Changes and Verify. The library test cache is about 353 MB.
+
+The cache is saved only by `lib-1`, `integration`, and `build`, so the shards do not race for one key. The keys are per kind, OS, architecture, and commit, with a rolling restore key. `ci/selftest.sh` passes with the new steps, and the workflow dispatch run [47588982469](https://github.com/billy-enrizky/baton/actions/runs/47588982469) passed every job on both the cold and warm run.
+
+## Spend and account items not enabled
+
+- A larger GitHub-hosted runner. The standard `ubuntu-24.04` runner is the current floor; a larger runner would shorten the compile and queue path but adds a per-minute bill and is not enabled.
+- 1Password or another external secret provider for the secrets row. It needs an account and a service-account token.
+- Linear issue import. It needs a Linear API key and workspace access.
+- MCP OAuth discovery and keychain storage. It needs provider registration and a platform keychain.
+- Real-provider turns for the remaining harness matrix. They spend model tokens; the current probes use scripted harnesses where possible.
+
+
 ## 2026-12-04 v0.4.32 acceptance
 
 Release run [47455429442](https://github.com/billy-enrizky/baton/actions/runs/47455429442) published five archives plus `SHA256SUMS` from tag `v0.4.32` on merge commit `be34752`. The release reports `isImmutable=true`.

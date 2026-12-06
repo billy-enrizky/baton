@@ -11985,9 +11985,12 @@ fn handle_key(
                         }
                         if state.thread.id == thread_id {
                             state.thread.title = title.clone();
-                            let thread = state.thread.clone();
-                            remember_open_thread(state, &thread);
                             state.banner_cache.borrow_mut().take();
+                        }
+                        if let Some(tab) =
+                            state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id)
+                        {
+                            tab.thread.title = title.clone();
                         }
                         state.overlay = back(threads);
                         state.notice = Some(format!("renamed to {title}"));
@@ -40662,6 +40665,15 @@ JSON
                 .unwrap()
                 .unwrap()
                 .title,
+            "pane name"
+        );
+        assert_eq!(
+            state
+                .open_tabs
+                .iter()
+                .find(|tab| tab.id() == second.id)
+                .unwrap()
+                .title(),
             "pane name"
         );
     }

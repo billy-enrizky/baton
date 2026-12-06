@@ -7,6 +7,7 @@
 - Available harness settings: permission, approval, sandbox, and key-name values shown read-only. The row does not claim to mirror every provider-owned current value.
 - The selected category's full option list, with the pending value marked.
 - A machine policy can lock `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. A locked row shows the value plus `locked by <organization>`, Enter refuses the change and names the value, new sessions use the locked default mode, the live bell uses the locked value, and the host schedule scan uses the locked missed-run policy.
+- A machine policy can allow only named built-in providers with `limits.allowedProviders`. `/switch` and `/multi` mark a denied row `managed policy denies` and refuse it, the planner sees only allowed providers, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. Configured ACP agents are denied under an allowlist unless `limits.allowConfiguredAgents` is true.
 
 ## Problem statement
 
@@ -48,6 +49,8 @@ Start `baton` and type `/settings`. Up and Down select a category. Left and Righ
 The slash probe opens `/settings`, requires the global and Claude rows, the selected category's marked option list, `enter apply`, and `esc`. It selects `single`, applies it, requires the new-session notice, checks the bell's option list, turns it on, requires the bell notice, opens a harness category to check its read-only option list, and checks the persisted `config.json`.
 
 `policy_settings_probe.py` starts the real TUI with a policy that locks all three settings, checks the startup count, every `locked by Example Corp` row, the refusal notice, and `/status` reporting `session: single` on a new thread.
+
+`policy_provider_probe.py` starts the real TUI with an allowlist for Codex only, checks the denied Claude row in `/switch`, confirms the refused selection keeps the picker open with the policy reason, then opens `/multi`, refuses Claude with Space, and selects Codex.
 
 ## Gotchas
 - The default session mode applies to new sessions and `/new`. It does not rewrite the current thread. `/fork` keeps the source mode and `/worktree` starts a single-harness thread.

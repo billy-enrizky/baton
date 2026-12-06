@@ -449,6 +449,9 @@ pub enum Commands {
     Worktrees {
         #[command(subcommand)]
         command: Option<WorktreesCommand>,
+        /// Restore missing checkouts in an existing task folder
+        #[arg(long, value_name = "FOLDER", conflicts_with = "clean")]
+        restore: Option<PathBuf>,
         /// Remove clean worktrees whose branch is merged into the current branch
         #[arg(long)]
         clean: bool,
@@ -2041,6 +2044,24 @@ mod tests {
             }
             _ => panic!("expected worktrees create"),
         }
+    }
+
+    #[test]
+    fn worktrees_restore_parses_and_conflicts_with_clean() {
+        let cli = Cli::try_parse_from(["baton", "worktrees", "--restore", "/tmp/task", "--json"])
+            .unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                restore: Some(folder),
+                json: true,
+                ..
+            }) => assert_eq!(folder, PathBuf::from("/tmp/task")),
+            _ => panic!("expected worktrees --restore"),
+        }
+        assert!(
+            Cli::try_parse_from(["baton", "worktrees", "--restore", "/tmp/task", "--clean",])
+                .is_err()
+        );
     }
 
     #[test]

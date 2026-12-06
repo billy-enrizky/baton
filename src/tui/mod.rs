@@ -2092,7 +2092,7 @@ pub fn run_tui(
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
-    let (keymap, keymap_error) = crate::keymap::load(&home);
+    let (keymap, keymap_error) = crate::keymap::load(&home, policy.as_ref());
     let side_chat_of = store
         .lock()
         .unwrap()
@@ -2299,6 +2299,9 @@ pub fn run_tui(
                 policy.organization(),
                 if locked == 1 { "" } else { "s" }
             ));
+        }
+        if policy.keymap_locked() {
+            startup_notes.push(format!("{} policy locks the keymap", policy.organization()));
         }
     }
     if let Some(refusal) = &client_refusal {
@@ -6103,7 +6106,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/init", _) => Some("init (no arguments)"),
         ("/export", _) => Some("export (no arguments)"),
         ("/settings", _) => Some("settings (no arguments)"),
-        ("/keymap", _) => Some("keymap (no arguments; opens the rebind picker)"),
+        ("/keymap", _) => Some("keymap (no arguments; opens the keymap picker)"),
         ("/skills", _) => {
             Some("skills (enter insert | i install | u update | d remove)")
         }
@@ -10877,10 +10880,25 @@ fn handle_key(
                 };
             }
             KeyCode::Enter => {
-                state.overlay = Overlay::KeymapPicker {
-                    selected,
-                    capturing: true,
-                };
+                let denial = state
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| policy.keymap_denial());
+                match denial {
+                    Some(denial) => {
+                        state.notice = Some(denial);
+                        state.overlay = Overlay::KeymapPicker {
+                            selected,
+                            capturing: false,
+                        };
+                    }
+                    None => {
+                        state.overlay = Overlay::KeymapPicker {
+                            selected,
+                            capturing: true,
+                        };
+                    }
+                }
             }
             _ => {
                 state.overlay = Overlay::KeymapPicker {
@@ -21272,14 +21290,22 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::KeymapPicker {
                 selected,
                 capturing,
-            } => draw_keymap_picker(
-                frame,
-                chunks[2],
-                &state.keymap,
-                state.keymap_error.as_deref(),
-                *selected,
-                *capturing,
-            ),
+            } => {
+                let locked_by = state
+                    .policy
+                    .as_ref()
+                    .filter(|policy| policy.keymap_locked())
+                    .map(|policy| policy.organization());
+                draw_keymap_picker(
+                    frame,
+                    chunks[2],
+                    &state.keymap,
+                    state.keymap_error.as_deref(),
+                    *selected,
+                    *capturing,
+                    locked_by,
+                )
+            }
             Overlay::RolesPicker { selected, roles } => {
                 draw_roles_picker(frame, chunks[2], roles, *selected)
             }
@@ -22793,6 +22819,18 @@ fn handle_keymap_capture(
     selected: usize,
     key: KeyEvent,
 ) {
+    if let Some(denial) = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.keymap_denial())
+    {
+        state.notice = Some(denial);
+        state.overlay = Overlay::KeymapPicker {
+            selected,
+            capturing: false,
+        };
+        return;
+    }
     if key.code == KeyCode::Esc {
         state.overlay = Overlay::KeymapPicker {
             selected,
@@ -22853,6 +22891,7 @@ fn draw_keymap_picker(
     error: Option<&str>,
     selected: usize,
     capturing: bool,
+    locked_by: Option<&str>,
 ) {
     let count = KEYMAP_ACTIONS.len();
     let selected = selected.min(count.saturating_sub(1));
@@ -22862,7 +22901,13 @@ fn draw_keymap_picker(
     } else {
         selected.saturating_sub(visible / 2).min(count - visible)
     };
-    let header = if capturing {
+    let header = if let Some(organization) = locked_by {
+        format!(
+            "keymap | {}/{} | locked by {organization} | esc close",
+            selected + 1,
+            count
+        )
+    } else if capturing {
         format!(
             "keymap | {}/{} | press ctrl+<letter> to bind | esc cancels",
             selected + 1,
@@ -40212,6 +40257,42 @@ JSON
         );
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("ctrl+<letter>"), "{notice}");
+        assert!(!home.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn keymap_picker_refuses_a_rebind_under_a_locked_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true}}}"#,
+        )
+        .unwrap();
+        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/keymap");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("locked by Example Corp"), "{text}");
+        assert!(!text.contains("enter rebind"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::KeymapPicker {
+                selected: 0,
+                capturing: false
+            }
+        ));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("Example Corp policy locks the keymap"), "{notice}");
+        assert_eq!(
+            state.keymap.binding("expand_diffs").unwrap().spec(),
+            "ctrl+t"
+        );
         assert!(!home.path().join("config.json").exists());
     }
 

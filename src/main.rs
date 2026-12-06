@@ -442,6 +442,7 @@ fn main_result(started: Instant) -> Result<()> {
                 Some(feed) => println!("updates | {} | {feed}", loaded.update_mode()),
                 None => println!("updates | {}", loaded.update_mode()),
             }
+            print_policy_keymap(&loaded);
             for (key, setting) in &loaded.policy.settings {
                 println!("setting | {key}={}", setting.value.display());
             }
@@ -544,6 +545,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 }
                                 None => println!("updates | {}", loaded.update_mode()),
                             }
+                            print_policy_keymap(&loaded);
                             for (key, setting) in &loaded.policy.settings {
                                 println!("setting | {key}={}", setting.value.display());
                             }
@@ -5026,6 +5028,23 @@ fn ensure_remote_allowed(policy: Option<&baton::policy::LoadedPolicy>) -> Result
         anyhow::bail!("{reason}");
     }
     Ok(())
+}
+
+/// Prints the keymap policy for `baton policy check` and `baton policy show`.
+/// The base bindings follow the lock line so a support reader sees the exact
+/// keys Baton resolves, not only whether a lock exists.
+fn print_policy_keymap(policy: &baton::policy::LoadedPolicy) {
+    let state = match policy.keymap_policy() {
+        Some(keymap) if keymap.locked => "locked",
+        Some(_) => "policy base",
+        None => "user config",
+    };
+    println!("keymap | {state}");
+    if let Some(bindings) = policy.keymap_bindings() {
+        for (action, binding) in bindings {
+            println!("keymap binding | {action}={binding}");
+        }
+    }
 }
 
 fn command_requires_remote(command: &cli::Commands) -> bool {

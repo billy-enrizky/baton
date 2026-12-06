@@ -74,6 +74,16 @@ if ! grep -q '^full_suite_reason=code$' <<< "$type_selection"; then
   exit 1
 fi
 
+lib_floor=$(tr -dc '0-9' < "$root/test-inventory-floor-lib.txt")
+shard_floor_sum=0
+for shard in 1 2 3 4; do
+  shard_floor_sum=$((shard_floor_sum + $(tr -dc '0-9' < "$root/test-inventory-floor-lib-$shard.txt")))
+done
+if [ "$shard_floor_sum" -ne "$lib_floor" ]; then
+  echo "per-shard library floors sum to $shard_floor_sum, aggregate floor is $lib_floor" >&2
+  exit 1
+fi
+
 valid="$root/fixtures/check-ci/valid.yml"
 bash "$root/check-ci.sh" --bootstrap "$valid" >/dev/null
 if [[ -f "$repo_root/.github/workflows/ci.yml" ]]; then

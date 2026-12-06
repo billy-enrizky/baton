@@ -1030,3 +1030,20 @@ with `--max-reply-ms 1000`, so a submit or render regression fails a job. This
 is the first input-latency budget enforced by a workflow rather than by a hand
 run; typing, slash, and idle CPU budgets remain nightly checks.
 
+
+## 2026-12-06 Task folder setup and git target runs
+
+Two pull requests measured the critical path with the suite at 1736 library
+tests and 86 core tests. Run [47656567816](https://github.com/billy-enrizky/baton/actions/runs/47656567816)
+finished in 73 seconds with Changes 5, Build 40, Check 32, the library shards
+46 to 56, integration 52, and Verify 3. Run [47659122565](https://github.com/billy-enrizky/baton/actions/runs/47659122565)
+finished in 70 seconds with Changes 4, Build 27, Check 44, the library shards
+45 to 56, integration 54, and Verify 3. Both were limited by setup and one
+compile per shard, not by test execution.
+
+The 60-second median remains unproven: the warm job critical path is about 50
+seconds plus the Changes fan-out and the Verify tail. The no-spend levers left
+are removing the second checkout in each job, starting test jobs without the
+Changes dependency, and refreshing the recorded-time shard map. A larger runner
+is still the only measured way to shorten the compile materially, and it stays
+a spend item that is not enabled.

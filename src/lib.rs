@@ -30,6 +30,7 @@ pub mod models;
 pub mod notify;
 pub mod orchestrate;
 pub mod paths;
+pub mod policy;
 pub mod process;
 pub mod project_config;
 pub mod project_setup;

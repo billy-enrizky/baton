@@ -1609,6 +1609,18 @@ struct SubmitOptions {
     drain_queued: bool,
 }
 
+/// One automatic retry queued for a provider limit reset. The reset stamp is
+/// kept so a second failure in the same window does not queue another attempt.
+#[derive(Debug, Clone)]
+struct PendingResume {
+    thread_id: String,
+    provider: ProviderId,
+    prompt: String,
+    turn: i64,
+    due_at: i64,
+    reset_stamp: i64,
+}
+
 struct PendingEditorOpen {
     command: crate::files::EditorCommand,
     label: String,
@@ -1797,6 +1809,10 @@ pub struct TuiState {
     >,
     plan_scroll_max: std::cell::Cell<usize>,
     rate_limits: std::collections::HashMap<ProviderId, crate::types::RateLimitInfo>,
+    /// Automatic retries waiting for a provider limit reset.
+    pending_resumes: Vec<PendingResume>,
+    /// Thread and reset pairs already auto-retried, so one window gets one attempt.
+    fired_resumes: Vec<(String, i64)>,
     limits_request_id: u64,
     limits_refreshing: Option<ProviderId>,
     limits_error: Option<(ProviderId, String)>,
@@ -2032,6 +2048,8 @@ pub fn run_tui(
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
         rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+        pending_resumes: Vec::new(),
+        fired_resumes: Vec::new(),
         limits_request_id: 0,
         limits_refreshing: None,
         limits_error: None,
@@ -2361,6 +2379,9 @@ pub fn run_tui(
                     );
                 }
             }
+        }
+        if fire_due_limit_resume(&mut state, &store, &engine_command_sender) {
+            redraw = true;
         }
         if state.needs_animation() {
             redraw = true;
@@ -2932,7 +2953,8 @@ fn apply_engine_event(
             model,
         } => {
             if thread_id == state.thread.id {
-                if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone()) {
+                if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone())
+                {
                     state.history.push(MessageRow {
                         id: -(turn as i64),
                         thread_id,
@@ -3121,6 +3143,9 @@ fn apply_engine_event(
                     TurnPhase::Unverified => format!("turn unverified: {detail}"),
                     _ => format!("turn failed: {detail}"),
                 });
+            }
+            if !ok && phase == TurnPhase::Failed {
+                queue_limit_resume(state, &store);
             }
             // Only advance the queue after a clean turn. A failure or an
             // interrupt should not automatically fire the next prompt.
@@ -16041,6 +16066,11 @@ fn dispatch_submit(
     text: String,
     options: SubmitOptions,
 ) {
+    // Any real submission, including a manual retry, replaces a queued limit
+    // retry for this thread.
+    state
+        .pending_resumes
+        .retain(|pending| pending.thread_id != state.thread.id);
     remember_prompt(state, store, &text);
     let result = {
         let guard = store.lock().unwrap();
@@ -16180,6 +16210,176 @@ fn retry_turn_state_notice(store: &Arc<Mutex<BatonStore>>, thread_id: &str, turn
         Ok(None) => format!("turn {turn} does not exist; /retry lists retryable turns"),
         Err(error) => format!("cannot read turn {turn}: {error}"),
     }
+}
+
+/// The earliest future reset among windows that already report a reached
+/// limit. A stale reset in the past is not a reason to retry.
+fn limit_reset_after(info: Option<&crate::types::RateLimitInfo>, now: i64) -> Option<i64> {
+    let info = info?;
+    let mut resets = Vec::new();
+    let mut collect = |used_percent: i64, resets_at: Option<i64>| {
+        if used_percent >= 100 {
+            if let Some(stamp) = resets_at.filter(|stamp| *stamp > now) {
+                resets.push(stamp);
+            }
+        }
+    };
+    if let Some(window) = info.primary.as_ref() {
+        collect(window.used_percent, window.resets_at);
+    }
+    if let Some(window) = info.secondary.as_ref() {
+        collect(window.used_percent, window.resets_at);
+    }
+    for window in &info.windows {
+        collect(window.used_percent, window.resets_at);
+    }
+    if let Some(spend) = info.spend.as_ref() {
+        if spend.reached == Some(true) {
+            if let Some(stamp) = spend.resets_at.filter(|stamp| *stamp > now) {
+                resets.push(stamp);
+            }
+        }
+    }
+    resets.into_iter().min()
+}
+
+/// Queue one automatic retry for the failed turn when its provider reports a
+/// reached limit with a future reset. The durable auto-continuation claim is
+/// taken at fire time, so a crash or a repeated failure cannot loop.
+fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    if state.client_refusal.is_some() {
+        return;
+    }
+    let thread_id = state.thread.id.clone();
+    let provider = state.thread.current_provider;
+    let now = chrono::Utc::now().timestamp();
+    let Some(reset) = limit_reset_after(state.rate_limits.get(&provider), now) else {
+        return;
+    };
+    if state
+        .pending_resumes
+        .iter()
+        .any(|pending| pending.thread_id == thread_id)
+    {
+        return;
+    }
+    if state
+        .fired_resumes
+        .iter()
+        .any(|(id, stamp)| id == &thread_id && *stamp == reset)
+    {
+        return;
+    }
+    let candidate = {
+        let guard = store.lock().unwrap();
+        let Ok(turns) = guard.list_retryable_turns(&thread_id) else {
+            return;
+        };
+        let Some(latest) = turns.first() else {
+            return;
+        };
+        if latest.phase != TurnPhase::Failed || latest.provider.builtin() != Some(provider) {
+            return;
+        }
+        if guard.thread_open_work(&thread_id).ok().flatten().is_some() {
+            return;
+        }
+        let Ok(Some(prompt)) = guard.retry_prompt(&thread_id, latest.turn, latest.message_id)
+        else {
+            return;
+        };
+        (latest.turn, prompt)
+    };
+    let (turn, prompt) = candidate;
+    state
+        .pending_resumes
+        .retain(|pending| pending.thread_id != thread_id);
+    state.pending_resumes.push(PendingResume {
+        thread_id,
+        provider,
+        prompt,
+        turn,
+        due_at: reset,
+        reset_stamp: reset,
+    });
+    let label = chrono::DateTime::from_timestamp(reset, 0)
+        .map(|until| crate::snooze::wake_label(until, chrono::Utc::now()));
+    state.notice = Some(match label {
+        Some(label) => format!("limit reached; retry queued for {label}"),
+        None => "limit reached; retry queued".to_string(),
+    });
+}
+
+/// Fire a queued limit retry when the reset has passed and the thread is
+/// still the open, idle thread on the same provider. A user submission clears
+/// the queue in `dispatch_submit`, so reaching here means the user left it.
+fn fire_due_limit_resume(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) -> bool {
+    if state.client_refusal.is_some() || !matches!(state.overlay, Overlay::None) {
+        return false;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let Some(index) = state
+        .pending_resumes
+        .iter()
+        .position(|pending| pending.thread_id == state.thread.id && pending.due_at <= now)
+    else {
+        return false;
+    };
+    let pending = state.pending_resumes[index].clone();
+    if state.thread.current_provider != pending.provider {
+        state.pending_resumes.remove(index);
+        state.notice = Some("limit retry cancelled: provider changed".to_string());
+        return true;
+    }
+    if state.running || !state.queued_messages.is_empty() {
+        return false;
+    }
+    let claimed = {
+        let guard = store.lock().unwrap();
+        if let Ok(Some(thread)) = guard.get_thread(&pending.thread_id) {
+            if thread.archived_at.is_some() {
+                state.pending_resumes.remove(index);
+                state.notice = Some("limit retry cancelled: thread archived".to_string());
+                return true;
+            }
+        }
+        if guard
+            .thread_open_work(&pending.thread_id)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return false;
+        }
+        guard
+            .claim_auto_continuation(&pending.thread_id, pending.turn)
+            .unwrap_or(false)
+    };
+    state.pending_resumes.remove(index);
+    if !claimed {
+        return false;
+    }
+    state
+        .fired_resumes
+        .push((pending.thread_id.clone(), pending.reset_stamp));
+    state.notice = Some(format!("limit reset; retrying turn {}", pending.turn));
+    dispatch_submit(
+        state,
+        store,
+        engine_command_sender,
+        pending.prompt,
+        SubmitOptions {
+            skip_handoff: true,
+            expected_provider: Some(state.thread.provider_key.clone()),
+            retry: true,
+            ..Default::default()
+        },
+    );
+    true
 }
 
 /// Continues one turn that an interrupted Baton exit left unverified. The
@@ -30540,6 +30740,8 @@ mod tests {
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
             rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+        pending_resumes: Vec::new(),
+        fired_resumes: Vec::new(),
             limits_request_id: 0,
             limits_refreshing: None,
             limits_error: None,
@@ -39924,6 +40126,204 @@ JSON
             state.notice.as_deref().unwrap_or_default(),
             "auto-continuing turn 1 after an interrupted exit (one attempt)"
         );
+    }
+
+    fn limit_snapshot(used_percent: i64, resets_at: Option<i64>) -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: Some("subscription".to_string()),
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent,
+                window_duration_mins: Some(300),
+                resets_at,
+            }),
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            reported_at: "2026-12-06T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn limit_reset_after_returns_the_earliest_future_reached_reset() {
+        let now = 1_000;
+        let mut info = limit_snapshot(100, Some(now + 60));
+        info.windows.push(crate::types::NamedRateLimitWindow {
+            id: "weekly".to_string(),
+            label: "week".to_string(),
+            kind: "weekly".to_string(),
+            used_percent: 100,
+            window_duration_mins: Some(10_080),
+            resets_at: Some(now + 30),
+        });
+        assert_eq!(limit_reset_after(Some(&info), now), Some(now + 30));
+        assert_eq!(
+            limit_reset_after(Some(&limit_snapshot(50, Some(now + 60))), now),
+            None
+        );
+        assert_eq!(
+            limit_reset_after(Some(&limit_snapshot(100, Some(now - 1))), now),
+            None
+        );
+        assert_eq!(limit_reset_after(None, now), None);
+        let mut spent = limit_snapshot(10, None);
+        spent.spend = Some(crate::types::RateLimitSpend {
+            unit: "usd".to_string(),
+            limit: "10".to_string(),
+            used: "10".to_string(),
+            remaining_percent: 0,
+            resets_at: Some(now + 90),
+            reached: Some(true),
+        });
+        assert_eq!(limit_reset_after(Some(&spent), now), Some(now + 90));
+    }
+
+    #[test]
+    fn a_failed_limit_turn_queues_one_resume_for_the_reset() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() + 120;
+        state.rate_limits.insert(
+            state.thread.current_provider,
+            limit_snapshot(100, Some(reset)),
+        );
+        queue_limit_resume(&mut state, &store);
+        assert_eq!(state.pending_resumes.len(), 1);
+        assert_eq!(state.pending_resumes[0].prompt, "continue me");
+        assert_eq!(state.pending_resumes[0].due_at, reset);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("retry queued for"),
+            "{:?}",
+            state.notice
+        );
+        queue_limit_resume(&mut state, &store);
+        assert_eq!(state.pending_resumes.len(), 1, "one resume per thread");
+    }
+
+    #[test]
+    fn a_due_limit_resume_submits_once_and_claims_the_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() - 1;
+        state.pending_resumes.push(PendingResume {
+            thread_id: state.thread.id.clone(),
+            provider: state.thread.current_provider,
+            prompt: "continue me".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(fire_due_limit_resume(&mut state, &store, &sender));
+        match receiver.try_recv().expect("one resume submit") {
+            EngineCommand::Submit {
+                text,
+                retry,
+                expected_provider,
+                skip_handoff,
+                ..
+            } => {
+                assert_eq!(text, "continue me");
+                assert!(retry);
+                assert!(skip_handoff);
+                assert_eq!(
+                    expected_provider,
+                    Some(crate::types::ProviderKey::from(
+                        state.thread.current_provider
+                    ))
+                );
+            }
+            _ => panic!("expected a submit"),
+        }
+        assert!(!fire_due_limit_resume(&mut state, &store, &sender));
+        assert!(receiver.try_recv().is_err(), "the resume fires once");
+        assert!(store
+            .lock()
+            .unwrap()
+            .auto_continuation_claimed(&state.thread.id, 1)
+            .unwrap());
+        assert_eq!(state.fired_resumes, vec![(state.thread.id.clone(), reset)]);
+    }
+
+    #[test]
+    fn a_user_submit_cancels_a_queued_limit_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.pending_resumes.push(PendingResume {
+            thread_id: state.thread.id.clone(),
+            provider: state.thread.current_provider,
+            prompt: "old prompt".to_string(),
+            turn: 1,
+            due_at: chrono::Utc::now().timestamp() + 60,
+            reset_stamp: 42,
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_submit(
+            &mut state,
+            &store,
+            &sender,
+            "new prompt".to_string(),
+            SubmitOptions {
+                skip_handoff: true,
+                ..Default::default()
+            },
+        );
+        assert!(state.pending_resumes.is_empty());
+    }
+
+    #[test]
+    fn a_provider_switch_drops_a_queued_limit_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.pending_resumes.push(PendingResume {
+            thread_id: state.thread.id.clone(),
+            provider: ProviderId::Claude,
+            prompt: "old prompt".to_string(),
+            turn: 1,
+            due_at: chrono::Utc::now().timestamp() - 1,
+            reset_stamp: 42,
+        });
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(fire_due_limit_resume(&mut state, &store, &sender));
+        assert!(state.pending_resumes.is_empty());
+        assert!(receiver.try_recv().is_err());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("provider changed"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_fired_limit_window_does_not_queue_again() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
+        let reset = chrono::Utc::now().timestamp() + 120;
+        state.rate_limits.insert(
+            state.thread.current_provider,
+            limit_snapshot(100, Some(reset)),
+        );
+        state.fired_resumes.push((state.thread.id.clone(), reset));
+        queue_limit_resume(&mut state, &store);
+        assert!(state.pending_resumes.is_empty());
     }
 
     #[test]

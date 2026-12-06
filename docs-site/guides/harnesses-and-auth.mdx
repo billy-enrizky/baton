@@ -95,6 +95,8 @@ A subscription login also supplies Antigravity account limits. `/limits` runs `a
 
 If `agy` ends a turn with its network issue notice, Baton marks the turn failed and keeps it retryable with `/retry` instead of recording the notice as the answer.
 
+When a turn fails and the active harness reports a reached limit with a known reset time, Baton queues one automatic retry for that reset and names the time in the notice. The retry runs only while the thread stays open, idle, and on the same harness. Sending any message, switching harnesses, or archiving the thread cancels it. A restart drops the queued retry. The trigger uses a stored limit snapshot, so Codex and Antigravity subscription accounts support it today; other harnesses need a limit read first.
+
 ## Keep more than one account
 
 A named profile is an alternate auth entry for the same harness. Define it under `profiles.<provider>.<name>`, select it with `activeProfiles.<provider>`, and switch from the TUI with `/profile`.

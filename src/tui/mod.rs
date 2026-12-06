@@ -1735,6 +1735,7 @@ pub struct TuiState {
     goal_paused: bool,
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
+    cursor_home: std::path::PathBuf,
     memory_environment: crate::memory_files::MemoryEnvironment,
     thread: ThreadRow,
     open_tabs: Vec<OpenThreadTab>,
@@ -1893,6 +1894,7 @@ pub struct TuiState {
 pub fn run_tui(
     store: Arc<Mutex<BatonStore>>,
     home: std::path::PathBuf,
+    cursor_home: std::path::PathBuf,
     thread: ThreadRow,
     adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
     engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
@@ -1984,6 +1986,7 @@ pub fn run_tui(
         goal_paused,
         custom_commands,
         home,
+        cursor_home,
         memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
         thread,
         open_tabs,
@@ -18659,7 +18662,7 @@ fn handle_command(
             };
             let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
             let codex_sessions = crate::paths::codex_global_home().join("sessions");
-            let cursor_home = crate::paths::cursor_global_home();
+            let cursor_home = state.cursor_home.clone();
             let scanned = {
                 let guard = store.lock().unwrap();
                 let opencode = crate::scanner::opencode_binary();
@@ -30480,6 +30483,7 @@ mod tests {
             goal_paused: false,
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
+            cursor_home: crate::paths::cursor_global_home(),
             memory_environment: crate::memory_files::MemoryEnvironment::for_test(
                 home.join("claude"),
                 home.join("codex"),

@@ -183,12 +183,15 @@ def main() -> int:
         env["BATON_HOME"] = str(home)
         env["CLAUDE_CONFIG_DIR"] = str(claude)
         env["CODEX_HOME"] = str(root / "codex-empty")
-        env["CURSOR_HOME"] = str(cursor)
         env["BATON_OPENCODE_BIN"] = str(fake_opencode)
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
-        os.execvpe(str(binary), [str(binary)], env)
+        os.execvpe(
+            str(binary),
+            [str(binary), "--cursor-home", str(cursor)],
+            env,
+        )
 
     set_size(master, args.width, args.height)
     transcript = bytearray()

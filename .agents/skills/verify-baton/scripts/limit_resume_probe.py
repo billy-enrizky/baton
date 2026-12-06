@@ -246,17 +246,18 @@ def main() -> int:
             pid, master = pty.fork()
             if pid == 0:
                 os.chdir(workdir)
-                os.execvpe(
-                    str(binary),
-                    [str(binary), "--yolo", "--mode", "single", "--thread", thread_id],
-                    env,
-                )
+                os.execvpe(str(binary), [str(binary), "--yolo", "--mode", "single"], env)
             set_size(master, args.width, args.height)
             transcript.clear()
             if not wait_for_screen(
                 master, "Ask anything", args.timeout, args.width, args.height, transcript
             ):
                 raise RuntimeError("the restarted TUI did not show the composer")
+            if not wait_for_screen(
+                master, "in the background", args.timeout, args.width, args.height, transcript
+            ):
+                raise RuntimeError("the restarted TUI did not open the resume in the background")
+            os.write(master, b"\x1b2")
         if not wait_for_screen(
             master, "RESUMED_OK", args.timeout, args.width, args.height, transcript
         ):

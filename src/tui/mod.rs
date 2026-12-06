@@ -9814,7 +9814,9 @@ fn handle_key(
                                 });
                                 return;
                             }
-                            Err(message) => next_error = Some(message),
+                            Err(message) => {
+                                next_error = Some(format!("install refused: {message}"))
+                            }
                         }
                     } else {
                         let result = agent.config_name().and_then(|name| {

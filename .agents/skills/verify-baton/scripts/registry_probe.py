@@ -287,6 +287,9 @@ def main() -> int:
         )
         os.write(master, b"\r")
         checks["no-sha refusal"] = wait_for(
+            master, "install refused: ", args.timeout, transcript, args.width, args.height
+        )
+        checks["no-sha reason"] = wait_for(
             master, "no sha256", args.timeout, transcript, args.width, args.height
         )
         (evidence / "registry-no-sha-refusal.txt").write_text(

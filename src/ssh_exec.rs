@@ -208,6 +208,13 @@ pub struct SshWorktreeShip {
     pub json: bool,
 }
 
+/// The flags one `worktrees pr --ssh` call forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshWorktreePr {
+    pub folder: String,
+    pub json: bool,
+}
+
 pub struct SshWorktrees {
     pub host: String,
     pub remote_baton: String,
@@ -216,6 +223,7 @@ pub struct SshWorktrees {
     pub create: Option<SshWorktreeCreate>,
     pub rename: Option<SshWorktreeRename>,
     pub ship: Option<SshWorktreeShip>,
+    pub pr: Option<SshWorktreePr>,
     pub restore: Option<String>,
     pub clean: bool,
     pub force: bool,
@@ -233,6 +241,14 @@ impl SshWorktrees {
             self.cwd.clone(),
             "worktrees".to_string(),
         ];
+        if let Some(pr) = self.pr.as_ref() {
+            argv.push("pr".to_string());
+            argv.push(pr.folder.clone());
+            if pr.json {
+                argv.push("--json".to_string());
+            }
+            return argv;
+        }
         if let Some(ship) = self.ship.as_ref() {
             argv.push("ship".to_string());
             argv.push(ship.folder.clone());
@@ -586,6 +602,7 @@ mod tests {
             create: None,
             rename: None,
             ship: None,
+            pr: None,
             restore: None,
             clean: false,
             force: false,
@@ -667,6 +684,29 @@ mod tests {
                 "/srv/project",
                 "worktrees",
                 "ship",
+                "/srv/task",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktrees_pr_forwards_the_folder() {
+        let worktrees = SshWorktrees {
+            pr: Some(SshWorktreePr {
+                folder: "/srv/task".to_string(),
+                json: true,
+            }),
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "pr",
                 "/srv/task",
                 "--json",
             ]

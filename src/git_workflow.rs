@@ -1023,7 +1023,7 @@ pub fn plan_pr(cwd: &Path, title: Option<&str>) -> Result<PullRequestPlan> {
     plan_pr_with(cwd, title, &gh_binary())
 }
 
-fn plan_pr_with(cwd: &Path, title: Option<&str>, gh: &Path) -> Result<PullRequestPlan> {
+pub(crate) fn plan_pr_with(cwd: &Path, title: Option<&str>, gh: &Path) -> Result<PullRequestPlan> {
     let status = inspect(cwd)?;
     if status.branch.starts_with("detached at ") {
         bail!("detached HEAD; check out a branch before opening a pull request");
@@ -1155,7 +1155,7 @@ pub fn create_pr(plan: &PullRequestPlan) -> Result<PullRequestOutcome> {
     create_pr_with(plan, &gh_binary())
 }
 
-fn create_pr_with(plan: &PullRequestPlan, gh: &Path) -> Result<PullRequestOutcome> {
+pub(crate) fn create_pr_with(plan: &PullRequestPlan, gh: &Path) -> Result<PullRequestOutcome> {
     let status = inspect(&plan.root)?;
     if status.branch != plan.branch {
         bail!(

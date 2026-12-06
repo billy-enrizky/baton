@@ -570,6 +570,9 @@ pub struct ManagedWorktree {
     pub run: String,
     pub task: String,
     pub repo_root: Option<PathBuf>,
+    /// Identity roots of the projects this entry belongs to. A task folder can
+    /// span more than one source repository.
+    pub projects: Vec<String>,
     pub branch: Option<String>,
     pub head: Option<String>,
     pub dirty: bool,
@@ -616,6 +619,19 @@ fn repo_root_of_worktree(path: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
+fn task_folder_projects(record: &TaskFolderRecord) -> Vec<String> {
+    let mut projects = Vec::new();
+    for repository in &record.repositories {
+        let source = Path::new(&repository.source);
+        let root = project_identity_root(source).unwrap_or_else(|| source.to_path_buf());
+        let root = root.to_string_lossy().to_string();
+        if !projects.contains(&root) {
+            projects.push(root);
+        }
+    }
+    projects
+}
+
 pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
     let root = home.join("worktrees");
     if !root.is_dir() {
@@ -638,11 +654,13 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             match read_task_folder(&path) {
                 Some(Ok(record)) => {
                     let (dirty, merged, error) = task_folder_status(&record);
+                    let projects = task_folder_projects(&record);
                     entries.push(ManagedWorktree {
                         path,
                         run: run_name.clone(),
                         task: task_name,
                         repo_root: None,
+                        projects,
                         branch: Some(record.branch.clone()),
                         head: None,
                         dirty,
@@ -658,6 +676,7 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
                         run: run_name.clone(),
                         task: task_name,
                         repo_root: None,
+                        projects: Vec::new(),
                         branch: None,
                         head: None,
                         dirty: true,
@@ -694,11 +713,22 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             } else {
                 None
             };
+            let projects = repo_root
+                .as_ref()
+                .map(|root| {
+                    project_identity_root(root)
+                        .unwrap_or_else(|| root.clone())
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .into_iter()
+                .collect();
             entries.push(ManagedWorktree {
                 path,
                 run: run_name.clone(),
                 task: task_name,
                 repo_root,
+                projects,
                 branch,
                 head,
                 dirty,

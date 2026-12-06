@@ -101,6 +101,9 @@ pub struct Limits {
     /// Absence means they are denied when `allowedProviders` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_configured_agents: Option<bool>,
+    /// Whether the remote surfaces are available. Absence means enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_remote: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,6 +179,19 @@ impl LoadedPolicy {
         self.allowed_providers.is_none() || self.allow_configured_agents
     }
 
+    pub fn allow_remote(&self) -> bool {
+        self.policy.limits.allow_remote.unwrap_or(true)
+    }
+
+    pub fn remote_denial(&self) -> Option<String> {
+        (!self.allow_remote()).then(|| {
+            format!(
+                "{} policy disables remote access; serve, attach, grants, MCP HTTP, host start, and SSH commands are not available",
+                self.organization()
+            )
+        })
+    }
+
     /// The locked value for a known setting, if this policy enforces one.
     pub fn locked_setting(&self, key: &str) -> Option<&ManagedSetting> {
         self.policy
@@ -218,6 +234,7 @@ impl LoadedPolicy {
                     .collect::<Vec<_>>()
             }),
             "allowConfiguredAgents": self.configured_agents_allowed(),
+            "allowRemote": self.allow_remote(),
             "settings": self
                 .policy
                 .settings
@@ -716,6 +733,23 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("requires allowedProviders"));
+    }
+
+    #[test]
+    fn policy_can_disable_remote_access() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "remote.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowRemote":false}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert!(!loaded.allow_remote());
+        assert!(loaded
+            .remote_denial()
+            .unwrap()
+            .contains("policy disables remote access"));
+        assert_eq!(loaded.summary_json()["allowRemote"], false);
     }
 
     #[test]

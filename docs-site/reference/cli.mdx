@@ -47,6 +47,7 @@ baton activity [-t id] [--json]
 baton turns [-t id] [--json]
 baton agents -t <thread-id> [--json]
 baton registry [query] [--json] [--limit N] [--url <url>]
+baton registry --install <id> [--json] [--url <url>]
 baton usage [--by day|model|provider] [--json]
 baton search <query> [--all] [--json]
 baton doctor [--json]
@@ -301,7 +302,9 @@ baton completions <shell>
 baton update
 ```
 
-`baton registry` searches the public ACP Registry for an agent. It reads at most 1 MiB, requires HTTPS except for a localhost test URL, accepts at most 512 agents, and refuses a package that does not name an exact version. `npx` and `uvx` entries show the exact command Baton would run; a binary-only entry stays listed with a named reason until binary installation exists. `--json` reports `id`, `name`, `version`, `description`, `distribution`, `importable`, `problem`, `command`, `args`, and `env`.
+`baton registry` searches the public ACP Registry for an agent. It reads at most 1 MiB, requires HTTPS except for a localhost test URL, accepts at most 512 agents, and refuses a package that does not name an exact version. `npx` and `uvx` entries show the exact command Baton would run. `--json` reports `id`, `name`, `version`, `description`, `distribution`, `importable`, `problem`, `command`, `args`, and `env`.
+
+`baton registry --install <id>` installs one binary entry for this machine and adds it as a configured agent. The entry must name a SHA-256 and a `.tar.gz` archive for the current target. Baton follows only HTTPS or loopback redirects, caps the compressed archive at 256 MiB and the extraction at 512 MiB, rejects absolute paths, `..`, symlinks, hard links, and non-file entries, verifies the SHA-256 before extraction, and stages the result under `BATON_HOME/acp-registry/<id>/<version>/<target>/`. The configured agent receives the absolute command path plus the registry arguments and environment, and Baton reports `restart_required: true`. A missing SHA-256, a zip, an unsupported target, an existing agent, or a failed config write leaves no new agent; a failed post-extraction write removes the staged directory. `--json` reports `action`, `id`, `version`, `target`, `configured_agent`, `restart_required`, `program`, `args`, and `env`.
 
 `baton import` scans the Claude Code and Codex transcript directories and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
 

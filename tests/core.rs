@@ -1807,6 +1807,7 @@ fn a_policy_can_refuse_remote_commands() {
         vec!["serve"],
         vec!["exec", "--ssh", "nowhere", "hi"],
         vec!["host", "start"],
+        vec!["worktrees", "--ssh", "nowhere", "--json"],
     ] {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
             .env("BATON_HOME", home.path())

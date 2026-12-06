@@ -2470,9 +2470,12 @@ pub fn run_tui(
                     let notice = match login {
                         PendingLogin::Command { provider, command } => {
                             println!("running: {}", command.join(" "));
-                            let run_result = std::process::Command::new(command[0])
-                                .args(&command[1..])
-                                .status();
+                            let mut child = std::process::Command::new(command[0]);
+                            child.args(&command[1..]);
+                            for name in crate::cli::login_env_removals(provider) {
+                                child.env_remove(name);
+                            }
+                            let run_result = child.status();
                             crate::sanitize::sanitize_terminal_text(&match run_result {
                                 Ok(status) if status.success() => {
                                     format!("{provider} login finished")

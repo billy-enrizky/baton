@@ -115,6 +115,8 @@ pub struct Limits {
 pub struct Updates {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +223,15 @@ impl LoadedPolicy {
         })
     }
 
+    pub fn update_feed_url(&self) -> Option<&str> {
+        self.policy
+            .limits
+            .updates
+            .as_ref()
+            .and_then(|updates| updates.feed_url.as_deref())
+            .filter(|url| !url.trim().is_empty())
+    }
+
     /// Any managed value, locked or a default.
     pub fn setting(&self, key: &str) -> Option<&ManagedSetting> {
         self.policy.settings.get(key)
@@ -278,7 +289,10 @@ impl LoadedPolicy {
             }),
             "allowConfiguredAgents": self.configured_agents_allowed(),
             "allowRemote": self.allow_remote(),
-            "updates": { "mode": self.update_mode() },
+            "updates": {
+                "mode": self.update_mode(),
+                "feedUrl": self.update_feed_url(),
+            },
             "settings": self
                 .policy
                 .settings
@@ -466,6 +480,15 @@ pub fn validate(policy: &Policy) -> Result<()> {
         if !matches!(mode, "auto" | "off") {
             bail!("policy updates.mode must be auto or off");
         }
+    }
+    if let Some(feed_url) = policy
+        .limits
+        .updates
+        .as_ref()
+        .and_then(|updates| updates.feed_url.as_deref())
+    {
+        crate::updater::validate_feed_url(feed_url.trim())
+            .map_err(|error| anyhow::anyhow!("policy updates.feedUrl is invalid: {error}"))?;
     }
     for (key, setting) in &policy.settings {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
@@ -790,7 +813,10 @@ mod tests {
         assert!(loaded
             .locked_setting_label(SETTING_DEFAULT_MODE, "default session mode")
             .is_none());
-        assert_eq!(loaded.summary_json()["settings"]["defaultMode"]["locked"], false);
+        assert_eq!(
+            loaded.summary_json()["settings"]["defaultMode"]["locked"],
+            false
+        );
     }
 
     #[test]
@@ -808,6 +834,36 @@ mod tests {
             .unwrap()
             .contains("policy disables remote access"));
         assert_eq!(loaded.summary_json()["allowRemote"], false);
+    }
+
+    #[test]
+    fn policy_accepts_a_local_update_feed_and_refuses_an_insecure_one() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "feed.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"mode":"auto","feedUrl":"http://127.0.0.1:9000/manifest.json"}}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(
+            loaded.update_feed_url(),
+            Some("http://127.0.0.1:9000/manifest.json")
+        );
+        let summary = loaded.summary_json();
+        assert_eq!(
+            summary["updates"]["feedUrl"],
+            "http://127.0.0.1:9000/manifest.json"
+        );
+
+        let bad = write(
+            root.path(),
+            "bad-feed.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"feedUrl":"http://updates.example.com/manifest.json"}}}"#,
+        );
+        assert!(load_from(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("http is allowed only for localhost"));
     }
 
     #[test]

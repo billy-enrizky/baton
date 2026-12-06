@@ -173,12 +173,32 @@ A machine administrator can cap the permission mode and lock global settings. Pu
     "allowedProviders": ["claude", "codex"],
     "allowConfiguredAgents": false,
     "allowRemote": false,
-    "updates": { "mode": "off" }
+    "updates": {
+      "mode": "auto",
+      "feedUrl": "https://updates.example.com/baton/manifest.json"
+    }
   }
 }
 ```
 
-`maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` manages `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. `"locked": true` enforces the value: `/settings` marks the row, refuses a change, and names the locked value. `"locked": false` supplies a default the user can override, and a user write then wins. New sessions created without an explicit mode and `/new` use the locked value first, then the user config, then an unlocked policy default. The terminal bell and host schedule scan follow the same order. `baton new --mode <mode>` keeps its explicit mode, and `/task` starts single-harness unless the user config or policy supplies a different default mode. `limits.allowedProviders` lists the built-in harnesses that may start a turn; absent means every harness. When it is set, configured ACP agents are denied unless `limits.allowConfiguredAgents` is true. `/switch` and `/multi` mark and refuse a denied harness, the planner sees only allowed harnesses, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. `limits.allowRemote: false` refuses `serve`, `attach`, grants, MCP HTTP, detached host start, and every `--ssh` command; the local TUI and local CLI stay available. `limits.updates.mode: "off"` refuses `baton update`; `"auto"` or an absent mode leaves the updater available. A custom update feed URL is not part of this policy version. An invalid, unknown-key, symlinked, empty, or duplicate provider allowlist stops Baton instead of running without it. `BATON_POLICY_FILE` is used only when no platform policy is installed; if both are present, Baton refuses to start. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, locked settings, allowed providers, configured-agent state, remote-access state, and update mode. The policy file is readable by local users, so do not put secrets in it.
+`maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` manages `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. `"locked": true` enforces the value: `/settings` marks the row, refuses a change, and names the locked value. `"locked": false` supplies a default the user can override, and a user write then wins. New sessions created without an explicit mode and `/new` use the locked value first, then the user config, then an unlocked policy default. The terminal bell and host schedule scan follow the same order. `baton new --mode <mode>` keeps its explicit mode, and `/task` starts single-harness unless the user config or policy supplies a different default mode. `limits.allowedProviders` lists the built-in harnesses that may start a turn; absent means every harness. When it is set, configured ACP agents are denied unless `limits.allowConfiguredAgents` is true. `/switch` and `/multi` mark and refuse a denied harness, the planner sees only allowed harnesses, and every turn path, including exec, attach, MCP send, and orchestration workers, refuses a denied thread before the harness starts. `limits.allowRemote: false` refuses `serve`, `attach`, grants, MCP HTTP, detached host start, and every `--ssh` command; the local TUI and local CLI stay available. `limits.updates.mode: "off"` refuses `baton update`; `"auto"` or an absent mode leaves the updater available. `limits.updates.feedUrl` points at a JSON manifest with one archive for this target. `baton update` verifies the manifest URL, archive SHA-256, and the new binary's `--version` before replacing the Unix executable; Windows keeps using the installer. Without a feed, the updater keeps using Homebrew or Cargo. An invalid, unknown-key, symlinked, empty, or duplicate provider allowlist stops Baton instead of running without it. `BATON_POLICY_FILE` is used only when no platform policy is installed; if both are present, Baton refuses to start. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, locked settings, allowed providers, configured-agent state, remote-access state, and update mode and feed. The policy file is readable by local users, so do not put secrets in it.
+
+The update manifest has one asset for the running target:
+
+```json
+{
+  "schemaVersion": 1,
+  "version": "0.4.80",
+  "assets": {
+    "aarch64-apple-darwin": {
+      "url": "https://updates.example.com/baton/v0.4.80/baton-aarch64-apple-darwin.tar.gz",
+      "sha256": "<64 hexadecimal characters>"
+    }
+  }
+}
+```
+
+The archive contains one regular `baton` file. Relative asset URLs resolve against the manifest URL. The feed and every redirect must use HTTPS, except for a loopback HTTP test feed. A checksum or version mismatch leaves the current binary untouched. A custom feed replaces the Unix executable directly, so use it only on installs the administrator owns; Windows uses the installer.
 
 ## Roles
 

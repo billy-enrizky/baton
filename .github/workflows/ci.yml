@@ -495,7 +495,7 @@ jobs:
           "$RUNNER_TEMP/trusted-ci/budget.sh" 150 cargo build --locked --bin baton
           ./target/debug/baton --version
       - name: Save incremental cache
-        if: github.event_name == 'workflow_dispatch' && steps.incremental-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.incremental-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug/incremental
@@ -653,7 +653,7 @@ jobs:
           set -euo pipefail
           if [ -d target/debug/incremental ]; then du -sh target/debug/incremental; fi
       - name: Save incremental cache
-        if: github.event_name == 'workflow_dispatch' && (matrix.shard == 'lib-1' || matrix.shard == 'integration') && steps.incremental-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && (matrix.shard == 'lib-1' || matrix.shard == 'integration') && steps.incremental-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug/incremental

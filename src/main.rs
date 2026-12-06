@@ -5033,10 +5033,7 @@ fn command_requires_remote(command: &cli::Commands) -> bool {
 }
 
 fn default_session_mode(home: &Path, policy: Option<&baton::policy::LoadedPolicy>) -> SessionMode {
-    policy
-        .and_then(|policy| policy.locked_string(baton::policy::SETTING_DEFAULT_MODE))
-        .and_then(SessionMode::parse)
-        .unwrap_or_else(|| config::get_default_session_mode(home))
+    config::default_session_mode_with(home, policy)
 }
 
 fn run_task_folder_setups(
@@ -5921,8 +5918,13 @@ fn run_serve(
                     policy.cloned(),
                 ))
             });
-            let result =
-                runtime.block_on(serve::socket_loop(listener, shared.clone(), home, path, pool));
+            let result = runtime.block_on(serve::socket_loop(
+                listener,
+                shared.clone(),
+                home,
+                path,
+                pool,
+            ));
             if let Some(scheduler) = scheduler {
                 scheduler.abort();
             }
@@ -6259,6 +6261,31 @@ mod tests {
         );
         assert_eq!(
             default_session_mode(home.path(), None),
+            SessionMode::Orchestrate
+        );
+    }
+
+    #[test]
+    fn an_unlocked_default_mode_yields_to_the_user_config() {
+        let home = tempfile::tempdir().unwrap();
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = baton::policy::load_from(&policy_path).unwrap();
+        assert_eq!(
+            default_session_mode(home.path(), Some(&policy)),
+            SessionMode::Single
+        );
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultMode":"orchestrate"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_session_mode(home.path(), Some(&policy)),
             SessionMode::Orchestrate
         );
     }

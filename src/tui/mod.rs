@@ -1614,11 +1614,34 @@ struct SubmitOptions {
 #[derive(Debug, Clone)]
 struct PendingResume {
     thread_id: String,
-    provider: ProviderId,
+    provider: crate::types::ProviderKey,
     prompt: String,
     turn: i64,
     due_at: i64,
     reset_stamp: i64,
+}
+
+/// Rows saved before a restart are restored once; a configured agent has no
+/// limit source, so only built-in providers hydrate.
+fn hydrated_pending_resumes(store: &Arc<Mutex<BatonStore>>) -> Vec<PendingResume> {
+    store
+        .lock()
+        .unwrap()
+        .list_pending_resumes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|row| {
+            row.provider.builtin()?;
+            Some(PendingResume {
+                thread_id: row.thread_id,
+                provider: row.provider,
+                prompt: row.prompt,
+                turn: row.turn,
+                due_at: row.due_at,
+                reset_stamp: row.reset_stamp,
+            })
+        })
+        .collect()
 }
 
 struct PendingEditorOpen {
@@ -1929,6 +1952,7 @@ pub fn run_tui(
         .unwrap()
         .list_queued_messages(&thread.id)
         .unwrap_or_default();
+    let pending_resumes = hydrated_pending_resumes(&store);
     let prompt_history = store
         .lock()
         .unwrap()
@@ -2048,7 +2072,7 @@ pub fn run_tui(
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
         rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
-        pending_resumes: Vec::new(),
+        pending_resumes,
         fired_resumes: Vec::new(),
         limits_request_id: 0,
         limits_refreshing: None,
@@ -16071,6 +16095,10 @@ fn dispatch_submit(
     state
         .pending_resumes
         .retain(|pending| pending.thread_id != state.thread.id);
+    let _ = store
+        .lock()
+        .unwrap()
+        .remove_pending_resume(&state.thread.id);
     remember_prompt(state, store, &text);
     let result = {
         let guard = store.lock().unwrap();
@@ -16252,6 +16280,7 @@ fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     }
     let thread_id = state.thread.id.clone();
     let provider = state.thread.current_provider;
+    let provider_key = state.thread.provider_key.clone();
     let now = chrono::Utc::now().timestamp();
     let Some(reset) = limit_reset_after(state.rate_limits.get(&provider), now) else {
         return;
@@ -16294,19 +16323,34 @@ fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     state
         .pending_resumes
         .retain(|pending| pending.thread_id != thread_id);
-    state.pending_resumes.push(PendingResume {
-        thread_id,
-        provider,
+    let pending = PendingResume {
+        thread_id: thread_id.clone(),
+        provider: provider_key,
         prompt,
         turn,
         due_at: reset,
         reset_stamp: reset,
-    });
+    };
+    let saved = store
+        .lock()
+        .unwrap()
+        .save_pending_resume(&crate::store::PendingResumeRow {
+            thread_id: pending.thread_id.clone(),
+            turn: pending.turn,
+            provider: pending.provider.clone(),
+            prompt: pending.prompt.clone(),
+            due_at: pending.due_at,
+            reset_stamp: pending.reset_stamp,
+            created_at: crate::store::now_iso(),
+        })
+        .is_ok();
+    state.pending_resumes.push(pending);
     let label = chrono::DateTime::from_timestamp(reset, 0)
         .map(|until| crate::snooze::wake_label(until, chrono::Utc::now()));
+    let suffix = if saved { "" } else { " (not saved)" };
     state.notice = Some(match label {
-        Some(label) => format!("limit reached; retry queued for {label}"),
-        None => "limit reached; retry queued".to_string(),
+        Some(label) => format!("limit reached; retry queued for {label}{suffix}"),
+        None => format!("limit reached; retry queued{suffix}"),
     });
 }
 
@@ -16330,7 +16374,7 @@ fn fire_due_limit_resume(
         return false;
     };
     let pending = state.pending_resumes[index].clone();
-    if state.thread.current_provider != pending.provider {
+    if state.thread.provider_key != pending.provider {
         state.pending_resumes.remove(index);
         state.notice = Some("limit retry cancelled: provider changed".to_string());
         return true;
@@ -16360,6 +16404,10 @@ fn fire_due_limit_resume(
             .unwrap_or(false)
     };
     state.pending_resumes.remove(index);
+    let _ = store
+        .lock()
+        .unwrap()
+        .remove_pending_resume(&pending.thread_id);
     if !claimed {
         return false;
     }
@@ -16374,7 +16422,7 @@ fn fire_due_limit_resume(
         pending.prompt,
         SubmitOptions {
             skip_handoff: true,
-            expected_provider: Some(state.thread.provider_key.clone()),
+            expected_provider: Some(pending.provider.clone()),
             retry: true,
             ..Default::default()
         },
@@ -30666,6 +30714,7 @@ mod tests {
             .unwrap()
             .recent_slash_commands()
             .unwrap_or_default();
+        let pending_resumes = hydrated_pending_resumes(store);
         let open_tabs = vec![OpenThreadTab {
             thread: thread.clone(),
         }];
@@ -30740,8 +30789,8 @@ mod tests {
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
             rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
-        pending_resumes: Vec::new(),
-        fired_resumes: Vec::new(),
+            pending_resumes,
+            fired_resumes: Vec::new(),
             limits_request_id: 0,
             limits_refreshing: None,
             limits_error: None,
@@ -40205,6 +40254,36 @@ JSON
         );
         queue_limit_resume(&mut state, &store);
         assert_eq!(state.pending_resumes.len(), 1, "one resume per thread");
+        let saved = store.lock().unwrap().list_pending_resumes().unwrap();
+        assert_eq!(saved.len(), 1, "the resume is durable");
+        assert_eq!(saved[0].prompt, "continue me");
+    }
+
+    #[test]
+    fn a_restarted_tui_hydrates_a_saved_pending_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        store
+            .lock()
+            .unwrap()
+            .save_pending_resume(&crate::store::PendingResumeRow {
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                provider: crate::types::ProviderKey::from(ProviderId::Claude),
+                prompt: "continue me".to_string(),
+                due_at: chrono::Utc::now().timestamp() + 60,
+                reset_stamp: 42,
+                created_at: crate::store::now_iso(),
+            })
+            .unwrap();
+        let restarted = test_state(home.path(), &store, Vec::new());
+        assert_eq!(restarted.pending_resumes.len(), 1);
+        assert_eq!(restarted.pending_resumes[0].prompt, "continue me");
+        assert_eq!(
+            restarted.pending_resumes[0].provider,
+            crate::types::ProviderKey::from(ProviderId::Claude)
+        );
     }
 
     #[test]
@@ -40216,7 +40295,7 @@ JSON
         let reset = chrono::Utc::now().timestamp() - 1;
         state.pending_resumes.push(PendingResume {
             thread_id: state.thread.id.clone(),
-            provider: state.thread.current_provider,
+            provider: state.thread.provider_key.clone(),
             prompt: "continue me".to_string(),
             turn: 1,
             due_at: reset,
@@ -40252,6 +40331,15 @@ JSON
             .auto_continuation_claimed(&state.thread.id, 1)
             .unwrap());
         assert_eq!(state.fired_resumes, vec![(state.thread.id.clone(), reset)]);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .list_pending_resumes()
+                .unwrap()
+                .is_empty(),
+            "the durable row is consumed by the fire"
+        );
     }
 
     #[test]
@@ -40261,7 +40349,7 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         state.pending_resumes.push(PendingResume {
             thread_id: state.thread.id.clone(),
-            provider: state.thread.current_provider,
+            provider: state.thread.provider_key.clone(),
             prompt: "old prompt".to_string(),
             turn: 1,
             due_at: chrono::Utc::now().timestamp() + 60,
@@ -40279,6 +40367,15 @@ JSON
             },
         );
         assert!(state.pending_resumes.is_empty());
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .list_pending_resumes()
+                .unwrap()
+                .is_empty(),
+            "a user submission removes the durable row"
+        );
     }
 
     #[test]
@@ -40288,13 +40385,14 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         state.pending_resumes.push(PendingResume {
             thread_id: state.thread.id.clone(),
-            provider: ProviderId::Claude,
+            provider: crate::types::ProviderKey::from(ProviderId::Claude),
             prompt: "old prompt".to_string(),
             turn: 1,
             due_at: chrono::Utc::now().timestamp() - 1,
             reset_stamp: 42,
         });
         state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = crate::types::ProviderKey::from(ProviderId::Codex);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         assert!(fire_due_limit_resume(&mut state, &store, &sender));
         assert!(state.pending_resumes.is_empty());

@@ -933,6 +933,14 @@ pub struct TaskFolderRemoval {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskFolderRestore {
+    /// Checkouts this call created, in the order the marker lists them.
+    pub restored: Vec<String>,
+    /// Checkouts that already existed on the task branch.
+    pub existing: Vec<String>,
+}
+
 fn checkout_name(source: &Path, used: &mut BTreeSet<String>) -> String {
     let base = source
         .file_name()
@@ -1175,6 +1183,122 @@ pub fn create_task_folder(plan: TaskFolderPlan) -> Result<TaskFolderRecord> {
     Ok(record)
 }
 
+/// Recreates checkouts that are missing from an existing ready task folder.
+/// Only the paths this call creates are removed on failure; an existing
+/// directory that is not on the task branch is refused, never overwritten.
+pub fn restore_task_folder(folder: &Path) -> Result<TaskFolderRestore> {
+    let folder = folder
+        .canonicalize()
+        .with_context(|| format!("task folder not found: {}", folder.display()))?;
+    let record = match read_task_folder(&folder) {
+        None => bail!("not a task folder: {}", folder.display()),
+        Some(Err(error)) => return Err(error),
+        Some(Ok(record)) => record,
+    };
+    if record.state != TASK_FOLDER_READY {
+        bail!(
+            "task folder is {}; use worktrees --clean to remove it",
+            record.state
+        );
+    }
+    let recorded_path = Path::new(&record.path)
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from(&record.path));
+    if recorded_path != folder {
+        bail!("task folder moved; restore it from {}", record.path);
+    }
+    let mut outcome = TaskFolderRestore::default();
+    let mut created: Vec<TaskFolderRepository> = Vec::new();
+    for repository in &record.repositories {
+        let path = Path::new(&repository.path);
+        let inside = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .is_some_and(|parent| parent == folder);
+        if !inside {
+            bail!(
+                "checkout path is outside the task folder: {}",
+                repository.path
+            );
+        }
+        if path.exists() {
+            let branch = git(path, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+            if branch != record.branch {
+                bail!(
+                    "checkout {} is on {branch:?}, not {:?}; refusing to overwrite",
+                    repository.path,
+                    record.branch
+                );
+            }
+            outcome.existing.push(repository.path.clone());
+            continue;
+        }
+        let source = repo_root(Path::new(&repository.source))
+            .with_context(|| format!("source repository {}", repository.source))?;
+        if git(
+            &source,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", record.branch),
+            ],
+        )
+        .is_err()
+        {
+            let failures = rollback_restored(&created);
+            let note = if failures.is_empty() {
+                String::new()
+            } else {
+                format!("; rollback incomplete: {}", failures.join("; "))
+            };
+            bail!(
+                "branch {} is missing in {}{note}",
+                record.branch,
+                repository.source
+            );
+        }
+        let create_lock = worktree_create_lock(&source);
+        let _create_guard = create_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match git(
+            &source,
+            &["worktree", "add", &repository.path, &record.branch],
+        ) {
+            Ok(_) => {
+                created.push(repository.clone());
+                outcome.restored.push(repository.path.clone());
+            }
+            Err(error) => {
+                let failures = rollback_restored(&created);
+                let note = if failures.is_empty() {
+                    String::new()
+                } else {
+                    format!("; rollback incomplete: {}", failures.join("; "))
+                };
+                bail!(
+                    "cannot restore worktree for {}: {error}{note}",
+                    repository.source
+                );
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn rollback_restored(created: &[TaskFolderRepository]) -> Vec<String> {
+    let mut failures = Vec::new();
+    for repository in created {
+        if let Err(error) = git(
+            Path::new(&repository.source),
+            &["worktree", "remove", "--force", &repository.path],
+        ) {
+            failures.push(format!("{}: {error}", repository.path));
+        }
+    }
+    failures
+}
+
 /// Dirty and merged status for the whole task folder. A missing checkout, an
 /// unfinished marker, or a branch that is not an ancestor of its source's
 /// current branch makes the folder ineligible for an unforced clean.
@@ -1380,6 +1504,113 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn task_folder_restore_recreates_only_missing_checkouts() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-restore-1",
+            "Restore task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let missing = record.repositories[1].clone();
+        git(
+            Path::new(&missing.source),
+            &["worktree", "remove", "--force", &missing.path],
+        )
+        .unwrap();
+        assert!(!Path::new(&missing.path).exists());
+        let outcome = restore_task_folder(Path::new(&record.path)).unwrap();
+        assert_eq!(outcome.restored, vec![missing.path.clone()]);
+        assert_eq!(outcome.existing, vec![record.repositories[0].path.clone()]);
+        assert!(Path::new(&missing.path).join("a.txt").is_file());
+        assert_eq!(
+            git(
+                Path::new(&missing.path),
+                &["rev-parse", "--abbrev-ref", "HEAD"]
+            )
+            .unwrap(),
+            record.branch
+        );
+        let again = restore_task_folder(Path::new(&record.path)).unwrap();
+        assert!(again.restored.is_empty(), "{again:?}");
+        assert_eq!(again.existing.len(), 2);
+    }
+
+    #[test]
+    fn task_folder_restore_refuses_a_wrong_checkout_or_a_plain_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-restore-2",
+            "Refuse restore",
+            &[first.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let repository = &record.repositories[0];
+        git(
+            Path::new(&repository.source),
+            &["worktree", "remove", "--force", &repository.path],
+        )
+        .unwrap();
+        std::fs::create_dir_all(&repository.path).unwrap();
+        let error = restore_task_folder(Path::new(&record.path))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("refusing to overwrite"), "{error}");
+        let plain = tempfile::tempdir().unwrap();
+        let error = restore_task_folder(plain.path()).unwrap_err().to_string();
+        assert!(error.contains("not a task folder"), "{error}");
+    }
+
+    #[test]
+    fn task_folder_restore_rolls_back_created_checkouts() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-restore-3",
+            "Rollback restore",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        for repository in &record.repositories {
+            git(
+                Path::new(&repository.source),
+                &["worktree", "remove", "--force", &repository.path],
+            )
+            .unwrap();
+        }
+        git(
+            second.path(),
+            &["branch", "-D", &record.branch],
+        )
+        .unwrap();
+        let error = restore_task_folder(Path::new(&record.path))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("missing in"), "{error}");
+        assert!(!Path::new(&record.repositories[0].path).exists());
+        assert_eq!(
+            git(first.path(), &["worktree", "list", "--porcelain"])
+                .unwrap()
+                .matches("worktree ")
+                .count(),
+            1
+        );
     }
 
     #[test]

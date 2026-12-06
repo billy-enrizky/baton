@@ -871,6 +871,14 @@ pub enum WorktreesCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Open one pull request for every checkout of a task folder
+    Pr {
+        /// Task folder
+        folder: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2102,6 +2110,18 @@ mod tests {
                 ..
             }) => assert_eq!(folder, PathBuf::from("/tmp/task")),
             _ => panic!("expected worktrees ship"),
+        }
+    }
+
+    #[test]
+    fn worktrees_pr_parses() {
+        let cli = Cli::try_parse_from(["baton", "worktrees", "pr", "/tmp/task", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                command: Some(WorktreesCommand::Pr { folder, json: true }),
+                ..
+            }) => assert_eq!(folder, PathBuf::from("/tmp/task")),
+            _ => panic!("expected worktrees pr"),
         }
     }
 

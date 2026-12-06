@@ -320,6 +320,7 @@ fn main_result(started: Instant) -> Result<()> {
             }),
             cli::WorktreesCommand::RenameBranch { .. } => None,
             cli::WorktreesCommand::Ship { .. } => None,
+            cli::WorktreesCommand::Pr { .. } => None,
         });
         let rename = command.as_ref().and_then(|command| match command {
             cli::WorktreesCommand::RenameBranch {
@@ -333,6 +334,7 @@ fn main_result(started: Instant) -> Result<()> {
             }),
             cli::WorktreesCommand::Create { .. } => None,
             cli::WorktreesCommand::Ship { .. } => None,
+            cli::WorktreesCommand::Pr { .. } => None,
         });
         let ship = command.as_ref().and_then(|command| match command {
             cli::WorktreesCommand::Ship { folder, json } => {
@@ -341,9 +343,18 @@ fn main_result(started: Instant) -> Result<()> {
                     json: *json,
                 })
             }
-            cli::WorktreesCommand::Create { .. } | cli::WorktreesCommand::RenameBranch { .. } => {
-                None
-            }
+            cli::WorktreesCommand::Create { .. }
+            | cli::WorktreesCommand::RenameBranch { .. }
+            | cli::WorktreesCommand::Pr { .. } => None,
+        });
+        let pr = command.as_ref().and_then(|command| match command {
+            cli::WorktreesCommand::Pr { folder, json } => Some(baton::ssh_exec::SshWorktreePr {
+                folder: folder.to_string_lossy().to_string(),
+                json: *json,
+            }),
+            cli::WorktreesCommand::Create { .. }
+            | cli::WorktreesCommand::RenameBranch { .. }
+            | cli::WorktreesCommand::Ship { .. } => None,
         });
         let remote = baton::ssh_exec::SshWorktrees {
             host: host.clone(),
@@ -353,6 +364,7 @@ fn main_result(started: Instant) -> Result<()> {
             create,
             rename,
             ship,
+            pr,
             restore: restore
                 .as_ref()
                 .map(|folder| folder.to_string_lossy().to_string()),
@@ -2241,6 +2253,87 @@ fn main_result(started: Instant) -> Result<()> {
                 }
                 if status == "failed" {
                     anyhow::bail!("repository ship failed; earlier checkouts are already pushed");
+                }
+                return Ok(());
+            }
+            if let Some(cli::WorktreesCommand::Pr { folder, json }) = command {
+                let plan = baton::task_folder_pr::plan(&folder, None)?;
+                let store = open_store(None)?;
+                let mut warnings = Vec::new();
+                let results = baton::task_folder_pr::execute(&plan, |step| {
+                    if let Some(outcome) = step.outcome {
+                        let payload = serde_json::json!({
+                            "url": &outcome.url,
+                            "number": outcome.number,
+                            "branch": &step.repo.plan.branch,
+                            "base": &step.repo.plan.base,
+                            "commits": step.repo.plan.commit_count,
+                        });
+                        if let Err(error) = write_ship_audit(
+                            &store,
+                            &home,
+                            baton::audit::AuditAction::GitPr,
+                            &outcome.url,
+                            payload,
+                        ) {
+                            warnings.push(error.to_string());
+                        }
+                    }
+                });
+                let status = baton::task_folder_pr::status(&results);
+                if json {
+                    let rows = results
+                        .iter()
+                        .map(|result| {
+                            serde_json::json!({
+                                "label": result.label,
+                                "checkout": result.checkout.to_string_lossy(),
+                                "branch": result.branch,
+                                "status": result.status.as_str(),
+                                "url": result.url,
+                                "number": result.number,
+                                "error": result.error,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "folder": plan.folder.to_string_lossy(),
+                            "branch": plan.branch,
+                            "status": status,
+                            "repositories": rows,
+                            "audit_warnings": warnings,
+                        }))?
+                    );
+                } else {
+                    for result in &results {
+                        let detail = match result.status {
+                            baton::task_folder_pr::PrStatus::Created => {
+                                format!("opened {}", result.url.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_pr::PrStatus::Skipped => {
+                                format!("skipped | {}", result.error.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_pr::PrStatus::Failed => {
+                                format!("failed | {}", result.error.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_pr::PrStatus::NotRun => "not run".to_string(),
+                        };
+                        println!("{} | {} | {detail}", result.label, result.status.as_str());
+                    }
+                    println!(
+                        "pull requests {status} | {} checkout(s)",
+                        plan.repositories.len()
+                    );
+                    for warning in &warnings {
+                        println!("audit warning: {warning}");
+                    }
+                }
+                if status == "failed" {
+                    anyhow::bail!(
+                        "pull request creation failed; earlier checkouts already have pull requests"
+                    );
                 }
                 return Ok(());
             }

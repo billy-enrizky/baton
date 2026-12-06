@@ -850,9 +850,9 @@ def main() -> int:
         login_picker = screen_text(transcript, args.width, args.height)
         for value in [
             "sign in |",
-            "claude | run claude auth login --claudeai",
-            "codex | run codex login (browser when it asks)",
-            "antigravity | ACP Google sign-in (opens browser)",
+            "claude | run claude auth login --claudeai | opens browser",
+            "codex | run codex login | opens browser",
+            "antigravity | ACP Google sign-in | opens browser",
             "enter run",
         ]:
             if value not in login_picker:

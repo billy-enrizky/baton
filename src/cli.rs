@@ -863,6 +863,14 @@ pub enum WorktreesCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Commit and push every checkout of a task folder that has work
+    Ship {
+        /// Task folder
+        folder: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2081,6 +2089,19 @@ mod tests {
                 assert_eq!(branch, "feat/new");
             }
             _ => panic!("expected worktrees rename-branch"),
+        }
+    }
+
+    #[test]
+    fn worktrees_ship_parses() {
+        let cli =
+            Cli::try_parse_from(["baton", "worktrees", "ship", "/tmp/task", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                command: Some(WorktreesCommand::Ship { folder, json: true }),
+                ..
+            }) => assert_eq!(folder, PathBuf::from("/tmp/task")),
+            _ => panic!("expected worktrees ship"),
         }
     }
 

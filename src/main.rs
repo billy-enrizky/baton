@@ -379,6 +379,8 @@ fn main_result(started: Instant) -> Result<()> {
             run: run.clone(),
             json: *json,
         };
+        let managed = baton::policy::load()?;
+        ensure_remote_allowed(managed.as_ref())?;
         let code = remote.run()?;
         std::process::exit(code);
     }

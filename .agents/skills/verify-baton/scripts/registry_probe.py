@@ -1,52 +1,32 @@
 #!/usr/bin/env python3
-"""Prove /switch imports an ACP Registry npx agent and refuses a binary one."""
+"""Prove /switch imports an ACP Registry npx agent and installs a binary one.
+
+The probe serves one local registry and one local tar.gz archive. It drives the
+real TUI through `/switch`, `s`, filtering, an npx import, a verified binary
+install, and a binary refusal when the entry has no sha256. No real registry or
+provider account is touched.
+"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
+import io
 import json
 import os
+import platform
 import pty
+import socket
+import sys
+import tarfile
 import threading
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys_path = str(HERE)
-import sys
-
-sys.path.insert(0, sys_path)
+sys.path.insert(0, str(HERE))
 from tui_probe import Screen, pump, reap, set_size  # noqa: E402
-
-FIXTURE = {
-    "agents": [
-        {
-            "id": "alpha-acp",
-            "name": "Alpha",
-            "version": "1.2.3",
-            "description": "An alpha agent",
-            "distribution": {
-                "npx": {
-                    "package": "alpha@1.2.3",
-                    "args": ["--acp"],
-                    "env": {"ALPHA_TOKEN": "fixture-token"},
-                }
-            },
-        },
-        {
-            "id": "binary-only",
-            "name": "Binary",
-            "version": "2.0.0",
-            "description": "A binary agent",
-            "distribution": {
-                "binary": {
-                    "darwin-aarch64": {"archive": "https://example.com/binary.tar.gz"}
-                }
-            },
-        },
-    ]
-}
 
 
 def screen_text(transcript: bytearray, width: int, height: int) -> str:
@@ -70,16 +50,80 @@ def type_text(master, text, transcript) -> None:
         pump(master, 0.03, transcript)
 
 
-def serve_registry(count: int, stop: threading.Event) -> tuple[str, threading.Thread]:
-    import socket
+def platform_target() -> str:
+    machine = platform.machine().lower()
+    if sys.platform == "darwin":
+        return "darwin-aarch64" if machine in {"arm64", "aarch64"} else "darwin-x86_64"
+    if sys.platform.startswith("linux"):
+        return "linux-aarch64" if machine in {"arm64", "aarch64"} else "linux-x86_64"
+    raise RuntimeError(f"the registry probe does not support {sys.platform}-{machine}")
 
+
+def make_archive() -> bytes:
+    buffer = io.BytesIO()
+    data = b"#!/bin/sh\necho binary-probe\n"
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo("bin/agent")
+        info.size = len(data)
+        info.mode = 0o755
+        archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def make_fixture(port: int, archive: bytes) -> dict:
+    target = platform_target()
+    sha = hashlib.sha256(archive).hexdigest()
+    binary = {
+        "archive": f"http://127.0.0.1:{port}/agent.tar.gz",
+        "cmd": "bin/agent",
+        "args": ["--acp"],
+        "env": {"BINARY_TOKEN": "fixture-token"},
+        "sha256": sha,
+    }
+    no_sha = dict(binary)
+    no_sha.pop("sha256")
+    return {
+        "agents": [
+            {
+                "id": "alpha-acp",
+                "name": "Alpha",
+                "version": "1.2.3",
+                "description": "An alpha agent",
+                "distribution": {
+                    "npx": {
+                        "package": "alpha@1.2.3",
+                        "args": ["--acp"],
+                        "env": {"ALPHA_TOKEN": "fixture-token"},
+                    }
+                },
+            },
+            {
+                "id": "binary-acp",
+                "name": "Binary Agent",
+                "version": "1.0.0",
+                "description": "A verified binary agent",
+                "distribution": {"binary": {target: binary}},
+            },
+            {
+                "id": "no-sha-acp",
+                "name": "No SHA Agent",
+                "version": "1.0.0",
+                "description": "A binary agent without a checksum",
+                "distribution": {"binary": {target: no_sha}},
+            },
+        ]
+    }
+
+
+def serve_registry(count: int, stop: threading.Event) -> tuple[str, threading.Thread]:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", 0))
-    listener.listen(4)
+    listener.listen(8)
     listener.settimeout(0.2)
-    address = listener.getsockname()
-    body = json.dumps(FIXTURE).encode()
+    port = listener.getsockname()[1]
+    archive = make_archive()
+    registry = json.dumps(make_fixture(port, archive)).encode()
 
     def loop():
         served = 0
@@ -91,20 +135,27 @@ def serve_registry(count: int, stop: threading.Event) -> tuple[str, threading.Th
             except OSError:
                 break
             with conn:
-                conn.recv(4096)
+                request = conn.recv(4096).decode("utf-8", "replace")
+                path = request.split(" ", 2)[1] if " " in request else "/"
+                if path == "/agent.tar.gz":
+                    body = archive
+                    content_type = "application/gzip"
+                else:
+                    body = registry
+                    content_type = "application/json"
                 response = (
-                    b"HTTP/1.1 200 OK\r\n"
-                    + f"Content-Length: {len(body)}\r\n".encode()
-                    + b"Connection: close\r\nContent-Type: application/json\r\n\r\n"
-                    + body
-                )
+                    "HTTP/1.1 200 OK\r\n"
+                    + f"Content-Length: {len(body)}\r\n"
+                    + "Connection: close\r\n"
+                    + f"Content-Type: {content_type}\r\n\r\n"
+                ).encode() + body
                 conn.sendall(response)
                 served += 1
         listener.close()
 
     thread = threading.Thread(target=loop, daemon=True)
     thread.start()
-    return f"http://127.0.0.1:{address[1]}/registry.json", thread
+    return f"http://127.0.0.1:{port}/registry.json", thread
 
 
 def launch(binary: Path, home: Path, work: Path, registry_url: str, width: int, height: int, timeout: float):
@@ -130,6 +181,14 @@ def stop(master, pid, transcript) -> int:
     return reap(pid, 10)
 
 
+def open_registry(master, transcript, width, height, timeout) -> bool:
+    os.write(master, b"/switch\r")
+    if not wait_for(master, "switch harness | a add | s registry", timeout, transcript, width, height):
+        return False
+    os.write(master, b"s")
+    return wait_for(master, "ACP Registry | type to filter", timeout, transcript, width, height)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, default=Path("target/debug/baton"))
@@ -140,8 +199,7 @@ def main() -> int:
     args = parser.parse_args()
 
     stop_event = threading.Event()
-    registry_url, server = serve_registry(3, stop_event)
-    root = Path(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))) / ".."
+    registry_url, server = serve_registry(10, stop_event)
     import tempfile
 
     work_root = Path(tempfile.mkdtemp(prefix="baton-registry-"))
@@ -194,29 +252,48 @@ def main() -> int:
 
         config = json.loads((home / "config.json").read_text())
         agent = config.get("agents", {}).get("alpha-acp", {})
-        checks["config command"] = agent.get("command") == "npx"
-        checks["config args"] = agent.get("args") == ["-y", "alpha@1.2.3", "--acp"]
-        checks["config env"] = agent.get("env", {}).get("ALPHA_TOKEN") == "fixture-token"
+        checks["npx command"] = agent.get("command") == "npx"
+        checks["npx args"] = agent.get("args") == ["-y", "alpha@1.2.3", "--acp"]
+        checks["npx env"] = agent.get("env", {}).get("ALPHA_TOKEN") == "fixture-token"
 
-        os.write(master, b"/switch\r")
-        wait_for(master, "switch harness", args.timeout, transcript, args.width, args.height)
-        os.write(master, b"s")
-        checks["registry reopen"] = wait_for(
-            master, "ACP Registry | type to filter", args.timeout, transcript, args.width, args.height
+        checks["binary registry open"] = open_registry(
+            master, transcript, args.width, args.height, args.timeout
         )
-        type_text(master, "binary", transcript)
+        type_text(master, "binary-acp", transcript)
         checks["binary row"] = wait_for(
-            master, "binary-only", args.timeout, transcript, args.width, args.height
+            master, "binary-acp", args.timeout, transcript, args.width, args.height
         )
         os.write(master, b"\r")
-        checks["binary refusal"] = wait_for(
-            master, "binary install is not supported", args.timeout, transcript, args.width, args.height
+        checks["binary install notice"] = wait_for(
+            master, "agent binary-acp installed; restart to load", args.timeout, transcript, args.width, args.height
         )
-        (evidence / "registry-binary-refusal.txt").write_text(
+        (evidence / "registry-binary-install.txt").write_text(
+            screen_text(transcript, args.width, args.height) + "\n"
+        )
+        config = json.loads((home / "config.json").read_text())
+        binary_agent = config.get("agents", {}).get("binary-acp", {})
+        program = Path(binary_agent.get("command", ""))
+        checks["binary command"] = program.is_file()
+        checks["binary args"] = binary_agent.get("args") == ["--acp"]
+        checks["binary env"] = binary_agent.get("env", {}).get("BINARY_TOKEN") == "fixture-token"
+        checks["binary executable"] = os.access(program, os.X_OK)
+
+        checks["no-sha registry open"] = open_registry(
+            master, transcript, args.width, args.height, args.timeout
+        )
+        type_text(master, "no-sha", transcript)
+        checks["no-sha row"] = wait_for(
+            master, "no-sha-acp", args.timeout, transcript, args.width, args.height
+        )
+        os.write(master, b"\r")
+        checks["no-sha refusal"] = wait_for(
+            master, "no sha256", args.timeout, transcript, args.width, args.height
+        )
+        (evidence / "registry-no-sha-refusal.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )
         config_after = json.loads((home / "config.json").read_text())
-        checks["binary not saved"] = "binary-only" not in config_after.get("agents", {})
+        checks["no-sha not saved"] = "no-sha-acp" not in config_after.get("agents", {})
         os.write(master, b"\x1b")
         pump(master, 0.3, transcript)
         exit_code = stop(master, pid, transcript)

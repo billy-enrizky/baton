@@ -45,6 +45,17 @@ pub fn cursor_global_home() -> PathBuf {
         .join(".cursor")
 }
 
+pub fn grok_global_home() -> PathBuf {
+    if let Ok(grok_home) = std::env::var("GROK_HOME") {
+        if !grok_home.trim().is_empty() {
+            return PathBuf::from(grok_home);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".grok")
+}
+
 pub fn opencode_global_config_dir() -> PathBuf {
     if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = config_home.trim().to_string();

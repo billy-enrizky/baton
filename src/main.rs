@@ -271,6 +271,7 @@ fn main_result(started: Instant) -> Result<()> {
             claude_home: cli.claude_home.clone(),
             codex_home: cli.codex_home.clone(),
             cursor_home: cli.cursor_home.clone(),
+            grok_home: cli.grok_home.clone(),
             prompt: cli.prompt.clone(),
         };
         let code = remote.run()?;
@@ -2292,6 +2293,15 @@ fn main_result(started: Instant) -> Result<()> {
                 .unwrap_or_else(paths::cursor_global_home);
             sessions.extend(scanner::scan_cursor_sessions(
                 &cursor_home,
+                scanner::SESSION_SCAN_LIMIT,
+            ));
+            let grok_home = cli
+                .grok_home
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(paths::grok_global_home);
+            sessions.extend(scanner::scan_grok_sessions(
+                &grok_home,
                 scanner::SESSION_SCAN_LIMIT,
             ));
             let opencode = scanner::opencode_binary();
@@ -5361,6 +5371,11 @@ fn run_chat(
         .clone()
         .map(PathBuf::from)
         .unwrap_or_else(paths::cursor_global_home);
+    let grok_home = cli
+        .grok_home
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(paths::grok_global_home);
     let requested_mode = match cli.mode.as_deref() {
         Some(value) => Some(SessionMode::parse(value).ok_or_else(|| {
             anyhow::anyhow!("unknown mode \"{value}\"; use single or orchestrate")
@@ -5515,6 +5530,7 @@ fn run_chat(
         store,
         home.clone(),
         cursor_home,
+        grok_home,
         thread,
         adapter_lifecycles,
         engine_command_sender,

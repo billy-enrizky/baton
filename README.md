@@ -448,7 +448,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | Command | What it does |
 |---|---|
 | `/threads`, `/open`, `/pin`, `/inbox` | List, open, pin, or triage threads; `/threads all` includes archived threads |
-| `/sessions` | Browse recent Claude Code, Codex, and OpenCode CLI sessions that are not in the local store yet; Enter imports the chosen session as a new thread and opens it, `/sessions claude`, `/sessions codex`, or `/sessions opencode` narrows the scan, and Esc closes |
+| `/sessions` | Browse recent Claude Code, Codex, Cursor, and OpenCode CLI sessions that are not in the local store yet; Enter imports the chosen session as a new thread and opens it, `/sessions claude`, `/sessions codex`, `/sessions cursor`, or `/sessions opencode` narrows the scan, and Esc closes |
 | `/remote` | Read a paired host over its socket; `/remote <pairing-url>` lists the threads the grant can see, Enter opens a thread's stored messages read-only, arrows scroll, `r` refreshes, `f` follows a running turn until it settles, a pending approval shows its summary and choices with `a` to allow, `d` to deny, and digits for any choice, a single-prompt question shows its options and a digit answers it, multi-prompt or custom questions name the `baton attach --answer` path, `i` opens a prompt composer and Enter sends it through `submit` with the operate scope, and the pairing secret is never printed |
 | `/projects` | List registered and recent projects across the local store, grouped by repository root; shows trust and setup-command state, `t` opens a confirmation listing the exact commands before trusting, `u` untrusts, `s` runs a trusted config after its own confirmation and shows a live report, Enter opens the latest thread, and a project with no thread yet reports how to start one |
 | `/snooze` | Hide this thread from `/inbox` for an hour, four hours, a day, a week, or until you wake it with `forever`; clear any snooze with `off`; a new failure or question after the snooze wakes it early |
@@ -862,6 +862,7 @@ baton --plan                      # read-only plan permission mode
 baton --full-auto | --yolo        # accept edits, or bypass permissions
 baton --claude-home <dir>         # override Claude config home
 baton --codex-home <dir>          # override Codex config home
+baton --cursor-home <dir>         # override Cursor config home
 baton --limit <n>                 # list or output limit
 baton --dry-run                   # inspect without running a turn
 ```
@@ -964,7 +965,7 @@ baton completions <shell>
 baton update
 ```
 
-`baton import` scans the Claude Code and Codex transcript directories and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
+`baton import` scans the Claude Code and Codex transcript directories, the Cursor transcript and chat metadata directories, and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it.
 
 ### 12.5 Exit codes
 

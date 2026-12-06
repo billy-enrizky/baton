@@ -1139,6 +1139,12 @@ enum Overlay {
         entries: Vec<crate::worktree::ManagedWorktree>,
         shipped: Vec<String>,
     },
+    WorktreeRename {
+        folder: std::path::PathBuf,
+        title: String,
+        value: String,
+        error: Option<String>,
+    },
     PlanView {
         scroll: usize,
     },
@@ -9045,6 +9051,21 @@ fn handle_key(
                         }
                     }
                 }
+                KeyCode::Char('n') => {
+                    if let Some(entry) = entries.get(selected).cloned() {
+                        if entry.task_folder.is_none() {
+                            state.notice = Some("rename applies to task folders".to_string());
+                        } else {
+                            keep = false;
+                            state.overlay = Overlay::WorktreeRename {
+                                folder: entry.path.clone(),
+                                title: worktree_entry_title(&entry),
+                                value: entry.branch.clone().unwrap_or_default(),
+                                error: None,
+                            };
+                        }
+                    }
+                }
                 KeyCode::Char('r') => {
                     if let Some(entry) = entries.get(selected).cloned() {
                         let title = worktree_entry_title(&entry);
@@ -9100,6 +9121,56 @@ fn handle_key(
                     entries,
                     shipped,
                 };
+            }
+        }
+        Overlay::WorktreeRename {
+            folder,
+            title,
+            mut value,
+            error,
+        } => {
+            let stay = |value: String, error: Option<String>| Overlay::WorktreeRename {
+                folder: folder.clone(),
+                title: title.clone(),
+                value,
+                error,
+            };
+            match key.code {
+                KeyCode::Esc => reopen_worktree_picker(state, store),
+                KeyCode::Enter => {
+                    let branch = value.trim().to_string();
+                    if branch.is_empty() {
+                        state.overlay = stay(value, Some("enter a branch name".into()));
+                    } else {
+                        match crate::worktree::rename_task_folder_branch(&folder, &branch) {
+                            Ok(record) => {
+                                state.notice =
+                                    Some(format!("renamed {title} to {}", record.branch));
+                                reopen_worktree_picker(state, store);
+                            }
+                            Err(error) => {
+                                state.overlay =
+                                    stay(value, Some(format!("cannot rename the branch: {error}")))
+                            }
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    state.overlay = stay(value, None);
+                }
+                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                    value.clear();
+                    state.overlay = stay(value, None);
+                }
+                KeyCode::Char(character)
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && value.chars().count() < 120 =>
+                {
+                    value.push(character);
+                    state.overlay = stay(value, None);
+                }
+                _ => state.overlay = stay(value, error),
             }
         }
         Overlay::UsageReport {
@@ -16828,6 +16899,22 @@ fn switch_thread_worktree(
     Ok(())
 }
 
+fn reopen_worktree_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    match load_worktree_picker(state, store) {
+        Ok((entries, shipped)) => {
+            state.overlay = Overlay::WorktreePicker {
+                selected: 0,
+                entries,
+                shipped,
+            };
+        }
+        Err(error) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("cannot refresh worktrees: {error}"));
+        }
+    }
+}
+
 fn load_worktree_picker(
     state: &TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -20492,6 +20579,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
             Overlay::WorktreePicker { entries, .. } => entries.len().min(9) + 5,
+            Overlay::WorktreeRename { .. } => 6,
             Overlay::PlanView { .. } => current_plan(state)
                 .map(|plan| plan_preview_rows(plan) + 4 + usize::from(plan.explanation.is_some()))
                 .unwrap_or(4),
@@ -20954,6 +21042,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_thread_picker(frame, chunks[2], threads, *selected, *action),
             Overlay::ThreadRename { value, error, .. } => {
                 draw_thread_rename(frame, chunks[2], value, error.as_deref())
+            }
+            Overlay::WorktreeRename { value, error, .. } => {
+                draw_worktree_rename(frame, chunks[2], value, error.as_deref())
             }
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
@@ -26494,6 +26585,41 @@ fn draw_thread_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_worktree_rename(frame: &mut ratatui::Frame, area: Rect, value: &str, error: Option<&str>) {
+    let shown = crate::sanitize::sanitize_terminal_text(value);
+    let mut lines = vec![
+        Line::styled(
+            "rename task branch | enter save | esc cancel",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "ctrl+u clears | 120 characters",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::from(vec![
+            Span::raw("branch: "),
+            Span::styled(
+                format!("{shown}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 struct GrepPickerView<'a> {
     matches: &'a [crate::grep::ContentMatch],
     filtered: &'a [usize],
@@ -27003,7 +27129,7 @@ fn draw_worktree_picker(
     let width = area.width.saturating_sub(2) as usize;
     let mut lines = vec![Line::styled(
         format!(
-            "worktrees | {} | ↑↓ select | enter new thread | s switch | r restore | c clean | esc close",
+            "worktrees | {} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -41442,6 +41568,77 @@ JSON
     }
 
     #[test]
+    fn worktrees_picker_n_renames_a_task_folder_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("repo-first");
+        let second = home.path().join("repo-second");
+        init_restore_repo(&first);
+        init_restore_repo(&second);
+        let plan = crate::worktree::plan_task_folder(
+            home.path(),
+            "run-rename-tui",
+            "Rename task",
+            &[first, second],
+            None,
+        )
+        .unwrap();
+        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let old_branch = record.branch.clone();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::empty()),
+        );
+        match &state.overlay {
+            Overlay::WorktreeRename { value, .. } => assert_eq!(value, &old_branch),
+            _ => panic!("expected the branch rename prompt"),
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for character in "feat/new".chars() {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::empty()),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("renamed Rename task to feat/new"),
+            "{notice}"
+        );
+        assert!(matches!(state.overlay, Overlay::WorktreePicker { .. }));
+        let stored = crate::worktree::read_task_folder(std::path::Path::new(&record.path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.branch, "feat/new");
+        for repository in &record.repositories {
+            let output = std::process::Command::new("git")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .current_dir(&repository.path)
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "feat/new");
+        }
+    }
+
+    #[test]
     fn worktrees_command_lists_a_managed_folder_and_its_state() {
         let home = tempfile::tempdir().unwrap();
         let managed = home.path().join("worktrees/run-123/task-456");
@@ -41540,7 +41737,7 @@ JSON
 
         assert!(
             text.contains(
-                "worktrees | 1 | ↑↓ select | enter new thread | s switch | r restore | c clean | esc close"
+                "worktrees | 1 | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close"
             ),
             "{text}"
         );

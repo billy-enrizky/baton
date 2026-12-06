@@ -265,7 +265,11 @@ fn replace_executable(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
         .file_name()
         .and_then(|name| name.to_str())
         .context("update target has no file name")?;
-    let temp = exe.with_file_name(format!(".{name}.update-{}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or(0);
+    let temp = exe.with_file_name(format!(".{name}.update-{}-{stamp}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -308,16 +312,40 @@ fn replace_executable(_exe: &Path, _bytes: &[u8], _version: &str) -> Result<()> 
     bail!("custom-feed self-update is not supported on this platform; use the installer")
 }
 
+fn numeric_version(value: &str) -> Option<(u64, u64, u64)> {
+    let core = value.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+fn version_is_older(candidate: &str, current: &str) -> bool {
+    match (numeric_version(candidate), numeric_version(current)) {
+        (Some(candidate), Some(current)) => candidate < current,
+        _ => false,
+    }
+}
+
 /// Fetches the manifest, verifies the archive, and replaces the running
-/// executable. A manifest naming the running version makes no change.
+/// executable. A manifest naming the running version makes no change, and a
+/// manifest naming an older version is refused.
 pub fn update_from_feed(feed_url: &str, exe: &Path) -> Result<String> {
     let target =
         target_triple().context("custom-feed self-update is not supported for this target")?;
     let feed = validate_feed_url(feed_url)?;
     let manifest_bytes = download(feed.as_str(), MAX_MANIFEST_BYTES)?;
     let manifest = parse_manifest(&manifest_bytes, target, &feed)?;
-    if manifest.version == env!("CARGO_PKG_VERSION") {
+    let current = env!("CARGO_PKG_VERSION");
+    if manifest.version == current {
         return Ok(format!("already up to date at {}", manifest.version));
+    }
+    if version_is_older(&manifest.version, current) {
+        bail!(
+            "update feed offers older version {}; running {current}",
+            manifest.version
+        );
     }
     let archive = download(&manifest.url, MAX_ARCHIVE_BYTES)?;
     verify_sha(&archive, &manifest.sha256)?;
@@ -416,6 +444,14 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("does not contain baton"));
+    }
+
+    #[test]
+    fn an_older_feed_version_is_refused() {
+        assert!(version_is_older("0.4.78", "0.4.79"));
+        assert!(!version_is_older("0.4.79", "0.4.79"));
+        assert!(!version_is_older("0.4.80", "0.4.79"));
+        assert!(!version_is_older("custom", "0.4.79"));
     }
 
     #[test]

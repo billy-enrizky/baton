@@ -587,9 +587,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug/incremental
-          key: baton-incremental-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          key: baton-incremental-${{ matrix.shard == 'integration' && 'integration' || 'lib' }}-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           restore-keys: |
-            baton-incremental-${{ runner.os }}-${{ runner.arch }}-
+            baton-incremental-${{ matrix.shard == 'integration' && 'integration' || 'lib' }}-${{ runner.os }}-${{ runner.arch }}-
       - name: Enable incremental compilation
         run: echo "CARGO_INCREMENTAL=1" >> "$GITHUB_ENV"
       - name: Report incremental cache size
@@ -637,7 +637,7 @@ jobs:
           set -euo pipefail
           if [ -d target/debug/incremental ]; then du -sh target/debug/incremental; fi
       - name: Save incremental cache
-        if: github.event_name == 'workflow_dispatch' && steps.incremental-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'workflow_dispatch' && (matrix.shard == 'lib-1' || matrix.shard == 'integration') && steps.incremental-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug/incremental

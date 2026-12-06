@@ -103,11 +103,18 @@ fn redacted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, &'static str
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NotificationsConfig {
-    /// Ring the terminal on turn end. Off unless the user turns it on.
+    /// Ring the terminal on turn end. Missing means the user has not chosen;
+    /// an explicit false still overrides an unlocked policy default.
     #[serde(default)]
-    pub bell: bool,
+    pub bell: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl NotificationsConfig {
+    pub fn bell_enabled(&self) -> bool {
+        self.bell.unwrap_or(false)
+    }
 }
 
 /// Schedules that come due while no host is running. A missing or unknown
@@ -982,10 +989,34 @@ pub fn default_models() -> BTreeMap<String, String> {
 
 /// The schedule section's missed-run policy. An unreadable file or an unknown
 /// value falls back to coalescing instead of rejecting the config.
-pub fn missed_run_policy(home: &Path) -> MissedRunPolicy {
+pub fn configured_missed_run_policy(home: &Path) -> Option<MissedRunPolicy> {
     load_config_file(home)
         .and_then(|file| file.schedule.missed_run)
         .and_then(|value| value.as_str().and_then(MissedRunPolicy::parse))
+}
+
+pub fn missed_run_policy(home: &Path) -> MissedRunPolicy {
+    missed_run_policy_with(home, None)
+}
+
+/// Locked policy value, then the user's config, then an unlocked policy
+/// default, then the historical coalesce behavior.
+pub fn missed_run_policy_with(
+    home: &Path,
+    managed: Option<&crate::policy::LoadedPolicy>,
+) -> MissedRunPolicy {
+    if let Some(locked) = managed
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
+        .and_then(MissedRunPolicy::parse)
+    {
+        return locked;
+    }
+    if let Some(configured) = configured_missed_run_policy(home) {
+        return configured;
+    }
+    managed
+        .and_then(|policy| policy.setting_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
+        .and_then(MissedRunPolicy::parse)
         .unwrap_or_default()
 }
 
@@ -993,6 +1024,22 @@ pub fn notifications(home: &Path) -> NotificationsConfig {
     load_config_file(home)
         .map(|file| file.notifications)
         .unwrap_or_default()
+}
+
+/// Locked policy value, then the user's explicit bell choice, then an unlocked
+/// policy default, then off.
+pub fn bell_enabled_with(home: &Path, managed: Option<&crate::policy::LoadedPolicy>) -> bool {
+    if let Some(locked) =
+        managed.and_then(|policy| policy.locked_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
+    {
+        return locked;
+    }
+    if let Some(configured) = notifications(home).bell {
+        return configured;
+    }
+    managed
+        .and_then(|policy| policy.setting_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
+        .unwrap_or(false)
 }
 
 /// The terminal section of the user config. A missing or unreadable file is an
@@ -1394,10 +1441,35 @@ fn resolve_provider_config_with_source_and_profile(
 /// New sessions orchestrate by default. A harness is still used as the
 /// coordinator, but the prompt is split into worker tasks and each worker can
 /// run a different provider. Set `defaultMode` to `single` to opt out.
-pub fn get_default_session_mode(home: &Path) -> crate::types::SessionMode {
+pub fn configured_session_mode(home: &Path) -> Option<crate::types::SessionMode> {
     load_config_file(home)
         .and_then(|file| file.default_mode)
         .and_then(|value| crate::types::SessionMode::parse(&value))
+}
+
+pub fn get_default_session_mode(home: &Path) -> crate::types::SessionMode {
+    default_session_mode_with(home, None)
+}
+
+/// Locked policy value, then the user's config, then an unlocked policy
+/// default, then orchestrate. Explicit per-action modes are handled by their
+/// callers.
+pub fn default_session_mode_with(
+    home: &Path,
+    managed: Option<&crate::policy::LoadedPolicy>,
+) -> crate::types::SessionMode {
+    if let Some(locked) = managed
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
+    {
+        return locked;
+    }
+    if let Some(configured) = configured_session_mode(home) {
+        return configured;
+    }
+    managed
+        .and_then(|policy| policy.setting_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
         .unwrap_or(crate::types::SessionMode::Orchestrate)
 }
 
@@ -1692,7 +1764,7 @@ mod tests {
         .unwrap();
 
         let mut file = load_config_file_strict(home.path()).unwrap().unwrap();
-        file.notifications.bell = true;
+        file.notifications.bell = Some(true);
         save_config_file(home.path(), &file).unwrap();
 
         let value: serde_json::Value =
@@ -1736,7 +1808,7 @@ mod tests {
         });
         let second = std::thread::spawn(move || {
             update_config_file(&second, true, |file| {
-                file.notifications.bell = false;
+                file.notifications.bell = Some(false);
                 std::thread::sleep(std::time::Duration::from_millis(150));
                 Ok(())
             })
@@ -1747,7 +1819,7 @@ mod tests {
 
         let file = load_config_file(home.path()).unwrap();
         assert_eq!(file.default_provider.as_deref(), Some("codex"));
-        assert!(!file.notifications.bell);
+        assert_eq!(file.notifications.bell, Some(false));
     }
 
     #[test]
@@ -1756,13 +1828,13 @@ mod tests {
         let mut first = load_config_file(home.path()).unwrap_or_default();
         let mut second = load_config_file(home.path()).unwrap_or_default();
         first.default_provider = Some("codex".into());
-        second.notifications.bell = false;
+        second.notifications.bell = Some(false);
         save_config_file(home.path(), &first).unwrap();
         save_config_file(home.path(), &second).unwrap();
 
         let file = load_config_file(home.path()).unwrap();
         assert!(file.default_provider.is_none());
-        assert!(!file.notifications.bell);
+        assert_eq!(file.notifications.bell, Some(false));
     }
 
     #[test]
@@ -1822,6 +1894,60 @@ mod tests {
         assert!(load_config_file_strict(home.path()).unwrap().is_some());
         assert_eq!(missed_run_policy(home.path()), MissedRunPolicy::Coalesce);
         assert_eq!(MissedRunPolicy::parse(" skip ").unwrap().as_str(), "skip");
+    }
+
+    #[test]
+    fn policy_defaults_apply_until_the_user_config_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let policy_root = tempfile::tempdir().unwrap();
+        let policy_path = policy_root.path().join("defaults.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false},"scheduleMissedRun":{"value":"skip","locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        let defaults = crate::policy::load_from(&policy_path).unwrap();
+        assert_eq!(
+            default_session_mode_with(home.path(), Some(&defaults)),
+            crate::types::SessionMode::Single
+        );
+        assert!(bell_enabled_with(home.path(), Some(&defaults)));
+        assert_eq!(
+            missed_run_policy_with(home.path(), Some(&defaults)),
+            MissedRunPolicy::Skip
+        );
+
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"defaultMode":"orchestrate","notifications":{"bell":false},"schedule":{"missedRun":"coalesce"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            default_session_mode_with(home.path(), Some(&defaults)),
+            crate::types::SessionMode::Orchestrate
+        );
+        assert!(!bell_enabled_with(home.path(), Some(&defaults)));
+        assert_eq!(
+            missed_run_policy_with(home.path(), Some(&defaults)),
+            MissedRunPolicy::Coalesce
+        );
+
+        let locked_path = policy_root.path().join("locked.json");
+        std::fs::write(
+            &locked_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        let locked = crate::policy::load_from(&locked_path).unwrap();
+        assert_eq!(
+            default_session_mode_with(home.path(), Some(&locked)),
+            crate::types::SessionMode::Single
+        );
+        assert!(bell_enabled_with(home.path(), Some(&locked)));
+        assert_eq!(
+            missed_run_policy_with(home.path(), Some(&locked)),
+            MissedRunPolicy::Skip
+        );
     }
 
     #[test]
@@ -2682,7 +2808,7 @@ mod tests {
         // so the doc cannot fall behind the struct without a visible failure.
         let sample = BatonConfigFile {
             notifications: NotificationsConfig {
-                bell: true,
+                bell: Some(true),
                 extra: BTreeMap::new(),
             },
             terminal: TerminalConfig {

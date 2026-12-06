@@ -3132,15 +3132,66 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Registry {
             query,
             json,
-            limit,
             url,
+            install,
         } => {
             let url = url.unwrap_or_else(|| acp_registry::DEFAULT_REGISTRY_URL.to_string());
+            if let Some(id) = install {
+                if !query.is_empty() {
+                    anyhow::bail!(
+                        "--install takes one registry id and cannot be combined with a search query"
+                    );
+                }
+                let index = acp_registry::fetch(&url)?;
+                let agent = index
+                    .agents
+                    .iter()
+                    .find(|agent| agent.id == id)
+                    .ok_or_else(|| anyhow::anyhow!("ACP Registry has no agent with id {id}"))?;
+                if matches!(
+                    agent.distribution,
+                    acp_registry::Distribution::Npx { .. } | acp_registry::Distribution::Uvx { .. }
+                ) {
+                    anyhow::bail!(
+                        "{id} is an npx or uvx agent; run `baton registry {id}` or use /switch, press s, and choose it"
+                    );
+                }
+                let name = agent.config_name().map_err(anyhow::Error::msg)?;
+                let installed = acp_registry::install_configured(agent, &home)?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": status::SCHEMA_VERSION,
+                            "action": "install",
+                            "id": agent.id,
+                            "version": agent.version,
+                            "target": installed.target,
+                            "configured_agent": name,
+                            "restart_required": true,
+                            "program": installed.program,
+                            "args": installed.args,
+                            "env": installed.env,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "installed {} {} for {}",
+                        sanitize::sanitize_single_line(&agent.id),
+                        sanitize::sanitize_single_line(&agent.version),
+                        installed.target
+                    );
+                    println!(
+                        "added agent {name}: {}",
+                        sanitize::sanitize_single_line(&installed.program.display().to_string())
+                    );
+                    println!("restart Baton to load it");
+                }
+                return Ok(());
+            }
             let index = acp_registry::fetch(&url)?;
             let query = query.join(" ");
-            let limit = limit
-                .unwrap_or(acp_registry::DEFAULT_SEARCH_LIMIT)
-                .clamp(1, acp_registry::MAX_SEARCH_LIMIT);
+            let limit = cli.limit.clamp(1, acp_registry::MAX_SEARCH_LIMIT);
             let agents = acp_registry::search(&index.agents, &query, limit);
             if json {
                 let rows = agents

@@ -649,12 +649,12 @@ pub enum Commands {
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
-        /// Maximum number of matches (1-50)
-        #[arg(long, value_name = "N")]
-        limit: Option<usize>,
         /// Registry JSON URL (https, or http on localhost)
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// Install a binary registry agent by id and add it as a configured agent
+        #[arg(long, value_name = "ID")]
+        install: Option<String>,
     },
     /// Manage cron schedules owned by baton serve
     Schedule {
@@ -1178,15 +1178,23 @@ mod tests {
             Some(Commands::Registry {
                 query,
                 json,
-                limit,
                 url,
+                install,
             }) => {
                 assert_eq!(query, vec!["alpha", "beta"]);
                 assert!(json);
-                assert_eq!(limit, Some(5));
+                assert_eq!(cli.limit, 5);
                 assert_eq!(url.as_deref(), Some("https://example.com/registry.json"));
+                assert_eq!(install, None);
             }
             _ => panic!("expected the registry command"),
+        }
+        let cli = Cli::try_parse_from(["baton", "registry", "--install", "amp-acp"]).unwrap();
+        match cli.command {
+            Some(Commands::Registry { install, .. }) => {
+                assert_eq!(install.as_deref(), Some("amp-acp"));
+            }
+            _ => panic!("expected the registry install command"),
         }
     }
 

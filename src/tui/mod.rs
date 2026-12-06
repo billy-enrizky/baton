@@ -62148,17 +62148,21 @@ exit 1
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut screen = String::new();
+        let mut captured = String::new();
         while std::time::Instant::now() < deadline {
             if let Some(pane) = state.secondary_terminal.as_mut() {
                 pane.pump().unwrap();
+                captured = pane.capture_visible();
             }
             screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-            if screen.contains("ok") {
+            if captured.contains("ok") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        assert!(captured.contains("ok"), "{captured:?}\n{screen}");
         assert!(screen.contains("ok"), "{screen}");
+        assert!(state.terminal_focus);
 
         handle_key(
             &mut state,
@@ -62166,7 +62170,11 @@ exit 1
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
         );
-        assert!(state.secondary_terminal.is_none());
+        assert!(
+            state.secondary_terminal.is_none(),
+            "notice: {:?}",
+            state.notice
+        );
         assert!(!state.terminal_focus);
         assert!(state.input.contains("ok"), "{}", state.input);
         assert!(state.input.contains("```"), "{}", state.input);

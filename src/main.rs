@@ -410,6 +410,18 @@ fn main_result(started: Instant) -> Result<()> {
                 Some(cap) => println!("max permission mode | {cap}"),
                 None => println!("max permission mode | none"),
             }
+            match loaded.allowed_provider_names() {
+                Some(names) => println!("allowed providers | {names}"),
+                None => println!("allowed providers | all"),
+            }
+            println!(
+                "configured agents | {}",
+                if loaded.configured_agents_allowed() {
+                    "allowed"
+                } else {
+                    "denied"
+                }
+            );
             for (key, setting) in &loaded.policy.settings {
                 println!("setting | {key}={}", setting.value.display());
             }
@@ -478,6 +490,18 @@ fn main_result(started: Instant) -> Result<()> {
                                 Some(cap) => println!("max permission mode | {cap}"),
                                 None => println!("max permission mode | none"),
                             }
+                            match loaded.allowed_provider_names() {
+                                Some(names) => println!("allowed providers | {names}"),
+                                None => println!("allowed providers | all"),
+                            }
+                            println!(
+                                "configured agents | {}",
+                                if loaded.configured_agents_allowed() {
+                                    "allowed"
+                                } else {
+                                    "denied"
+                                }
+                            );
                             for (key, setting) in &loaded.policy.settings {
                                 println!("setting | {key}={}", setting.value.display());
                             }
@@ -875,6 +899,14 @@ fn main_result(started: Instant) -> Result<()> {
                     }
                 }
                 match engine_event_receiver.recv_timeout(std::time::Duration::from_millis(100)) {
+                    Ok(EngineEvent::TurnRejected { reason, .. }) => {
+                        if !machine {
+                            eprintln!("turn rejected: {reason}");
+                        }
+                        result_ok = Some(false);
+                        result_error = Some(reason);
+                        break;
+                    }
                     Ok(EngineEvent::TurnFinished { ok, error, phase, .. }) => {
                         result_ok = Some(ok);
                         result_phase = Some(phase);

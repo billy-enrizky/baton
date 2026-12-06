@@ -61,5 +61,6 @@ pub mod tasks;
 pub mod terminal;
 pub mod tui;
 pub mod types;
+pub mod updater;
 pub mod usage;
 pub mod worktree;

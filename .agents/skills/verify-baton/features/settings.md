@@ -6,6 +6,7 @@
 - Global schedule missed-run policy: `coalesce` or `skip`, persisted as `schedule.missedRun` and read by the next host scan.
 - Available harness settings: permission, approval, sandbox, and key-name values shown read-only. The row does not claim to mirror every provider-owned current value.
 - The selected category's full option list, with the pending value marked.
+- A machine policy can lock `defaultMode`, `notificationsBell`, and `scheduleMissedRun`. A locked row shows the value plus `locked by <organization>`, Enter refuses the change and names the value, new sessions use the locked default mode, the live bell uses the locked value, and the host schedule scan uses the locked missed-run policy.
 
 ## Problem statement
 
@@ -46,6 +47,8 @@ Start `baton` and type `/settings`. Up and Down select a category. Left and Righ
 
 The slash probe opens `/settings`, requires the global and Claude rows, the selected category's marked option list, `enter apply`, and `esc`. It selects `single`, applies it, requires the new-session notice, checks the bell's option list, turns it on, requires the bell notice, opens a harness category to check its read-only option list, and checks the persisted `config.json`.
 
+`policy_settings_probe.py` starts the real TUI with a policy that locks all three settings, checks the startup count, every `locked by Example Corp` row, the refusal notice, and `/status` reporting `session: single` on a new thread.
+
 ## Gotchas
 - The default session mode applies to new sessions and `/new`. It does not rewrite the current thread. `/fork` keeps the source mode and `/worktree` starts a single-harness thread.
 - Harness rows are intentionally read-only until each harness has a writer that preserves that harness's own configuration. Their value column is a set of available choices, not the provider's live state.
@@ -53,3 +56,4 @@ The slash probe opens `/settings`, requires the global and Claude rows, the sele
 - A malformed existing config refuses the write and stays byte-for-byte unchanged. Fix the JSON, then reopen `/settings`.
 - Two Baton processes can write settings at the same time. On Unix and Windows the second waits for `config.lock` (up to five seconds), then loads the first writer's file, so both changes survive. The Rust test `concurrent_config_updates_keep_both_changes` proves it with two threads, the settings picker test proves the TUI path, and `config_lease_probe.py` is a real-binary smoke test with two CLI writers. On a platform with no lease, only the atomic replace remains.
 - The read-only row itself does not show a live provider value. The options line shows the available choices with the cursor, and the notice calls the result an option, not the harness's current setting.
+- A locked setting is enforced even when `config.json` says otherwise. `locked: false` is refused by this policy version, so an administrator cannot mistake a default for a lock.

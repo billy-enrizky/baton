@@ -724,6 +724,13 @@ enum FilesPickerEvent {
     },
 }
 
+enum RegistryPickerEvent {
+    Loaded {
+        request: u64,
+        result: Result<Vec<crate::acp_registry::RegistryAgent>, String>,
+    },
+}
+
 enum IssuePickerEvent {
     Loaded {
         request: u64,
@@ -1148,6 +1155,15 @@ enum Overlay {
     },
     SwitchPicker {
         selected: usize,
+    },
+    RegistryPicker {
+        selected: usize,
+        query: String,
+        agents: Vec<crate::acp_registry::RegistryAgent>,
+        filtered: Vec<usize>,
+        loading: bool,
+        request: u64,
+        error: Option<String>,
     },
     MultiPicker {
         selected: usize,
@@ -1832,6 +1848,9 @@ pub struct TuiState {
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
     files_picker_include_ignored: bool,
+    registry_picker_sender: std::sync::mpsc::Sender<RegistryPickerEvent>,
+    registry_picker_receiver: std::sync::mpsc::Receiver<RegistryPickerEvent>,
+    registry_request: u64,
     file_ref_sender: std::sync::mpsc::Sender<FileRefEvent>,
     file_ref_receiver: std::sync::mpsc::Receiver<FileRefEvent>,
     file_ref: FileRefCache,
@@ -1912,6 +1931,7 @@ pub fn run_tui(
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+    let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
     let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
     let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
@@ -2052,6 +2072,9 @@ pub fn run_tui(
         files_picker_receiver,
         files_picker_request: 0,
         files_picker_include_ignored: false,
+        registry_picker_sender,
+        registry_picker_receiver,
+        registry_request: 0,
         file_ref_sender,
         file_ref_receiver,
         file_ref: FileRefCache::default(),
@@ -2216,6 +2239,10 @@ pub fn run_tui(
         }
         for event in files_events {
             apply_files_picker_event(&mut state, event);
+        }
+        while let Ok(event) = state.registry_picker_receiver.try_recv() {
+            apply_registry_picker_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = state.file_ref_receiver.try_recv() {
             apply_file_ref_event(&mut state, event);
@@ -9590,6 +9617,27 @@ fn handle_key(
                         error: None,
                     });
                 }
+                KeyCode::Char('s') => {
+                    state.registry_request = state.registry_request.wrapping_add(1);
+                    let request = state.registry_request;
+                    state.overlay = Overlay::RegistryPicker {
+                        selected: 0,
+                        query: String::new(),
+                        agents: Vec::new(),
+                        filtered: Vec::new(),
+                        loading: true,
+                        request,
+                        error: None,
+                    };
+                    let sender = state.registry_picker_sender.clone();
+                    let url = crate::acp_registry::registry_url();
+                    std::thread::spawn(move || {
+                        let result = crate::acp_registry::fetch(&url)
+                            .map(|index| index.agents)
+                            .map_err(|error| error.to_string());
+                        let _ = sender.send(RegistryPickerEvent::Loaded { request, result });
+                    });
+                }
                 KeyCode::Enter => {
                     let target = targets.get(selected).cloned();
                     if let Some(target) =
@@ -9630,6 +9678,158 @@ fn handle_key(
                 }
             }
         }
+        Overlay::RegistryPicker {
+            mut selected,
+            mut query,
+            agents,
+            mut filtered,
+            loading,
+            request,
+            error,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !filtered.is_empty() {
+                    selected = (selected + filtered.len() - 1) % filtered.len();
+                }
+                state.overlay = Overlay::RegistryPicker {
+                    selected,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error,
+                };
+            }
+            KeyCode::Down => {
+                if !filtered.is_empty() {
+                    selected = (selected + 1) % filtered.len();
+                }
+                state.overlay = Overlay::RegistryPicker {
+                    selected,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error,
+                };
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                filtered = crate::acp_registry::search_indices(
+                    &agents,
+                    &query,
+                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                );
+                state.overlay = Overlay::RegistryPicker {
+                    selected: 0,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error: None,
+                };
+            }
+            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                query.clear();
+                filtered = crate::acp_registry::search_indices(
+                    &agents,
+                    &query,
+                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                );
+                state.overlay = Overlay::RegistryPicker {
+                    selected: 0,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error: None,
+                };
+            }
+            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.push(character);
+                filtered = crate::acp_registry::search_indices(
+                    &agents,
+                    &query,
+                    crate::acp_registry::MAX_SEARCH_LIMIT,
+                );
+                state.overlay = Overlay::RegistryPicker {
+                    selected: 0,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error: None,
+                };
+            }
+            KeyCode::Enter => {
+                let chosen = filtered
+                    .get(selected)
+                    .and_then(|index| agents.get(*index))
+                    .cloned();
+                let mut next_error = None;
+                if let Some(agent) = chosen {
+                    let result = agent.config_name().and_then(|name| {
+                        agent.command().and_then(|command| {
+                            crate::config::add_configured_agent_with_env(
+                                &state.home,
+                                name,
+                                &command.program,
+                                command.args.clone(),
+                                command.env.clone(),
+                                None,
+                            )
+                            .map_err(|error| error.to_string())
+                            .map(|_| (name.to_string(), command))
+                        })
+                    });
+                    match result {
+                        Ok((name, command)) => {
+                            if let Some(key) = crate::types::ProviderKey::parse(&name) {
+                                state.new_agents.insert(key);
+                            }
+                            state.overlay = Overlay::None;
+                            let mut preview = command.program;
+                            if !command.args.is_empty() {
+                                preview.push(' ');
+                                preview.push_str(&command.args.join(" "));
+                            }
+                            state.notice = Some(format!(
+                                "agent {name} added; restart to load\n   {}",
+                                crate::sanitize::sanitize_single_line(&preview)
+                            ));
+                            return;
+                        }
+                        Err(message) => next_error = Some(message),
+                    }
+                }
+                state.overlay = Overlay::RegistryPicker {
+                    selected,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error: next_error.or(error),
+                };
+            }
+            _ => {
+                state.overlay = Overlay::RegistryPicker {
+                    selected,
+                    query,
+                    agents,
+                    filtered,
+                    loading,
+                    request,
+                    error,
+                };
+            }
+        },
         Overlay::AgentAdd(AgentAddForm {
             step,
             mut name,
@@ -13542,6 +13742,39 @@ fn apply_grep_picker_event(state: &mut TuiState, event: GrepPickerEvent) {
                 crate::sanitize::sanitize_terminal_text(&format!("grep: {error}")).into_owned(),
             );
         }
+    }
+}
+
+fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent) {
+    let RegistryPickerEvent::Loaded { request, result } = event;
+    let Overlay::RegistryPicker {
+        request: current,
+        agents,
+        filtered,
+        selected,
+        loading,
+        error,
+        ..
+    } = &mut state.overlay
+    else {
+        return;
+    };
+    if *current != request {
+        return;
+    }
+    *loading = false;
+    match result {
+        Ok(loaded) => {
+            *filtered = crate::acp_registry::search_indices(
+                &loaded,
+                "",
+                crate::acp_registry::MAX_SEARCH_LIMIT,
+            );
+            *selected = 0;
+            *agents = loaded;
+            *error = None;
+        }
+        Err(message) => *error = Some(message),
     }
 }
 
@@ -19830,6 +20063,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => switch_targets(state).len() + 4,
+            Overlay::RegistryPicker { filtered, .. } => filtered.len().min(8) + 6,
             Overlay::MultiPicker { prompt, .. } => {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
@@ -20050,6 +20284,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SwitchPicker { selected } => {
                 draw_switch_picker(frame, chunks[2], state, *selected)
             }
+            Overlay::RegistryPicker { .. } => draw_registry_picker(frame, chunks[2], state),
             Overlay::MultiPicker {
                 selected,
                 chosen,
@@ -21105,7 +21340,7 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
     let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness | a add | enter select | esc cancel",
+        "switch harness | a add | s registry | enter select | esc cancel",
         Style::default().fg(COLORS.muted),
     )];
     for (index, target) in switch_targets(state).into_iter().enumerate() {
@@ -21154,6 +21389,97 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
             style,
         ));
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let Overlay::RegistryPicker {
+        selected,
+        query,
+        agents,
+        filtered,
+        loading,
+        error,
+        ..
+    } = &state.overlay
+    else {
+        return;
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "ACP Registry | type to filter | enter add | esc close",
+        Style::default().fg(COLORS.muted),
+    )];
+    lines.push(Line::from(vec![
+        Span::raw("filter: "),
+        Span::styled(
+            format!("{query}█"),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    if *loading {
+        lines.push(Line::styled(
+            "loading the ACP Registry...",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else if filtered.is_empty() {
+        lines.push(Line::styled(
+            "no matching agents",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        let visible = 8;
+        let start = if filtered.len() <= visible {
+            0
+        } else {
+            selected
+                .saturating_sub(visible - 1)
+                .min(filtered.len() - visible)
+        };
+        for (offset, index) in filtered.iter().skip(start).take(visible).enumerate() {
+            let row = start + offset;
+            let Some(agent) = agents.get(*index) else {
+                continue;
+            };
+            let cursor = if row == *selected { "❯" } else { " " };
+            let status = match agent.command() {
+                Ok(_) => "importable".to_string(),
+                Err(problem) => format!("not importable: {problem}"),
+            };
+            let style = if row == *selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.muted)
+            };
+            lines.push(Line::styled(
+                format!(
+                    "{cursor} {} ({})  {}  {}  [{}]",
+                    crate::sanitize::sanitize_single_line(&agent.name),
+                    agent.id,
+                    agent.version,
+                    agent.distribution.label(),
+                    status
+                ),
+                style,
+            ));
+        }
+    }
+    lines.push(Line::styled(
+        "npx/uvx entries add a configured agent; binary entries need an installer",
+        Style::default().fg(COLORS.muted),
+    ));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29935,6 +30261,7 @@ mod tests {
             .list_queued_messages(&thread.id)
             .unwrap_or_default();
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+        let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
         let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
         let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
@@ -30075,6 +30402,9 @@ mod tests {
             files_picker_receiver,
             files_picker_request: 0,
             files_picker_include_ignored: false,
+            registry_picker_sender,
+            registry_picker_receiver,
+            registry_request: 0,
             file_ref_sender,
             file_ref_receiver,
             file_ref: FileRefCache::default(),
@@ -38831,6 +39161,170 @@ JSON
         }
     }
 
+    fn registry_picker_for(agents: Vec<crate::acp_registry::RegistryAgent>) -> Overlay {
+        let filtered = (0..agents.len()).collect();
+        Overlay::RegistryPicker {
+            selected: 0,
+            query: String::new(),
+            agents,
+            filtered,
+            loading: false,
+            request: 1,
+            error: None,
+        }
+    }
+
+    fn sample_registry_agent(
+        id: &str,
+        distribution: crate::acp_registry::Distribution,
+    ) -> crate::acp_registry::RegistryAgent {
+        crate::acp_registry::RegistryAgent {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.2.3".to_string(),
+            description: "sample".to_string(),
+            distribution,
+        }
+    }
+
+    #[test]
+    fn registry_picker_filters_and_adds_an_npx_agent() {
+        use crate::acp_registry::Distribution;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("ALPHA_TOKEN".to_string(), "secret-value".to_string());
+        state.overlay = registry_picker_for(vec![
+            sample_registry_agent(
+                "alpha-acp",
+                Distribution::Npx {
+                    package: "alpha@1.2.3".to_string(),
+                    args: vec!["--acp".to_string()],
+                    env,
+                },
+            ),
+            sample_registry_agent("binary-only", Distribution::Binary),
+        ]);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for character in "alp".chars() {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Char(character)));
+        }
+        match &state.overlay {
+            Overlay::RegistryPicker {
+                query, filtered, ..
+            } => {
+                assert_eq!(query, "alp");
+                assert_eq!(filtered.len(), 1);
+            }
+            _ => panic!("expected the registry picker"),
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let agents = crate::config::configured_agents(home.path()).unwrap();
+        let agent = agents
+            .get(&crate::types::ProviderKey::parse("alpha-acp").unwrap())
+            .expect("the registry agent is saved");
+        assert_eq!(agent.command, "npx");
+        assert_eq!(agent.args, vec!["-y", "alpha@1.2.3", "--acp"]);
+        assert_eq!(
+            agent.env.get("ALPHA_TOKEN").map(String::as_str),
+            Some("secret-value")
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("agent alpha-acp added"));
+        assert!(state
+            .new_agents
+            .contains(&crate::types::ProviderKey::parse("alpha-acp").unwrap()));
+    }
+
+    #[test]
+    fn registry_picker_refuses_a_binary_agent_with_a_reason() {
+        use crate::acp_registry::Distribution;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = registry_picker_for(vec![sample_registry_agent(
+            "binary-only",
+            Distribution::Binary,
+        )]);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::RegistryPicker { error, .. } => assert!(error
+                .as_deref()
+                .unwrap_or("")
+                .contains("binary install is not supported")),
+            _ => panic!("expected the registry picker to stay open"),
+        }
+        assert!(crate::config::configured_agents(home.path())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn registry_picker_event_fills_only_the_latest_request() {
+        use crate::acp_registry::Distribution;
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::RegistryPicker {
+            selected: 0,
+            query: String::new(),
+            agents: Vec::new(),
+            filtered: Vec::new(),
+            loading: true,
+            request: 7,
+            error: None,
+        };
+        apply_registry_picker_event(
+            &mut state,
+            RegistryPickerEvent::Loaded {
+                request: 6,
+                result: Ok(Vec::new()),
+            },
+        );
+        match &state.overlay {
+            Overlay::RegistryPicker {
+                loading, agents, ..
+            } => {
+                assert!(*loading);
+                assert!(agents.is_empty());
+            }
+            _ => panic!("expected the registry picker"),
+        }
+        apply_registry_picker_event(
+            &mut state,
+            RegistryPickerEvent::Loaded {
+                request: 7,
+                result: Ok(vec![sample_registry_agent(
+                    "alpha-acp",
+                    Distribution::Npx {
+                        package: "alpha@1.2.3".to_string(),
+                        args: Vec::new(),
+                        env: std::collections::BTreeMap::new(),
+                    },
+                )]),
+            },
+        );
+        match &state.overlay {
+            Overlay::RegistryPicker {
+                loading,
+                agents,
+                filtered,
+                ..
+            } => {
+                assert!(!*loading);
+                assert_eq!(agents.len(), 1);
+                assert_eq!(filtered, &vec![0]);
+            }
+            _ => panic!("expected the registry picker"),
+        }
+    }
+
     #[test]
     fn agent_add_form_saves_and_asks_for_a_restart() {
         let home = tempfile::tempdir().unwrap();
@@ -42947,7 +43441,7 @@ JSON
         check(
             &mut state,
             "switch",
-            "switch harness | a add | enter select",
+            "switch harness | a add | s registry | enter select",
         );
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };

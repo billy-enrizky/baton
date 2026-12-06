@@ -1008,6 +1008,11 @@ impl McpServer {
             "baton_send" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
                 self.require_thread_project(&thread)?;
+                if let Some(policy) = crate::policy::load()? {
+                    if let Some(reason) = policy.provider_denial(&thread.provider_key) {
+                        anyhow::bail!("{reason}");
+                    }
+                }
                 if thread.archived_at.is_some() {
                     anyhow::bail!("thread {} is archived", thread.id);
                 }

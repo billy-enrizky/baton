@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::types::PermissionMode;
+use crate::types::{PermissionMode, ProviderId, ProviderKey};
 
 pub const POLICY_ENV: &str = "BATON_POLICY_FILE";
 pub const MAX_POLICY_BYTES: u64 = 64 * 1024;
@@ -93,6 +93,14 @@ impl SettingValue {
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_permission_mode: Option<String>,
+    /// Built-in providers allowed to start a turn. Absence means every
+    /// provider is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_providers: Option<Vec<String>>,
+    /// Whether configured ACP agents remain allowed under an allowlist.
+    /// Absence means they are denied when `allowedProviders` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_configured_agents: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +108,8 @@ pub struct LoadedPolicy {
     pub source: PathBuf,
     pub fingerprint: String,
     pub policy: Policy,
+    pub allowed_providers: Option<Vec<ProviderId>>,
+    pub allow_configured_agents: bool,
 }
 
 impl LoadedPolicy {
@@ -131,6 +141,39 @@ impl LoadedPolicy {
             Some(cap) if !mode.within_ceiling(cap) => cap,
             _ => mode,
         }
+    }
+
+    /// A denial for a provider that the allowlist excludes. A policy without
+    /// an allowlist denies nothing.
+    pub fn provider_denial(&self, key: &ProviderKey) -> Option<String> {
+        let allowed = self.allowed_providers.as_ref()?;
+        let names = self.allowed_provider_names().unwrap_or_default();
+        match key.builtin() {
+            Some(provider) if allowed.contains(&provider) => None,
+            Some(_) => Some(format!(
+                "{} policy allows {names}; {key} is not available",
+                self.organization()
+            )),
+            None if self.allow_configured_agents => None,
+            None => Some(format!(
+                "{} policy allows {names} and no configured agents; {key} is not available",
+                self.organization()
+            )),
+        }
+    }
+
+    pub fn allowed_provider_names(&self) -> Option<String> {
+        self.allowed_providers.as_ref().map(|providers| {
+            providers
+                .iter()
+                .map(|provider| provider.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+    }
+
+    pub fn configured_agents_allowed(&self) -> bool {
+        self.allowed_providers.is_none() || self.allow_configured_agents
     }
 
     /// The locked value for a known setting, if this policy enforces one.
@@ -168,6 +211,13 @@ impl LoadedPolicy {
             "supportUrl": self.policy.support_url,
             "schemaVersion": self.policy.schema_version,
             "maxPermissionMode": self.max_permission_mode().map(|mode| mode.as_str()),
+            "allowedProviders": self.allowed_providers.as_ref().map(|providers| {
+                providers
+                    .iter()
+                    .map(|provider| provider.as_str())
+                    .collect::<Vec<_>>()
+            }),
+            "allowConfiguredAgents": self.configured_agents_allowed(),
             "settings": self
                 .policy
                 .settings
@@ -275,10 +325,19 @@ pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
+    let allowed_providers = policy.limits.allowed_providers.as_ref().map(|names| {
+        names
+            .iter()
+            .filter_map(|name| ProviderId::parse(name))
+            .collect::<Vec<_>>()
+    });
+    let allow_configured_agents = policy.limits.allow_configured_agents.unwrap_or(false);
     Ok(LoadedPolicy {
         source: path.to_path_buf(),
         fingerprint,
         policy,
+        allowed_providers,
+        allow_configured_agents,
     })
 }
 
@@ -315,6 +374,27 @@ pub fn validate(policy: &Policy) -> Result<()> {
                 "policy maxPermissionMode {mode:?} is unknown; use plan, default, acceptEdits, or bypassPermissions"
             );
         }
+    }
+    if let Some(names) = policy.limits.allowed_providers.as_ref() {
+        if names.is_empty() {
+            bail!("policy allowedProviders must name at least one provider");
+        }
+        if names.len() > 6 {
+            bail!("policy allowedProviders has more than 6 entries");
+        }
+        let mut seen = BTreeMap::new();
+        for name in names {
+            let provider = ProviderId::parse(name).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "policy allowedProviders has unknown provider {name:?}; use claude, codex, cursor, grok, opencode, or antigravity"
+                )
+            })?;
+            if seen.insert(provider, ()).is_some() {
+                bail!("policy allowedProviders repeats {name:?}");
+            }
+        }
+    } else if policy.limits.allow_configured_agents.is_some() {
+        bail!("policy allowConfiguredAgents requires allowedProviders");
     }
     for (key, setting) in &policy.settings {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
@@ -555,6 +635,87 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("single or orchestrate"));
+    }
+
+    #[test]
+    fn policy_allows_only_the_named_providers_and_controls_configured_agents() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "providers.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"]}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert!(loaded
+            .provider_denial(&ProviderKey::from(ProviderId::Codex))
+            .is_none());
+        let denied = loaded
+            .provider_denial(&ProviderKey::from(ProviderId::Claude))
+            .unwrap();
+        assert!(denied.contains("allows codex"));
+        let agent = ProviderKey::parse("my-agent").unwrap();
+        assert!(loaded
+            .provider_denial(&agent)
+            .unwrap()
+            .contains("no configured agents"));
+        assert!(!loaded.configured_agents_allowed());
+
+        let with_agents = write(
+            root.path(),
+            "agents.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"],"allowConfiguredAgents":true}}"#,
+        );
+        let loaded = load_from(&with_agents).unwrap();
+        assert!(loaded.configured_agents_allowed());
+        assert!(loaded.provider_denial(&agent).is_none());
+        assert_eq!(loaded.allowed_provider_names().as_deref(), Some("codex"));
+        let summary = loaded.summary_json();
+        assert_eq!(summary["allowedProviders"][0], "codex");
+        assert_eq!(summary["allowConfiguredAgents"], true);
+    }
+
+    #[test]
+    fn policy_refuses_a_bad_provider_allowlist() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = write(
+            root.path(),
+            "empty.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":[]}}"#,
+        );
+        assert!(load_from(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("at least one provider"));
+
+        let unknown = write(
+            root.path(),
+            "unknown.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex","nope"]}}"#,
+        );
+        assert!(load_from(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown provider"));
+
+        let duplicate = write(
+            root.path(),
+            "duplicate.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex","codex"]}}"#,
+        );
+        assert!(load_from(&duplicate)
+            .unwrap_err()
+            .to_string()
+            .contains("repeats"));
+
+        let orphan = write(
+            root.path(),
+            "orphan.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowConfiguredAgents":true}}"#,
+        );
+        assert!(load_from(&orphan)
+            .unwrap_err()
+            .to_string()
+            .contains("requires allowedProviders"));
     }
 
     #[test]

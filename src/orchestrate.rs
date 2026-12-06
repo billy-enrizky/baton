@@ -916,11 +916,15 @@ fn validate_plan_providers(
     plan: &Plan,
     available: &[ProviderId],
     agents: &std::collections::BTreeMap<crate::types::ProviderKey, crate::config::ConfiguredAgent>,
+    policy: Option<&crate::policy::LoadedPolicy>,
 ) -> Result<()> {
     for task in &plan.tasks {
         let key = crate::types::ProviderKey::parse(task.provider.trim()).ok_or_else(|| {
             anyhow::anyhow!("planner returned unknown provider {}", task.provider)
         })?;
+        if let Some(reason) = policy.and_then(|policy| policy.provider_denial(&key)) {
+            anyhow::bail!("{reason}");
+        }
         match key.builtin() {
             Some(provider) => {
                 if !available.contains(&provider) {
@@ -1554,6 +1558,7 @@ fn run_planner(
     conversation_context: Option<&str>,
 ) -> Result<Plan> {
     crate::roles::run_hooks_from(roles, "before_plan", cwd)?;
+    let policy = crate::policy::load()?;
     let base_prompt = planner_prompt(
         goal,
         cwd,
@@ -1600,9 +1605,9 @@ fn run_planner(
             );
         }
         let agents = crate::config::configured_agents(home).unwrap_or_default();
-        match parse_plan(&text, max_tasks)
-            .and_then(|plan| validate_plan_providers(&plan, available, &agents).map(|()| plan))
-        {
+        match parse_plan(&text, max_tasks).and_then(|plan| {
+            validate_plan_providers(&plan, available, &agents, policy.as_ref()).map(|()| plan)
+        }) {
             Ok(plan) => return finish_plan(plan, roles, cwd),
             Err(error) => {
                 last_error = Some(error);
@@ -3729,7 +3734,17 @@ pub fn plan_with_context(
     let orchestrator = registry.get(RoleId::Orchestrator);
     let planner = registry.get(RoleId::Planner);
     let implementor = registry.get(RoleId::Implementor);
-    let available = available_providers(coordinator_provider);
+    let policy = crate::policy::load()?;
+    if let Some(reason) = policy
+        .as_ref()
+        .and_then(|policy| policy.provider_denial(&coordinator_provider.into()))
+    {
+        anyhow::bail!("{reason}");
+    }
+    let mut available = available_providers(coordinator_provider);
+    if let Some(policy) = policy.as_ref() {
+        available.retain(|provider| policy.provider_denial(&(*provider).into()).is_none());
+    }
     let default_worker =
         default_worker_provider(&available, coordinator_provider, implementor.provider);
     let normalization_role = if available.contains(&implementor.provider) {
@@ -6408,10 +6423,39 @@ printf worker > worker.txt"#,
             &plan,
             &[ProviderId::Codex, ProviderId::Claude],
             &std::collections::BTreeMap::new(),
+            None,
         )
         .unwrap_err();
         assert!(
             error.to_string().contains("not installed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn plan_validation_rejects_a_provider_denied_by_policy() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowedProviders":["codex"]}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&path).unwrap();
+        let plan = parse_plan(
+            r#"{"tasks":[{"title":"audit","provider":"claude","prompt":"do it"}]}"#,
+            4,
+        )
+        .unwrap();
+        let error = validate_plan_providers(
+            &plan,
+            &[ProviderId::Codex, ProviderId::Claude],
+            &std::collections::BTreeMap::new(),
+            Some(&policy),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("policy allows codex"),
             "unexpected error: {error}"
         );
     }
@@ -6475,6 +6519,7 @@ printf worker > worker.txt"#,
             &unconfigured,
             &[ProviderId::Codex, ProviderId::Claude],
             &std::collections::BTreeMap::new(),
+            None,
         )
         .unwrap_err();
         assert!(

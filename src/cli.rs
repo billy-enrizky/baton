@@ -78,6 +78,9 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub cursor_home: Option<String>,
 
+    #[arg(long, global = true)]
+    pub grok_home: Option<String>,
+
     #[arg(long, global = true, default_value_t = 50)]
     pub limit: usize,
 

@@ -631,6 +631,236 @@ pub fn scan_cursor_sessions(cursor_home: &Path, limit: usize) -> Vec<DiscoveredS
         .collect()
 }
 
+fn grok_update_timestamp(record: &Value) -> Option<String> {
+    let micros = record
+        .get("timestamp_us")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            record
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .map(|seconds| seconds.saturating_mul(1_000_000))
+        })?;
+    if micros <= 0 {
+        return None;
+    }
+    chrono::DateTime::from_timestamp_millis(micros / 1000)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+}
+
+fn grok_summary_last_active(summary: &Value) -> i64 {
+    ["last_active_at", "updated_at"]
+        .iter()
+        .find_map(|key| {
+            summary
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        })
+        .map(|time| time.timestamp_millis())
+        .unwrap_or_default()
+}
+
+fn read_grok_summary(session_dir: &Path) -> Option<Value> {
+    let path = session_dir.join("summary.json");
+    let file = std::fs::metadata(&path).ok()?;
+    if !file.is_file() || file.len() > 64 * 1024 {
+        return None;
+    }
+    let contents = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str(&contents).ok()
+}
+
+fn grok_cwd(summary: &Value, session_dir: &Path) -> Option<String> {
+    if let Some(cwd) = summary
+        .pointer("/info/cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.is_empty())
+        .filter(|cwd| Path::new(cwd).is_absolute())
+    {
+        return Some(cwd.to_string());
+    }
+    let group = session_dir.parent()?;
+    let contents = std::fs::read_to_string(group.join(".cwd")).ok()?;
+    let cwd = contents.trim_end_matches(['\r', '\n']);
+    if !cwd.is_empty() && Path::new(cwd).is_absolute() {
+        Some(cwd.to_string())
+    } else {
+        None
+    }
+}
+
+/// Reads the authoritative Grok ACP update stream. Only user and assistant text
+/// chunks become messages; tool and lifecycle frames are skipped.
+pub fn parse_grok_updates(
+    contents: &str,
+    path: &Path,
+    last_active_ms: i64,
+    session_id: &str,
+    title: Option<String>,
+    model: Option<String>,
+    cwd: Option<String>,
+) -> Option<DiscoveredSession> {
+    let lines: Vec<&str> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > MAX_RECORDS {
+        return None;
+    }
+    let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default();
+    let cwd = cwd.filter(|directory| Path::new(directory).is_absolute());
+    let mut messages: Vec<(String, String, String, bool)> = Vec::new();
+
+    for line in lines {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(update) = record.get("params").and_then(|params| params.get("update")) else {
+            continue;
+        };
+        let role = match update
+            .get("sessionUpdate")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+        {
+            "user_message_chunk" => "user",
+            "agent_message_chunk" => "assistant",
+            _ => continue,
+        };
+        let Some(text) = update
+            .get("content")
+            .and_then(|content| content.get("text"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let created_at =
+            grok_update_timestamp(&record).unwrap_or_else(|| fallback_timestamp.clone());
+        if let Some(last) = messages.last_mut() {
+            if last.0 == role {
+                last.1.push_str(text);
+                continue;
+            }
+        }
+        messages.push((role.to_string(), text.to_string(), created_at, false));
+        if messages.len() > MAX_MESSAGES {
+            messages.remove(0);
+        }
+    }
+    for message in &mut messages {
+        message.1 = message.1.trim().to_string();
+    }
+    messages.retain(|message| !message.1.is_empty());
+
+    finish_session(
+        ProviderId::Grok,
+        session_id.to_string(),
+        title,
+        model,
+        cwd,
+        messages,
+        &fallback_timestamp,
+        path.to_path_buf(),
+        last_active_ms,
+    )
+}
+
+/// Lists top-level Grok sessions from `summary.json` and `updates.jsonl`.
+/// Forked, restored, or subagent sessions carry a parent id and are skipped so
+/// importing a parent does not also create a duplicate child thread.
+pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    let sessions_dir = grok_home.join("sessions");
+    let mut candidates = Vec::new();
+    for updates in list_transcript_files(&sessions_dir, |path| {
+        path.file_name().and_then(|name| name.to_str()) == Some("updates.jsonl")
+    }) {
+        let Some(session_dir) = updates.parent() else {
+            continue;
+        };
+        let Some(summary) = read_grok_summary(session_dir) else {
+            continue;
+        };
+        if summary
+            .get("parent_session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|parent| !parent.trim().is_empty())
+        {
+            continue;
+        }
+        let last_active_ms = mtime_ms(&updates).max(grok_summary_last_active(&summary));
+        candidates.push((last_active_ms, updates, summary));
+    }
+    candidates.sort_by_key(|(last_active_ms, _, _)| std::cmp::Reverse(*last_active_ms));
+    candidates.truncate(MAX_SCAN_FILES);
+    let mut sessions = Vec::new();
+    for (last_active_ms, updates, summary) in candidates {
+        let Some(session_dir) = updates.parent() else {
+            continue;
+        };
+        let session_id = summary
+            .pointer("/info/id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                session_dir
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if session_id.is_empty() {
+            continue;
+        }
+        let Some(cwd) = grok_cwd(&summary, session_dir) else {
+            continue;
+        };
+        let title = ["generated_title", "session_summary"]
+            .iter()
+            .find_map(|key| summary.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string);
+        let model = summary
+            .get("current_model_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string);
+        let contents = match std::fs::read_to_string(&updates) {
+            Ok(contents) => contents,
+            Err(_) => continue,
+        };
+        if let Some(session) = parse_grok_updates(
+            &contents,
+            &updates,
+            last_active_ms,
+            &session_id,
+            title,
+            model,
+            Some(cwd),
+        ) {
+            sessions.push(session);
+        }
+    }
+    let mut seen = HashSet::new();
+    sessions
+        .into_iter()
+        .filter(|session| {
+            seen.insert(format!(
+                "{}:{}",
+                session.provider, session.native_session_id
+            ))
+        })
+        .take(limit)
+        .collect()
+}
+
 fn list_transcript_files(root: &Path, filter: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -894,32 +1124,50 @@ pub fn hydrate_session(session: &mut DiscoveredSession) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Like `recent_sessions`, with optional Cursor and OpenCode discovery.
-/// Passing `None` keeps that provider out of the scan.
+/// The native stores a session scan may read. `None` keeps an optional source
+/// out of the scan.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionSources<'a> {
+    pub claude_projects: &'a Path,
+    pub codex_sessions: &'a Path,
+    pub cursor_home: Option<&'a Path>,
+    pub grok_home: Option<&'a Path>,
+    pub opencode_bin: Option<&'a str>,
+}
+
+/// Like `recent_sessions`, with the native stores named by `sources`.
 pub fn recent_sessions_with_native(
     store: &crate::store::BatonStore,
-    claude_projects: &Path,
-    codex_sessions: &Path,
-    cursor_home: Option<&Path>,
-    opencode_bin: Option<&str>,
+    sources: SessionSources<'_>,
     provider: Option<ProviderId>,
     limit: usize,
 ) -> anyhow::Result<Vec<DiscoveredSession>> {
     let all = provider.is_none();
     let mut sessions = Vec::new();
     if all || provider == Some(ProviderId::Claude) {
-        sessions.extend(scan_claude_sessions(claude_projects, SESSION_SCAN_LIMIT));
+        sessions.extend(scan_claude_sessions(
+            sources.claude_projects,
+            SESSION_SCAN_LIMIT,
+        ));
     }
     if all || provider == Some(ProviderId::Codex) {
-        sessions.extend(scan_codex_sessions(codex_sessions, SESSION_SCAN_LIMIT));
+        sessions.extend(scan_codex_sessions(
+            sources.codex_sessions,
+            SESSION_SCAN_LIMIT,
+        ));
     }
     if all || provider == Some(ProviderId::Cursor) {
-        if let Some(home) = cursor_home {
+        if let Some(home) = sources.cursor_home {
             sessions.extend(scan_cursor_sessions(home, SESSION_SCAN_LIMIT));
         }
     }
+    if all || provider == Some(ProviderId::Grok) {
+        if let Some(home) = sources.grok_home {
+            sessions.extend(scan_grok_sessions(home, SESSION_SCAN_LIMIT));
+        }
+    }
     if all || provider == Some(ProviderId::OpenCode) {
-        if let Some(binary) = opencode_bin {
+        if let Some(binary) = sources.opencode_bin {
             sessions.extend(scan_opencode_sessions(binary, SESSION_SCAN_LIMIT));
         }
     }
@@ -937,7 +1185,7 @@ pub fn recent_sessions_with_native(
     Ok(unimported)
 }
 
-/// Like `recent_sessions_with_native`, without Cursor discovery.
+/// Like `recent_sessions_with_native`, without Cursor or Grok discovery.
 pub fn recent_sessions_with_opencode(
     store: &crate::store::BatonStore,
     claude_projects: &Path,
@@ -948,10 +1196,13 @@ pub fn recent_sessions_with_opencode(
 ) -> anyhow::Result<Vec<DiscoveredSession>> {
     recent_sessions_with_native(
         store,
-        claude_projects,
-        codex_sessions,
-        None,
-        opencode_bin,
+        SessionSources {
+            claude_projects,
+            codex_sessions,
+            cursor_home: None,
+            grok_home: None,
+            opencode_bin,
+        },
         provider,
         limit,
     )
@@ -981,6 +1232,68 @@ mod tests {
     use super::*;
     use crate::store::BatonStore;
     use serde_json::json;
+
+    fn seed_grok_session(
+        root: &Path,
+        session_id: &str,
+        cwd: &Path,
+        prompt: &str,
+        reply: &str,
+        updated_at_ms: i64,
+        parent: Option<&str>,
+    ) -> PathBuf {
+        let session_dir = root.join("sessions").join("probe").join(session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let timestamp = chrono::DateTime::from_timestamp_millis(updated_at_ms)
+            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .unwrap_or_default();
+        let mut summary = json!({
+            "info": {"id": session_id, "cwd": cwd.to_string_lossy()},
+            "session_summary": prompt,
+            "generated_title": prompt,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+            "last_active_at": timestamp,
+            "current_model_id": "grok-4.6",
+            "num_messages": 2,
+            "num_chat_messages": 2,
+        });
+        if let Some(parent) = parent {
+            summary["parent_session_id"] = json!(parent);
+        }
+        std::fs::write(session_dir.join("summary.json"), summary.to_string()).unwrap();
+        let updates = session_dir.join("updates.jsonl");
+        let records = [
+            json!({
+                "timestamp_us": updated_at_ms * 1000,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": prompt}}}
+            }),
+            json!({
+                "timestamp_us": updated_at_ms * 1000 + 1,
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}
+            }),
+            json!({"timestamp_us": updated_at_ms * 1000 + 2, "params": {"update": {"sessionUpdate": "turn_completed"}}}),
+        ];
+        std::fs::write(
+            &updates,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let modified =
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(updated_at_ms as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(&updates)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        updates
+    }
 
     fn seed_cursor_session(
         root: &Path,
@@ -1222,10 +1535,13 @@ fi
         let store = BatonStore::memory().unwrap();
         let initial = recent_sessions_with_native(
             &store,
-            &claude,
-            &codex,
-            Some(dir.path()),
-            None,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: Some(dir.path()),
+                grok_home: None,
+                opencode_bin: None,
+            },
             Some(ProviderId::Cursor),
             10,
         )
@@ -1239,10 +1555,13 @@ fi
             .unwrap();
         let remaining = recent_sessions_with_native(
             &store,
-            &claude,
-            &codex,
-            Some(dir.path()),
-            None,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: Some(dir.path()),
+                grok_home: None,
+                opencode_bin: None,
+            },
             Some(ProviderId::Cursor),
             1,
         )
@@ -1321,10 +1640,13 @@ fi
         let store = BatonStore::memory().unwrap();
         let sessions = recent_sessions_with_native(
             &store,
-            &claude,
-            &codex,
-            Some(dir.path()),
-            None,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: Some(dir.path()),
+                grok_home: None,
+                opencode_bin: None,
+            },
             Some(ProviderId::Cursor),
             10,
         )
@@ -1336,11 +1658,202 @@ fi
             .unwrap();
         let remaining = recent_sessions_with_native(
             &store,
-            &claude,
-            &codex,
-            Some(dir.path()),
-            None,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: Some(dir.path()),
+                grok_home: None,
+                opencode_bin: None,
+            },
             Some(ProviderId::Cursor),
+            10,
+        )
+        .unwrap();
+        assert!(remaining.is_empty(), "{remaining:?}");
+    }
+
+    #[test]
+    fn grok_updates_join_chunks_and_skip_lifecycle_frames() {
+        let updates = [
+            json!({
+                "timestamp_us": 1_700_000_000_000_000_i64,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Hello"}}}
+            }),
+            json!({
+                "timestamp_us": 1_700_000_000_000_001_i64,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": " world"}}}
+            }),
+            json!({
+                "timestamp_us": 1_700_000_000_000_002_i64,
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Hi"}}}
+            }),
+            json!({
+                "timestamp_us": 1_700_000_000_000_003_i64,
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": " there"}}}
+            }),
+            json!({
+                "timestamp_us": 1_700_000_000_000_004_i64,
+                "params": {"update": {"sessionUpdate": "turn_completed"}}
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let session = parse_grok_updates(
+            &updates,
+            Path::new("/sessions/probe/grok-session/updates.jsonl"),
+            1_700_000_000_000,
+            "grok-session",
+            Some("Grok title".to_string()),
+            Some("grok-4.6".to_string()),
+            Some("/work".to_string()),
+        )
+        .unwrap();
+        assert_eq!(session.provider, ProviderId::Grok);
+        assert_eq!(session.title, "Grok title");
+        assert_eq!(session.model.as_deref(), Some("grok-4.6"));
+        assert_eq!(session.cwd.as_deref(), Some("/work"));
+        assert_eq!(session.messages.len(), 2, "{:?}", session.messages);
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(session.messages[0].text, "Hello world");
+        assert_eq!(session.messages[1].role, "assistant");
+        assert_eq!(session.messages[1].text, "Hi there");
+        assert!(session.messages[0].created_at.contains('T'));
+    }
+
+    #[test]
+    fn grok_scan_skips_forks_and_sessions_without_a_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_grok_session(
+            dir.path(),
+            "top-level",
+            &cwd,
+            "top level prompt",
+            "top level reply",
+            1_700_000_001_000,
+            None,
+        );
+        seed_grok_session(
+            dir.path(),
+            "forked",
+            &cwd,
+            "forked prompt",
+            "forked reply",
+            1_700_000_002_000,
+            Some("top-level"),
+        );
+        let missing_cwd = json!({
+            "info": {"id": "missing-cwd", "cwd": "relative/path"},
+            "generated_title": "missing cwd",
+            "updated_at": "2023-11-14T22:13:20.000Z",
+            "current_model_id": "grok-4.6",
+        });
+        let missing_dir = dir
+            .path()
+            .join("sessions")
+            .join("probe")
+            .join("missing-cwd");
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        std::fs::write(missing_dir.join("summary.json"), missing_cwd.to_string()).unwrap();
+        std::fs::write(
+            missing_dir.join("updates.jsonl"),
+            json!({
+                "timestamp_us": 1_700_000_003_000_000_i64,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "missing directory"}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let fallback_group = dir.path().join("sessions").join("long-group");
+        let fallback_dir = fallback_group.join("cwd-file");
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::write(
+            fallback_group.join(".cwd"),
+            cwd.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        std::fs::write(
+            fallback_dir.join("summary.json"),
+            json!({
+                "info": {"id": "cwd-file"},
+                "generated_title": "cwd file",
+                "updated_at": "2023-11-14T22:13:23.000Z",
+                "current_model_id": "grok-4.6",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fallback_dir.join("updates.jsonl"),
+            json!({
+                "timestamp_us": 1_700_000_003_000_000_i64,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "cwd file"}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sessions = scan_grok_sessions(dir.path(), 10);
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(sessions[0].native_session_id, "cwd-file");
+        assert_eq!(sessions[0].cwd.as_deref(), cwd.to_str());
+        assert_eq!(sessions[1].native_session_id, "top-level");
+        assert_eq!(sessions[1].cwd.as_deref(), cwd.to_str());
+        assert_eq!(sessions[1].title, "top level prompt");
+        assert_eq!(sessions[1].model.as_deref(), Some("grok-4.6"));
+    }
+
+    #[test]
+    fn recent_sessions_with_native_lists_grok_and_skips_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_grok_session(
+            dir.path(),
+            "grok-recent",
+            &cwd,
+            "grok recent prompt",
+            "grok recent reply",
+            1_700_000_001_000,
+            None,
+        );
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let sessions = recent_sessions_with_native(
+            &store,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: None,
+                grok_home: Some(dir.path()),
+                opencode_bin: None,
+            },
+            Some(ProviderId::Grok),
+            10,
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].provider, ProviderId::Grok);
+        store
+            .import_discovered_session(&sessions[0], "/fallback", "fallback-model")
+            .unwrap();
+        let remaining = recent_sessions_with_native(
+            &store,
+            SessionSources {
+                claude_projects: &claude,
+                codex_sessions: &codex,
+                cursor_home: None,
+                grok_home: Some(dir.path()),
+                opencode_bin: None,
+            },
+            Some(ProviderId::Grok),
             10,
         )
         .unwrap();

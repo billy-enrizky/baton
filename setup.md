@@ -29,24 +29,24 @@ The TUI opens in the configured default session mode, which is orchestrate until
 
 ## Provider login
 
-Inside the workspace, `/login` opens the same choice as a picker. It runs the selected harness login in the terminal, then returns to Baton with the result.
+Inside the workspace, `/login` opens the same choice as a picker. It runs the selected harness login, which opens that harness's browser sign-in, then returns to Baton with the result.
 
 | Provider | Command | Notes |
 |---|---|---|
-| Codex | `baton login codex` | Runs `codex login`. |
+| Codex | `baton login codex` | Runs `codex login`; the harness opens the browser. |
 | Claude Code | `baton login claude` | Runs `claude auth login --claudeai`, the browser subscription page. |
-| Cursor | `baton login cursor` | Runs `cursor-agent login`. Cursor validates its own keys. |
+| Cursor | `baton login cursor` | Runs `cursor-agent login`; the harness opens the browser unless `NO_OPEN_BROWSER` disables it. |
 | Grok | `baton login grok` | Runs `grok login --oauth`, the browser loopback flow. |
-| OpenCode | `baton login opencode` | Runs `opencode auth login`. |
+| OpenCode | `baton login opencode` | Runs `opencode auth login`; choose a provider, then finish in the browser. |
 | Antigravity | `baton login antigravity` | Answers `agy`'s ACP Google sign-in. The harness opens the browser. |
 
 ## API billing
 
 Each provider can run on its harness login or an API key. `/auth` opens a scrollable picker with a subscription row and an API row for every harness. The API row names the key variable and says `key` or `missing`, so you can see what Baton will read before you switch.
 
-Choosing subscription saves the mode and then starts that harness's own browser sign-in. Codex runs `codex login`, Claude Code runs `claude auth login --claudeai`, Cursor runs `cursor-agent login`, Grok runs `grok login --oauth`, OpenCode runs `opencode auth login`, and Antigravity answers its ACP `authenticate` request for Google sign-in.
+Choosing subscription saves the mode and then starts that harness's own browser sign-in. Codex runs `codex login`, Claude Code runs `claude auth login --claudeai`, Cursor runs `cursor-agent login`, Grok runs `grok login --oauth`, OpenCode runs `opencode auth login` and opens its provider picker first, and Antigravity answers its ACP `authenticate` request for Google sign-in.
 
-Choosing API opens a source picker. Every row is a guided form, so you never have to remember a variable name:
+Choosing API opens a source picker with `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`, in that order. Every row is a guided form, so you never have to remember a variable name:
 
 | Source | Applies to | What Baton stores |
 |---|---|---|

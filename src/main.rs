@@ -319,6 +319,7 @@ fn main_result(started: Instant) -> Result<()> {
                 json: *json,
             }),
             cli::WorktreesCommand::RenameBranch { .. } => None,
+            cli::WorktreesCommand::Ship { .. } => None,
         });
         let rename = command.as_ref().and_then(|command| match command {
             cli::WorktreesCommand::RenameBranch {
@@ -331,6 +332,18 @@ fn main_result(started: Instant) -> Result<()> {
                 json: *json,
             }),
             cli::WorktreesCommand::Create { .. } => None,
+            cli::WorktreesCommand::Ship { .. } => None,
+        });
+        let ship = command.as_ref().and_then(|command| match command {
+            cli::WorktreesCommand::Ship { folder, json } => {
+                Some(baton::ssh_exec::SshWorktreeShip {
+                    folder: folder.to_string_lossy().to_string(),
+                    json: *json,
+                })
+            }
+            cli::WorktreesCommand::Create { .. } | cli::WorktreesCommand::RenameBranch { .. } => {
+                None
+            }
         });
         let remote = baton::ssh_exec::SshWorktrees {
             host: host.clone(),
@@ -339,6 +352,7 @@ fn main_result(started: Instant) -> Result<()> {
             cwd: cwd_arg,
             create,
             rename,
+            ship,
             restore: restore
                 .as_ref()
                 .map(|folder| folder.to_string_lossy().to_string()),
@@ -2132,6 +2146,101 @@ fn main_result(started: Instant) -> Result<()> {
                 }
                 if setup_failed {
                     anyhow::bail!("repository setup failed; the task folder is created");
+                }
+                return Ok(());
+            }
+            if let Some(cli::WorktreesCommand::Ship { folder, json }) = command {
+                let plan = baton::task_folder_ship::plan(&folder)?;
+                let store = open_store(None)?;
+                let mut warnings = Vec::new();
+                let results = baton::task_folder_ship::execute(&plan, |step| {
+                    if let Some(sha) = step.commit_sha {
+                        if let Err(error) = write_ship_audit(
+                            &store,
+                            &home,
+                            baton::audit::AuditAction::GitCommit,
+                            sha,
+                            serde_json::json!({
+                                "sha": sha,
+                                "files": step.repo.commit.as_ref().map(|commit| commit.files.len()).unwrap_or(0),
+                                "mode": "all changes",
+                            }),
+                        ) {
+                            warnings.push(error.to_string());
+                        }
+                    }
+                    if step.pushed {
+                        let target = format!("refs/heads/{}", step.repo.branch);
+                        if let Err(error) = write_ship_audit(
+                            &store,
+                            &home,
+                            baton::audit::AuditAction::GitPush,
+                            &target,
+                            serde_json::json!({
+                                "remote": step.repo.remote,
+                                "remote_branch": step.repo.branch,
+                                "branch": step.repo.branch,
+                                "head": step.head,
+                            }),
+                        ) {
+                            warnings.push(error.to_string());
+                        }
+                    }
+                });
+                let status = baton::task_folder_ship::status(&results);
+                if json {
+                    let rows = results
+                        .iter()
+                        .map(|result| {
+                            serde_json::json!({
+                                "label": result.label,
+                                "checkout": result.checkout.to_string_lossy(),
+                                "branch": result.branch,
+                                "status": result.status.as_str(),
+                                "commit_sha": result.commit_sha,
+                                "remote": result.remote,
+                                "error": result.error,
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "folder": plan.folder.to_string_lossy(),
+                            "branch": plan.branch,
+                            "status": status,
+                            "repositories": rows,
+                            "audit_warnings": warnings,
+                        }))?
+                    );
+                } else {
+                    for result in &results {
+                        let detail = match result.status {
+                            baton::task_folder_ship::ShipStatus::CommittedAndPushed => format!(
+                                "committed {} | pushed {}",
+                                result.commit_sha.as_deref().unwrap_or(""),
+                                result.remote.as_deref().unwrap_or("")
+                            ),
+                            baton::task_folder_ship::ShipStatus::Pushed => {
+                                format!("pushed {}", result.remote.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_ship::ShipStatus::Skipped => {
+                                format!("skipped | {}", result.error.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_ship::ShipStatus::Failed => {
+                                format!("failed | {}", result.error.as_deref().unwrap_or(""))
+                            }
+                            baton::task_folder_ship::ShipStatus::NotRun => "not run".to_string(),
+                        };
+                        println!("{} | {} | {detail}", result.label, result.status.as_str());
+                    }
+                    println!("ship {status} | {} checkout(s)", plan.repositories.len());
+                    for warning in &warnings {
+                        println!("audit warning: {warning}");
+                    }
+                }
+                if status == "failed" {
+                    anyhow::bail!("repository ship failed; earlier checkouts are already pushed");
                 }
                 return Ok(());
             }
@@ -4618,6 +4727,25 @@ fn skipped_task_setup(reason: &str, message: &str, json: bool) -> TaskSetup {
         })),
         failed: false,
     }
+}
+
+fn write_ship_audit(
+    store: &store::BatonStore,
+    home: &Path,
+    action: baton::audit::AuditAction,
+    target: &str,
+    payload: serde_json::Value,
+) -> Result<()> {
+    let event = baton::audit::event(
+        baton::audit::LOCAL_CLI_ACTOR,
+        &baton::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+        Some(target),
+        None,
+        action,
+        &payload,
+    )?;
+    store.append_audit_event(&event)?;
+    Ok(())
 }
 
 /// Runs every trusted repository setup in its own checkout after a task

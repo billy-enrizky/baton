@@ -16369,33 +16369,59 @@ fn fire_due_limit_resume(
     let Some(index) = state
         .pending_resumes
         .iter()
-        .position(|pending| pending.thread_id == state.thread.id && pending.due_at <= now)
+        .position(|pending| pending.due_at <= now)
     else {
         return false;
     };
     let pending = state.pending_resumes[index].clone();
-    if state.thread.provider_key != pending.provider {
+    let thread = store.lock().unwrap().get_thread(&pending.thread_id);
+    let Ok(Some(thread)) = thread else {
         state.pending_resumes.remove(index);
-        state.notice = Some("limit retry cancelled: provider changed".to_string());
+        let _ = store
+            .lock()
+            .unwrap()
+            .remove_pending_resume(&pending.thread_id);
+        return false;
+    };
+    if thread.archived_at.is_some() || thread.provider_key != pending.provider {
+        state.pending_resumes.remove(index);
+        let _ = store
+            .lock()
+            .unwrap()
+            .remove_pending_resume(&pending.thread_id);
+        state.notice = Some(if thread.archived_at.is_some() {
+            "limit retry cancelled: thread archived".to_string()
+        } else {
+            "limit retry cancelled: provider changed".to_string()
+        });
         return true;
     }
-    if state.running || !state.queued_messages.is_empty() {
+    let active = thread.id == state.thread.id;
+    if active && (state.running || !state.queued_messages.is_empty()) {
+        return false;
+    }
+    if !active
+        && state
+            .background_runs
+            .get(&thread.id)
+            .is_some_and(|run| run.running)
+    {
         return false;
     }
     let claimed = {
         let guard = store.lock().unwrap();
-        if let Ok(Some(thread)) = guard.get_thread(&pending.thread_id) {
-            if thread.archived_at.is_some() {
-                state.pending_resumes.remove(index);
-                state.notice = Some("limit retry cancelled: thread archived".to_string());
-                return true;
-            }
-        }
         if guard
             .thread_open_work(&pending.thread_id)
             .ok()
             .flatten()
             .is_some()
+        {
+            return false;
+        }
+        if !guard
+            .list_queued_messages(&pending.thread_id)
+            .unwrap_or_default()
+            .is_empty()
         {
             return false;
         }
@@ -16414,19 +16440,39 @@ fn fire_due_limit_resume(
     state
         .fired_resumes
         .push((pending.thread_id.clone(), pending.reset_stamp));
-    state.notice = Some(format!("limit reset; retrying turn {}", pending.turn));
-    dispatch_submit(
-        state,
-        store,
-        engine_command_sender,
-        pending.prompt,
-        SubmitOptions {
+    if active {
+        state.notice = Some(format!("limit reset; retrying turn {}", pending.turn));
+        dispatch_submit(
+            state,
+            store,
+            engine_command_sender,
+            pending.prompt,
+            SubmitOptions {
+                skip_handoff: true,
+                expected_provider: Some(pending.provider.clone()),
+                retry: true,
+                ..Default::default()
+            },
+        );
+    } else {
+        remember_open_thread(state, &thread);
+        state.notice = Some(format!(
+            "limit reset; retrying {} in the background",
+            thread.title
+        ));
+        let sent = engine_command_sender.send(EngineCommand::Submit {
+            thread_id: thread.id.clone(),
+            text: pending.prompt,
+            permission_mode: thread.permission_mode,
             skip_handoff: true,
             expected_provider: Some(pending.provider.clone()),
             retry: true,
-            ..Default::default()
-        },
-    );
+            drain_queued: false,
+        });
+        if sent.is_err() {
+            state.notice = Some("cannot reach the engine for the limit retry".to_string());
+        }
+    }
     true
 }
 
@@ -40343,6 +40389,85 @@ JSON
     }
 
     #[test]
+    fn a_due_resume_starts_a_background_turn_for_a_closed_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let active_id = state.thread.id.clone();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let reset = chrono::Utc::now().timestamp() - 1;
+        store
+            .lock()
+            .unwrap()
+            .save_pending_resume(&crate::store::PendingResumeRow {
+                thread_id: second.id.clone(),
+                turn: 1,
+                provider: second.provider_key.clone(),
+                prompt: "background continue".to_string(),
+                due_at: reset,
+                reset_stamp: reset,
+                created_at: crate::store::now_iso(),
+            })
+            .unwrap();
+        state.pending_resumes.push(PendingResume {
+            thread_id: second.id.clone(),
+            provider: second.provider_key.clone(),
+            prompt: "background continue".to_string(),
+            turn: 1,
+            due_at: reset,
+            reset_stamp: reset,
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        assert!(fire_due_limit_resume(&mut state, &store, &sender));
+        assert_eq!(
+            state.thread.id, active_id,
+            "the active thread does not change"
+        );
+        assert!(
+            state.open_tabs.iter().any(|tab| tab.id() == second.id),
+            "the retry opens a background tab"
+        );
+        match receiver.try_recv().expect("one background submit") {
+            EngineCommand::Submit {
+                thread_id,
+                text,
+                expected_provider,
+                retry,
+                skip_handoff,
+                ..
+            } => {
+                assert_eq!(thread_id, second.id);
+                assert_eq!(text, "background continue");
+                assert_eq!(expected_provider, Some(second.provider_key.clone()));
+                assert!(retry);
+                assert!(skip_handoff);
+            }
+            _ => panic!("expected a background submit"),
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("in the background"));
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn a_user_submit_cancels_a_queued_limit_resume() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -40393,6 +40518,11 @@ JSON
         });
         state.thread.current_provider = ProviderId::Codex;
         state.thread.provider_key = crate::types::ProviderKey::from(ProviderId::Codex);
+        store
+            .lock()
+            .unwrap()
+            .set_thread_provider(&state.thread.id, ProviderId::Codex, None)
+            .unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         assert!(fire_due_limit_resume(&mut state, &store, &sender));
         assert!(state.pending_resumes.is_empty());

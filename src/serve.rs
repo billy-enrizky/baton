@@ -2730,8 +2730,8 @@ pub async fn stdio_loop(store: &BatonStore) -> Result<()> {
     Ok(())
 }
 
-/// Runs the due-schedule tick for the host. The claim is a compare-and-set on
-/// the due `next_run_at`, so a second scheduler that sees the same row loses.
+/// Runs the due-work tick for the host. Schedule rows claim their next run,
+/// and pending limit resumes claim their failed turn before either submits.
 pub async fn schedule_loop(store: Arc<Mutex<BatonStore>>, home: PathBuf, pool: EnginePool) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
@@ -2739,7 +2739,104 @@ pub async fn schedule_loop(store: Arc<Mutex<BatonStore>>, home: PathBuf, pool: E
         if let Err(error) = fire_due_schedules(&store, &home, &pool) {
             eprintln!("baton: scheduler: {error}");
         }
+        if let Err(error) = fire_due_resumes(&store, &home, &pool) {
+            eprintln!("baton: resume scheduler: {error}");
+        }
     }
+}
+
+pub fn fire_due_resumes(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &Path,
+    pool: &EnginePool,
+) -> anyhow::Result<()> {
+    fire_due_resumes_at(store, home, pool, chrono::Utc::now())
+}
+
+fn fire_due_resumes_at(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &Path,
+    pool: &EnginePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<()> {
+    let installation = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+    let due = store.lock().unwrap().due_pending_resumes(now.timestamp())?;
+    for row in due {
+        let short = &row.thread_id[..8.min(row.thread_id.len())];
+        let thread = store.lock().unwrap().get_thread(&row.thread_id)?;
+        let Some(thread) = thread else {
+            let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
+            continue;
+        };
+        if thread.archived_at.is_some() || thread.provider_key != row.provider {
+            let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
+            continue;
+        }
+        {
+            let guard = store.lock().unwrap();
+            if guard
+                .thread_open_work(&row.thread_id)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                continue;
+            }
+            if !guard
+                .list_queued_messages(&row.thread_id)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                continue;
+            }
+        }
+        let payload = serde_json::json!({
+            "thread_id": row.thread_id,
+            "turn": row.turn,
+            "due_at": row.due_at,
+            "reset_stamp": row.reset_stamp,
+        });
+        let audit = match crate::audit::event(
+            crate::audit::SCHEDULER_ACTOR,
+            &installation,
+            Some(&row.thread_id),
+            Some(&row.thread_id),
+            crate::audit::AuditAction::LimitResume,
+            &payload,
+        ) {
+            Ok(audit) => audit,
+            Err(error) => {
+                eprintln!("baton: limit resume {short} audit failed: {error}; retry skipped");
+                continue;
+            }
+        };
+        if let Err(error) = store.lock().unwrap().append_audit_event(&audit) {
+            eprintln!("baton: limit resume {short} audit failed: {error}; retry skipped");
+            continue;
+        }
+        if !store
+            .lock()
+            .unwrap()
+            .claim_auto_continuation(&row.thread_id, row.turn)
+            .unwrap_or(false)
+        {
+            let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
+            continue;
+        }
+        let link = match pool.engine_for(Path::new(&thread.cwd)) {
+            Ok(link) => link,
+            Err(error) => {
+                eprintln!("baton: limit resume {short} could not start an engine: {error}");
+                let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
+                continue;
+            }
+        };
+        if !link.submit(&thread.id, &row.prompt, thread.permission_mode) {
+            eprintln!("baton: limit resume {short} was refused by the engine");
+        }
+        let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
+    }
+    Ok(())
 }
 
 /// A due tick was missed when at least one later occurrence was also due
@@ -3185,6 +3282,128 @@ mod tests {
             .unwrap()
             .iter()
             .any(|event| event.action == "schedule.trigger"));
+    }
+
+    fn pending_resume(
+        store: &crate::store::BatonStore,
+        thread: &crate::store::ThreadRow,
+        due_at: i64,
+    ) -> crate::store::PendingResumeRow {
+        let row = crate::store::PendingResumeRow {
+            thread_id: thread.id.clone(),
+            turn: 1,
+            provider: thread.provider_key.clone(),
+            prompt: "continue me".to_string(),
+            due_at,
+            reset_stamp: due_at - 60,
+            created_at: crate::store::now_iso(),
+        };
+        store.save_pending_resume(&row).unwrap();
+        row
+    }
+
+    #[test]
+    fn a_due_limit_resume_submits_once_and_removes_the_row() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let due = chrono::Utc::now().timestamp() - 1;
+        pending_resume(&store.lock().unwrap(), &thread, due);
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        match receiver.try_recv() {
+            Ok(crate::runtime::EngineCommand::Submit {
+                thread_id, text, ..
+            }) => {
+                assert_eq!(thread_id, thread.id);
+                assert_eq!(text, "continue me");
+            }
+            other => panic!("expected a resume submit, got {:?}", other.is_ok()),
+        }
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .lock()
+            .unwrap()
+            .auto_continuation_claimed(&thread.id, 1)
+            .unwrap());
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit
+            .iter()
+            .any(|event| event.action == "resume.limit"
+                && event.target.as_deref() == Some(&thread.id)));
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        assert!(receiver.try_recv().is_err(), "the resume fires once");
+    }
+
+    #[test]
+    fn a_busy_thread_keeps_its_resume_until_it_is_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let due = chrono::Utc::now().timestamp() - 1;
+        pending_resume(&store.lock().unwrap(), &thread, due);
+        store
+            .lock()
+            .unwrap()
+            .start_turn_record(&thread.id, 7, ProviderId::Codex, None)
+            .unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        assert!(receiver.try_recv().is_err(), "open work blocks the resume");
+        assert_eq!(
+            store.lock().unwrap().list_pending_resumes().unwrap().len(),
+            1
+        );
+        store
+            .lock()
+            .unwrap()
+            .finish_turn_record(&thread.id, 7, crate::types::TurnPhase::Completed, None)
+            .unwrap();
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(crate::runtime::EngineCommand::Submit { .. })
+        ));
+    }
+
+    #[test]
+    fn an_archived_thread_or_changed_provider_drops_its_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let due = chrono::Utc::now().timestamp() - 1;
+        pending_resume(&store.lock().unwrap(), &thread, due);
+        store.lock().unwrap().archive_thread(&thread.id).unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        assert!(receiver.try_recv().is_err());
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
+
+        store.lock().unwrap().unarchive_thread(&thread.id).unwrap();
+        let mut row = pending_resume(&store.lock().unwrap(), &thread, due);
+        row.provider = crate::types::ProviderKey::from(ProviderId::Grok);
+        store.lock().unwrap().save_pending_resume(&row).unwrap();
+        fire_due_resumes(&store, home.path(), &pool).unwrap();
+        assert!(receiver.try_recv().is_err(), "a provider change cancels");
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_pending_resumes()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

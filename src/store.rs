@@ -10,7 +10,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::types::{PermissionMode, ProviderId, SessionMode, TurnPhase, TurnUsage};
+use crate::types::{PermissionMode, ProviderId, ProviderKey, SessionMode, TurnPhase, TurnUsage};
 
 #[derive(Debug, Clone)]
 pub struct ScheduleRow {
@@ -22,6 +22,19 @@ pub struct ScheduleRow {
     pub last_run_at: Option<String>,
     pub created_at: String,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingResumeRow {
+    pub thread_id: String,
+    pub turn: i64,
+    pub provider: ProviderKey,
+    pub prompt: String,
+    /// Unix seconds. The retry is due when this instant has passed.
+    pub due_at: i64,
+    /// The provider reset that queued this row, so one window gets one attempt.
+    pub reset_stamp: i64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +573,19 @@ pub struct UsageRow {
     pub created_at: String,
 }
 
+fn pending_resume_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingResumeRow> {
+    let provider: String = row.get(2)?;
+    Ok(PendingResumeRow {
+        thread_id: row.get(0)?,
+        turn: row.get(1)?,
+        provider: ProviderKey::from_stored(&provider),
+        prompt: row.get(3)?,
+        due_at: row.get(4)?,
+        reset_stamp: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
 fn schedule_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduleRow> {
     Ok(ScheduleRow {
         id: row.get(0)?,
@@ -599,7 +625,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 20;
+pub const SCHEMA_VERSION: i64 = 21;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Upgrade Baton with `brew upgrade billy-enrizky/baton/baton` or the curl installer at ",
     "https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh",
@@ -950,6 +976,16 @@ CREATE TABLE IF NOT EXISTS schedules (
   enabled INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS schedules_next_run_idx ON schedules (enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS pending_resumes (
+  thread_id TEXT PRIMARY KEY,
+  turn INTEGER NOT NULL,
+  provider TEXT NOT NULL CHECK (length(provider) > 0),
+  prompt TEXT NOT NULL CHECK (length(prompt) > 0),
+  due_at INTEGER NOT NULL,
+  reset_stamp INTEGER NOT NULL,
+  created_at TEXT NOT NULL CHECK (length(created_at) > 0)
+);
+CREATE INDEX IF NOT EXISTS pending_resumes_due_idx ON pending_resumes (due_at);
 CREATE TABLE IF NOT EXISTS host_claim (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
   host_id TEXT NOT NULL,
@@ -1076,6 +1112,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_processes", "owner_start"),
     ("provider_processes", "host_id"),
     ("audit_events", "target"),
+    ("pending_resumes", "thread_id"),
     ("turn_auto_continuations", "created_at"),
     ("threads", "role"),
 ];
@@ -1954,6 +1991,54 @@ impl BatonStore {
             ],
         )?;
         Ok(row)
+    }
+
+    pub fn save_pending_resume(&self, row: &PendingResumeRow) -> Result<()> {
+        self.write_execute(
+            "INSERT OR REPLACE INTO pending_resumes
+                (thread_id, turn, provider, prompt, due_at, reset_stamp, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![
+                row.thread_id,
+                row.turn,
+                row.provider.as_str(),
+                row.prompt,
+                row.due_at,
+                row.reset_stamp,
+                row.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_pending_resume(&self, thread_id: &str) -> Result<bool> {
+        let changed = self.write_execute(
+            "DELETE FROM pending_resumes WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_pending_resumes(&self) -> Result<Vec<PendingResumeRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT thread_id, turn, provider, prompt, due_at, reset_stamp, created_at
+             FROM pending_resumes ORDER BY due_at, thread_id",
+        )?;
+        let rows = statement
+            .query_map([], pending_resume_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn due_pending_resumes(&self, now: i64) -> Result<Vec<PendingResumeRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT thread_id, turn, provider, prompt, due_at, reset_stamp, created_at
+             FROM pending_resumes WHERE due_at <= ? ORDER BY due_at, thread_id",
+        )?;
+        let rows = statement
+            .query_map(params![now], pending_resume_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     pub fn list_schedules(&self) -> Result<Vec<ScheduleRow>> {
@@ -6365,6 +6450,61 @@ mod tests {
             )
             .unwrap());
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_schema_20_store_gains_the_pending_resume_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(store.list_pending_resumes().unwrap().is_empty());
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE pending_resumes; PRAGMA user_version = 20;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.list_pending_resumes().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn pending_resumes_round_trip_replace_and_drop_at_due_time() {
+        let store = BatonStore::memory().unwrap();
+        let row = PendingResumeRow {
+            thread_id: "t1".to_string(),
+            turn: 3,
+            provider: ProviderKey::from(ProviderId::Codex),
+            prompt: "continue".to_string(),
+            due_at: 100,
+            reset_stamp: 100,
+            created_at: "2026-12-06T00:00:00.000Z".to_string(),
+        };
+        store.save_pending_resume(&row).unwrap();
+        let mut later = row.clone();
+        later.due_at = 200;
+        later.prompt = "later".to_string();
+        store.save_pending_resume(&later).unwrap();
+        let rows = store.list_pending_resumes().unwrap();
+        assert_eq!(rows.len(), 1, "one row per thread");
+        assert_eq!(rows[0].prompt, "later");
+        assert_eq!(
+            rows[0].provider,
+            ProviderKey::from(ProviderId::Codex),
+            "the provider keeps its stored name"
+        );
+        assert!(store.due_pending_resumes(199).unwrap().is_empty());
+        assert_eq!(store.due_pending_resumes(200).unwrap().len(), 1);
+        assert!(store.remove_pending_resume("t1").unwrap());
+        assert!(!store.remove_pending_resume("t1").unwrap());
+        assert!(store.list_pending_resumes().unwrap().is_empty());
     }
 
     #[test]

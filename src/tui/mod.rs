@@ -412,6 +412,16 @@ struct RetryChoice {
 
 /// A checkout created by `/worktree`: one repository, or a task folder with
 /// one checkout per repository. Both expose a path, a branch, and a removal.
+/// One checkout a task folder offers to the git surface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TaskFolderGitRow {
+    label: String,
+    path: std::path::PathBuf,
+    branch: String,
+    dirty: bool,
+    missing: bool,
+}
+
 enum WorktreeTarget {
     Single(crate::worktree::WorktreeInfo),
     TaskFolder(crate::worktree::TaskFolderRecord),
@@ -1231,6 +1241,10 @@ enum Overlay {
         status: Box<crate::git_workflow::GitStatus>,
         blocked: Option<String>,
     },
+    TaskFolderGitPicker {
+        selected: usize,
+        rows: Vec<TaskFolderGitRow>,
+    },
     GitStatus {
         status: Box<crate::git_workflow::GitStatus>,
         scroll: usize,
@@ -1937,6 +1951,9 @@ pub struct TuiState {
     setup_receiver: std::sync::mpsc::Receiver<SetupEvent>,
     setup_request: u64,
     setup_run: Option<SetupRun>,
+    /// A checkout selected inside a task folder. Git actions use this path
+    /// instead of the thread root, which is not a repository.
+    git_cwd: Option<std::path::PathBuf>,
 }
 
 pub fn run_tui(
@@ -2168,6 +2185,7 @@ pub fn run_tui(
         setup_receiver,
         setup_request: 0,
         setup_run: None,
+        git_cwd: None,
     };
     let visible_thread = state.thread.id.clone();
     let initial_thread = state.thread.clone();
@@ -5429,6 +5447,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.goal = thread.goal.clone();
     state.goal_paused = thread.goal_paused;
     state.thread = thread.clone();
+    state.git_cwd = None;
     restore_context(state, store, &thread);
     let guard = store.lock().unwrap();
     state.side_chat_of = guard
@@ -7867,8 +7886,44 @@ fn git_open_work(
     None
 }
 
+fn git_cwd(state: &TuiState) -> std::path::PathBuf {
+    state
+        .git_cwd
+        .clone()
+        .unwrap_or_else(|| std::path::PathBuf::from(&state.thread.cwd))
+}
+
 fn open_git_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
-    match crate::git_workflow::inspect(std::path::Path::new(&state.thread.cwd)) {
+    if state.git_cwd.is_none() {
+        if let Some(Ok(record)) =
+            crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+        {
+            if record.state == "ready" {
+                let rows = record
+                    .repositories
+                    .iter()
+                    .map(|repository| {
+                        let path = std::path::PathBuf::from(&repository.path);
+                        let missing = !path.is_dir();
+                        let dirty = !missing && crate::worktree::is_dirty(&path).unwrap_or(true);
+                        TaskFolderGitRow {
+                            label: path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| repository.source.clone()),
+                            path,
+                            branch: record.branch.clone(),
+                            dirty,
+                            missing,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                state.overlay = Overlay::TaskFolderGitPicker { selected: 0, rows };
+                return;
+            }
+        }
+    }
+    match crate::git_workflow::inspect(&git_cwd(state)) {
         Ok(status) => {
             let blocked = git_open_work(state, store, &status.root);
             state.overlay = Overlay::GitPicker {
@@ -7889,8 +7944,8 @@ fn open_git_confirm(
     mode: crate::git_workflow::CommitMode,
     message: Option<&str>,
 ) {
-    let cwd = std::path::Path::new(&state.thread.cwd);
-    let root = match crate::git_workflow::inspect(cwd) {
+    let cwd = git_cwd(state);
+    let root = match crate::git_workflow::inspect(&cwd) {
         Ok(status) => status.root,
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -7903,7 +7958,7 @@ fn open_git_confirm(
         )));
         return;
     }
-    match crate::git_workflow::plan_commit(cwd, mode, message) {
+    match crate::git_workflow::plan_commit(&cwd, mode, message) {
         Ok(plan) => {
             state.overlay = Overlay::GitConfirm {
                 plan: Box::new(plan),
@@ -7918,7 +7973,7 @@ fn open_git_confirm(
 }
 
 fn open_git_status(state: &mut TuiState) {
-    match crate::git_workflow::inspect(std::path::Path::new(&state.thread.cwd)) {
+    match crate::git_workflow::inspect(&git_cwd(state)) {
         Ok(status) => {
             state.overlay = Overlay::GitStatus {
                 status: Box::new(status),
@@ -7972,7 +8027,7 @@ fn apply_git_picker(
 }
 
 fn open_git_checks(state: &mut TuiState) {
-    match crate::git_workflow::checks(std::path::Path::new(&state.thread.cwd)) {
+    match crate::git_workflow::checks(&git_cwd(state)) {
         Ok(report) => {
             state.overlay = Overlay::GitChecks {
                 report: Box::new(report),
@@ -7987,8 +8042,8 @@ fn open_git_checks(state: &mut TuiState) {
 
 fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, title: Option<&str>) {
     state.overlay = Overlay::None;
-    let cwd = std::path::Path::new(&state.thread.cwd);
-    let root = match crate::git_workflow::inspect(cwd) {
+    let cwd = git_cwd(state);
+    let root = match crate::git_workflow::inspect(&cwd) {
         Ok(status) => status.root,
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -8001,7 +8056,7 @@ fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, tit
         )));
         return;
     }
-    match crate::git_workflow::plan_pr(cwd, title) {
+    match crate::git_workflow::plan_pr(&cwd, title) {
         Ok(plan) => {
             state.overlay = Overlay::GitPrConfirm {
                 plan: Box::new(plan),
@@ -8016,7 +8071,7 @@ fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, tit
 }
 
 fn open_git_merge_confirm(state: &mut TuiState, method: crate::git_workflow::PrMergeMethod) {
-    match crate::git_workflow::plan_merge(std::path::Path::new(&state.thread.cwd), method) {
+    match crate::git_workflow::plan_merge(&git_cwd(state), method) {
         Ok(plan) => {
             state.overlay = Overlay::GitMergeConfirm {
                 plan: Box::new(plan),
@@ -8070,7 +8125,7 @@ fn open_git_review_confirm(
     action: crate::git_workflow::PrReviewAction,
     body: Option<&str>,
 ) {
-    match crate::git_workflow::plan_review(std::path::Path::new(&state.thread.cwd), action, body) {
+    match crate::git_workflow::plan_review(&git_cwd(state), action, body) {
         Ok(plan) => {
             state.overlay = Overlay::GitReviewConfirm {
                 plan: Box::new(plan),
@@ -8209,8 +8264,8 @@ fn commit_git_plan(
 
 fn open_git_push_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
     state.overlay = Overlay::None;
-    let cwd = std::path::Path::new(&state.thread.cwd);
-    let status = match crate::git_workflow::inspect(cwd) {
+    let cwd = git_cwd(state);
+    let status = match crate::git_workflow::inspect(&cwd) {
         Ok(status) => status,
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
@@ -8223,7 +8278,7 @@ fn open_git_push_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         )));
         return;
     }
-    match crate::git_workflow::list_push_targets(cwd) {
+    match crate::git_workflow::list_push_targets(&cwd) {
         Ok(targets) => {
             state.overlay = Overlay::GitPushPicker {
                 selected: 0,
@@ -8246,7 +8301,7 @@ fn apply_git_push_picker(
         state.overlay = Overlay::None;
         return;
     };
-    match crate::git_workflow::plan_push(std::path::Path::new(&state.thread.cwd), &target.remote) {
+    match crate::git_workflow::plan_push(&git_cwd(state), &target.remote) {
         Ok(plan) => {
             state.overlay = Overlay::GitPushConfirm {
                 plan: Box::new(plan),
@@ -10975,12 +11030,39 @@ fn handle_key(
                 state.overlay = Overlay::MemoryPicker { selected, listing };
             }
         },
+        Overlay::TaskFolderGitPicker { mut selected, rows } => match key.code {
+            KeyCode::Esc => state.overlay = Overlay::None,
+            KeyCode::Up if !rows.is_empty() => {
+                selected = (selected + rows.len() - 1) % rows.len();
+                state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
+            }
+            KeyCode::Down if !rows.is_empty() => {
+                selected = (selected + 1) % rows.len();
+                state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
+            }
+            KeyCode::Enter => match rows.get(selected) {
+                Some(row) if row.missing => {
+                    state.notice = Some(git_line(&format!(
+                        "git: {} is missing; restore it with /worktrees r",
+                        row.label
+                    )));
+                    state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
+                }
+                Some(row) => {
+                    state.git_cwd = Some(row.path.clone());
+                    open_git_picker(state, store);
+                }
+                None => state.overlay = Overlay::None,
+            },
+            _ => state.overlay = Overlay::TaskFolderGitPicker { selected, rows },
+        },
         Overlay::GitPicker {
             mut selected,
             status,
             blocked,
         } => match key.code {
             KeyCode::Esc => {
+                state.git_cwd = None;
                 state.overlay = Overlay::None;
             }
             KeyCode::Up => {
@@ -20624,6 +20706,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     listing.warnings.len().min(3) + usize::from(listing.warnings.len() > 3);
                 listing.row_count().min(10) + 6 + warning_lines
             }
+            Overlay::TaskFolderGitPicker { rows, .. } => rows.len().min(10) + 4,
             Overlay::GitPicker {
                 status, blocked, ..
             } => {
@@ -20895,6 +20978,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::MemoryPicker { selected, listing } => {
                 draw_memory_picker(frame, chunks[2], listing, *selected)
+            }
+            Overlay::TaskFolderGitPicker { selected, rows } => {
+                draw_task_folder_git_picker(frame, chunks[2], rows, *selected)
             }
             Overlay::GitPicker {
                 selected,
@@ -23214,6 +23300,56 @@ fn draw_git_review_confirm(
         }
     } else {
         state.git_pr_scroll_max.set(0);
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_task_folder_git_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[TaskFolderGitRow],
+    selected: usize,
+) {
+    let mut lines = vec![Line::styled(
+        "Git | task folder | choose a repository | ↑↓ select | enter open | esc close".to_string(),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, row) in rows.iter().enumerate() {
+        let state = if row.missing {
+            "missing checkout".to_string()
+        } else if row.dirty {
+            "dirty".to_string()
+        } else {
+            "clean".to_string()
+        };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else if row.missing {
+            Style::default().fg(COLORS.warning)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {}  {} | {}",
+                git_line(&row.label),
+                git_line(&row.branch),
+                state
+            ),
+            style,
+        ));
+    }
+    if rows.is_empty() {
+        lines.push(Line::styled(
+            "no checkouts in this task folder",
+            Style::default().fg(COLORS.muted),
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -31266,6 +31402,7 @@ mod tests {
             setup_receiver,
             setup_request: 0,
             setup_run: None,
+            git_cwd: None,
         }
     }
 
@@ -41627,6 +41764,153 @@ JSON
                 "{root}: {audit:?}"
             );
         }
+    }
+
+    #[test]
+    fn git_command_opens_each_task_folder_checkout_as_its_own_repository() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "git@test"]);
+            run(&["config", "user.name", "git"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path());
+        init(second.path());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(first.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Cross repo --repo {} --repo {}",
+                first.path().display(),
+                second.path().display()
+            ),
+        );
+        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            .expect("task folder marker")
+            .expect("valid marker");
+        std::fs::write(
+            std::path::Path::new(&record.repositories[1].path).join("dirty.txt"),
+            "dirty\n",
+        )
+        .unwrap();
+
+        handle_command(&mut state, &store, &sender, "/git");
+        let Overlay::TaskFolderGitPicker { selected, rows } = &state.overlay else {
+            panic!("expected the task folder git picker");
+        };
+        assert_eq!(*selected, 0);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].dirty);
+        assert!(rows[1].dirty);
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Git | task folder"), "{text}");
+        assert!(text.contains("enter open"), "{text}");
+        assert!(text.contains("dirty"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::GitPicker { status, .. } = &state.overlay else {
+            panic!("expected the repository git picker");
+        };
+        assert_eq!(
+            status.root.canonicalize().unwrap(),
+            std::path::Path::new(&record.repositories[1].path)
+                .canonicalize()
+                .unwrap()
+        );
+        assert_eq!(status.changed_files(), vec!["dirty.txt".to_string()]);
+        assert_eq!(
+            state.git_cwd.as_deref(),
+            Some(std::path::Path::new(&record.repositories[1].path))
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.git_cwd.is_none());
+    }
+
+    #[test]
+    fn git_command_names_a_missing_task_folder_checkout() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "git@test"]);
+            run(&["config", "user.name", "git"]);
+            std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path());
+        init(second.path());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(first.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!(
+                "/worktree Cross repo --repo {} --repo {}",
+                first.path().display(),
+                second.path().display()
+            ),
+        );
+        let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
+            .expect("task folder marker")
+            .expect("valid marker");
+        let missing = std::path::PathBuf::from(&record.repositories[1].path);
+        std::fs::remove_dir_all(&missing).unwrap();
+
+        handle_command(&mut state, &store, &sender, "/git");
+        let Overlay::TaskFolderGitPicker { selected, rows } = &state.overlay else {
+            panic!("expected the task folder git picker");
+        };
+        assert_eq!(*selected, 0);
+        assert!(rows[1].missing);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::TaskFolderGitPicker { .. }));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("restore it with /worktrees r"));
+        assert!(state.git_cwd.is_none());
     }
 
     #[test]

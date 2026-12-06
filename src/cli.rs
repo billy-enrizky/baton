@@ -853,6 +853,16 @@ pub enum WorktreesCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Rename the task branch in every checkout of a task folder
+    RenameBranch {
+        /// Task folder
+        folder: PathBuf,
+        /// New branch name
+        branch: String,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2043,6 +2053,34 @@ mod tests {
                 assert_eq!(branch.as_deref(), Some("task/x"));
             }
             _ => panic!("expected worktrees create"),
+        }
+    }
+
+    #[test]
+    fn worktrees_rename_branch_parses() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "worktrees",
+            "rename-branch",
+            "/tmp/task",
+            "feat/new",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Worktrees {
+                command:
+                    Some(WorktreesCommand::RenameBranch {
+                        folder,
+                        branch,
+                        json: true,
+                    }),
+                ..
+            }) => {
+                assert_eq!(folder, PathBuf::from("/tmp/task"));
+                assert_eq!(branch, "feat/new");
+            }
+            _ => panic!("expected worktrees rename-branch"),
         }
     }
 

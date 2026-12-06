@@ -46,7 +46,11 @@ fn default_session_mode_is_orchestrate_and_config_can_opt_out() {
         baton::config::get_default_session_mode(home.path()),
         SessionMode::Orchestrate
     );
-    std::fs::write(home.path().join("config.json"), r#"{"defaultMode":"single"}"#).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"defaultMode":"single"}"#,
+    )
+    .unwrap();
     assert_eq!(
         baton::config::get_default_session_mode(home.path()),
         SessionMode::Single
@@ -1713,7 +1717,7 @@ fn policy_check_accepts_and_refuses_a_file() {
     let home = tempfile::tempdir().unwrap();
     let valid = policy_fixture(
         root.path(),
-        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"acceptEdits"}}"#,
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"acceptEdits"}}"#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "check", valid.to_str().unwrap(), "--json"])
@@ -1728,6 +1732,7 @@ fn policy_check_accepts_and_refuses_a_file() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["organization"], "Example Corp");
     assert_eq!(value["maxPermissionMode"], "acceptEdits");
+    assert_eq!(value["settings"]["defaultMode"]["value"], "single");
 
     let invalid = policy_fixture(
         root.path(),
@@ -1753,7 +1758,7 @@ fn policy_show_reports_the_installed_policy() {
     let home = tempfile::tempdir().unwrap();
     let policy = policy_fixture(
         root.path(),
-        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"default"}}"#,
+        r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{"maxPermissionMode":"default"}}"#,
     );
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["policy", "show", "--json"])
@@ -1769,6 +1774,8 @@ fn policy_show_reports_the_installed_policy() {
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["organization"], "Example Corp");
     assert_eq!(value["maxPermissionMode"], "default");
+    assert_eq!(value["settings"]["defaultMode"]["value"], "single");
+    assert_eq!(value["settings"]["defaultMode"]["locked"], true);
     assert_eq!(value["source"], policy.to_string_lossy().as_ref());
     assert_eq!(value["fingerprint"].as_str().unwrap().len(), 64);
 }

@@ -410,6 +410,9 @@ fn main_result(started: Instant) -> Result<()> {
                 Some(cap) => println!("max permission mode | {cap}"),
                 None => println!("max permission mode | none"),
             }
+            for (key, setting) in &loaded.policy.settings {
+                println!("setting | {key}={}", setting.value.display());
+            }
         }
         return Ok(());
     }
@@ -474,6 +477,9 @@ fn main_result(started: Instant) -> Result<()> {
                             match loaded.max_permission_mode() {
                                 Some(cap) => println!("max permission mode | {cap}"),
                                 None => println!("max permission mode | none"),
+                            }
+                            for (key, setting) in &loaded.policy.settings {
+                                println!("setting | {key}={}", setting.value.display());
                             }
                         }
                     }
@@ -1256,7 +1262,9 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Chat { ssh: Some(_) } => {
             unreachable!("chat --ssh is handled before the local store")
         }
-        cli::Commands::Serve { stdio, socket } => run_serve(&home, stdio, socket.as_deref()),
+        cli::Commands::Serve { stdio, socket } => {
+            run_serve(&home, stdio, socket.as_deref(), policy.as_ref())
+        }
         cli::Commands::Attach {
             url,
             json,
@@ -1631,7 +1639,7 @@ fn main_result(started: Instant) -> Result<()> {
                 Some(value) => SessionMode::parse(value).ok_or_else(|| {
                     anyhow::anyhow!("unknown mode \"{value}\"; use single or orchestrate")
                 })?,
-                None => config::get_default_session_mode(home.as_path()),
+                None => default_session_mode(home.as_path(), policy.as_ref()),
             };
             let mut thread = store.create_thread_with_mode(
                 NewThread {
@@ -4934,6 +4942,13 @@ fn capped_permission_mode(
     policy.map(|policy| policy.cap(mode)).unwrap_or(mode)
 }
 
+fn default_session_mode(home: &Path, policy: Option<&baton::policy::LoadedPolicy>) -> SessionMode {
+    policy
+        .and_then(|policy| policy.locked_string(baton::policy::SETTING_DEFAULT_MODE))
+        .and_then(SessionMode::parse)
+        .unwrap_or_else(|| config::get_default_session_mode(home))
+}
+
 fn run_task_folder_setups(
     home: &Path,
     record: &worktree::TaskFolderRecord,
@@ -5737,7 +5752,12 @@ fn reap_startup_processes() {
     }
 }
 
-fn run_serve(home: &Path, stdio: bool, socket: Option<&str>) -> Result<()> {
+fn run_serve(
+    home: &Path,
+    stdio: bool,
+    socket: Option<&str>,
+    policy: Option<&baton::policy::LoadedPolicy>,
+) -> Result<()> {
     let host_id = uuid::Uuid::new_v4().to_string();
     let store = BatonStore::open_hosted(&paths::baton_db_path(), &host_id)?;
     let claimed = match claim::acquire(&store, home, &host_id, &claim::SystemProbe)? {
@@ -5808,6 +5828,7 @@ fn run_serve(home: &Path, stdio: bool, socket: Option<&str>) -> Result<()> {
                     shared.clone(),
                     home.to_path_buf(),
                     pool.clone(),
+                    policy.cloned(),
                 ))
             });
             let result =
@@ -5956,7 +5977,7 @@ fn run_chat(
             if let Some(agent) = requested_agent.as_ref() {
                 thread.provider_key = agent.clone();
             }
-            thread.session_mode = config::get_default_session_mode(home);
+            thread.session_mode = default_session_mode(home, policy.as_ref());
             thread.permission_mode = resolved.for_provider(provider).permission_mode;
             thread
         }
@@ -6094,6 +6115,31 @@ fn guard_draft_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_locked_default_mode_overrides_the_user_config() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultMode":"orchestrate"}"#,
+        )
+        .unwrap();
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = baton::policy::load_from(&policy_path).unwrap();
+        assert_eq!(
+            default_session_mode(home.path(), Some(&policy)),
+            SessionMode::Single
+        );
+        assert_eq!(
+            default_session_mode(home.path(), None),
+            SessionMode::Orchestrate
+        );
+    }
 
     #[test]
     fn update_plan_routes_managed_installs_and_refuses_unknown_paths() {

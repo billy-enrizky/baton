@@ -2732,11 +2732,16 @@ pub async fn stdio_loop(store: &BatonStore) -> Result<()> {
 
 /// Runs the due-work tick for the host. Schedule rows claim their next run,
 /// and pending limit resumes claim their failed turn before either submits.
-pub async fn schedule_loop(store: Arc<Mutex<BatonStore>>, home: PathBuf, pool: EnginePool) {
+pub async fn schedule_loop(
+    store: Arc<Mutex<BatonStore>>,
+    home: PathBuf,
+    pool: EnginePool,
+    policy: Option<crate::policy::LoadedPolicy>,
+) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
     loop {
         interval.tick().await;
-        if let Err(error) = fire_due_schedules(&store, &home, &pool) {
+        if let Err(error) = fire_due_schedules_with_policy(&store, &home, &pool, policy.as_ref()) {
             eprintln!("baton: scheduler: {error}");
         }
         if let Err(error) = fire_due_resumes(&store, &home, &pool) {
@@ -2863,7 +2868,16 @@ pub fn fire_due_schedules(
     home: &Path,
     pool: &EnginePool,
 ) -> anyhow::Result<()> {
-    fire_due_schedules_at(store, home, pool, chrono::Utc::now())
+    fire_due_schedules_at(store, home, pool, chrono::Utc::now(), None)
+}
+
+pub fn fire_due_schedules_with_policy(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &Path,
+    pool: &EnginePool,
+    managed: Option<&crate::policy::LoadedPolicy>,
+) -> anyhow::Result<()> {
+    fire_due_schedules_at(store, home, pool, chrono::Utc::now(), managed)
 }
 
 fn fire_due_schedules_at(
@@ -2871,10 +2885,14 @@ fn fire_due_schedules_at(
     home: &Path,
     pool: &EnginePool,
     now: chrono::DateTime<chrono::Utc>,
+    managed: Option<&crate::policy::LoadedPolicy>,
 ) -> anyhow::Result<()> {
     let now_local = now.with_timezone(&chrono::Local);
     let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let policy = crate::config::missed_run_policy(home);
+    let policy = managed
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
+        .and_then(crate::config::MissedRunPolicy::parse)
+        .unwrap_or_else(|| crate::config::missed_run_policy(home));
     let installation = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
     let due = store.lock().unwrap().due_schedules_at(&now_text)?;
     for row in due {
@@ -3175,6 +3193,7 @@ mod tests {
             home.path(),
             &pool,
             "2026-11-30T12:03:00.000Z".parse().unwrap(),
+            None,
         )
         .unwrap();
         assert!(receiver.try_recv().is_err(), "a missed run is not replayed");
@@ -3186,6 +3205,51 @@ mod tests {
             event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)
         }));
         assert!(!audit.iter().any(|event| event.action == "schedule.trigger"));
+    }
+
+    #[test]
+    fn fire_due_schedules_skips_a_missed_run_under_a_locked_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let row = store
+            .lock()
+            .unwrap()
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-30T09:00:00.000Z",
+            )
+            .unwrap();
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&policy_path).unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_schedules_at(
+            &store,
+            home.path(),
+            &pool,
+            "2026-11-30T12:03:00.000Z".parse().unwrap(),
+            Some(&policy),
+        )
+        .unwrap();
+        assert!(
+            receiver.try_recv().is_err(),
+            "the locked policy skips the missed run"
+        );
+        let rows = store.lock().unwrap().list_schedules().unwrap();
+        assert_eq!(rows[0].last_run_at, None);
+        assert_eq!(rows[0].next_run_at, "2026-11-30T12:15:00.000Z");
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit.iter().any(|event| {
+            event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)
+        }));
     }
 
     #[test]
@@ -3215,6 +3279,7 @@ mod tests {
             home.path(),
             &pool,
             "2026-11-30T12:03:00.000Z".parse().unwrap(),
+            None,
         )
         .unwrap();
         assert!(receiver.try_recv().is_ok(), "an on-time tick still runs");

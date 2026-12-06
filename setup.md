@@ -154,6 +154,28 @@ Useful top-level keys:
 
 `defaultMode` accepts `orchestrate` or `single`. Provider keys use the provider name as the key. Unknown provider and notification fields survive a write. With `notifications.bell` on, Baton rings on turn end, an approval, and a provider question; a two-second limiter mutes a burst.
 
+## Managed policy
+
+A machine administrator can cap the permission mode and lock global settings. Put one JSON file at `/etc/baton/policy.json` on Linux, `/Library/Application Support/Baton/policy.json` on macOS, or `C:\ProgramData\Baton\policy.json` on Windows, or point `BATON_POLICY_FILE` at one for a portable install.
+
+```json
+{
+  "schemaVersion": 1,
+  "organization": "Example Corp",
+  "supportUrl": "https://it.example.com/baton",
+  "settings": {
+    "defaultMode": { "value": "single", "locked": true },
+    "notificationsBell": { "value": false, "locked": true },
+    "scheduleMissedRun": { "value": "skip", "locked": true }
+  },
+  "limits": {
+    "maxPermissionMode": "acceptEdits"
+  }
+}
+```
+
+`maxPermissionMode` accepts `plan`, `default`, `acceptEdits`, or `bypassPermissions`. `settings` locks `defaultMode`, `notificationsBell`, and `scheduleMissedRun`; each entry must set `"locked": true`. `/settings` marks a locked row with the organization, refuses a change, and names the locked value. New sessions and `/new` use the locked default mode, the terminal bell uses the locked value, and the host schedule scan uses the locked missed-run policy. An invalid, unknown-key, unlocked, or symlinked policy stops Baton instead of running without it. `baton policy check <file>` validates a policy; `baton policy show` prints the installed organization, fingerprint, cap, and locked settings. The policy file is readable by local users, so do not put secrets in it.
+
 ## Roles
 
 Baton has four roles: orchestrator, planner, implementor, and reviewer. Defaults are Claude `claude-opus-5-5` for orchestrator and planner, Codex `gpt-6.2-sol` for implementor, and Codex `gpt-6.2-astra` for reviewer. The coordinator turn uses the planner role's provider and model, with both the orchestrator and planner prompts; matching worker tasks use the implementor role. After every completed worker that has a commit, the reviewer role reads that commit and answers `APPROVE` or `REQUEST_CHANGES`; only an approved commit can be integrated or shipped. `/roles` shows the resolved rows and Enter shows the provider, model, effort, prompt source, config source, and parsed hook events. `baton roles --json` exposes the same registry. A follow-up question can return a reply-only plan with no tasks; Baton settles it as completed with no worker or worktree. The TUI passes the previous orchestration answer into the planner, and a plan with both a reply and tasks is rejected. After a coordinator-planned run settles, the orchestrator role gets one read-only turn to write the user-facing answer; it becomes the run summary and the thread reply. This spends one extra coordinator turn for a run with tasks. A reply-only run uses the planner reply and skips the extra turn. A plan-file run, a cancelled run, or a failed orchestrator turn keeps the planner summary, and the answer never changes the run verdict.

@@ -106,6 +106,8 @@ pub struct Limits {
     pub allow_remote: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Updates>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keymap: Option<KeymapPolicy>,
 }
 
 /// Update policy. This version supports `auto` and `off`; a custom feed URL
@@ -117,6 +119,18 @@ pub struct Updates {
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_url: Option<String>,
+}
+
+/// Keymap policy. `bindings` replaces the built-in defaults, and `locked`
+/// refuses every rebind and ignores the user's `keymap` config. An empty
+/// object is refused so an administrator typo cannot silently do nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeymapPolicy {
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -232,6 +246,31 @@ impl LoadedPolicy {
             .filter(|url| !url.trim().is_empty())
     }
 
+    pub fn keymap_policy(&self) -> Option<&KeymapPolicy> {
+        self.policy.limits.keymap.as_ref()
+    }
+
+    pub fn keymap_locked(&self) -> bool {
+        self.keymap_policy().is_some_and(|keymap| keymap.locked)
+    }
+
+    /// The policy-supplied base bindings, when the policy sets any.
+    pub fn keymap_bindings(&self) -> Option<&BTreeMap<String, String>> {
+        self.keymap_policy()
+            .map(|keymap| &keymap.bindings)
+            .filter(|bindings| !bindings.is_empty())
+    }
+
+    /// A refusal for a keymap change this policy locks.
+    pub fn keymap_denial(&self) -> Option<String> {
+        self.keymap_locked().then(|| {
+            format!(
+                "{} policy locks the keymap; rebinding is not available",
+                self.organization()
+            )
+        })
+    }
+
     /// Any managed value, locked or a default.
     pub fn setting(&self, key: &str) -> Option<&ManagedSetting> {
         self.policy.settings.get(key)
@@ -293,6 +332,12 @@ impl LoadedPolicy {
                 "mode": self.update_mode(),
                 "feedUrl": self.update_feed_url(),
             },
+            "keymap": self.keymap_policy().map(|keymap| {
+                serde_json::json!({
+                    "locked": keymap.locked,
+                    "bindings": keymap.bindings,
+                })
+            }),
             "settings": self
                 .policy
                 .settings
@@ -490,6 +535,20 @@ pub fn validate(policy: &Policy) -> Result<()> {
         crate::updater::validate_feed_url(feed_url.trim())
             .map_err(|error| anyhow::anyhow!("policy updates.feedUrl is invalid: {error}"))?;
     }
+    if let Some(keymap) = policy.limits.keymap.as_ref() {
+        if !keymap.locked && keymap.bindings.is_empty() {
+            bail!("policy keymap must set locked or bindings");
+        }
+        for action in keymap.bindings.keys() {
+            if !crate::keymap::ACTIONS.contains(&action.as_str()) {
+                bail!(
+                    "policy keymap binding {action:?} is unknown; use expand_diffs, command_palette, open_terminal, open_model, open_switch, open_threads, or new_thread"
+                );
+            }
+        }
+        crate::keymap::from_config(&keymap.bindings)
+            .map_err(|error| anyhow::anyhow!("policy keymap bindings are invalid: {error}"))?;
+    }
     for (key, setting) in &policy.settings {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
             bail!(
@@ -589,6 +648,72 @@ mod tests {
             r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"root"}}"#,
         );
         assert!(load_from(&cap).unwrap_err().to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn policy_accepts_a_locked_keymap_and_reports_it() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "keymap.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"expand_diffs":"ctrl+x"}}}}"#,
+        );
+
+        let loaded = load_from(&path).unwrap();
+        let summary = loaded.summary_json();
+
+        assert!(loaded.keymap_locked());
+        assert_eq!(loaded.keymap_bindings().unwrap()["expand_diffs"], "ctrl+x");
+        assert!(loaded
+            .keymap_denial()
+            .unwrap()
+            .contains("Example Corp policy locks the keymap"));
+        assert_eq!(summary["keymap"]["locked"], true);
+        assert_eq!(summary["keymap"]["bindings"]["expand_diffs"], "ctrl+x");
+    }
+
+    #[test]
+    fn policy_refuses_an_empty_unknown_bad_or_colliding_keymap() {
+        let root = tempfile::tempdir().unwrap();
+        let empty = write(
+            root.path(),
+            "keymap-empty.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{}}}"#,
+        );
+        assert!(load_from(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("must set locked or bindings"));
+
+        let unknown = write(
+            root.path(),
+            "keymap-unknown.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"future_action":"ctrl+x"}}}}"#,
+        );
+        assert!(load_from(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown"));
+
+        let reserved = write(
+            root.path(),
+            "keymap-reserved.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"expand_diffs":"ctrl+c"}}}}"#,
+        );
+        assert!(load_from(&reserved)
+            .unwrap_err()
+            .to_string()
+            .contains("ctrl+<letter>"));
+
+        let colliding = write(
+            root.path(),
+            "keymap-colliding.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"expand_diffs":"ctrl+x","command_palette":"ctrl+x"}}}}"#,
+        );
+        assert!(load_from(&colliding)
+            .unwrap_err()
+            .to_string()
+            .contains("more than one action"));
     }
 
     #[test]

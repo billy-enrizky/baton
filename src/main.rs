@@ -438,6 +438,7 @@ fn main_result(started: Instant) -> Result<()> {
                     "disabled"
                 }
             );
+            println!("updates | {}", loaded.update_mode());
             for (key, setting) in &loaded.policy.settings {
                 println!("setting | {key}={}", setting.value.display());
             }
@@ -445,6 +446,11 @@ fn main_result(started: Instant) -> Result<()> {
         return Ok(());
     }
     let policy = baton::policy::load()?;
+    if matches!(&command, cli::Commands::Update) {
+        if let Some(reason) = policy.as_ref().and_then(|policy| policy.update_denial()) {
+            anyhow::bail!("{reason}");
+        }
+    }
     if command_requires_remote(&command) {
         ensure_remote_allowed(policy.as_ref())?;
     }
@@ -529,6 +535,7 @@ fn main_result(started: Instant) -> Result<()> {
                                     "disabled"
                                 }
                             );
+                            println!("updates | {}", loaded.update_mode());
                             for (key, setting) in &loaded.policy.settings {
                                 println!("setting | {key}={}", setting.value.display());
                             }

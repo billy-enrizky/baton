@@ -195,7 +195,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
-    ("/sessions", "resume a Claude, Codex, Cursor, or OpenCode session in a new thread"),
+    ("/sessions", "resume a Claude, Codex, Cursor, Grok, or OpenCode session in a new thread"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -1736,6 +1736,7 @@ pub struct TuiState {
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
     cursor_home: std::path::PathBuf,
+    grok_home: std::path::PathBuf,
     memory_environment: crate::memory_files::MemoryEnvironment,
     thread: ThreadRow,
     open_tabs: Vec<OpenThreadTab>,
@@ -1895,6 +1896,7 @@ pub fn run_tui(
     store: Arc<Mutex<BatonStore>>,
     home: std::path::PathBuf,
     cursor_home: std::path::PathBuf,
+    grok_home: std::path::PathBuf,
     thread: ThreadRow,
     adapter_lifecycles: std::collections::HashMap<crate::types::ProviderKey, AdapterLifecycle>,
     engine_command_sender: tokio::sync::mpsc::UnboundedSender<EngineCommand>,
@@ -1987,6 +1989,7 @@ pub fn run_tui(
         custom_commands,
         home,
         cursor_home,
+        grok_home,
         memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
         thread,
         open_tabs,
@@ -5860,7 +5863,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
-        ("/sessions", _) => Some("sessions [claude|codex|cursor|opencode]"),
+        ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
@@ -6535,6 +6538,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ("claude", "import a Claude Code session"),
                 ("codex", "import a Codex session"),
                 ("cursor", "import a Cursor session"),
+                ("grok", "import a Grok session"),
                 ("opencode", "import an OpenCode session"),
             ] {
                 push_suggestion(&mut suggestions, command, provider, description);
@@ -18648,30 +18652,35 @@ fn handle_command(
                 (Some("claude"), 1) => Some(ProviderId::Claude),
                 (Some("codex"), 1) => Some(ProviderId::Codex),
                 (Some("cursor"), 1) => Some(ProviderId::Cursor),
+                (Some("grok"), 1) => Some(ProviderId::Grok),
                 (Some("opencode"), 1) => Some(ProviderId::OpenCode),
                 (Some(other), 1) => {
                     state.notice = Some(format!(
-                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, or /sessions opencode, not {other}"
+                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, /sessions grok, or /sessions opencode, not {other}"
                     ));
                     return;
                 }
                 _ => {
-                    state.notice = Some("use /sessions [claude|codex|cursor|opencode]".into());
+                    state.notice = Some("use /sessions [claude|codex|cursor|grok|opencode]".into());
                     return;
                 }
             };
             let claude_projects = crate::paths::claude_global_settings_dir().join("projects");
             let codex_sessions = crate::paths::codex_global_home().join("sessions");
             let cursor_home = state.cursor_home.clone();
+            let grok_home = state.grok_home.clone();
             let scanned = {
                 let guard = store.lock().unwrap();
                 let opencode = crate::scanner::opencode_binary();
                 crate::scanner::recent_sessions_with_native(
                     &guard,
-                    &claude_projects,
-                    &codex_sessions,
-                    Some(&cursor_home),
-                    Some(opencode.as_str()),
+                    crate::scanner::SessionSources {
+                        claude_projects: &claude_projects,
+                        codex_sessions: &codex_sessions,
+                        cursor_home: Some(&cursor_home),
+                        grok_home: Some(&grok_home),
+                        opencode_bin: Some(opencode.as_str()),
+                    },
                     provider,
                     SESSIONS_PICKER_LIMIT,
                 )
@@ -30484,6 +30493,7 @@ mod tests {
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
             cursor_home: crate::paths::cursor_global_home(),
+            grok_home: crate::paths::grok_global_home(),
             memory_environment: crate::memory_files::MemoryEnvironment::for_test(
                 home.join("claude"),
                 home.join("codex"),
@@ -30766,7 +30776,7 @@ mod tests {
         state.input = "/sessions ".to_string();
         assert_eq!(
             first_args(&suggestions_for(&state), "/sessions"),
-            vec!["claude", "codex", "cursor", "opencode"]
+            vec!["claude", "codex", "cursor", "grok", "opencode"]
         );
     }
 

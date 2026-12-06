@@ -2504,3 +2504,160 @@ JSON
     assert_eq!(info.windows[0].label, "Gemini | 5-hour");
     assert_eq!(info.windows[0].used_percent, 10);
 }
+
+/// An ACP agent that answers the handshake, streams one assistant message, and
+/// ends the turn normally, the shape agy uses for a provider failure notice.
+async fn fake_acp_agent_emits_reply(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    reply: &'static str,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-notice" } }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-notice",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": reply }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn notice_spawner(reply: &'static str) -> baton::adapters::acp::HalvesSpawner {
+    Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_emits_reply(server_read, server_write, reply));
+            Ok(halves)
+        },
+    )
+}
+
+fn notice_turn_input() -> baton::adapters::TurnStartInput {
+    baton::adapters::TurnStartInput {
+        turn: 1,
+        thread_id: "thread".into(),
+        cwd: "/work".into(),
+        model: "model".into(),
+        effort: None,
+        prompt: "hello".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+    }
+}
+
+const NETWORK_NOTICE: &str =
+    "\n\u{26a0} There was a network issue connecting to the server, please try again.\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_antigravity_network_notice_fails_the_turn() {
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, notice_spawner(NETWORK_NOTICE));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the notice ends the turn instead of hanging");
+    assert!(result.is_err(), "the network notice fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnFailed { error } if error.contains("network issue")
+        )),
+        "the failure reaches the transcript: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the notice is not reported as a completed answer: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_notice_is_not_a_failure_for_another_acp_harness() {
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, notice_spawner(NETWORK_NOTICE));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the turn ends");
+    result.expect("Grok keeps its own error semantics");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the turn completes for a harness without this notice: {events:?}"
+    );
+}

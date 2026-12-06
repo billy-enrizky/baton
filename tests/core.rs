@@ -1700,6 +1700,104 @@ fn worktrees_pr_stops_after_a_failed_create() {
 }
 
 #[cfg(unix)]
+fn policy_fixture(root: &Path, body: &str) -> std::path::PathBuf {
+    let path = root.join("policy.json");
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_check_accepts_and_refuses_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let valid = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"acceptEdits"}}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", valid.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["organization"], "Example Corp");
+    assert_eq!(value["maxPermissionMode"], "acceptEdits");
+
+    let invalid = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{},"extra":true}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", invalid.to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("invalid policy JSON"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_show_reports_the_installed_policy() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let policy = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"default"}}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "show", "--json"])
+        .env("BATON_HOME", home.path())
+        .env("BATON_POLICY_FILE", &policy)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["organization"], "Example Corp");
+    assert_eq!(value["maxPermissionMode"], "default");
+    assert_eq!(value["source"], policy.to_string_lossy().as_ref());
+    assert_eq!(value["fingerprint"].as_str().unwrap().len(), 64);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_policy_cap_refuses_yolo_before_a_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let policy = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"default"}}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["--yolo", "exec", "hi"])
+        .env("BATON_HOME", home.path())
+        .env("BATON_POLICY_FILE", &policy)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("Example Corp policy caps permission mode at default"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn task_cli_skips_an_untrusted_setup_config() {
     let (repo, gh, _root) = task_cli_fixture("printf cli > should-not-run.txt");

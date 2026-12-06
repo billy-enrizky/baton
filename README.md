@@ -958,6 +958,8 @@ baton checkpoints <thread-id>
 baton queue [-t id] [--clear] [--json]
 baton auth [provider] [subscription|api]
 baton secret check [--json]
+baton policy check <file> [--json]
+baton policy show [--json]
 baton roles [--json]
 baton diff <id> [turn]
 baton restore <id> <turn> [--force]
@@ -1009,6 +1011,8 @@ Set `BATON_HOME` to relocate Baton's data directory, including configuration, da
 | `plan` | Read-only; the harness proposes a plan |
 
 Baton passes these modes to Claude, Codex, and ACP harnesses. An ACP harness receives the matching session mode before the prompt. When an explicit non-default mode cannot be applied, the turn is refused before the prompt. The default mode proceeds when no non-default mode is known to be active. If Baton knows the session ran in a non-default mode and the default reset fails, the turn is refused. OpenCode keeps its own permission flow.
+
+A machine-wide managed policy can cap every mode. Put a JSON policy at `/etc/baton/policy.json` on Linux, `/Library/Application Support/Baton/policy.json` on macOS, or `C:\ProgramData\Baton\policy.json` on Windows, or point `BATON_POLICY_FILE` at one for a portable install. `limits.maxPermissionMode` sets the highest mode `/mode`, `--yolo`, and `--full-auto` may use. A request above the cap is refused with the organization name and the cap, a stored thread starts at the cap instead, and `/mode` marks capped rows as managed. The policy is read at startup; an unreadable, invalid, unknown-key, or symlinked file stops Baton instead of running without it. `baton policy check <file>` validates a policy and `baton policy show` prints the installed source, fingerprint, organization, and cap. The file must not contain secrets.
 
 ### 13.4 Roles
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove /sessions imports discovered Claude and OpenCode sessions and opens them."""
+"""Prove /sessions imports Claude, Cursor, and OpenCode sessions and opens them."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="baton-sessions-"))
     home = root / "home"
     claude = root / "claude"
+    cursor = root / "cursor"
     workdir = root / "project"
     home.mkdir()
     (claude / "projects" / "probe").mkdir(parents=True)
@@ -75,6 +76,60 @@ def main() -> int:
     ]
     (claude / "projects" / "probe" / "probe-session-1.jsonl").write_text(
         "".join(json.dumps(record) + "\n" for record in records)
+    )
+    cursor_session = "probe-cursor-session"
+    cursor_transcript = (
+        cursor
+        / "projects"
+        / "probe"
+        / "agent-transcripts"
+        / cursor_session
+        / f"{cursor_session}.jsonl"
+    )
+    cursor_transcript.parent.mkdir(parents=True)
+    cursor_records = [
+        {
+            "role": "user",
+            "message": {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "<user_query>\ncursor probe prompt\n</user_query>",
+                    }
+                ]
+            },
+        },
+        {
+            "role": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "name": "Shell",
+                        "input": {"working_directory": str(workdir)},
+                    },
+                    {"type": "text", "text": "cursor probe reply"},
+                ]
+            },
+        },
+        {"type": "turn_ended", "status": "success"},
+    ]
+    cursor_transcript.write_text(
+        "".join(json.dumps(record) + "\n" for record in cursor_records)
+    )
+    cursor_meta = cursor / "chats" / "probe" / cursor_session / "meta.json"
+    cursor_meta.parent.mkdir(parents=True)
+    cursor_meta.write_text(
+        json.dumps(
+            {
+                "schemaVersion": 1,
+                "createdAtMs": 1795179488559,
+                "updatedAtMs": 1795179501308,
+                "hasConversation": True,
+                "cwd": str(workdir),
+            }
+        )
+        + "\n"
     )
     fake_opencode = root / "opencode"
     fake_opencode.write_text(
@@ -128,6 +183,7 @@ def main() -> int:
         env["BATON_HOME"] = str(home)
         env["CLAUDE_CONFIG_DIR"] = str(claude)
         env["CODEX_HOME"] = str(root / "codex-empty")
+        env["CURSOR_HOME"] = str(cursor)
         env["BATON_OPENCODE_BIN"] = str(fake_opencode)
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
@@ -149,7 +205,14 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("picker lists the session", wait_for_screen(master, "resume me from the picker", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker lists all three providers", wait_for_screen(master, "sessions (3)", args.timeout, transcript, args.width, args.height)))
         checks.append(("picker names its actions", wait_for_screen(master, "enter import and open | esc close", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\x1b")
+        time.sleep(0.2)
+        type_text("/sessions claude")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("claude scan has one session", wait_for_screen(master, "sessions (1)", args.timeout, transcript, args.width, args.height)))
         os.write(master, b"\r")
         checks.append(("import notice", wait_for_screen(master, "imported claude", args.timeout, transcript, args.width, args.height)))
         checks.append(("thread opened with its transcript", wait_for_screen(master, "first probe prompt", args.timeout, transcript, args.width, args.height)))
@@ -161,6 +224,14 @@ def main() -> int:
         os.write(master, b"\r")
         checks.append(("opencode import notice", wait_for_screen(master, "imported opencode", args.timeout, transcript, args.width, args.height)))
         checks.append(("opencode transcript", wait_for_screen(master, "opencode prompt", args.timeout, transcript, args.width, args.height)))
+
+        type_text("/sessions cursor")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("cursor picker lists the session", wait_for_screen(master, "cursor probe prompt", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\r")
+        checks.append(("cursor import notice", wait_for_screen(master, "imported cursor", args.timeout, transcript, args.width, args.height)))
+        checks.append(("cursor transcript", wait_for_screen(master, "cursor probe reply", args.timeout, transcript, args.width, args.height)))
     finally:
         try:
             os.write(master, b"\x03")

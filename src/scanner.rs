@@ -1,6 +1,6 @@
 use anyhow::{bail, Context};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::types::ProviderId;
@@ -390,6 +390,235 @@ pub fn parse_codex_transcript(contents: &str, path: &Path, last_active_ms: i64) 
     )
 }
 
+fn cursor_query_text(text: &str) -> String {
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("<user_query>") else {
+        return trimmed.to_string();
+    };
+    rest.split_once("</user_query>")
+        .map(|(inner, _)| inner)
+        .unwrap_or(rest)
+        .trim()
+        .to_string()
+}
+
+fn cursor_working_directory(record: &Value) -> Option<String> {
+    let blocks = record
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)?;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let Some(directory) = block
+            .get("input")
+            .and_then(|input| input.get("working_directory"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|directory| !directory.is_empty())
+            .filter(|directory| Path::new(directory).is_absolute())
+        else {
+            continue;
+        };
+        return Some(directory.to_string());
+    }
+    None
+}
+
+/// Reads one Cursor agent transcript. Cursor wraps user text in
+/// `<user_query>` tags and stores tool calls in assistant blocks; only visible
+/// text becomes a message.
+pub fn parse_cursor_transcript(
+    contents: &str,
+    path: &Path,
+    last_active_ms: i64,
+    fallback_session_id: &str,
+    cwd: Option<String>,
+) -> Option<DiscoveredSession> {
+    let lines: Vec<&str> = contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > MAX_RECORDS {
+        return None;
+    }
+    let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default();
+    let mut cwd = cwd.filter(|directory| Path::new(directory).is_absolute());
+    let mut messages: Vec<(String, String, String, bool)> = Vec::new();
+
+    for line in lines {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if cwd.is_none() {
+            cwd = cursor_working_directory(&record);
+        }
+        let role = record.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let text = extract_text(
+            record
+                .get("message")
+                .and_then(|message| message.get("content"))
+                .unwrap_or(&Value::Null),
+        );
+        let text = if role == "user" {
+            cursor_query_text(&text)
+        } else {
+            text
+        };
+        if text.is_empty() {
+            continue;
+        }
+        messages.push((role.to_string(), text, fallback_timestamp.clone(), false));
+        if messages.len() > MAX_MESSAGES {
+            messages.remove(0);
+        }
+    }
+
+    finish_session(
+        ProviderId::Cursor,
+        fallback_session_id.to_string(),
+        None,
+        None,
+        cwd,
+        messages,
+        &fallback_timestamp,
+        path.to_path_buf(),
+        last_active_ms,
+    )
+}
+
+fn is_cursor_transcript(path: &Path) -> bool {
+    let name_matches = path.parent().and_then(Path::file_name) == path.file_stem();
+    name_matches
+        && path
+            .components()
+            .any(|component| component.as_os_str() == "agent-transcripts")
+}
+
+#[derive(Debug, Clone, Default)]
+struct CursorSessionMeta {
+    cwd: Option<String>,
+    updated_at_ms: i64,
+}
+
+fn cursor_session_metadata(chats_dir: &Path) -> HashMap<String, CursorSessionMeta> {
+    let mut metadata = HashMap::new();
+    let Ok(buckets) = std::fs::read_dir(chats_dir) else {
+        return metadata;
+    };
+    let mut scanned = 0usize;
+    for bucket in buckets.flatten() {
+        if !bucket
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(sessions) = std::fs::read_dir(bucket.path()) else {
+            continue;
+        };
+        for session in sessions.flatten() {
+            if !session
+                .file_type()
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            scanned += 1;
+            if scanned > MAX_SCAN_FILES * 4 {
+                return metadata;
+            }
+            let Some(session_id) = session.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let path = session.path().join("meta.json");
+            let Ok(file) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !file.is_file() || file.len() > 64 * 1024 {
+                continue;
+            }
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+                continue;
+            };
+            let cwd = value
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|directory| !directory.is_empty())
+                .filter(|directory| Path::new(directory).is_absolute())
+                .map(str::to_string);
+            let updated_at_ms = value
+                .get("updatedAtMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_default();
+            let entry = CursorSessionMeta { cwd, updated_at_ms };
+            match metadata.get(&session_id) {
+                Some(existing) if existing.updated_at_ms >= entry.updated_at_ms => {}
+                _ => {
+                    metadata.insert(session_id, entry);
+                }
+            }
+        }
+    }
+    metadata
+}
+
+/// Lists Cursor agent transcripts and pairs each one with the `cwd` and update
+/// time its chat metadata records. Cursor project directory names replace path
+/// separators with hyphens, so the metadata is the only lossless source.
+pub fn scan_cursor_sessions(cursor_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    let metadata = cursor_session_metadata(&cursor_home.join("chats"));
+    let projects_dir = cursor_home.join("projects");
+    let mut files = list_transcript_files(&projects_dir, is_cursor_transcript);
+    files.sort_by_key(|path| std::cmp::Reverse(mtime_ms(path)));
+    files.truncate(MAX_SCAN_FILES);
+    let mut sessions = Vec::new();
+    for path in files {
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(contents) => contents,
+            Err(_) => continue,
+        };
+        let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if session_id.is_empty() {
+            continue;
+        }
+        let meta = metadata.get(session_id);
+        let last_active_ms =
+            mtime_ms(&path).max(meta.map(|meta| meta.updated_at_ms).unwrap_or_default());
+        let cwd = meta.and_then(|meta| meta.cwd.clone());
+        if let Some(session) =
+            parse_cursor_transcript(&contents, &path, last_active_ms, session_id, cwd)
+        {
+            sessions.push(session);
+        }
+    }
+    let mut seen = HashSet::new();
+    sessions
+        .into_iter()
+        .filter(|session| {
+            seen.insert(format!(
+                "{}:{}",
+                session.provider, session.native_session_id
+            ))
+        })
+        .take(limit)
+        .collect()
+}
+
 fn list_transcript_files(root: &Path, filter: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -603,8 +832,8 @@ fn parse_opencode_export_messages(value: &Value) -> Vec<DiscoveredMessage> {
     visible
 }
 
-/// Fills in an OpenCode transcript just before import. Claude and Codex
-/// sessions already carry their messages, so this is a no-op for them.
+/// Fills in an OpenCode transcript just before import. Claude, Codex, and
+/// Cursor sessions already carry their messages, so this is a no-op for them.
 pub fn hydrate_session(session: &mut DiscoveredSession) -> anyhow::Result<()> {
     let Some(export) = session.export.clone() else {
         return Ok(());
@@ -653,12 +882,13 @@ pub fn hydrate_session(session: &mut DiscoveredSession) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Like `recent_sessions`, with an optional OpenCode binary. Passing `Some`
-/// adds OpenCode sessions; `None` keeps the Claude and Codex scan.
-pub fn recent_sessions_with_opencode(
+/// Like `recent_sessions`, with optional Cursor and OpenCode discovery.
+/// Passing `None` keeps that provider out of the scan.
+pub fn recent_sessions_with_native(
     store: &crate::store::BatonStore,
     claude_projects: &Path,
     codex_sessions: &Path,
+    cursor_home: Option<&Path>,
     opencode_bin: Option<&str>,
     provider: Option<ProviderId>,
     limit: usize,
@@ -670,6 +900,11 @@ pub fn recent_sessions_with_opencode(
     }
     if all || provider == Some(ProviderId::Codex) {
         sessions.extend(scan_codex_sessions(codex_sessions, limit));
+    }
+    if all || provider == Some(ProviderId::Cursor) {
+        if let Some(home) = cursor_home {
+            sessions.extend(scan_cursor_sessions(home, limit));
+        }
     }
     if all || provider == Some(ProviderId::OpenCode) {
         if let Some(binary) = opencode_bin {
@@ -688,6 +923,26 @@ pub fn recent_sessions_with_opencode(
     unimported.sort_by_key(|session| std::cmp::Reverse(session.last_active_ms));
     unimported.truncate(limit);
     Ok(unimported)
+}
+
+/// Like `recent_sessions_with_native`, without Cursor discovery.
+pub fn recent_sessions_with_opencode(
+    store: &crate::store::BatonStore,
+    claude_projects: &Path,
+    codex_sessions: &Path,
+    opencode_bin: Option<&str>,
+    provider: Option<ProviderId>,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredSession>> {
+    recent_sessions_with_native(
+        store,
+        claude_projects,
+        codex_sessions,
+        None,
+        opencode_bin,
+        provider,
+        limit,
+    )
 }
 
 /// Sessions that are not in the store yet, newest first and capped at `limit`.
@@ -715,6 +970,62 @@ mod tests {
     use crate::store::BatonStore;
     use serde_json::json;
 
+    fn seed_cursor_session(
+        root: &Path,
+        session_id: &str,
+        cwd: &Path,
+        prompt: &str,
+        reply: &str,
+        updated_at_ms: i64,
+    ) -> PathBuf {
+        let transcript_dir = root
+            .join("projects")
+            .join("probe")
+            .join("agent-transcripts")
+            .join(session_id);
+        std::fs::create_dir_all(&transcript_dir).unwrap();
+        let transcript = transcript_dir.join(format!("{session_id}.jsonl"));
+        let records = [
+            json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": format!("<user_query>\n{prompt}\n</user_query>")} ]}
+            }),
+            json!({
+                "role": "assistant",
+                "message": {"content": [
+                    {"type": "tool_use", "name": "Shell", "input": {"working_directory": cwd.to_string_lossy()}},
+                    {"type": "text", "text": reply}
+                ]}
+            }),
+            json!({"type": "turn_ended", "status": "success"}),
+        ];
+        std::fs::write(
+            &transcript,
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let meta_dir = root.join("chats").join("probe").join(session_id);
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        std::fs::write(
+            meta_dir.join("meta.json"),
+            json!({
+                "schemaVersion": 1,
+                "createdAtMs": updated_at_ms - 1,
+                "updatedAtMs": updated_at_ms,
+                "hasConversation": true,
+                "cwd": cwd.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        transcript
+    }
+
     #[cfg(unix)]
     fn fake_opencode(dir: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -736,6 +1047,142 @@ fi
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    #[test]
+    fn cursor_transcript_keeps_visible_text_and_strips_the_query_wrapper() {
+        let contents = [
+            json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": "<user_query>\nFix the parser\n</user_query>"}]}
+            }),
+            json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"working_directory": "/work"}}]}
+            }),
+            json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "text", "text": "The parser is fixed."}]}
+            }),
+            json!({"type": "turn_ended", "status": "success"}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let session = parse_cursor_transcript(
+            &contents,
+            Path::new("/transcripts/cursor-session.jsonl"),
+            1_700_000_000_000,
+            "cursor-session",
+            None,
+        )
+        .unwrap();
+        assert_eq!(session.provider, ProviderId::Cursor);
+        assert_eq!(session.native_session_id, "cursor-session");
+        assert_eq!(session.title, "Fix the parser");
+        assert_eq!(session.cwd.as_deref(), Some("/work"));
+        assert_eq!(session.messages.len(), 2, "{:?}", session.messages);
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(session.messages[0].text, "Fix the parser");
+        assert_eq!(session.messages[1].text, "The parser is fixed.");
+        assert!(session.messages[0].created_at.contains('T'));
+    }
+
+    #[test]
+    fn cursor_scan_reads_chat_metadata_and_skips_unrelated_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let transcript = seed_cursor_session(
+            dir.path(),
+            "cursor-session",
+            &cwd,
+            "cursor prompt",
+            "cursor reply",
+            1_700_000_000_000,
+        );
+        let unrelated_dir = dir.path().join("projects").join("probe");
+        std::fs::write(
+            unrelated_dir.join("notes.jsonl"),
+            json!({
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": "not a transcript"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let tool_only_dir = dir
+            .path()
+            .join("projects")
+            .join("probe")
+            .join("agent-transcripts")
+            .join("tool-only");
+        std::fs::create_dir_all(&tool_only_dir).unwrap();
+        std::fs::write(
+            tool_only_dir.join("tool-only.jsonl"),
+            json!({
+                "role": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Shell", "input": {"working_directory": cwd}}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sessions = scan_cursor_sessions(dir.path(), 10);
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        let session = &sessions[0];
+        assert_eq!(session.native_session_id, "cursor-session");
+        assert_eq!(session.path, transcript);
+        assert_eq!(session.cwd.as_deref(), cwd.to_str());
+        assert_eq!(session.title, "cursor prompt");
+        assert_eq!(session.messages.len(), 2);
+    }
+
+    #[test]
+    fn recent_sessions_with_native_lists_cursor_and_skips_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_cursor_session(
+            dir.path(),
+            "cursor-recent",
+            &cwd,
+            "cursor recent prompt",
+            "cursor recent reply",
+            1_700_000_000_000,
+        );
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let sessions = recent_sessions_with_native(
+            &store,
+            &claude,
+            &codex,
+            Some(dir.path()),
+            None,
+            Some(ProviderId::Cursor),
+            10,
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 1, "{sessions:?}");
+        assert_eq!(sessions[0].provider, ProviderId::Cursor);
+        store
+            .import_discovered_session(&sessions[0], "/fallback", "fallback-model")
+            .unwrap();
+        let remaining = recent_sessions_with_native(
+            &store,
+            &claude,
+            &codex,
+            Some(dir.path()),
+            None,
+            Some(ProviderId::Cursor),
+            10,
+        )
+        .unwrap();
+        assert!(remaining.is_empty(), "{remaining:?}");
     }
 
     #[cfg(unix)]

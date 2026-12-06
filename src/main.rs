@@ -2280,6 +2280,12 @@ fn main_result(started: Instant) -> Result<()> {
                 .join("sessions");
             let mut sessions = scanner::scan_claude_sessions(&claude_dir, cli.limit);
             sessions.extend(scanner::scan_codex_sessions(&codex_home, cli.limit));
+            let cursor_home = cli
+                .cursor_home
+                .clone()
+                .map(PathBuf::from)
+                .unwrap_or_else(paths::cursor_global_home);
+            sessions.extend(scanner::scan_cursor_sessions(&cursor_home, cli.limit));
             let opencode = scanner::opencode_binary();
             sessions.extend(scanner::scan_opencode_sessions(&opencode, cli.limit));
             let mut imported = 0;

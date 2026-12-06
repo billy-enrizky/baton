@@ -2889,10 +2889,7 @@ fn fire_due_schedules_at(
 ) -> anyhow::Result<()> {
     let now_local = now.with_timezone(&chrono::Local);
     let now_text = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let policy = managed
-        .and_then(|policy| policy.locked_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
-        .and_then(crate::config::MissedRunPolicy::parse)
-        .unwrap_or_else(|| crate::config::missed_run_policy(home));
+    let policy = crate::config::missed_run_policy_with(home, managed);
     let installation = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
     let due = store.lock().unwrap().due_schedules_at(&now_text)?;
     for row in due {
@@ -3246,6 +3243,47 @@ mod tests {
         let rows = store.lock().unwrap().list_schedules().unwrap();
         assert_eq!(rows[0].last_run_at, None);
         assert_eq!(rows[0].next_run_at, "2026-11-30T12:15:00.000Z");
+        let audit = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert!(audit.iter().any(|event| {
+            event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)
+        }));
+    }
+
+    #[test]
+    fn fire_due_schedules_skips_a_missed_run_under_an_unlocked_default() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = scheduled_thread(&store.lock().unwrap(), work.path());
+        let row = store
+            .lock()
+            .unwrap()
+            .add_schedule(
+                &thread.id,
+                "run it",
+                "*/15 * * * *",
+                "2026-11-30T09:00:00.000Z",
+            )
+            .unwrap();
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"scheduleMissedRun":{"value":"skip","locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&policy_path).unwrap();
+        let (pool, mut receiver) = fake_pool(home.path(), work.path());
+        fire_due_schedules_at(
+            &store,
+            home.path(),
+            &pool,
+            "2026-11-30T12:03:00.000Z".parse().unwrap(),
+            Some(&policy),
+        )
+        .unwrap();
+        assert!(receiver.try_recv().is_err());
+        let rows = store.lock().unwrap().list_schedules().unwrap();
+        assert_eq!(rows[0].last_run_at, None);
         let audit = store.lock().unwrap().list_audit_events(10).unwrap();
         assert!(audit.iter().any(|event| {
             event.action == "schedule.skip" && event.target.as_deref() == Some(&row.id)

@@ -2091,10 +2091,7 @@ pub fn run_tui(
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
-    let bell_enabled = policy
-        .as_ref()
-        .and_then(|policy| policy.locked_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
-        .unwrap_or_else(|| crate::config::notifications(&home).bell);
+    let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
     let (keymap, keymap_error) = crate::keymap::load(&home);
     let side_chat_of = store
         .lock()
@@ -15137,7 +15134,7 @@ fn begin_issue_task(
     state.thread.session_mode = state
         .policy
         .as_ref()
-        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(|policy| policy.setting_string(crate::policy::SETTING_DEFAULT_MODE))
         .and_then(crate::types::SessionMode::parse)
         .unwrap_or(SessionMode::Single);
     state.thread.permission_mode = state.permission_mode;
@@ -17098,21 +17095,11 @@ fn retry_turn(
 }
 
 fn effective_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
-    state
-        .policy
-        .as_ref()
-        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
-        .and_then(crate::types::SessionMode::parse)
-        .unwrap_or_else(|| crate::config::get_default_session_mode(&state.home))
+    crate::config::default_session_mode_with(&state.home, state.policy.as_ref())
 }
 
 fn effective_missed_run_policy(state: &TuiState) -> crate::config::MissedRunPolicy {
-    state
-        .policy
-        .as_ref()
-        .and_then(|policy| policy.locked_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
-        .and_then(crate::config::MissedRunPolicy::parse)
-        .unwrap_or_else(|| crate::config::missed_run_policy(&state.home))
+    crate::config::missed_run_policy_with(&state.home, state.policy.as_ref())
 }
 
 fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<String> {
@@ -17131,11 +17118,7 @@ fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<Stri
 fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
     let mode_values = ["orchestrate", "single"];
     let default_mode = effective_default_session_mode(state);
-    let bell = state
-        .policy
-        .as_ref()
-        .and_then(|policy| policy.locked_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
-        .unwrap_or_else(|| crate::config::notifications(&state.home).bell);
+    let bell = crate::config::bell_enabled_with(&state.home, state.policy.as_ref());
     let missed_run = effective_missed_run_policy(state);
     let mut categories = vec![
         SettingsCategory {
@@ -17219,7 +17202,7 @@ fn write_global_setting(
                 let mode = SessionMode::parse(value).expect("validated above");
                 file.default_mode = Some(mode.as_str().to_string());
             }
-            SettingsAction::Bell => file.notifications.bell = value == "on",
+            SettingsAction::Bell => file.notifications.bell = Some(value == "on"),
             SettingsAction::ScheduleMissedRun => {
                 let policy = crate::config::MissedRunPolicy::parse(value).expect("validated above");
                 file.schedule.missed_run =
@@ -32156,7 +32139,7 @@ mod tests {
             thread: thread.clone(),
         }];
         TuiState {
-            bell_enabled: crate::config::notifications(home).bell,
+            bell_enabled: crate::config::notifications(home).bell_enabled(),
             monochrome: false,
             expand_diffs: false,
             keymap: Default::default(),
@@ -34230,7 +34213,7 @@ mod tests {
         );
 
         assert!(state.bell_enabled);
-        assert!(crate::config::notifications(home.path()).bell);
+        assert!(crate::config::notifications(home.path()).bell_enabled());
         assert_eq!(state.notice.as_deref(), Some("notifications bell on"));
         let config: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(crate::config::config_path(home.path())).unwrap(),
@@ -43409,6 +43392,53 @@ exit 1
 
         handle_command(&mut state, &store, &sender, "/new");
         assert_eq!(state.thread.session_mode, crate::types::SessionMode::Single);
+    }
+
+    #[test]
+    fn policy_unlocked_settings_are_defaults_until_the_user_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("defaults.json");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false},"scheduleMissedRun":{"value":"skip","locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&path).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.policy = Some(policy);
+
+        let categories = settings_categories(&state);
+        assert_eq!(categories[0].current, 1);
+        assert_eq!(categories[1].current, 1);
+        assert_eq!(categories[2].current, 1);
+        assert!(categories.iter().all(|category| category.locked.is_none()));
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/new");
+        assert_eq!(state.thread.session_mode, SessionMode::Single);
+
+        write_global_setting(&mut state, &store, SettingsAction::DefaultMode, "orchestrate")
+            .unwrap();
+        write_global_setting(&mut state, &store, SettingsAction::Bell, "off").unwrap();
+        write_global_setting(
+            &mut state,
+            &store,
+            SettingsAction::ScheduleMissedRun,
+            "coalesce",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert_eq!(file.default_mode.as_deref(), Some("orchestrate"));
+        assert_eq!(file.notifications.bell, Some(false));
+        assert!(!state.bell_enabled);
+        let categories = settings_categories(&state);
+        assert_eq!(categories[0].current, 0);
+        assert_eq!(categories[1].current, 0);
+        assert_eq!(categories[2].current, 0);
+        handle_command(&mut state, &store, &sender, "/new");
+        assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }
 
     #[test]

@@ -38,9 +38,9 @@ pub struct Policy {
     pub limits: Limits,
 }
 
-/// One setting locked by the managed policy. This version enforces locked
-/// values only; `locked: false` is refused so an administrator never believes
-/// a default is enforced when it is not.
+/// One setting managed by the policy. `locked: true` enforces the value and
+/// refuses user writes. `locked: false` supplies a default that a user write
+/// can override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManagedSetting {
@@ -221,12 +221,26 @@ impl LoadedPolicy {
         })
     }
 
+    /// Any managed value, locked or a default.
+    pub fn setting(&self, key: &str) -> Option<&ManagedSetting> {
+        self.policy.settings.get(key)
+    }
+
+    pub fn setting_string(&self, key: &str) -> Option<&str> {
+        self.setting(key)?.value.as_str()
+    }
+
+    pub fn setting_bool(&self, key: &str) -> Option<bool> {
+        self.setting(key)?.value.as_bool()
+    }
+
+    pub fn setting_is_locked(&self, key: &str) -> bool {
+        self.setting(key).is_some_and(|setting| setting.locked)
+    }
+
     /// The locked value for a known setting, if this policy enforces one.
     pub fn locked_setting(&self, key: &str) -> Option<&ManagedSetting> {
-        self.policy
-            .settings
-            .get(key)
-            .filter(|setting| setting.locked)
+        self.setting(key).filter(|setting| setting.locked)
     }
 
     pub fn locked_string(&self, key: &str) -> Option<&str> {
@@ -459,11 +473,6 @@ pub fn validate(policy: &Policy) -> Result<()> {
                 "policy setting {key:?} is unknown; use defaultMode, notificationsBell, or scheduleMissedRun"
             );
         }
-        if !setting.locked {
-            bail!(
-                "policy setting {key:?} must set locked to true; unlocked defaults are not supported in this version"
-            );
-        }
         match key.as_str() {
             SETTING_DEFAULT_MODE => {
                 let value = setting
@@ -651,7 +660,7 @@ mod tests {
     }
 
     #[test]
-    fn policy_refuses_an_unknown_unlocked_or_bad_setting() {
+    fn policy_refuses_an_unknown_or_bad_setting() {
         let root = tempfile::tempdir().unwrap();
         let unknown = write(
             root.path(),
@@ -662,16 +671,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown; use defaultMode"));
-
-        let unlocked = write(
-            root.path(),
-            "unlocked.json",
-            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false}},"limits":{}}"#,
-        );
-        assert!(load_from(&unlocked)
-            .unwrap_err()
-            .to_string()
-            .contains("locked to true"));
 
         let kind = write(
             root.path(),
@@ -773,6 +772,25 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("requires allowedProviders"));
+    }
+
+    #[test]
+    fn policy_unlocked_settings_are_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "defaults.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false},"notificationsBell":{"value":true,"locked":false}},"limits":{}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.setting_string(SETTING_DEFAULT_MODE), Some("single"));
+        assert_eq!(loaded.setting_bool(SETTING_NOTIFICATIONS_BELL), Some(true));
+        assert!(!loaded.setting_is_locked(SETTING_DEFAULT_MODE));
+        assert_eq!(loaded.locked_string(SETTING_DEFAULT_MODE), None);
+        assert!(loaded
+            .locked_setting_label(SETTING_DEFAULT_MODE, "default session mode")
+            .is_none());
+        assert_eq!(loaded.summary_json()["settings"]["defaultMode"]["locked"], false);
     }
 
     #[test]

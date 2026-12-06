@@ -1581,6 +1581,24 @@ impl SettingsAction {
             SettingsAction::ReadOnly => "read_only",
         }
     }
+
+    fn policy_key(self) -> &'static str {
+        match self {
+            SettingsAction::DefaultMode => crate::policy::SETTING_DEFAULT_MODE,
+            SettingsAction::Bell => crate::policy::SETTING_NOTIFICATIONS_BELL,
+            SettingsAction::ScheduleMissedRun => crate::policy::SETTING_SCHEDULE_MISSED_RUN,
+            SettingsAction::ReadOnly => "",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsAction::DefaultMode => "default session mode",
+            SettingsAction::Bell => "notifications bell",
+            SettingsAction::ScheduleMissedRun => "schedule missed run",
+            SettingsAction::ReadOnly => "read-only setting",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1589,6 +1607,7 @@ struct SettingsCategory {
     values: Vec<String>,
     current: usize,
     action: SettingsAction,
+    locked: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2072,7 +2091,10 @@ pub fn run_tui(
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
-    let bell_enabled = crate::config::notifications(&home).bell;
+    let bell_enabled = policy
+        .as_ref()
+        .and_then(|policy| policy.locked_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
+        .unwrap_or_else(|| crate::config::notifications(&home).bell);
     let (keymap, keymap_error) = crate::keymap::load(&home);
     let side_chat_of = store
         .lock()
@@ -2264,6 +2286,21 @@ pub fn run_tui(
             startup_notes.push(format!(
                 "{} policy caps permission mode at {cap}",
                 policy.organization()
+            ));
+        }
+    }
+    if let Some(policy) = state.policy.as_ref() {
+        let locked = policy
+            .policy
+            .settings
+            .values()
+            .filter(|setting| setting.locked)
+            .count();
+        if locked > 0 {
+            startup_notes.push(format!(
+                "{} policy locks {locked} setting{}",
+                policy.organization(),
+                if locked == 1 { "" } else { "s" }
             ));
         }
     }
@@ -10592,20 +10629,33 @@ fn handle_key(
             KeyCode::Enter => {
                 if let Some(category) = categories.get_mut(category_index) {
                     if let Some(value) = category.values.get(value_index).cloned() {
-                        match category.action {
-                            SettingsAction::ReadOnly => {
-                                state.notice = Some(format!(
-                                    "{provider} {} option: {value} | read-only; edit the harness settings directly",
-                                    category.label
-                                ));
-                            }
-                            action => match write_global_setting(state, store, action, &value) {
-                                Ok(notice) => {
-                                    category.current = value_index;
-                                    state.notice = Some(notice);
+                        let action = category.action;
+                        let locked = category.locked.clone();
+                        if let Some(lock) = locked {
+                            let message = state
+                                .policy
+                                .as_ref()
+                                .and_then(|policy| {
+                                    policy.locked_setting_label(action.policy_key(), action.label())
+                                })
+                                .unwrap_or(lock);
+                            state.notice = Some(message);
+                        } else {
+                            match action {
+                                SettingsAction::ReadOnly => {
+                                    state.notice = Some(format!(
+                                        "{provider} {} option: {value} | read-only; edit the harness settings directly",
+                                        category.label
+                                    ));
                                 }
-                                Err(error) => state.notice = Some(error),
-                            },
+                                action => match write_global_setting(state, store, action, &value) {
+                                    Ok(notice) => {
+                                        category.current = value_index;
+                                        state.notice = Some(notice);
+                                    }
+                                    Err(error) => state.notice = Some(error),
+                                },
+                            }
                         }
                     }
                 }
@@ -17018,11 +17068,46 @@ fn retry_turn(
     );
 }
 
+fn effective_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
+    state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
+        .unwrap_or_else(|| crate::config::get_default_session_mode(&state.home))
+}
+
+fn effective_missed_run_policy(state: &TuiState) -> crate::config::MissedRunPolicy {
+    state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_SCHEDULE_MISSED_RUN))
+        .and_then(crate::config::MissedRunPolicy::parse)
+        .unwrap_or_else(|| crate::config::missed_run_policy(&state.home))
+}
+
+fn locked_setting_label(state: &TuiState, action: SettingsAction) -> Option<String> {
+    state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_setting(action.policy_key()))
+        .and_then(|_| {
+            state
+                .policy
+                .as_ref()
+                .map(|policy| format!("locked by {}", policy.organization()))
+        })
+}
+
 fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
     let mode_values = ["orchestrate", "single"];
-    let default_mode = crate::config::get_default_session_mode(&state.home);
-    let bell = crate::config::notifications(&state.home).bell;
-    let missed_run = crate::config::missed_run_policy(&state.home);
+    let default_mode = effective_default_session_mode(state);
+    let bell = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_bool(crate::policy::SETTING_NOTIFICATIONS_BELL))
+        .unwrap_or_else(|| crate::config::notifications(&state.home).bell);
+    let missed_run = effective_missed_run_policy(state);
     let mut categories = vec![
         SettingsCategory {
             label: "default session mode".to_string(),
@@ -17032,12 +17117,14 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
                 .position(|value| *value == default_mode.as_str())
                 .unwrap_or(0),
             action: SettingsAction::DefaultMode,
+            locked: locked_setting_label(state, SettingsAction::DefaultMode),
         },
         SettingsCategory {
             label: "notifications bell".to_string(),
             values: vec!["off".to_string(), "on".to_string()],
             current: usize::from(bell),
             action: SettingsAction::Bell,
+            locked: locked_setting_label(state, SettingsAction::Bell),
         },
         SettingsCategory {
             label: "schedule missed run".to_string(),
@@ -17049,6 +17136,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             ],
             current: usize::from(missed_run == crate::config::MissedRunPolicy::Skip),
             action: SettingsAction::ScheduleMissedRun,
+            locked: locked_setting_label(state, SettingsAction::ScheduleMissedRun),
         },
     ];
     categories.extend(
@@ -17059,6 +17147,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
                 values: values.into_iter().map(str::to_string).collect(),
                 current: 0,
                 action: SettingsAction::ReadOnly,
+                locked: None,
             }),
     );
     categories
@@ -17072,6 +17161,11 @@ fn write_global_setting(
 ) -> std::result::Result<String, String> {
     if action == SettingsAction::ReadOnly {
         return Err("setting is read-only".to_string());
+    }
+    if let Some(policy) = state.policy.as_ref() {
+        if let Some(label) = policy.locked_setting_label(action.policy_key(), action.label()) {
+            return Err(label);
+        }
     }
     let notice = match action {
         SettingsAction::DefaultMode => {
@@ -17229,7 +17323,7 @@ fn start_draft_thread(
             current_model: None,
         })
     };
-    state.thread.session_mode = crate::config::get_default_session_mode(&state.home);
+    state.thread.session_mode = effective_default_session_mode(state);
     state.thread.permission_mode = state.permission_mode;
     state.history.clear();
     state.queued_messages.clear();
@@ -22543,10 +22637,20 @@ fn draw_settings_picker(
         } else {
             Style::default().fg(COLORS.muted)
         };
+        let cursor = if index == category_index { "❯" } else { " " };
         if category.action == SettingsAction::ReadOnly {
-            let cursor = if index == category_index { "❯" } else { " " };
             lines.push(Line::styled(
                 format!("{cursor} {} | read-only", category.label),
+                style,
+            ));
+        } else if let Some(lock) = category.locked.as_deref() {
+            let shown_value = category
+                .values
+                .get(category.current)
+                .map(|value| value.as_str())
+                .unwrap_or("?");
+            lines.push(Line::styled(
+                format!("{cursor} {}: {shown_value} | {lock}", category.label),
                 style,
             ));
         } else {
@@ -22566,7 +22670,6 @@ fn draw_settings_picker(
                     suffix.push_str(&format!(" | current {current}"));
                 }
             }
-            let cursor = if index == category_index { "❯" } else { " " };
             lines.push(Line::styled(
                 format!("{cursor} {}: {shown_value}{suffix}", category.label),
                 style,
@@ -43115,6 +43218,60 @@ exit 1
     }
 
     #[test]
+    fn policy_locks_settings_and_a_new_thread_uses_the_locked_default_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&path).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.policy = Some(policy);
+
+        let categories = settings_categories(&state);
+        assert_eq!(categories[0].current, 1);
+        assert!(categories[0]
+            .locked
+            .as_deref()
+            .unwrap_or("")
+            .contains("locked by Example Corp"));
+        assert_eq!(categories[1].current, 1);
+        assert_eq!(categories[2].current, 1);
+
+        let error = write_global_setting(
+            &mut state,
+            &store,
+            SettingsAction::DefaultMode,
+            "orchestrate",
+        )
+        .unwrap_err();
+        assert!(error.contains("Example Corp policy locks default session mode at single"));
+
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SettingsPicker {
+            provider: state.thread.current_provider,
+            categories,
+            category_index: 0,
+            value_index: 1,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("locked by Example Corp"), "{text}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("locks default session mode at single"));
+
+        handle_command(&mut state, &store, &sender, "/new");
+        assert_eq!(state.thread.session_mode, crate::types::SessionMode::Single);
+    }
+
+    #[test]
     fn worktrees_command_opens_the_managed_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -46472,12 +46629,14 @@ exit 1
                     values: vec!["default".into(), "plan".into()],
                     current: 0,
                     action: SettingsAction::DefaultMode,
+                    locked: None,
                 },
                 SettingsCategory {
                     label: "harness".into(),
                     values: Vec::new(),
                     current: 0,
                     action: SettingsAction::ReadOnly,
+                    locked: None,
                 },
             ],
             category_index: 1,

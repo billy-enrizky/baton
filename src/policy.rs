@@ -6,6 +6,7 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::types::PermissionMode;
@@ -15,6 +16,15 @@ pub const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const MAX_ORGANIZATION_CHARS: usize = 120;
 const MAX_SUPPORT_URL_CHARS: usize = 2048;
 
+pub const SETTING_DEFAULT_MODE: &str = "defaultMode";
+pub const SETTING_NOTIFICATIONS_BELL: &str = "notificationsBell";
+pub const SETTING_SCHEDULE_MISSED_RUN: &str = "scheduleMissedRun";
+const MANAGED_SETTINGS: [&str; 3] = [
+    SETTING_DEFAULT_MODE,
+    SETTING_NOTIFICATIONS_BELL,
+    SETTING_SCHEDULE_MISSED_RUN,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
@@ -22,8 +32,60 @@ pub struct Policy {
     pub organization: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, ManagedSetting>,
     #[serde(default)]
     pub limits: Limits,
+}
+
+/// One setting locked by the managed policy. This version enforces locked
+/// values only; `locked: false` is refused so an administrator never believes
+/// a default is enforced when it is not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedSetting {
+    pub value: SettingValue,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// A policy setting is a string or a boolean. Numbers and objects are refused
+/// because no Baton setting uses them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingValue {
+    String(String),
+    Bool(bool),
+}
+
+impl SettingValue {
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(value) => Some(value),
+            Self::Bool(_) => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            Self::String(_) => None,
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        match self {
+            Self::String(value) => serde_json::Value::String(value.clone()),
+            Self::Bool(value) => serde_json::Value::Bool(*value),
+        }
+    }
+
+    pub fn display(&self) -> String {
+        match self {
+            Self::String(value) => value.clone(),
+            Self::Bool(value) => value.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +133,33 @@ impl LoadedPolicy {
         }
     }
 
+    /// The locked value for a known setting, if this policy enforces one.
+    pub fn locked_setting(&self, key: &str) -> Option<&ManagedSetting> {
+        self.policy
+            .settings
+            .get(key)
+            .filter(|setting| setting.locked)
+    }
+
+    pub fn locked_string(&self, key: &str) -> Option<&str> {
+        self.locked_setting(key)?.value.as_str()
+    }
+
+    pub fn locked_bool(&self, key: &str) -> Option<bool> {
+        self.locked_setting(key)?.value.as_bool()
+    }
+
+    /// A short label for a locked setting, for example
+    /// `Example Corp policy locks default session mode at single`.
+    pub fn locked_setting_label(&self, key: &str, label: &str) -> Option<String> {
+        let setting = self.locked_setting(key)?;
+        Some(format!(
+            "{} policy locks {label} at {}",
+            self.organization(),
+            setting.value.display()
+        ))
+    }
+
     pub fn summary_json(&self) -> serde_json::Value {
         serde_json::json!({
             "source": self.source.to_string_lossy(),
@@ -79,6 +168,20 @@ impl LoadedPolicy {
             "supportUrl": self.policy.support_url,
             "schemaVersion": self.policy.schema_version,
             "maxPermissionMode": self.max_permission_mode().map(|mode| mode.as_str()),
+            "settings": self
+                .policy
+                .settings
+                .iter()
+                .map(|(key, setting)| {
+                    (
+                        key.clone(),
+                        serde_json::json!({
+                            "value": setting.value.json(),
+                            "locked": setting.locked,
+                        }),
+                    )
+                })
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
         })
     }
 }
@@ -196,6 +299,45 @@ pub fn validate(policy: &Policy) -> Result<()> {
             bail!(
                 "policy maxPermissionMode {mode:?} is unknown; use plan, default, acceptEdits, or bypassPermissions"
             );
+        }
+    }
+    for (key, setting) in &policy.settings {
+        if !MANAGED_SETTINGS.contains(&key.as_str()) {
+            bail!(
+                "policy setting {key:?} is unknown; use defaultMode, notificationsBell, or scheduleMissedRun"
+            );
+        }
+        if !setting.locked {
+            bail!(
+                "policy setting {key:?} must set locked to true; unlocked defaults are not supported in this version"
+            );
+        }
+        match key.as_str() {
+            SETTING_DEFAULT_MODE => {
+                let value = setting
+                    .value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("policy setting {key:?} must be a string"))?;
+                if crate::types::SessionMode::parse(value).is_none() {
+                    bail!("policy setting {key:?} must be single or orchestrate");
+                }
+            }
+            SETTING_NOTIFICATIONS_BELL => {
+                setting
+                    .value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("policy setting {key:?} must be a boolean"))?;
+            }
+            SETTING_SCHEDULE_MISSED_RUN => {
+                let value = setting
+                    .value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("policy setting {key:?} must be a string"))?;
+                if !matches!(value, "coalesce" | "skip") {
+                    bail!("policy setting {key:?} must be coalesce or skip");
+                }
+            }
+            _ => unreachable!("known setting checked above"),
         }
     }
     Ok(())
@@ -330,5 +472,73 @@ mod tests {
         let loaded = load_from(&path).unwrap();
         assert_eq!(loaded.max_permission_mode(), None);
         assert!(loaded.within_cap(PermissionMode::BypassPermissions));
+    }
+
+    #[test]
+    fn policy_loads_locked_settings_and_summarizes_them() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "settings.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":true},"notificationsBell":{"value":true,"locked":true},"scheduleMissedRun":{"value":"skip","locked":true}},"limits":{}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.locked_string(SETTING_DEFAULT_MODE), Some("single"));
+        assert_eq!(loaded.locked_bool(SETTING_NOTIFICATIONS_BELL), Some(true));
+        assert_eq!(
+            loaded.locked_string(SETTING_SCHEDULE_MISSED_RUN),
+            Some("skip")
+        );
+        assert!(loaded
+            .locked_setting_label(SETTING_DEFAULT_MODE, "default session mode")
+            .unwrap()
+            .contains("Example Corp policy locks default session mode at single"));
+        let summary = loaded.summary_json();
+        assert_eq!(summary["settings"]["defaultMode"]["value"], "single");
+        assert_eq!(summary["settings"]["notificationsBell"]["locked"], true);
+    }
+
+    #[test]
+    fn policy_refuses_an_unknown_unlocked_or_bad_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let unknown = write(
+            root.path(),
+            "unknown-setting.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"theme":{"value":"dark","locked":true}},"limits":{}}"#,
+        );
+        assert!(load_from(&unknown)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown; use defaultMode"));
+
+        let unlocked = write(
+            root.path(),
+            "unlocked.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"single","locked":false}},"limits":{}}"#,
+        );
+        assert!(load_from(&unlocked)
+            .unwrap_err()
+            .to_string()
+            .contains("locked to true"));
+
+        let kind = write(
+            root.path(),
+            "kind.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"notificationsBell":{"value":"yes","locked":true}},"limits":{}}"#,
+        );
+        assert!(load_from(&kind)
+            .unwrap_err()
+            .to_string()
+            .contains("must be a boolean"));
+
+        let value = write(
+            root.path(),
+            "value.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"solo","locked":true}},"limits":{}}"#,
+        );
+        assert!(load_from(&value)
+            .unwrap_err()
+            .to_string()
+            .contains("single or orchestrate"));
     }
 }

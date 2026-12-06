@@ -1358,6 +1358,183 @@ fn worktrees_create_stops_after_a_failed_repository_setup() {
 }
 
 #[cfg(unix)]
+fn ship_repository(root: &Path, name: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    let repo = tempfile::tempdir().unwrap();
+    let bare = root.join(format!("{name}.git"));
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    git(repo.path(), &["config", "user.email", "ship@example.com"]);
+    git(repo.path(), &["config", "user.name", "ship"]);
+    git(repo.path(), &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("README.md"), format!("# {name}\n")).unwrap();
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "init"]);
+    git(
+        repo.path(),
+        &["remote", "add", "origin", bare.to_str().unwrap()],
+    );
+    git(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+    (repo, bare)
+}
+
+#[cfg(unix)]
+fn run_worktrees_ship(home: &Path, folder: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "ship", folder.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home)
+        .output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_ship_commits_and_pushes_every_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (first, first_bare) = ship_repository(root.path(), "first");
+    let (second, second_bare) = ship_repository(root.path(), "second");
+    let created = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "worktrees",
+            "create",
+            "Ship task",
+            "--repo",
+            first.path().to_str().unwrap(),
+            "--repo",
+            second.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let record: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let folder = Path::new(record["path"].as_str().unwrap());
+    let first_checkout = Path::new(record["repositories"][0]["path"].as_str().unwrap());
+    std::fs::write(first_checkout.join("work.txt"), "work\n").unwrap();
+
+    let output = run_worktrees_ship(home.path(), folder);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "shipped");
+    let branch = record["branch"].as_str().unwrap();
+    for bare in [&first_bare, &second_bare] {
+        let output = std::process::Command::new("git")
+            .args([
+                "-C",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch}"),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", bare.display());
+    }
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let audit = store.list_audit_events(20).unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|event| event.action == "git.commit" && event.actor == "local_cli"),
+        "{audit:?}"
+    );
+    assert!(
+        audit
+            .iter()
+            .filter(|event| event.action == "git.push" && event.actor == "local_cli")
+            .count()
+            >= 2,
+        "{audit:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktrees_ship_stops_before_later_checkouts_after_a_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (first, _) = ship_repository(root.path(), "first");
+    let (second, second_bare) = ship_repository(root.path(), "second");
+    let created = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "worktrees",
+            "create",
+            "Ship task",
+            "--repo",
+            first.path().to_str().unwrap(),
+            "--repo",
+            second.path().to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let record: serde_json::Value = serde_json::from_slice(&created.stdout).unwrap();
+    let folder = Path::new(record["path"].as_str().unwrap());
+    let first_checkout = Path::new(record["repositories"][0]["path"].as_str().unwrap());
+    std::fs::write(first_checkout.join("work.txt"), "work\n").unwrap();
+    let missing = root.path().join("missing.git");
+    let output = std::process::Command::new("git")
+        .args([
+            "-C",
+            first_checkout.to_str().unwrap(),
+            "remote",
+            "set-url",
+            "origin",
+            missing.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let output = run_worktrees_ship(home.path(), folder);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("repository ship failed"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "failed");
+    assert_eq!(value["repositories"][0]["status"], "failed");
+    assert_eq!(value["repositories"][1]["status"], "not run");
+    let branch = record["branch"].as_str().unwrap();
+    let output = std::process::Command::new("git")
+        .args([
+            "-C",
+            second_bare.to_str().unwrap(),
+            "rev-parse",
+            "--verify",
+            &format!("refs/heads/{branch}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[cfg(unix)]
 #[test]
 fn task_cli_skips_an_untrusted_setup_config() {
     let (repo, gh, _root) = task_cli_fixture("printf cli > should-not-run.txt");

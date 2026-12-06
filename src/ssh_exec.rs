@@ -201,6 +201,13 @@ pub struct SshWorktreeRename {
     pub json: bool,
 }
 
+/// The flags one `worktrees ship --ssh` call forwards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshWorktreeShip {
+    pub folder: String,
+    pub json: bool,
+}
+
 pub struct SshWorktrees {
     pub host: String,
     pub remote_baton: String,
@@ -208,6 +215,7 @@ pub struct SshWorktrees {
     pub cwd: String,
     pub create: Option<SshWorktreeCreate>,
     pub rename: Option<SshWorktreeRename>,
+    pub ship: Option<SshWorktreeShip>,
     pub restore: Option<String>,
     pub clean: bool,
     pub force: bool,
@@ -225,6 +233,14 @@ impl SshWorktrees {
             self.cwd.clone(),
             "worktrees".to_string(),
         ];
+        if let Some(ship) = self.ship.as_ref() {
+            argv.push("ship".to_string());
+            argv.push(ship.folder.clone());
+            if ship.json {
+                argv.push("--json".to_string());
+            }
+            return argv;
+        }
         if let Some(rename) = self.rename.as_ref() {
             argv.push("rename-branch".to_string());
             argv.push(rename.folder.clone());
@@ -569,6 +585,7 @@ mod tests {
             cwd: "/srv/project".to_string(),
             create: None,
             rename: None,
+            ship: None,
             restore: None,
             clean: false,
             force: false,
@@ -628,6 +645,29 @@ mod tests {
                 "rename-branch",
                 "/srv/task",
                 "feat/new",
+                "--json",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_worktrees_ship_forwards_the_folder() {
+        let worktrees = SshWorktrees {
+            ship: Some(SshWorktreeShip {
+                folder: "/srv/task".to_string(),
+                json: true,
+            }),
+            ..worktrees()
+        };
+        assert_eq!(
+            worktrees.remote_argv(),
+            vec![
+                "baton",
+                "--cwd",
+                "/srv/project",
+                "worktrees",
+                "ship",
+                "/srv/task",
                 "--json",
             ]
         );

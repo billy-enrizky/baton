@@ -15110,7 +15110,12 @@ fn begin_issue_task(
             current_model: None,
         })
     };
-    state.thread.session_mode = SessionMode::Single;
+    state.thread.session_mode = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
+        .unwrap_or(SessionMode::Single);
     state.thread.permission_mode = state.permission_mode;
     state.history.clear();
     state.queued_messages.clear();
@@ -54311,6 +54316,23 @@ exit 1
         assert!(state.input.contains("The parser drops tokens."));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("task #12 ready"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_command_uses_a_locked_default_mode() {
+        let (repo, gh) = task_repo();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(repo.path(), &store, Vec::new());
+        let policy_path = repo.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"orchestrate","locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        start_issue_task_with(&mut state, &store, 12, &gh);
+        assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
     }
 
     #[cfg(unix)]

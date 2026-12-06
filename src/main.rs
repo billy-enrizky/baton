@@ -1,8 +1,8 @@
 use baton::{
-    activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor, exec_events, files,
-    grants, grep, host, inbox, mcp, orchestrate, paths, process, project_config, project_setup,
-    provider_runtime, resume, roles, runtime, sanitize, scanner, schedule, serve, shell, status,
-    store, tasks, tui, types, usage, worktree,
+    acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
+    exec_events, files, grants, grep, host, inbox, mcp, orchestrate, paths, process,
+    project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize, scanner,
+    schedule, serve, shell, status, store, tasks, tui, types, usage, worktree,
 };
 
 use anyhow::{Context, Result};
@@ -3125,6 +3125,99 @@ fn main_result(started: Instant) -> Result<()> {
                             .map(|id| format!(" | {id}"))
                             .unwrap_or_default()
                     );
+                }
+            }
+            return Ok(());
+        }
+        cli::Commands::Registry {
+            query,
+            json,
+            limit,
+            url,
+        } => {
+            let url = url.unwrap_or_else(|| acp_registry::DEFAULT_REGISTRY_URL.to_string());
+            let index = acp_registry::fetch(&url)?;
+            let query = query.join(" ");
+            let limit = limit
+                .unwrap_or(acp_registry::DEFAULT_SEARCH_LIMIT)
+                .clamp(1, acp_registry::MAX_SEARCH_LIMIT);
+            let agents = acp_registry::search(&index.agents, &query, limit);
+            if json {
+                let rows = agents
+                    .iter()
+                    .map(|agent| {
+                        let command = agent.command();
+                        serde_json::json!({
+                            "id": agent.id,
+                            "name": agent.name,
+                            "version": agent.version,
+                            "description": agent.description,
+                            "distribution": agent.distribution.label(),
+                            "importable": command.is_ok(),
+                            "problem": command.as_ref().err(),
+                            "command": command.as_ref().ok().map(|command| command.program.clone()),
+                            "args": command.as_ref().ok().map(|command| command.args.clone()),
+                            "env": command.as_ref().ok().map(|command| command.env.clone()),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": status::SCHEMA_VERSION,
+                        "query": query,
+                        "registry": {
+                            "agents": index.agents.len(),
+                            "skipped": index.skipped,
+                        },
+                        "matches": rows.len(),
+                        "agents": rows,
+                    }))?
+                );
+            } else {
+                let query_label = if query.trim().is_empty() {
+                    "(all)".to_string()
+                } else {
+                    format!("\"{}\"", sanitize::sanitize_single_line(&query))
+                };
+                println!(
+                    "ACP Registry: {} agents, {} skipped | query {}",
+                    index.agents.len(),
+                    index.skipped,
+                    query_label
+                );
+                if agents.is_empty() {
+                    println!("no matching agents");
+                }
+                for agent in agents {
+                    let name = sanitize::sanitize_single_line(&agent.name);
+                    match agent.command() {
+                        Ok(command) => {
+                            let preview = std::iter::once(command.program.as_str())
+                                .chain(command.args.iter().map(String::as_str))
+                                .map(|part| sanitize::sanitize_single_line(part))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            println!(
+                                "  {:<24} {:<10} {:<7} {} | {}",
+                                agent.id,
+                                agent.version,
+                                agent.distribution.label(),
+                                name,
+                                preview
+                            );
+                        }
+                        Err(problem) => {
+                            println!(
+                                "  {:<24} {:<10} {:<7} {} | not importable: {}",
+                                agent.id,
+                                agent.version,
+                                agent.distribution.label(),
+                                name,
+                                sanitize::sanitize_single_line(&problem)
+                            );
+                        }
+                    }
                 }
             }
             return Ok(());

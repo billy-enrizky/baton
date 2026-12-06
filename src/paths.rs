@@ -36,9 +36,8 @@ pub fn codex_global_home() -> PathBuf {
 
 pub fn cursor_global_home() -> PathBuf {
     if let Ok(cursor_home) = std::env::var("CURSOR_HOME") {
-        let trimmed = cursor_home.trim().to_string();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+        if !cursor_home.trim().is_empty() {
+            return PathBuf::from(cursor_home);
         }
     }
     dirs::home_dir()

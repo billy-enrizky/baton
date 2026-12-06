@@ -15131,12 +15131,7 @@ fn begin_issue_task(
             current_model: None,
         })
     };
-    state.thread.session_mode = state
-        .policy
-        .as_ref()
-        .and_then(|policy| policy.setting_string(crate::policy::SETTING_DEFAULT_MODE))
-        .and_then(crate::types::SessionMode::parse)
-        .unwrap_or(SessionMode::Single);
+    state.thread.session_mode = task_default_session_mode(state);
     state.thread.permission_mode = state.permission_mode;
     state.history.clear();
     state.queued_messages.clear();
@@ -17096,6 +17091,28 @@ fn retry_turn(
 
 fn effective_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
     crate::config::default_session_mode_with(&state.home, state.policy.as_ref())
+}
+
+/// `/task` keeps its single-harness fallback, but a locked or explicit default
+/// still wins over it.
+fn task_default_session_mode(state: &TuiState) -> crate::types::SessionMode {
+    if let Some(locked) = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.locked_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
+    {
+        return locked;
+    }
+    if let Some(configured) = crate::config::configured_session_mode(&state.home) {
+        return configured;
+    }
+    state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.setting_string(crate::policy::SETTING_DEFAULT_MODE))
+        .and_then(crate::types::SessionMode::parse)
+        .unwrap_or(SessionMode::Single)
 }
 
 fn effective_missed_run_policy(state: &TuiState) -> crate::config::MissedRunPolicy {
@@ -54498,6 +54515,28 @@ exit 1
         state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
         start_issue_task_with(&mut state, &store, 12, &gh);
         assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_command_uses_the_user_default_over_an_unlocked_policy() {
+        let (repo, gh) = task_repo();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(repo.path(), &store, Vec::new());
+        std::fs::write(
+            repo.path().join("config.json"),
+            r#"{"defaultMode":"single"}"#,
+        )
+        .unwrap();
+        let policy_path = repo.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"defaultMode":{"value":"orchestrate","locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        start_issue_task_with(&mut state, &store, 12, &gh);
+        assert_eq!(state.thread.session_mode, SessionMode::Single);
     }
 
     #[cfg(unix)]

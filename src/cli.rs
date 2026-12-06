@@ -727,6 +727,18 @@ pub fn login_command(provider: ProviderId) -> Option<Vec<&'static str>> {
     }
 }
 
+/// The browser step each harness owns during sign-in. The TUI names this in
+/// `/auth` and `/login`, so a subscription choice never hides the handoff.
+pub fn login_browser_note(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::Codex | ProviderId::Claude | ProviderId::Cursor | ProviderId::Antigravity => {
+            "opens browser"
+        }
+        ProviderId::Grok => "opens browser (loopback)",
+        ProviderId::OpenCode => "provider picker, then browser",
+    }
+}
+
 #[derive(Subcommand, Clone)]
 pub enum ProjectCommand {
     /// Register a directory as a project
@@ -1201,6 +1213,14 @@ mod tests {
             Some(vec!["opencode", "auth", "login"])
         );
         assert_eq!(login_command(ProviderId::Antigravity), None);
+        for provider in ProviderId::all() {
+            let note = login_browser_note(*provider);
+            assert!(note.contains("browser"), "{provider}: {note}");
+        }
+        assert_eq!(
+            login_browser_note(ProviderId::OpenCode),
+            "provider picker, then browser"
+        );
     }
 
     #[test]

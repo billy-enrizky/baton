@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod acp_registry;
 pub mod antigravity_profile;
 pub mod antigravity_usage;
 pub mod adapters;

@@ -923,6 +923,128 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
         .unwrap_or_default()
 }
 
+/// agy reports a provider failure as the only assistant text and still ends
+/// the turn normally. Match a whole-message notice so the turn fails and the
+/// user can retry instead of reading the notice as an answer.
+fn antigravity_failure_notice(text: &str) -> Option<&str> {
+    let notice = text.trim();
+    let body = notice.strip_prefix('\u{26a0}')?.strip_prefix(' ')?;
+    if notice.contains("\n\n") || notice.contains("\r\n\r\n") {
+        return None;
+    }
+    const NETWORK_ISSUE: &str =
+        "There was a network issue connecting to the server, please try again.";
+    if body == NETWORK_ISSUE {
+        return Some(notice);
+    }
+    let valid_code = |code: &str| {
+        code.bytes().all(|byte| byte.is_ascii_digit())
+            && code
+                .parse::<u32>()
+                .is_ok_and(|code| (400..=599).contains(&code) || (1..=16).contains(&code))
+    };
+    const RPC_STATUSES: [&str; 16] = [
+        "CANCELLED",
+        "UNKNOWN",
+        "INVALID_ARGUMENT",
+        "DEADLINE_EXCEEDED",
+        "NOT_FOUND",
+        "ALREADY_EXISTS",
+        "PERMISSION_DENIED",
+        "RESOURCE_EXHAUSTED",
+        "FAILED_PRECONDITION",
+        "ABORTED",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+        "INTERNAL",
+        "UNAVAILABLE",
+        "DATA_LOSS",
+        "UNAUTHENTICATED",
+    ];
+    for status in RPC_STATUSES {
+        let Some(rest) = body.strip_prefix(status) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix(" (code ") else {
+            continue;
+        };
+        let digits = rest
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>();
+        let Some(tail) = rest[digits.len()..].strip_prefix(')') else {
+            continue;
+        };
+        if !valid_code(&digits) {
+            continue;
+        }
+        if tail.is_empty() {
+            return Some(notice);
+        }
+        if let Some(after) = tail.strip_prefix(':') {
+            if after.is_empty()
+                || after.starts_with(' ')
+                || after.starts_with('\n')
+                || after.starts_with("\r\n")
+            {
+                return Some(notice);
+            }
+        }
+    }
+    for label in ["agent executor error", "failed to construct executor"] {
+        let Some(tail) = body.strip_prefix(label) else {
+            continue;
+        };
+        if tail.is_empty() {
+            return Some(notice);
+        }
+        if let Some(after) = tail.strip_prefix(':') {
+            if after.is_empty()
+                || after.starts_with(' ')
+                || after.starts_with('\n')
+                || after.starts_with("\r\n")
+            {
+                return Some(notice);
+            }
+        }
+    }
+    if let Some(tail) = body.strip_prefix("request failed (code ") {
+        if let Some((code, rest)) = tail.split_once(')') {
+            if valid_code(code) {
+                if let Some(after) = rest.strip_prefix(':') {
+                    if after.is_empty()
+                        || after.starts_with(' ')
+                        || after.starts_with('\n')
+                        || after.starts_with("\r\n")
+                    {
+                        return Some(notice);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tail) = body.strip_prefix("request failed with status ") {
+        if let Some((code, after)) = tail.split_once(':') {
+            if valid_code(code)
+                && (after.is_empty()
+                    || after.starts_with(' ')
+                    || after.starts_with('\n')
+                    || after.starts_with("\r\n"))
+            {
+                return Some(notice);
+            }
+        }
+    }
+    if let Some(tail) = body.strip_prefix("request failed with empty body (code ") {
+        if let Some(code) = tail.strip_suffix(')') {
+            if valid_code(code) {
+                return Some(notice);
+            }
+        }
+    }
+    None
+}
+
 fn handle_session_update(
     update: &Value,
     provider: &crate::types::ProviderKey,
@@ -1630,6 +1752,15 @@ impl BatonAdapter for AcpAdapter {
 
         match result {
             Ok(()) => {
+                if self.builtin == Some(ProviderId::Antigravity) {
+                    if let Some(notice) = antigravity_failure_notice(&final_text) {
+                        let error = anyhow::anyhow!(notice.to_string());
+                        let _ = emit.send(TurnEvent::TurnFailed {
+                            error: error.to_string(),
+                        });
+                        return Err(error);
+                    }
+                }
                 let _ = emit.send(TurnEvent::TurnCompleted {
                     final_text,
                     usage,
@@ -1660,11 +1791,11 @@ impl BatonAdapter for AcpAdapter {
 #[cfg(test)]
 mod tests {
     use super::{
-        antigravity_model_family, antigravity_question_prompts, antigravity_question_response,
-        approval_decision_or_cancel, handle_session_update, permission_choices,
-        pick_permission_option, question_answers_or_cancel, read_acp_client_text_file,
-        xai_question_prompts, xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES,
+        antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
+        antigravity_question_response, approval_decision_or_cancel, handle_session_update,
+        permission_choices, pick_permission_option, question_answers_or_cancel,
+        read_acp_client_text_file, xai_question_prompts, xai_question_response, AcpAdapter,
+        HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::types::{ApprovalDecision, QuestionAnswer, QuestionOption, QuestionPrompt};
     use serde_json::json;
@@ -1887,6 +2018,33 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.1.contains("under 8 MiB"), "{error:?}");
+    }
+
+    #[test]
+    fn antigravity_failure_notices_are_matched_only_as_a_whole_message() {
+        for notice in [
+            "\n\u{26a0} NOT_FOUND (code 404): Requested entity was not found.\n",
+            "\n\u{26a0} There was a network issue connecting to the server, please try again.\n",
+            "\u{26a0} INVALID_ARGUMENT (code 400): * GenerateContentRequest.tools[0].function_declarations[0].parameters: invalid schema",
+            "\u{26a0} failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            "\u{26a0} agent executor error: timeout",
+            "\u{26a0} request failed (code 429): quota",
+            "\u{26a0} request failed with status 503: unavailable",
+            "\u{26a0} request failed with empty body (code 500)",
+        ] {
+            assert!(antigravity_failure_notice(notice).is_some(), "{notice:?}");
+        }
+        for reply in [
+            "hello acp",
+            "The log contained \u{26a0} NOT_FOUND (code 404): Requested entity was not found.",
+            "\u{26a0} NOT_FOUND (code 404): Requested entity was not found.\n\nThis happens when the model handle expires.",
+            "```\n\u{26a0} NOT_FOUND (code 404): Requested entity was not found.\n```",
+            "> \u{26a0} INVALID_ARGUMENT (code 400): bad request",
+            "\u{26a0} not a provider failure",
+            "\u{26a0} NOT_FOUND (code 200): wrong range",
+        ] {
+            assert!(antigravity_failure_notice(reply).is_none(), "{reply:?}");
+        }
     }
 
     #[test]

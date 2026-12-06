@@ -1796,6 +1796,35 @@ fn policy_show_reports_the_installed_policy() {
 
 #[cfg(unix)]
 #[test]
+fn a_policy_can_refuse_remote_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let policy = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"allowRemote":false}}"#,
+    );
+    for args in [
+        vec!["serve"],
+        vec!["exec", "--ssh", "nowhere", "hi"],
+        vec!["host", "start"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+            .env("BATON_HOME", home.path())
+            .env("BATON_POLICY_FILE", &policy)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("Example Corp policy disables remote access"),
+            "{args:?}: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_provider_allowlist_refuses_exec_before_the_harness_starts() {
     use std::os::unix::fs::PermissionsExt;
 

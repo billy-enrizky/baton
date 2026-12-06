@@ -185,6 +185,8 @@ fn main_result(started: Instant) -> Result<()> {
             eprintln!("usage: baton exec [--ssh <host>] <prompt>");
             std::process::exit(2);
         }
+        let managed = baton::policy::load()?;
+        ensure_remote_allowed(managed.as_ref())?;
         let cwd_arg = cli
             .cwd
             .clone()
@@ -233,6 +235,8 @@ fn main_result(started: Instant) -> Result<()> {
         if prompt.trim().is_empty() {
             anyhow::bail!("usage: baton spawn [--ssh <host>] <task>");
         }
+        let managed = baton::policy::load()?;
+        ensure_remote_allowed(managed.as_ref())?;
         let cwd_arg = cli
             .cwd
             .clone()
@@ -260,6 +264,8 @@ fn main_result(started: Instant) -> Result<()> {
         if cli.host_id.is_some() {
             anyhow::bail!("--host-id cannot be combined with --ssh");
         }
+        let managed = baton::policy::load()?;
+        ensure_remote_allowed(managed.as_ref())?;
         let cwd_arg = cli
             .cwd
             .clone()
@@ -422,6 +428,14 @@ fn main_result(started: Instant) -> Result<()> {
                     "denied"
                 }
             );
+            println!(
+                "remote access | {}",
+                if loaded.allow_remote() {
+                    "enabled"
+                } else {
+                    "disabled"
+                }
+            );
             for (key, setting) in &loaded.policy.settings {
                 println!("setting | {key}={}", setting.value.display());
             }
@@ -429,6 +443,9 @@ fn main_result(started: Instant) -> Result<()> {
         return Ok(());
     }
     let policy = baton::policy::load()?;
+    if command_requires_remote(&command) {
+        ensure_remote_allowed(policy.as_ref())?;
+    }
     let serving = matches!(&command, cli::Commands::Serve { .. });
     let read_only_client = matches!(
         &command,
@@ -500,6 +517,14 @@ fn main_result(started: Instant) -> Result<()> {
                                     "allowed"
                                 } else {
                                     "denied"
+                                }
+                            );
+                            println!(
+                                "remote access | {}",
+                                if loaded.allow_remote() {
+                                    "enabled"
+                                } else {
+                                    "disabled"
                                 }
                             );
                             for (key, setting) in &loaded.policy.settings {
@@ -4974,6 +4999,30 @@ fn capped_permission_mode(
     policy.map(|policy| policy.cap(mode)).unwrap_or(mode)
 }
 
+fn ensure_remote_allowed(policy: Option<&baton::policy::LoadedPolicy>) -> Result<()> {
+    if let Some(reason) = policy.and_then(|policy| policy.remote_denial()) {
+        anyhow::bail!("{reason}");
+    }
+    Ok(())
+}
+
+fn command_requires_remote(command: &cli::Commands) -> bool {
+    match command {
+        cli::Commands::Serve { .. }
+        | cli::Commands::Attach { .. }
+        | cli::Commands::Grant { .. } => true,
+        cli::Commands::Host {
+            command: cli::HostCommand::Start { .. },
+        } => true,
+        cli::Commands::Mcp { http: Some(_), .. } => true,
+        cli::Commands::Exec { ssh: Some(_), .. }
+        | cli::Commands::Spawn { ssh: Some(_), .. }
+        | cli::Commands::Chat { ssh: Some(_) }
+        | cli::Commands::Worktrees { ssh: Some(_), .. } => true,
+        _ => false,
+    }
+}
+
 fn default_session_mode(home: &Path, policy: Option<&baton::policy::LoadedPolicy>) -> SessionMode {
     policy
         .and_then(|policy| policy.locked_string(baton::policy::SETTING_DEFAULT_MODE))
@@ -6147,6 +6196,38 @@ fn guard_draft_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_commands_are_identified_for_the_policy_gate() {
+        let parse = |args: &[&str]| {
+            let cli = cli::Cli::try_parse_from(args).unwrap();
+            command_requires_remote(cli.command.as_ref().unwrap())
+        };
+        assert!(parse(&["baton", "serve"]));
+        assert!(parse(&[
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=x"
+        ]));
+        assert!(parse(&["baton", "grant", "list"]));
+        assert!(parse(&["baton", "host", "start"]));
+        assert!(parse(&[
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "/tmp/token"
+        ]));
+        assert!(parse(&["baton", "exec", "--ssh", "nowhere", "hi"]));
+        assert!(parse(&["baton", "spawn", "--ssh", "nowhere", "hi"]));
+        assert!(parse(&["baton", "chat", "--ssh", "nowhere"]));
+        assert!(parse(&["baton", "worktrees", "--ssh", "nowhere", "--json"]));
+        assert!(!parse(&["baton", "host", "status"]));
+        assert!(!parse(&["baton", "status"]));
+        assert!(!parse(&["baton", "policy", "show"]));
+    }
 
     #[test]
     fn a_locked_default_mode_overrides_the_user_config() {

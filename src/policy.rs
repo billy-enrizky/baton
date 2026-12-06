@@ -104,6 +104,17 @@ pub struct Limits {
     /// Whether the remote surfaces are available. Absence means enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_remote: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Updates>,
+}
+
+/// Update policy. This version supports `auto` and `off`; a custom feed URL
+/// remains a separate release feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Updates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +203,24 @@ impl LoadedPolicy {
         })
     }
 
+    pub fn update_mode(&self) -> &str {
+        self.policy
+            .limits
+            .updates
+            .as_ref()
+            .and_then(|updates| updates.mode.as_deref())
+            .unwrap_or("auto")
+    }
+
+    pub fn update_denial(&self) -> Option<String> {
+        (self.update_mode() == "off").then(|| {
+            format!(
+                "{} policy disables updates; baton update is not available",
+                self.organization()
+            )
+        })
+    }
+
     /// The locked value for a known setting, if this policy enforces one.
     pub fn locked_setting(&self, key: &str) -> Option<&ManagedSetting> {
         self.policy
@@ -235,6 +264,7 @@ impl LoadedPolicy {
             }),
             "allowConfiguredAgents": self.configured_agents_allowed(),
             "allowRemote": self.allow_remote(),
+            "updates": { "mode": self.update_mode() },
             "settings": self
                 .policy
                 .settings
@@ -412,6 +442,16 @@ pub fn validate(policy: &Policy) -> Result<()> {
         }
     } else if policy.limits.allow_configured_agents.is_some() {
         bail!("policy allowConfiguredAgents requires allowedProviders");
+    }
+    if let Some(mode) = policy
+        .limits
+        .updates
+        .as_ref()
+        .and_then(|updates| updates.mode.as_deref())
+    {
+        if !matches!(mode, "auto" | "off") {
+            bail!("policy updates.mode must be auto or off");
+        }
     }
     for (key, setting) in &policy.settings {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
@@ -750,6 +790,33 @@ mod tests {
             .unwrap()
             .contains("policy disables remote access"));
         assert_eq!(loaded.summary_json()["allowRemote"], false);
+    }
+
+    #[test]
+    fn policy_can_disable_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "updates.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"mode":"off"}}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.update_mode(), "off");
+        assert!(loaded
+            .update_denial()
+            .unwrap()
+            .contains("policy disables updates"));
+        assert_eq!(loaded.summary_json()["updates"]["mode"], "off");
+
+        let bad = write(
+            root.path(),
+            "bad-updates.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"mode":"sometimes"}}}"#,
+        );
+        assert!(load_from(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("auto or off"));
     }
 
     #[test]

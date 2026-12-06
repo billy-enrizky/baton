@@ -1796,6 +1796,29 @@ fn policy_show_reports_the_installed_policy() {
 
 #[cfg(unix)]
 #[test]
+fn a_policy_can_refuse_update() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let policy = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"updates":{"mode":"off"}}}"#,
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .env("BATON_HOME", home.path())
+        .env("BATON_POLICY_FILE", &policy)
+        .args(["update"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Example Corp policy disables updates"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn a_policy_can_refuse_remote_commands() {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

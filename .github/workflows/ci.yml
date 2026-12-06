@@ -302,7 +302,7 @@ jobs:
           cat "$logs/cargo.log"
           [ "$cargo_status" -eq 0 ] && [ "$fmt_status" -eq 0 ]
       - name: Save incremental cache
-        if: github.event_name == 'workflow_dispatch' && steps.incremental-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.incremental-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: target/debug/incremental

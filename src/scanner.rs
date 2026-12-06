@@ -701,20 +701,15 @@ pub fn parse_grok_updates(
     model: Option<String>,
     cwd: Option<String>,
 ) -> Option<DiscoveredSession> {
-    let lines: Vec<&str> = contents
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    if lines.is_empty() || lines.len() > MAX_RECORDS {
-        return None;
-    }
     let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default();
     let cwd = cwd.filter(|directory| Path::new(directory).is_absolute());
     let mut messages: Vec<(String, String, String, bool)> = Vec::new();
+    let mut saw_line = false;
 
-    for line in lines {
+    for line in contents.lines().filter(|line| !line.trim().is_empty()) {
+        saw_line = true;
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
         };
@@ -752,6 +747,9 @@ pub fn parse_grok_updates(
         if messages.len() > MAX_MESSAGES {
             messages.remove(0);
         }
+    }
+    if !saw_line {
+        return None;
     }
     for message in &mut messages {
         message.1 = message.1.trim().to_string();
@@ -822,9 +820,13 @@ pub fn scan_grok_sessions(grok_home: &Path, limit: usize) -> Vec<DiscoveredSessi
         };
         let title = ["generated_title", "session_summary"]
             .iter()
-            .find_map(|key| summary.get(*key).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|title| !title.is_empty())
+            .find_map(|key| {
+                summary
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|title| !title.is_empty())
+            })
             .map(str::to_string);
         let model = summary
             .get("current_model_id")
@@ -1723,6 +1725,44 @@ fi
     }
 
     #[test]
+    fn grok_parser_accepts_a_long_chunk_stream() {
+        let mut records = vec![
+            json!({
+                "timestamp_us": 1_700_000_000_000_000_i64,
+                "params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Long stream"}}}
+            }),
+            json!({
+                "timestamp_us": 1_700_000_000_000_001_i64,
+                "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Complete"}}}
+            }),
+        ];
+        for index in 0..MAX_RECORDS {
+            records.push(json!({
+                "timestamp_us": 1_700_000_000_000_002_i64 + index as i64,
+                "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": format!("call-{index}")}}
+            }));
+        }
+        let contents = records
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let session = parse_grok_updates(
+            &contents,
+            Path::new("/sessions/probe/grok-long/updates.jsonl"),
+            1_700_000_000_000,
+            "grok-long",
+            Some("Long stream".to_string()),
+            Some("grok-4.6".to_string()),
+            Some("/work".to_string()),
+        )
+        .expect("a long stream with text messages remains importable");
+        assert_eq!(session.messages.len(), 2, "{:?}", session.messages);
+        assert_eq!(session.messages[0].text, "Long stream");
+        assert_eq!(session.messages[1].text, "Complete");
+    }
+
+    #[test]
     fn grok_scan_skips_forks_and_sessions_without_a_directory() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
@@ -1780,7 +1820,8 @@ fi
             fallback_dir.join("summary.json"),
             json!({
                 "info": {"id": "cwd-file"},
-                "generated_title": "cwd file",
+                "generated_title": "",
+                "session_summary": "cwd file summary",
                 "updated_at": "2023-11-14T22:13:23.000Z",
                 "current_model_id": "grok-4.6",
             })
@@ -1801,6 +1842,7 @@ fi
         assert_eq!(sessions.len(), 2, "{sessions:?}");
         assert_eq!(sessions[0].native_session_id, "cwd-file");
         assert_eq!(sessions[0].cwd.as_deref(), cwd.to_str());
+        assert_eq!(sessions[0].title, "cwd file summary");
         assert_eq!(sessions[1].native_session_id, "top-level");
         assert_eq!(sessions[1].cwd.as_deref(), cwd.to_str());
         assert_eq!(sessions[1].title, "top level prompt");

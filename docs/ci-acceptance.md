@@ -30,6 +30,9 @@ The next main push, run [47633126195](https://github.com/billy-enrizky/baton/act
 
 The new tail is Test (lib-1) at 78 seconds. Its Test step is 26 seconds, matching the other shards at 26 to 29 seconds, and it also runs the 13-second per-test timing pass and a 2-second artifact upload. Avoiding those on ordinary pushes is the next measured lever.
 
+The per-test timing map is now refreshed only by a `workflow_dispatch` run. A dispatch still installs pinned `cargo-nextest`, records the map, and uploads it; it is not a gate. The committed `ci/test-timings-lib.tsv` keeps filling the shards on every push. Run [47633415946](https://github.com/billy-enrizky/baton/actions/runs/47633415946) finished in 72 seconds with Changes 2, Build 38, Check 41, lib shards 37 to 55, integration 54, Windows 54, and Verify 5. The tail is now Test (lib-1) at 55 seconds and Test (integration) at 54 seconds; each pays about 27 seconds of setup and cache restore around a 26 to 34 second Test step. Sharding the integration targets and adding library legs are the next measured levers.
+
+
 ## 2026-12-06 Incremental build and test caches
 
 `Swatinem/rust-cache` sets `CARGO_INCREMENTAL=0`, so every test and build job recompiled the whole `baton` crate from scratch. The workflow now restores a separate incremental cache, enables `CARGO_INCREMENTAL=1` after the rust-cache restore, and saves the cache only from `main`. The library shards share one cache saved by `lib-1`; the integration job and the Build job each own their cache. PRs can restore a main cache but cannot save one.

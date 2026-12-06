@@ -203,7 +203,7 @@ Every editing turn leaves a checkpoint. `/rewind` restores the conversation and 
 
 ### 2.4 A complete git loop
 
-`/git` covers status, commit, push, pull request checks, opening a pull request, approving or requesting changes, and squash, merge-commit, or rebase merges. Every remote action has a preview and a recheck before it runs. Inside a task folder, `/git` first lists the checkouts with their branch and dirty state, and the chosen checkout gets the full git picker, so commit, push, and pull request actions run against that repository.
+`/git` covers status, commit, push, pull request checks, opening a pull request, approving or requesting changes, and squash, merge-commit, or rebase merges. Every remote action has a preview and a recheck before it runs. Inside a task folder, `/git` first lists the checkouts with their branch and dirty state, and the chosen checkout gets the full git picker, so commit, push, and pull request actions run against that repository. Press `p` in that picker to preview and ship every checkout: each changed checkout is committed, every checkout on the task branch is pushed to `origin`, and a failed step stops the rest with a report that names what shipped and what did not.
 
 ### 2.5 Agent-readable state
 
@@ -937,6 +937,7 @@ baton runs settle <run-id> --status <status> [--force] [--json]
 baton worktrees [--ssh <host>] [--json] [--run <id>]
 baton worktrees --clean [--force] [--run <id>] [--ssh <host>]
 baton worktrees create <title> --repo <path> [--repo <path>]... [--branch <name>] [--json] [--ssh <host>]
+baton worktrees ship <folder> [--json] [--ssh <host>]
 ```
 
 `--run-id` accepts a canonical UUID for an async start that must return the id before its row exists.
@@ -1054,7 +1055,7 @@ Each provider child has a recorded owner, PID, command line, and start time. Bat
 
 Add `--ssh <host>` to list, clean, or create on a remote host: the command runs through the remote Baton and the remote store, and the local process opens no store. The repository paths and the working directory are paths on the remote host.
 
-`baton worktrees create <title> --repo <path>...` creates one task folder with one checkout per repository, all on one branch. The checkouts live under `$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>`. Every source repository must be clean, and the branch must not already exist in any of them. A failure rolls back the checkouts and branches that call created; an interrupted folder keeps a `creating` marker so `baton worktrees --clean --force` can finish the removal. `/worktree <title> --repo <path> --repo <path>` creates the same folder and switches the thread into it, with the folder as the working directory. Each source repository's trusted `baton.json` setup runs in its own checkout, in marker order; a failed setup or an unreadable trust decision stops the sequence, and `baton worktrees create --json` reports one `setup` row per repository.
+`baton worktrees create <title> --repo <path>...` creates one task folder with one checkout per repository, all on one branch. The checkouts live under `$BATON_HOME/worktrees/<short-run>/<task-slug>/<repo-name>`. Every source repository must be clean, and the branch must not already exist in any of them. A failure rolls back the checkouts and branches that call created; an interrupted folder keeps a `creating` marker so `baton worktrees --clean --force` can finish the removal. `/worktree <title> --repo <path> --repo <path>` creates the same folder and switches the thread into it, with the folder as the working directory. Each source repository's trusted `baton.json` setup runs in its own checkout, in marker order; a failed setup or an unreadable trust decision stops the sequence, and `baton worktrees create --json` reports one `setup` row per repository. `baton worktrees ship <folder>` commits every checkout with changes and pushes the task branch to `origin` in every checkout, stopping at the first failure and reporting the rest as not run. `baton worktrees ship --json` reports one row per checkout.
 
 ### 14.5 Privacy
 

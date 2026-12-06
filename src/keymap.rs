@@ -209,12 +209,43 @@ pub fn from_config(config: &BTreeMap<String, String>) -> Result<Keymap, String> 
     Ok(keymap)
 }
 
-/// Loads the config map and resolves it. A malformed config or keymap returns
-/// the defaults plus one message for the picker; startup never fails on it.
-pub fn load(home: &std::path::Path) -> (Keymap, Option<String>) {
+/// Resolves the effective keymap from a policy base and the user overrides.
+/// The policy map is the starting point, so the user can change one action
+/// without repeating the rest.
+pub fn resolve(
+    base: Option<&BTreeMap<String, String>>,
+    overrides: &BTreeMap<String, String>,
+) -> Result<Keymap, String> {
+    let mut merged = base.cloned().unwrap_or_default();
+    merged.extend(
+        overrides
+            .iter()
+            .map(|(action, spec)| (action.clone(), spec.clone())),
+    );
+    from_config(&merged)
+}
+
+/// Loads the effective keymap. A locked policy ignores the user `keymap` map,
+/// so a rebind cannot take effect behind a read-only picker. A malformed map
+/// returns the defaults plus one message for the picker; startup never fails
+/// on it.
+pub fn load(
+    home: &std::path::Path,
+    policy: Option<&crate::policy::LoadedPolicy>,
+) -> (Keymap, Option<String>) {
     let file = crate::config::load_config_file(home).unwrap_or_default();
-    match from_config(&file.keymap) {
+    let base = policy.and_then(|policy| policy.keymap_bindings());
+    let locked = policy.is_some_and(|policy| policy.keymap_locked());
+    let empty = BTreeMap::new();
+    let overrides = if locked { &empty } else { &file.keymap };
+    match resolve(base, overrides) {
         Ok(keymap) => (keymap, None),
+        // A user override that collides with the policy base must not drop the
+        // rest of the base. Report the user error and keep the policy keymap.
+        Err(error) if !overrides.is_empty() => match resolve(base, &BTreeMap::new()) {
+            Ok(keymap) => (keymap, Some(error)),
+            Err(_) => (Keymap::default(), Some(error)),
+        },
         Err(error) => (Keymap::default(), Some(error)),
     }
 }
@@ -345,7 +376,7 @@ mod tests {
             r#"{"keymap":{"expand_diffs":"ctrl+x"}}"#,
         )
         .unwrap();
-        let (keymap, error) = load(home.path());
+        let (keymap, error) = load(home.path(), None);
         assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+x");
         assert!(error.is_none());
 
@@ -354,9 +385,75 @@ mod tests {
             r#"{"keymap":{"expand_diffs":"ctrl+c"}}"#,
         )
         .unwrap();
-        let (keymap, error) = load(home.path());
+        let (keymap, error) = load(home.path(), None);
         assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+t");
         assert!(error.unwrap().contains("ctrl+<letter>"));
+    }
+
+    fn policy(root: &std::path::Path, body: &str) -> crate::policy::LoadedPolicy {
+        let path = root.join("policy.json");
+        std::fs::write(&path, body).unwrap();
+        crate::policy::load_from(&path).unwrap()
+    }
+
+    #[test]
+    fn a_locked_policy_supplies_the_bindings_and_ignores_the_user_map() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"keymap":{"expand_diffs":"ctrl+x"}}"#,
+        )
+        .unwrap();
+        let loaded = policy(
+            home.path(),
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"expand_diffs":"ctrl+z"}}}}"#,
+        );
+
+        let (keymap, error) = load(home.path(), Some(&loaded));
+
+        assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+z");
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn a_colliding_user_override_keeps_the_policy_base_and_reports_the_error() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"keymap":{"command_palette":"ctrl+x"}}"#,
+        )
+        .unwrap();
+        let loaded = policy(
+            home.path(),
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"bindings":{"expand_diffs":"ctrl+x"}}}}"#,
+        );
+
+        let (keymap, error) = load(home.path(), Some(&loaded));
+
+        assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+x");
+        assert_eq!(spec(&keymap, "command_palette"), "ctrl+k");
+        assert!(error.unwrap().contains("bound"));
+    }
+
+    #[test]
+    fn an_unlocked_policy_is_a_base_that_a_user_override_can_extend() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"keymap":{"command_palette":"ctrl+v"}}"#,
+        )
+        .unwrap();
+        let loaded = policy(
+            home.path(),
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"bindings":{"expand_diffs":"ctrl+x"}}}}"#,
+        );
+
+        let (keymap, error) = load(home.path(), Some(&loaded));
+
+        assert_eq!(spec(&keymap, "expand_diffs"), "ctrl+x");
+        assert_eq!(spec(&keymap, "command_palette"), "ctrl+v");
+        assert_eq!(spec(&keymap, "open_terminal"), "ctrl+b");
+        assert!(error.is_none());
     }
 
     #[test]

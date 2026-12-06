@@ -1712,6 +1712,59 @@ fn policy_fixture(root: &Path, body: &str) -> std::path::PathBuf {
 
 #[cfg(unix)]
 #[test]
+fn policy_check_reports_a_locked_keymap() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let path = policy_fixture(
+        root.path(),
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{"locked":true,"bindings":{"expand_diffs":"ctrl+x"}}}}"#,
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", path.to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["keymap"]["locked"], true);
+    assert_eq!(value["keymap"]["bindings"]["expand_diffs"], "ctrl+x");
+
+    let text = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", path.to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains("keymap | locked"), "{text}");
+    assert!(text.contains("keymap binding | expand_diffs=ctrl+x"), "{text}");
+
+    let empty = root.path().join("empty.json");
+    std::fs::write(
+        &empty,
+        r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"keymap":{}}}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["policy", "check", empty.to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("must set locked or bindings"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn policy_check_accepts_and_refuses_a_file() {
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

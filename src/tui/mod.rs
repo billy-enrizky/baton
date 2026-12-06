@@ -1245,6 +1245,13 @@ enum Overlay {
         selected: usize,
         rows: Vec<TaskFolderGitRow>,
     },
+    ShipConfirm {
+        plan: Box<crate::task_folder_ship::ShipPlan>,
+        scroll: usize,
+    },
+    ShipReport {
+        scroll: usize,
+    },
     GitStatus {
         status: Box<crate::git_workflow::GitStatus>,
         scroll: usize,
@@ -1697,6 +1704,32 @@ struct SetupRun {
     lines: Vec<String>,
 }
 
+struct ShipRun {
+    request: u64,
+    name: String,
+    total: usize,
+    completed: usize,
+    running: bool,
+    status: Option<String>,
+    lines: Vec<String>,
+}
+
+enum ShipEvent {
+    Repo {
+        request: u64,
+        label: String,
+        status: crate::task_folder_ship::ShipStatus,
+        commit_sha: Option<String>,
+        remote: Option<String>,
+        error: Option<String>,
+    },
+    Done {
+        request: u64,
+        status: String,
+        audit_warning: Option<String>,
+    },
+}
+
 enum SetupEvent {
     Started {
         request: u64,
@@ -1954,6 +1987,10 @@ pub struct TuiState {
     /// A checkout selected inside a task folder. Git actions use this path
     /// instead of the thread root, which is not a repository.
     git_cwd: Option<std::path::PathBuf>,
+    ship_sender: std::sync::mpsc::Sender<ShipEvent>,
+    ship_receiver: std::sync::mpsc::Receiver<ShipEvent>,
+    ship_request: u64,
+    ship_run: Option<ShipRun>,
 }
 
 pub fn run_tui(
@@ -2018,6 +2055,7 @@ pub fn run_tui(
     let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+    let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::notifications(&home).bell;
     let (keymap, keymap_error) = crate::keymap::load(&home);
     let side_chat_of = store
@@ -2186,6 +2224,10 @@ pub fn run_tui(
         setup_request: 0,
         setup_run: None,
         git_cwd: None,
+        ship_sender,
+        ship_receiver,
+        ship_request: 0,
+        ship_run: None,
     };
     let visible_thread = state.thread.id.clone();
     let initial_thread = state.thread.clone();
@@ -2357,6 +2399,10 @@ pub fn run_tui(
         }
         while let Ok(event) = state.setup_receiver.try_recv() {
             apply_setup_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.ship_receiver.try_recv() {
+            apply_ship_event(&mut state, event);
             redraw = true;
         }
         if let Some(open) = state.pending_editor_open.take() {
@@ -11040,6 +11086,20 @@ fn handle_key(
                 selected = (selected + 1) % rows.len();
                 state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
             }
+            KeyCode::Char('p') => {
+                match crate::task_folder_ship::plan(std::path::Path::new(&state.thread.cwd)) {
+                    Ok(plan) => {
+                        state.overlay = Overlay::ShipConfirm {
+                            plan: Box::new(plan),
+                            scroll: 0,
+                        };
+                    }
+                    Err(error) => {
+                        state.notice = Some(git_line(&format!("ship: {error}")));
+                        state.overlay = Overlay::TaskFolderGitPicker { selected, rows };
+                    }
+                }
+            }
             KeyCode::Enter => match rows.get(selected) {
                 Some(row) if row.missing => {
                     state.notice = Some(git_line(&format!(
@@ -11055,6 +11115,42 @@ fn handle_key(
                 None => state.overlay = Overlay::None,
             },
             _ => state.overlay = Overlay::TaskFolderGitPicker { selected, rows },
+        },
+        Overlay::ShipConfirm { plan, mut scroll } => match key.code {
+            KeyCode::Esc => open_git_picker(state, store),
+            KeyCode::Up => {
+                scroll = scroll.saturating_add(5);
+                state.overlay = Overlay::ShipConfirm { plan, scroll };
+            }
+            KeyCode::Down => {
+                scroll = scroll.saturating_sub(5);
+                state.overlay = Overlay::ShipConfirm { plan, scroll };
+            }
+            KeyCode::Enter => {
+                let plan = *plan;
+                spawn_ship_run(state, store.clone(), plan);
+            }
+            _ => state.overlay = Overlay::ShipConfirm { plan, scroll },
+        },
+        Overlay::ShipReport { mut scroll } => match key.code {
+            KeyCode::Esc => {
+                if state.ship_run.as_ref().is_some_and(|run| run.running) {
+                    state.notice = Some("ship is still running".into());
+                    state.overlay = Overlay::ShipReport { scroll };
+                } else {
+                    state.ship_run = None;
+                    state.overlay = Overlay::None;
+                }
+            }
+            KeyCode::Up => {
+                scroll = scroll.saturating_add(5);
+                state.overlay = Overlay::ShipReport { scroll };
+            }
+            KeyCode::Down => {
+                scroll = scroll.saturating_sub(5);
+                state.overlay = Overlay::ShipReport { scroll };
+            }
+            _ => state.overlay = Overlay::ShipReport { scroll },
         },
         Overlay::GitPicker {
             mut selected,
@@ -20707,6 +20803,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 listing.row_count().min(10) + 6 + warning_lines
             }
             Overlay::TaskFolderGitPicker { rows, .. } => rows.len().min(10) + 4,
+            Overlay::ShipConfirm { plan, .. } => plan.repositories.len() + plan.skipped.len() + 7,
+            Overlay::ShipReport { .. } => 10,
             Overlay::GitPicker {
                 status, blocked, ..
             } => {
@@ -20982,6 +21080,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::TaskFolderGitPicker { selected, rows } => {
                 draw_task_folder_git_picker(frame, chunks[2], rows, *selected)
             }
+            Overlay::ShipConfirm { plan, scroll } => {
+                draw_ship_confirm(frame, chunks[2], plan, *scroll)
+            }
+            Overlay::ShipReport { scroll } => draw_ship_report(frame, chunks[2], state, *scroll),
             Overlay::GitPicker {
                 selected,
                 status,
@@ -23314,7 +23416,8 @@ fn draw_task_folder_git_picker(
     selected: usize,
 ) {
     let mut lines = vec![Line::styled(
-        "Git | task folder | choose a repository | ↑↓ select | enter open | esc close".to_string(),
+        "Git | task folder | choose a repository | ↑↓ select | enter open | p ship | esc close"
+            .to_string(),
         Style::default().fg(COLORS.muted),
     )];
     for (index, row) in rows.iter().enumerate() {
@@ -23350,6 +23453,90 @@ fn draw_task_folder_git_picker(
             "no checkouts in this task folder",
             Style::default().fg(COLORS.muted),
         ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_ship_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    plan: &crate::task_folder_ship::ShipPlan,
+    scroll: usize,
+) {
+    let mut lines = vec![
+        Line::styled(
+            "Ship | task folder | commits and pushes every checkout | enter run | esc cancel"
+                .to_string(),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!(
+                "branch {} | {} checkout(s) to ship | no pull request",
+                git_line(&plan.branch),
+                plan.repositories.len()
+            ),
+            Style::default().fg(COLORS.secondary),
+        ),
+    ];
+    for repo in &plan.repositories {
+        let detail = match &repo.commit {
+            Some(commit) => format!(
+                "{} file(s) | {}",
+                commit.files.len(),
+                git_line(&commit.message)
+            ),
+            None => "push only".to_string(),
+        };
+        lines.push(Line::styled(
+            format!(
+                "{} | {detail} | {}/{}",
+                git_line(&repo.label),
+                git_line(&repo.remote),
+                git_line(&repo.branch)
+            ),
+            Style::default().fg(COLORS.text),
+        ));
+    }
+    for (label, reason) in &plan.skipped {
+        lines.push(Line::styled(
+            format!("{} | skipped | {}", git_line(label), git_line(reason)),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let visible = area.height.saturating_sub(4) as usize;
+    let start = scroll.min(lines.len().saturating_sub(visible));
+    let visible_lines: Vec<Line> = lines.into_iter().skip(start).take(visible).collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(visible_lines).block(block), area);
+}
+
+fn draw_ship_report(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, scroll: usize) {
+    let Some(run) = state.ship_run.as_ref() else {
+        return;
+    };
+    let status = run
+        .status
+        .as_deref()
+        .unwrap_or(if run.running { "running" } else { "finished" });
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "ship | {} | {}/{} | {status} | ↑↓ scroll | esc close",
+            crate::sanitize::sanitize_single_line(&run.name),
+            run.completed,
+            run.total
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let visible = area.height.saturating_sub(2) as usize;
+    let max = run.lines.len().saturating_sub(visible);
+    let start = max.saturating_sub(scroll.min(max));
+    for line in run.lines.iter().skip(start).take(visible) {
+        lines.push(Line::styled(line.clone(), Style::default().fg(COLORS.text)));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -28057,6 +28244,198 @@ fn spawn_prepared_setups(
     });
 }
 
+fn ship_audit(
+    store: &Arc<Mutex<BatonStore>>,
+    home: &std::path::Path,
+    thread_id: &str,
+    action: crate::audit::AuditAction,
+    target: &str,
+    payload: serde_json::Value,
+) -> Option<String> {
+    let event = crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
+        Some(target),
+        Some(thread_id),
+        action,
+        &payload,
+    )
+    .ok()?;
+    store
+        .lock()
+        .unwrap()
+        .append_audit_event(&event)
+        .err()
+        .map(|error| error.to_string())
+}
+
+fn spawn_ship_run(
+    state: &mut TuiState,
+    store: Arc<Mutex<BatonStore>>,
+    plan: crate::task_folder_ship::ShipPlan,
+) {
+    if state.ship_run.as_ref().is_some_and(|run| run.running) {
+        state.notice = Some("another ship is still running".into());
+        return;
+    }
+    let request = state.ship_request.wrapping_add(1);
+    state.ship_request = request;
+    let name = plan
+        .folder
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| plan.folder.display().to_string());
+    let lines = plan
+        .skipped
+        .iter()
+        .map(|(label, reason)| {
+            format!(
+                "{} | skipped | {}",
+                crate::sanitize::sanitize_single_line(label),
+                crate::sanitize::sanitize_single_line(reason)
+            )
+        })
+        .collect::<Vec<_>>();
+    let total = plan.repositories.len();
+    state.ship_run = Some(ShipRun {
+        request,
+        name,
+        total,
+        completed: 0,
+        running: true,
+        status: None,
+        lines,
+    });
+    state.overlay = Overlay::ShipReport { scroll: 0 };
+    let sender = state.ship_sender.clone();
+    let home = state.home.clone();
+    let thread_id = state.thread.id.clone();
+    std::thread::spawn(move || {
+        let mut warnings: Vec<String> = Vec::new();
+        let results = crate::task_folder_ship::execute(&plan, |step| {
+            if let Some(sha) = step.commit_sha {
+                let files = step
+                    .repo
+                    .commit
+                    .as_ref()
+                    .map(|commit| commit.files.len())
+                    .unwrap_or(0);
+                if let Some(warning) = ship_audit(
+                    &store,
+                    &home,
+                    &thread_id,
+                    crate::audit::AuditAction::GitCommit,
+                    sha,
+                    serde_json::json!({
+                        "sha": sha,
+                        "files": files,
+                        "mode": "all changes",
+                    }),
+                ) {
+                    warnings.push(warning);
+                }
+            }
+            if step.pushed {
+                let target = format!("refs/heads/{}", step.repo.branch);
+                if let Some(warning) = ship_audit(
+                    &store,
+                    &home,
+                    &thread_id,
+                    crate::audit::AuditAction::GitPush,
+                    &target,
+                    serde_json::json!({
+                        "remote": step.repo.remote,
+                        "remote_branch": step.repo.branch,
+                        "branch": step.repo.branch,
+                        "head": step.head,
+                    }),
+                ) {
+                    warnings.push(warning);
+                }
+            }
+            let _ = sender.send(ShipEvent::Repo {
+                request,
+                label: step.repo.label.clone(),
+                status: step.status,
+                commit_sha: step.commit_sha.map(str::to_string),
+                remote: step
+                    .pushed
+                    .then(|| format!("{}/{}", step.repo.remote, step.repo.branch)),
+                error: step.error.map(str::to_string),
+            });
+        });
+        let status = crate::task_folder_ship::status(&results);
+        let _ = sender.send(ShipEvent::Done {
+            request,
+            status: status.to_string(),
+            audit_warning: if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("; "))
+            },
+        });
+    });
+}
+
+fn apply_ship_event(state: &mut TuiState, event: ShipEvent) {
+    let Some(run) = state.ship_run.as_mut() else {
+        return;
+    };
+    match event {
+        ShipEvent::Repo {
+            request,
+            label,
+            status,
+            commit_sha,
+            remote,
+            error,
+        } if request == run.request => {
+            let detail = match status {
+                crate::task_folder_ship::ShipStatus::CommittedAndPushed => {
+                    let sha = commit_sha.as_deref().unwrap_or_default();
+                    let sha = &sha[..12.min(sha.len())];
+                    format!("committed {sha} | pushed {}", remote.unwrap_or_default())
+                }
+                crate::task_folder_ship::ShipStatus::Pushed => {
+                    format!("pushed {}", remote.unwrap_or_default())
+                }
+                crate::task_folder_ship::ShipStatus::Skipped => {
+                    format!("skipped | {}", error.unwrap_or_default())
+                }
+                crate::task_folder_ship::ShipStatus::Failed => {
+                    format!("failed | {}", error.unwrap_or_default())
+                }
+                crate::task_folder_ship::ShipStatus::NotRun => "not run".to_string(),
+            };
+            run.lines.push(format!(
+                "{} | {detail}",
+                crate::sanitize::sanitize_single_line(&label)
+            ));
+            if matches!(
+                status,
+                crate::task_folder_ship::ShipStatus::CommittedAndPushed
+                    | crate::task_folder_ship::ShipStatus::Pushed
+                    | crate::task_folder_ship::ShipStatus::Failed
+            ) {
+                run.completed += 1;
+            }
+        }
+        ShipEvent::Done {
+            request,
+            status,
+            audit_warning,
+        } if request == run.request => {
+            run.running = false;
+            run.status = Some(status.clone());
+            if let Some(warning) = audit_warning {
+                run.lines.push(format!("audit warning: {warning}"));
+            }
+            state.notice = Some(format!("ship {status} | {} checkout(s)", run.total));
+        }
+        _ => {}
+    }
+}
+
 fn apply_setup_event(state: &mut TuiState, event: SetupEvent) {
     let Some(run) = state.setup_run.as_mut() else {
         return;
@@ -30409,6 +30788,7 @@ impl TuiState {
             || self.native_rewind_running
             || self.shell_running
             || self.setup_run.as_ref().is_some_and(|run| run.running)
+            || self.ship_run.as_ref().is_some_and(|run| run.running)
             || self.file_ref.loading
             || self.limits_refreshing.is_some()
             || matches!(
@@ -30991,6 +31371,30 @@ mod tests {
 
     /// Applies setup events until Done. A poll timeout is not fatal: a loaded
     /// test runner can schedule the setup thread late.
+    fn drain_ship_events(state: &mut TuiState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match state
+                .ship_receiver
+                .recv_timeout(std::time::Duration::from_millis(250))
+            {
+                Ok(event) => {
+                    let done = matches!(event, ShipEvent::Done { .. });
+                    apply_ship_event(state, event);
+                    if done {
+                        return;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    assert!(std::time::Instant::now() < deadline, "ship never finished");
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("ship event channel closed")
+                }
+            }
+        }
+    }
+
     fn drain_setup_events(state: &mut TuiState) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
@@ -31234,6 +31638,7 @@ mod tests {
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
         let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+        let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
         let slash_usage = store
             .lock()
             .unwrap()
@@ -31403,6 +31808,10 @@ mod tests {
             setup_request: 0,
             setup_run: None,
             git_cwd: None,
+            ship_sender,
+            ship_receiver,
+            ship_request: 0,
+            ship_run: None,
         }
     }
 
@@ -41911,6 +42320,124 @@ JSON
             .unwrap_or("")
             .contains("restore it with /worktrees r"));
         assert!(state.git_cwd.is_none());
+    }
+
+    #[test]
+    fn ship_command_commits_and_pushes_every_task_folder_checkout() {
+        let root = tempfile::tempdir().unwrap();
+        let source = |name: &str| {
+            let repo = root.path().join(name);
+            let bare = root.path().join(format!("{name}.git"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |cwd: &std::path::Path, args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            git(
+                root.path(),
+                &["init", "--bare", "-q", bare.to_str().unwrap()],
+            );
+            git(&repo, &["init", "-q", "-b", "main"]);
+            git(&repo, &["config", "user.email", "ship@test"]);
+            git(&repo, &["config", "user.name", "ship"]);
+            git(&repo, &["config", "commit.gpgsign", "false"]);
+            git(
+                &repo,
+                &["config", "core.hooksPath", root.path().to_str().unwrap()],
+            );
+            std::fs::write(repo.join("README.md"), format!("# {name}\n")).unwrap();
+            git(&repo, &["add", "."]);
+            git(&repo, &["commit", "-q", "-m", "init"]);
+            git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            git(&repo, &["push", "-q", "-u", "origin", "main"]);
+            (repo, bare)
+        };
+        let (first, first_bare) = source("first");
+        let (second, second_bare) = source("second");
+        let plan = crate::worktree::plan_task_folder(
+            &root.path().join("home"),
+            "run-1",
+            "Ship task",
+            &[first, second],
+            None,
+        )
+        .unwrap();
+        let record = crate::worktree::create_task_folder(plan).unwrap();
+        let first_checkout = std::path::PathBuf::from(&record.repositories[0].path);
+        std::fs::write(first_checkout.join("work.txt"), "work\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(std::path::Path::new(&record.path), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/git");
+        assert!(matches!(state.overlay, Overlay::TaskFolderGitPicker { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('p')));
+        let Overlay::ShipConfirm { plan, .. } = &state.overlay else {
+            panic!("expected the ship confirmation");
+        };
+        assert_eq!(plan.repositories.len(), 2);
+        assert!(plan.repositories[0].commit.is_some());
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Ship | task folder"), "{text}");
+        assert!(text.contains("commits and pushes every checkout"), "{text}");
+        assert!(text.contains("no pull request"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::ShipReport { .. }));
+        assert!(state.ship_run.as_ref().is_some_and(|run| run.running));
+        drain_ship_events(&mut state);
+
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("ship shipped"));
+        let lines = state
+            .ship_run
+            .as_ref()
+            .map(|run| run.lines.join("\n"))
+            .unwrap_or_default();
+        assert!(lines.contains("committed"), "{lines}");
+        assert!(lines.contains("pushed origin/"), "{lines}");
+        for bare in [&first_bare, &second_bare] {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    bare.to_str().unwrap(),
+                    "rev-parse",
+                    "--verify",
+                    &format!("refs/heads/{}", record.branch),
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", bare.display());
+        }
+        let audit = store.lock().unwrap().list_audit_events(20).unwrap();
+        assert!(
+            audit.iter().any(|event| event.action == "git.commit"
+                && event.actor == crate::audit::TUI_ACTOR),
+            "{audit:?}"
+        );
+        assert!(
+            audit
+                .iter()
+                .filter(|event| event.action == "git.push")
+                .count()
+                >= 2,
+            "{audit:?}"
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.ship_run.is_none());
     }
 
     #[test]

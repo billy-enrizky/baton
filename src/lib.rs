@@ -54,6 +54,7 @@ pub mod ssh_exec;
 pub mod status;
 pub mod store;
 pub mod sync;
+pub mod task_folder_ship;
 pub mod tasks;
 pub mod terminal;
 pub mod tui;

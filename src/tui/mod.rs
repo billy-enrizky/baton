@@ -1992,6 +1992,9 @@ pub struct TuiState {
     git_cwd: Option<std::path::PathBuf>,
     /// The worktree picker shows only the current project by default.
     worktree_project_only: bool,
+    /// The machine policy loaded at startup. A cap below the requested mode
+    /// clamps every mode change.
+    policy: Option<crate::policy::LoadedPolicy>,
     ship_sender: std::sync::mpsc::Sender<ShipEvent>,
     ship_receiver: std::sync::mpsc::Receiver<ShipEvent>,
     ship_request: u64,
@@ -2010,6 +2013,7 @@ pub fn run_tui(
     turn_event_receiver: std::sync::mpsc::Receiver<(String, TurnEvent)>,
     initial_prompt: Option<String>,
     permission_override: Option<PermissionMode>,
+    policy: Option<crate::policy::LoadedPolicy>,
     client_refusal: Option<String>,
 ) -> Result<()> {
     capability::require_interactive_terminal()?;
@@ -2031,7 +2035,14 @@ pub fn run_tui(
         .recent_slash_commands()
         .unwrap_or_default();
     let branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
-    let permission_mode = permission_override.unwrap_or(thread.permission_mode);
+    let requested_mode = permission_override.unwrap_or(thread.permission_mode);
+    let policy_clamped = policy
+        .as_ref()
+        .is_some_and(|policy| !policy.within_cap(requested_mode));
+    let permission_mode = match policy.as_ref() {
+        Some(policy) => policy.cap(requested_mode),
+        None => requested_mode,
+    };
     let goal = thread.goal.clone();
     let goal_paused = thread.goal_paused;
     let reconciled = if client_refusal.is_some() {
@@ -2230,6 +2241,7 @@ pub fn run_tui(
         setup_run: None,
         git_cwd: None,
         worktree_project_only: true,
+        policy,
         ship_sender,
         ship_receiver,
         ship_request: 0,
@@ -2241,6 +2253,20 @@ pub fn run_tui(
     hydrate_plans(&mut state, &visible_thread);
 
     let mut startup_notes = Vec::new();
+    if policy_clamped {
+        if let (Some(policy), Some(cap)) = (
+            state.policy.as_ref(),
+            state
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.max_permission_mode()),
+        ) {
+            startup_notes.push(format!(
+                "{} policy caps permission mode at {cap}",
+                policy.organization()
+            ));
+        }
+    }
     if let Some(refusal) = &client_refusal {
         startup_notes.push(refusal.clone());
     }
@@ -5495,10 +5521,11 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
-    state.permission_mode = thread.permission_mode;
+    state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
     state.goal_paused = thread.goal_paused;
     state.thread = thread.clone();
+    state.thread.permission_mode = state.permission_mode;
     state.git_cwd = None;
     restore_context(state, store, &thread);
     let guard = store.lock().unwrap();
@@ -8450,10 +8477,11 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
-    state.permission_mode = thread.permission_mode;
+    state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
     state.goal_paused = thread.goal_paused;
     state.thread = thread.clone();
+    state.thread.permission_mode = state.permission_mode;
     // Finish the archive write before taking the read guard. A lock taken in a
     // match or if-let scrutinee stays alive for the arm.
     let unarchived = thread.archived_at.is_some()
@@ -11433,8 +11461,11 @@ fn handle_key(
                     PermissionMode::Plan,
                 ];
                 if let Some(mode) = modes.get(selected) {
-                    state.apply_permission_mode(store, *mode);
-                    state.notice = Some(format!("permission mode: {mode}"));
+                    if state.set_permission_mode(store, *mode) {
+                        state.notice = Some(format!("permission mode: {mode}"));
+                    } else {
+                        state.overlay = Overlay::ModePicker { selected };
+                    }
                 }
             }
             _ => {
@@ -18573,8 +18604,9 @@ fn handle_command(
                 .map(String::as_str)
                 .and_then(PermissionMode::parse)
             {
-                state.apply_permission_mode(store, mode);
-                state.notice = Some(format!("permission mode: {mode}"));
+                if state.set_permission_mode(store, mode) {
+                    state.notice = Some(format!("permission mode: {mode}"));
+                }
             } else {
                 state.overlay = Overlay::ModePicker { selected: 0 };
             }
@@ -23997,22 +24029,46 @@ fn draw_git_push_confirm(
 
 fn draw_mode_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
     let modes = ["default", "acceptEdits", "bypassPermissions", "plan"];
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "permission mode | enter select | esc close",
-        Style::default().fg(COLORS.muted),
-    )];
+    let cap = state
+        .policy
+        .as_ref()
+        .and_then(|policy| policy.max_permission_mode());
+    let header = match (state.policy.as_ref(), cap) {
+        (Some(policy), Some(cap)) => format!(
+            "permission mode | {} policy caps at {cap} | enter select | esc close",
+            policy.organization()
+        ),
+        _ => "permission mode | enter select | esc close".to_string(),
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, mode) in modes.iter().enumerate() {
         let is_current = state.permission_mode.as_str() == *mode;
         let marker = if is_current { "●" } else { " " };
+        let managed = cap.is_some_and(|cap| {
+            PermissionMode::parse(mode).is_some_and(|mode| !mode.within_ceiling(cap))
+        });
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
+        } else if managed {
+            Style::default().fg(COLORS.warning)
         } else {
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(format!("{cursor} {marker} {mode}"), style));
+        let suffix = if managed {
+            format!(
+                " | managed cap {}",
+                cap.map(|cap| cap.as_str()).unwrap_or("default")
+            )
+        } else {
+            String::new()
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {marker} {mode}{suffix}"),
+            style,
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -31106,6 +31162,37 @@ impl TuiState {
         self.sync_active_tab();
     }
 
+    fn capped_permission(&self, mode: PermissionMode) -> PermissionMode {
+        self.policy
+            .as_ref()
+            .map(|policy| policy.cap(mode))
+            .unwrap_or(mode)
+    }
+
+    /// Applies a mode only when the machine policy allows it. A refused mode
+    /// leaves the current mode and the thread row unchanged.
+    fn set_permission_mode(
+        &mut self,
+        store: &Arc<Mutex<BatonStore>>,
+        mode: PermissionMode,
+    ) -> bool {
+        if let Some(policy) = self.policy.as_ref() {
+            if !policy.within_cap(mode) {
+                let cap = policy
+                    .max_permission_mode()
+                    .map(|cap| cap.as_str())
+                    .unwrap_or("default");
+                self.notice = Some(format!(
+                    "{} policy caps permission mode at {cap}; {mode} is not available",
+                    policy.organization()
+                ));
+                return false;
+            }
+        }
+        self.apply_permission_mode(store, mode);
+        true
+    }
+
     /// Keeps an unsaved draft's tab row current; stored threads reload from
     /// the database when a tab is switched back to.
     fn sync_active_tab(&mut self) {
@@ -32055,6 +32142,7 @@ mod tests {
             setup_run: None,
             git_cwd: None,
             worktree_project_only: true,
+            policy: None,
             ship_sender,
             ship_receiver,
             ship_request: 0,
@@ -42979,6 +43067,48 @@ exit 1
             }),
             "{audit:?}"
         );
+    }
+
+    #[test]
+    fn policy_caps_the_permission_mode_command_and_picker() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"default"}}"#,
+        )
+        .unwrap();
+        let policy = crate::policy::load_from(&path).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.policy = Some(policy);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/mode acceptEdits");
+        assert_eq!(state.permission_mode, PermissionMode::Default);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Example Corp policy caps permission mode at default"));
+
+        handle_command(&mut state, &store, &sender, "/mode plan");
+        assert_eq!(state.permission_mode, PermissionMode::Plan);
+
+        handle_command(&mut state, &store, &sender, "/mode");
+        assert!(matches!(state.overlay, Overlay::ModePicker { .. }));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("managed cap default"), "{text}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.permission_mode, PermissionMode::Plan);
+        assert!(matches!(state.overlay, Overlay::ModePicker { .. }));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("caps permission mode at default"));
     }
 
     #[test]

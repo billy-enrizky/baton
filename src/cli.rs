@@ -535,6 +535,11 @@ pub enum Commands {
         #[command(subcommand)]
         command: SecretCommand,
     },
+    /// Inspect or validate the machine policy
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     /// Set the default provider (used by exec and new threads)
     Default {
         provider: String,
@@ -875,6 +880,23 @@ pub enum WorktreesCommand {
     Pr {
         /// Task folder
         folder: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
+pub enum PolicyCommand {
+    /// Validate one policy file
+    Check {
+        file: PathBuf,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the installed policy and its source
+    Show {
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
@@ -2122,6 +2144,25 @@ mod tests {
                 ..
             }) => assert_eq!(folder, PathBuf::from("/tmp/task")),
             _ => panic!("expected worktrees pr"),
+        }
+    }
+
+    #[test]
+    fn policy_commands_parse() {
+        let cli =
+            Cli::try_parse_from(["baton", "policy", "check", "/tmp/p.json", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Policy {
+                command: PolicyCommand::Check { file, json: true },
+            }) => assert_eq!(file, PathBuf::from("/tmp/p.json")),
+            _ => panic!("expected policy check"),
+        }
+        let cli = Cli::try_parse_from(["baton", "policy", "show", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Policy {
+                command: PolicyCommand::Show { json: true },
+            }) => {}
+            _ => panic!("expected policy show"),
         }
     }
 

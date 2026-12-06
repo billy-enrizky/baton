@@ -13,7 +13,22 @@ Step timings from 47631733456: Build spent 20 seconds restoring the incremental 
 
 The workflow now removes the incremental restore, enable, report, and save steps from Check, Build, and Test. `Swatinem/rust-cache` keeps `CARGO_INCREMENTAL=0` and its compiled target cache, so dependencies are still restored. The recorded-time shard map, the per-shard floors, and the budget ratchets are unchanged.
 
-Keep-or-revert rule: keep the revert if the next main push finishes below the 104-second run above and its Build job finishes below 87 seconds. Revert if Build exceeds 87 seconds or the whole run exceeds 104 seconds. The next main push measurement is recorded here when it completes.
+Keep-or-revert rule: keep the revert if the next main push finishes below the 104-second run above and its Build job finishes below 87 seconds. Revert if Build exceeds 87 seconds or the whole run exceeds 104 seconds.
+
+The next main push, run [47633126195](https://github.com/billy-enrizky/baton/actions/runs/47633126195), finished in 92 seconds and Build took 48. The rule keeps the revert.
+
+| Job | With incremental caches, 47631733456 | After the revert, 47633126195 |
+|---|---:|---:|
+| Build | 87s | 48s |
+| Check | 45s | 34s |
+| Test (lib-1) | 79s | 78s |
+| Test (lib-2) | 79s | 49s |
+| Test (lib-3) | 76s | 60s |
+| Test (lib-4) | 73s | 46s |
+| Test (integration) | 82s | 55s |
+| Whole run | 104s | 92s |
+
+The new tail is Test (lib-1) at 78 seconds. Its Test step is 26 seconds, matching the other shards at 26 to 29 seconds, and it also runs the 13-second per-test timing pass and a 2-second artifact upload. Avoiding those on ordinary pushes is the next measured lever.
 
 ## 2026-12-06 Incremental build and test caches
 

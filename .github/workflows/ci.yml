@@ -645,17 +645,17 @@ jobs:
           path: ${{ runner.temp }}/test-timings.tsv
           retention-days: 30
       - name: Install cargo-nextest
-        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1'
+        if: github.event_name == 'workflow_dispatch' && matrix.shard == 'lib-1'
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960
         with:
           tool: nextest@0.9.152
       - name: Record per-test timings
-        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1'
+        if: github.event_name == 'workflow_dispatch' && matrix.shard == 'lib-1'
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/trusted-ci/record-nextest-timings.sh" "$RUNNER_TEMP/test-timings-lib.tsv"
       - name: Upload the per-test timing map
-        if: github.ref == 'refs/heads/main' && matrix.shard == 'lib-1'
+        if: github.event_name == 'workflow_dispatch' && matrix.shard == 'lib-1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: test-timings-lib-map

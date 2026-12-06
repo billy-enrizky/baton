@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove /sessions imports Claude, Cursor, and OpenCode sessions and opens them."""
+"""Prove /sessions imports Claude, Cursor, Grok, and OpenCode sessions."""
 
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ def main() -> int:
     home = root / "home"
     claude = root / "claude"
     cursor = root / "cursor"
+    grok = root / "grok"
     workdir = root / "project"
     home.mkdir()
     (claude / "projects" / "probe").mkdir(parents=True)
@@ -131,6 +132,56 @@ def main() -> int:
         )
         + "\n"
     )
+    grok_session = "probe-grok-session"
+    grok_dir = grok / "sessions" / "probe" / grok_session
+    grok_dir.mkdir(parents=True)
+    grok_time = "2026-12-01T11:00:00.000Z"
+    (grok_dir / "summary.json").write_text(
+        json.dumps(
+            {
+                "info": {"id": grok_session, "cwd": str(workdir)},
+                "session_summary": "grok probe prompt",
+                "generated_title": "grok probe prompt",
+                "created_at": grok_time,
+                "updated_at": grok_time,
+                "last_active_at": grok_time,
+                "current_model_id": "grok-4.6",
+                "num_messages": 2,
+                "num_chat_messages": 2,
+            }
+        )
+        + "\n"
+    )
+    grok_micros = 1796108400000000
+    (grok_dir / "updates.jsonl").write_text(
+        "".join(
+            json.dumps(record) + "\n"
+            for record in [
+                {
+                    "timestamp_us": grok_micros,
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"type": "text", "text": "grok probe prompt"},
+                        }
+                    },
+                },
+                {
+                    "timestamp_us": grok_micros + 1,
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "grok probe reply"},
+                        }
+                    },
+                },
+                {
+                    "timestamp_us": grok_micros + 2,
+                    "params": {"update": {"sessionUpdate": "turn_completed"}},
+                },
+            ]
+        )
+    )
     fake_opencode = root / "opencode"
     fake_opencode.write_text(
         "#!/bin/sh\n"
@@ -189,7 +240,13 @@ def main() -> int:
         env["EDITOR"] = "/bin/true"
         os.execvpe(
             str(binary),
-            [str(binary), "--cursor-home", str(cursor)],
+            [
+                str(binary),
+                "--cursor-home",
+                str(cursor),
+                "--grok-home",
+                str(grok),
+            ],
             env,
         )
 
@@ -208,7 +265,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("picker lists the session", wait_for_screen(master, "resume me from the picker", args.timeout, transcript, args.width, args.height)))
-        checks.append(("picker lists all three providers", wait_for_screen(master, "sessions (3)", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker lists all four providers", wait_for_screen(master, "sessions (4)", args.timeout, transcript, args.width, args.height)))
         checks.append(("picker names its actions", wait_for_screen(master, "enter import and open | esc close", args.timeout, transcript, args.width, args.height)))
         os.write(master, b"\x1b")
         time.sleep(0.2)
@@ -235,6 +292,14 @@ def main() -> int:
         os.write(master, b"\r")
         checks.append(("cursor import notice", wait_for_screen(master, "imported cursor", args.timeout, transcript, args.width, args.height)))
         checks.append(("cursor transcript", wait_for_screen(master, "cursor probe reply", args.timeout, transcript, args.width, args.height)))
+
+        type_text("/sessions grok")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("grok picker lists the session", wait_for_screen(master, "grok probe prompt", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\r")
+        checks.append(("grok import notice", wait_for_screen(master, "imported grok", args.timeout, transcript, args.width, args.height)))
+        checks.append(("grok transcript", wait_for_screen(master, "grok probe reply", args.timeout, transcript, args.width, args.height)))
     finally:
         try:
             os.write(master, b"\x03")

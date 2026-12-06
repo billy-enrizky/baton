@@ -1990,6 +1990,8 @@ pub struct TuiState {
     /// A checkout selected inside a task folder. Git actions use this path
     /// instead of the thread root, which is not a repository.
     git_cwd: Option<std::path::PathBuf>,
+    /// The worktree picker shows only the current project by default.
+    worktree_project_only: bool,
     ship_sender: std::sync::mpsc::Sender<ShipEvent>,
     ship_receiver: std::sync::mpsc::Receiver<ShipEvent>,
     ship_request: u64,
@@ -2227,6 +2229,7 @@ pub fn run_tui(
         setup_request: 0,
         setup_run: None,
         git_cwd: None,
+        worktree_project_only: true,
         ship_sender,
         ship_receiver,
         ship_request: 0,
@@ -9109,6 +9112,19 @@ fn handle_key(
                 KeyCode::Down | KeyCode::Char('j') => {
                     if !entries.is_empty() {
                         selected = (selected + 1) % entries.len();
+                    }
+                }
+                KeyCode::Char('p') => {
+                    state.worktree_project_only = !state.worktree_project_only;
+                    match load_worktree_picker(state, store) {
+                        Ok((next, next_shipped)) => {
+                            entries = next;
+                            shipped = next_shipped;
+                            selected = 0;
+                        }
+                        Err(error) => {
+                            state.notice = Some(format!("cannot list worktrees: {error}"));
+                        }
                     }
                 }
                 KeyCode::Enter => {
@@ -17128,12 +17144,29 @@ fn reopen_worktree_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
     }
 }
 
+/// The project identity root of the thread. A task folder has no single
+/// project, so its own picker stays unscoped.
+fn worktree_project_scope(state: &TuiState) -> Option<String> {
+    let cwd = std::path::Path::new(&state.thread.cwd);
+    if crate::worktree::read_task_folder(cwd).is_some() {
+        return None;
+    }
+    crate::worktree::project_identity_root(cwd).map(|root| root.to_string_lossy().to_string())
+}
+
 fn load_worktree_picker(
     state: &TuiState,
     store: &Arc<Mutex<BatonStore>>,
 ) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
     let mut entries = crate::worktree::list_managed(&state.home)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
+    if let Some(project) = worktree_project_scope(state) {
+        if state.worktree_project_only {
+            entries.retain(|entry| entry.projects.iter().any(|root| root == &project));
+        } else {
+            entries.sort_by_key(|entry| !entry.projects.iter().any(|root| root == &project));
+        }
+    }
     let shipped = store
         .lock()
         .unwrap()
@@ -21511,7 +21544,15 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 selected,
                 entries,
                 shipped,
-            } => draw_worktree_picker(frame, chunks[2], entries, shipped, *selected),
+            } => draw_worktree_picker(
+                frame,
+                chunks[2],
+                entries,
+                shipped,
+                *selected,
+                worktree_project_scope(state).as_deref(),
+                state.worktree_project_only,
+            ),
             Overlay::PlanView { scroll } => draw_plan_view(frame, chunks[2], state, *scroll),
             Overlay::ChangesView { scroll, turn } => {
                 draw_changes_view(frame, chunks[2], state, *scroll, *turn)
@@ -27536,22 +27577,43 @@ fn draw_worktree_picker(
     entries: &[crate::worktree::ManagedWorktree],
     shipped: &[String],
     selected: usize,
+    project: Option<&str>,
+    project_only: bool,
 ) {
     let width = area.width.saturating_sub(2) as usize;
+    let scope = match (project, project_only) {
+        (Some(project), true) => format!(
+            "project {} | p all",
+            std::path::Path::new(project)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| project.to_string())
+        ),
+        (Some(_), false) => "all projects | p project".to_string(),
+        (None, _) => "all projects".to_string(),
+    };
     let mut lines = vec![Line::styled(
         format!(
-            "worktrees | {} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close",
+            "worktrees | {} | {scope} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close",
             entries.len()
         ),
         Style::default().fg(COLORS.muted),
     )];
     if entries.is_empty() {
         lines.push(Line::styled(
-            "no managed worktrees",
+            if project.is_some() && project_only {
+                "no managed worktrees for this project"
+            } else {
+                "no managed worktrees"
+            },
             Style::default().fg(COLORS.text),
         ));
         lines.push(Line::styled(
-            "create one with /worktree <title> or baton worktrees create <title> --repo <path>",
+            if project.is_some() && project_only {
+                "press p to show every project, or create one with /worktree <title>"
+            } else {
+                "create one with /worktree <title> or baton worktrees create <title> --repo <path>"
+            },
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -31992,6 +32054,7 @@ mod tests {
             setup_request: 0,
             setup_run: None,
             git_cwd: None,
+            worktree_project_only: true,
             ship_sender,
             ship_receiver,
             ship_request: 0,
@@ -42940,6 +43003,86 @@ exit 1
         assert!(shipped.is_empty());
     }
 
+    #[test]
+    fn worktrees_picker_scopes_to_the_current_project_and_toggles_all() {
+        let home = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let init = |repo: &std::path::Path| {
+            let run = |args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(repo)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            };
+            run(&["init", "-q"]);
+            run(&["config", "user.email", "scope@test"]);
+            run(&["config", "user.name", "scope"]);
+            run(&["config", "commit.gpgsign", "false"]);
+            std::fs::write(repo.join("README.md"), "base\n").unwrap();
+            run(&["add", "."]);
+            run(&["commit", "-q", "-m", "init"]);
+        };
+        init(first.path());
+        init(second.path());
+        crate::worktree::create(home.path(), first.path(), "run-a", "first-task").unwrap();
+        crate::worktree::create(home.path(), second.path(), "run-b", "second-task").unwrap();
+        let folder = crate::worktree::plan_task_folder(
+            home.path(),
+            "run-c",
+            "Shared task",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        crate::worktree::create_task_folder(folder).unwrap();
+        let first_root = crate::worktree::project_identity_root(first.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = first.path().to_string_lossy().to_string();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|entry| entry.projects.iter().any(|root| root == &first_root)));
+        assert!(entries.iter().any(|entry| entry.task_folder.is_some()));
+        let text = buffer_lines(&render_state(&state, 140, 30)).join("\n");
+        assert!(text.contains("p all"), "{text}");
+        assert!(text.contains("project "), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('p')));
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker");
+        };
+        assert_eq!(entries.len(), 3);
+        assert!(
+            entries[0].projects.iter().any(|root| root == &first_root)
+                || entries[1].projects.iter().any(|root| root == &first_root)
+        );
+        let text = buffer_lines(&render_state(&state, 140, 30)).join("\n");
+        assert!(text.contains("all projects | p project"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('p')));
+        let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
+            panic!("expected the worktree picker");
+        };
+        assert_eq!(entries.len(), 2);
+    }
+
     fn init_restore_repo(path: &std::path::Path) {
         std::fs::create_dir_all(path).unwrap();
         let hooks = std::env::temp_dir().join("baton-tui-restore-no-hooks");
@@ -43176,7 +43319,7 @@ exit 1
 
         assert!(
             text.contains(
-                "worktrees | 1 | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close"
+                "worktrees | 1 | all projects | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close"
             ),
             "{text}"
         );

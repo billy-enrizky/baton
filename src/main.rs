@@ -143,6 +143,15 @@ fn main() {
 
 fn main_result(started: Instant) -> Result<()> {
     let cli = cli::Cli::parse();
+    if let Some(grok_home) = cli
+        .grok_home
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
+        // The Grok ACP child reads its session store from GROK_HOME. Keep the
+        // selected home on every spawned `grok` process, including resume.
+        std::env::set_var("GROK_HOME", grok_home);
+    }
     let cwd = cli
         .cwd
         .clone()

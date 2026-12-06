@@ -78,6 +78,7 @@ Budget rule, applied at every phase: Phase 1 uses three times a conservative col
 | Move to a self-hosted or paid larger runner | The 21-run post-`ba82720` window is p50 63.0 s and p95 79.0 s. The fixed ~11 s run start plus ~26 s setup and cache restore in `Test` is the gap to 60 s; a larger runner is the remaining measured lever, but no spend is approved. |
 | Disable Cargo incremental builds in the budget runner | Tried on 2026-11-27 with `CARGO_INCREMENTAL=0` in `ci/budget.sh`. The two post-change main pushes took Test 62 and 64 seconds against the prior 50, 58, 60, and 67 second series. The first run rebuilt without incremental data and the second run did not improve the median, so the change was reverted. |
 | Configure the official merge queue now | The repository is public but user-owned. Merge queue requires an organization owner; that is an ownership action, not a workflow change. |
+| Restore a separate incremental cache beside the rust-cache target | Tried on 2026-12-05 and reverted on 2026-12-06. Same-commit dispatch reruns dropped to 33 to 45 seconds, but real pushes paid 10 to 20 seconds to restore an 881 MB compressed archive and 8 to 11 seconds to save a 2.5 GB directory in every job. Build rose from 37 to 87 seconds and integration from 45 to 82 seconds against run 47586924955. The workflow now relies on the rust-cache target with `CARGO_INCREMENTAL=0`; the recorded-time shard map is unaffected |
 
 ## Current baseline
 

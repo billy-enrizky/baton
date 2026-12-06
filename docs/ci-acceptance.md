@@ -1,5 +1,20 @@
 # Baton CI acceptance record
 
+## 2026-12-06 Incremental cache revert
+
+The separate incremental caches helped same-commit dispatch reruns, where nothing recompiles. On real pushes they cost more than they saved. The Build archive was 881 MB compressed and 2.5 GB uncompressed, and every job paid to download it and save a new copy.
+
+| Run | Whole run | Build | lib-1 | lib-2 | lib-3 | lib-4 | integration | Check |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 47586924955, before the incremental caches | 100s | 37s | 75s | 60s | 57s | 62s | 45s | 44s |
+| 47631733456, with the incremental caches | 104s | 87s | 79s | 79s | 76s | 73s | 82s | 45s |
+
+Step timings from 47631733456: Build spent 20 seconds restoring the incremental cache and 11 seconds saving it; the lib-1 job spent 10 and 8 seconds; the integration job spent 18 and 10 seconds. The test jobs reported a 2.5 GB directory before the test and 2.8 GB after it.
+
+The workflow now removes the incremental restore, enable, report, and save steps from Check, Build, and Test. `Swatinem/rust-cache` keeps `CARGO_INCREMENTAL=0` and its compiled target cache, so dependencies are still restored. The recorded-time shard map, the per-shard floors, and the budget ratchets are unchanged.
+
+Keep-or-revert rule: keep the revert if the next main push finishes below the 104-second run above and its Build job finishes below 87 seconds. Revert if Build exceeds 87 seconds or the whole run exceeds 104 seconds. The next main push measurement is recorded here when it completes.
+
 ## 2026-12-06 Incremental build and test caches
 
 `Swatinem/rust-cache` sets `CARGO_INCREMENTAL=0`, so every test and build job recompiled the whole `baton` crate from scratch. The workflow now restores a separate incremental cache, enables `CARGO_INCREMENTAL=1` after the rust-cache restore, and saves the cache only from `main`. The library shards share one cache saved by `lib-1`; the integration job and the Build job each own their cache. PRs can restore a main cache but cannot save one.

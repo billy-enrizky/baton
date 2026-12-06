@@ -23457,6 +23457,22 @@ fn login_usage() -> String {
     format!("login <{providers}>")
 }
 
+/// The exact command and browser step a sign-in row names. The harness owns the
+/// window; Baton hands it the terminal and resumes after it exits.
+fn login_handoff(provider: ProviderId) -> String {
+    match crate::cli::login_command(provider) {
+        Some(command) => format!(
+            "{} | {}",
+            command.join(" "),
+            crate::cli::login_browser_note(provider)
+        ),
+        None => format!(
+            "ACP Google sign-in | {}",
+            crate::cli::login_browser_note(provider)
+        ),
+    }
+}
+
 /// Queues the harness sign-in for the event loop, which owns the terminal
 /// handle. Each harness runs its own login; Antigravity answers an ACP
 /// `authenticate` request named `oauth-personal`, which opens the browser.
@@ -24453,7 +24469,7 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
                 format!("missing {env_name}")
             }
         } else {
-            "harness login (browser when it asks)".to_string()
+            login_handoff(provider)
         };
         let mode_label = if is_api { "api" } else { "subscription" };
         let cursor = if index == selected { "❯" } else { " " };
@@ -24493,8 +24509,8 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     )];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let detail = match crate::cli::login_command(*provider) {
-            Some(command) => format!("run {} (browser when it asks)", command.join(" ")),
-            None => "ACP Google sign-in (opens browser)".to_string(),
+            Some(_) => format!("run {}", login_handoff(*provider)),
+            None => login_handoff(*provider),
         };
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -24968,7 +24984,7 @@ fn draw_auth_provider_picker(
                 format!("missing {env_name}")
             }
         } else {
-            "harness login (browser when it asks)".to_string()
+            login_handoff(provider)
         };
         let label = if is_api { "api" } else { "subscription" };
         let cursor = if index == selected { "❯" } else { " " };
@@ -46469,7 +46485,7 @@ JSON
         assert!(first.contains("billing mode | 1/12"), "{first}");
         assert!(first.contains("claude subscription"), "{first}");
         assert!(
-            first.contains("harness login (browser when it asks)"),
+            first.contains("claude subscription | claude auth login --claudeai | opens browser"),
             "{first}"
         );
         assert!(first.contains("cursor api"), "{first}");
@@ -48528,16 +48544,16 @@ JSON
             );
         }
         for command in [
-            "run claude auth login --claudeai (browser when it asks)",
-            "run codex login (browser when it asks)",
-            "run cursor-agent login (browser when it asks)",
-            "run grok login --oauth (browser when it asks)",
-            "run opencode auth login (browser when it asks)",
+            "run claude auth login --claudeai | opens browser",
+            "run codex login | opens browser",
+            "run cursor-agent login | opens browser",
+            "run grok login --oauth | opens browser (loopback)",
+            "run opencode auth login | provider picker, then browser",
         ] {
             assert!(text.contains(command), "{command} missing: {text}");
         }
         assert!(
-            text.contains("antigravity | ACP Google sign-in (opens browser)"),
+            text.contains("antigravity | ACP Google sign-in | opens browser"),
             "{text}"
         );
         assert!(text.contains("enter run"), "{text}");

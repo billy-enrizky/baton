@@ -61,6 +61,7 @@ pub enum AuditAction {
     ScheduleResume,
     ScheduleSkip,
     ScheduleTrigger,
+    LimitResume,
     ProjectTrust,
     ProjectUntrust,
     ProjectTerminalTrust,
@@ -102,6 +103,7 @@ impl AuditAction {
             AuditAction::ScheduleResume => "schedule.resume",
             AuditAction::ScheduleSkip => "schedule.skip",
             AuditAction::ScheduleTrigger => "schedule.trigger",
+            AuditAction::LimitResume => "resume.limit",
             AuditAction::ProjectTrust => "project.trust",
             AuditAction::ProjectUntrust => "project.untrust",
             AuditAction::ProjectTerminalTrust => "project.terminal_trust",
@@ -132,7 +134,9 @@ impl AuditAction {
             | AuditAction::ProjectTerminalTrust
             | AuditAction::ProjectTerminalUntrust
             | AuditAction::ProjectSetup => ADMIN_SCOPE,
-            AuditAction::TurnSubmit | AuditAction::ScheduleTrigger => OPERATE_SCOPE,
+            AuditAction::TurnSubmit
+            | AuditAction::ScheduleTrigger
+            | AuditAction::LimitResume => OPERATE_SCOPE,
             AuditAction::ApprovalDecide | AuditAction::QuestionAnswer => APPROVE_SCOPE,
             AuditAction::GitCommit
             | AuditAction::GitPush
@@ -396,6 +400,7 @@ mod tests {
         assert_eq!(AuditAction::MemoryClear.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::TurnSubmitRequest.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::ScheduleTrigger.scope(), OPERATE_SCOPE);
+        assert_eq!(AuditAction::LimitResume.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::ScheduleSkip.scope(), ADMIN_SCOPE);
         assert_eq!(AuditAction::ScheduleSkip.as_str(), "schedule.skip");
         assert_eq!(AuditAction::QueueAdd.scope(), OPERATE_SCOPE);

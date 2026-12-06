@@ -1500,6 +1500,13 @@ async fn execute_turn(
             thread.role,
         )
     };
+    let managed_policy = crate::policy::load()?;
+    if let Some(reason) = managed_policy
+        .as_ref()
+        .and_then(|policy| policy.provider_denial(&key))
+    {
+        anyhow::bail!("{reason}");
+    }
     // A built-in harness has config, profiles, and skill dispatch. A configured
     // agent supplies its own command, environment, and model, so those steps
     // are skipped rather than guessed.

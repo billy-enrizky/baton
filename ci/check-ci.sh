@@ -344,6 +344,24 @@ elsif File.file?(base_path)
       head_job = head_job.merge("steps" => without_windows_steps(head_job["steps"]))
       base_job = base_job.merge("steps" => without_windows_steps(base_job["steps"]))
     end
+    if name == "windows"
+      # The Windows job may move from a warned skip to a fail-closed setup.
+      # It must keep the cross-check command and must not keep an exit-0 skip.
+      windows_steps = Array(head_job["steps"])
+      windows_text = windows_steps.map { |step| step["run"].to_s }.join("\n")
+      fail!("CI013", "windows job lost the cross-check") unless windows_text.include?(WINDOWS_COMMAND)
+      if windows_steps.any? { |step| step["run"].to_s.lines.any? { |line| line.match?(/^\s*exit\s+0\s*$/) } }
+        fail!("CI013", "windows job still contains an exit-0 skip")
+      end
+      strip_windows = lambda do |steps|
+        Array(steps).reject do |step|
+          step["name"].to_s.start_with?("Windows cross-compiler", "Windows cross-check") ||
+            step["run"].to_s.include?(WINDOWS_COMMAND)
+        end
+      end
+      head_job = head_job.merge("steps" => strip_windows.call(windows_steps))
+      base_job = base_job.merge("steps" => strip_windows.call(base_job["steps"]))
+    end
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"

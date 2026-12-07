@@ -1887,6 +1887,16 @@ async fn execute_turn(
     });
     let adapter_result = adapter_guard.start_turn(input, session_ref, event_sender).await;
     let _ = forwarder.join();
+    // A provider that lost its saved conversation must not resume the same id
+    // on the next turn. Clear it here, before any later branch settles the turn.
+    if let Err(error) = &adapter_result {
+        if let Some(missing) = error.downcast_ref::<crate::adapters::ProviderSessionMissing>() {
+            let _ = store
+                .lock()
+                .unwrap()
+                .clear_provider_session(thread_id, &missing.provider);
+        }
+    }
 
     let tool_records = tools_slot.lock().unwrap().drain(..).collect::<Vec<_>>();
     if !tool_records.is_empty() {
@@ -4271,6 +4281,147 @@ mod tests {
             matches!(event, EngineEvent::TurnFinished { thread_id, ok: true, .. } if thread_id == &thread.id)
         })
         .await;
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_provider_session_is_cleared_before_the_next_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MissingThenComplete {
+            calls: AtomicUsize,
+            sessions: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl BatonAdapter for MissingThenComplete {
+            fn id(&self) -> crate::types::ProviderKey {
+                ProviderId::Codex.into()
+            }
+
+            fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
+                Arc::new(|| {})
+            }
+
+            async fn start_turn(
+                &mut self,
+                _input: TurnStartInput,
+                session: Option<crate::types::NativeSessionRef>,
+                emit: TurnEventSender,
+            ) -> Result<()> {
+                self.sessions
+                    .lock()
+                    .unwrap()
+                    .push(session.map(|session| session.native_session_id));
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let missing = crate::adapters::ProviderSessionMissing {
+                        provider: ProviderId::Codex.into(),
+                        session: "s-old".into(),
+                    };
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: missing.to_string(),
+                    });
+                    return Err(anyhow::Error::new(missing));
+                }
+                let _ = emit.send(TurnEvent::TurnCompleted {
+                    final_text: "fresh".into(),
+                    usage: None,
+                    native_session_id: Some("fresh-1".into()),
+                    rollout_path: None,
+                });
+                Ok(())
+            }
+
+            async fn dispose(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "missing".into(),
+                cwd: "/tmp/missing".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&thread.id, ProviderId::Codex, "s-old", None, None)
+            .unwrap();
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let adapter: SharedAdapter =
+            Arc::new(tokio::sync::Mutex::new(Box::new(MissingThenComplete {
+                calls: AtomicUsize::new(0),
+                sessions: sessions.clone(),
+            })));
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            std::path::PathBuf::from("/tmp"),
+            vec![adapter],
+            Vec::new(),
+            Vec::new(),
+            command_receiver,
+            event_sender,
+            turn_sender,
+        ));
+        let submit = |text: &str| EngineCommand::Submit {
+            thread_id: thread.id.clone(),
+            text: text.into(),
+            permission_mode: PermissionMode::Default,
+            skip_handoff: false,
+            expected_provider: None,
+            retry: false,
+            drain_queued: false,
+        };
+
+        command_sender.send(submit("first")).unwrap();
+        let failed = wait_engine_event(&event_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { thread_id, ok: false, .. } if thread_id == &thread.id)
+        })
+        .await;
+        assert!(
+            matches!(failed, EngineEvent::TurnFinished { error: Some(error), .. } if error.contains("lost its saved conversation")),
+            "the failure names the lost conversation"
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .is_none(),
+            "the missing session is cleared before the next turn"
+        );
+
+        command_sender.send(submit("second")).unwrap();
+        wait_engine_event(&event_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { thread_id, ok: true, .. } if thread_id == &thread.id)
+        })
+        .await;
+        assert_eq!(
+            *sessions.lock().unwrap(),
+            vec![Some("s-old".to_string()), None]
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_provider_session(&thread.id, ProviderId::Codex)
+                .unwrap()
+                .unwrap()
+                .native_session_id,
+            "fresh-1"
+        );
         command_sender.send(EngineCommand::Quit).unwrap();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
     }

@@ -1329,14 +1329,14 @@ fn live_remote_heads(
 // fork can inherit that write handle until it execs. Only test builds retry
 // that transient ETXTBSY; a production spawn gets one attempt.
 #[cfg(not(test))]
-fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
+pub(crate) fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
     command
         .spawn()
         .with_context(|| format!("cannot run {label}"))
 }
 
 #[cfg(test)]
-fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
+pub(crate) fn spawn_child(command: &mut Command, label: &str) -> Result<Child> {
     let mut attempts = 0;
     loop {
         match command.spawn() {

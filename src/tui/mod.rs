@@ -57585,6 +57585,20 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &sender, "/projects");
+        let mut selected_project = false;
+        for _ in 0..8 {
+            if let Overlay::ProjectsPicker { selected, projects } = &state.overlay {
+                if projects
+                    .get(*selected)
+                    .is_some_and(|project| project.root == root)
+                {
+                    selected_project = true;
+                    break;
+                }
+            }
+            handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        }
+        assert!(selected_project, "the project row was not selected");
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
             screen.contains("trust: untrusted | 1 setup command"),

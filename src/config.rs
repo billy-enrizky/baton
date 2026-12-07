@@ -57,6 +57,15 @@ impl ApiSource {
 pub struct ProviderAuthFile {
     pub mode: Option<AuthMode>,
     pub api_key: Option<String>,
+    /// The OS keychain account that holds this entry's API key. When present,
+    /// it wins the inline key and the config file carries no secret.
+    #[serde(
+        default,
+        rename = "apiKeyKeychain",
+        alias = "api_key_keychain",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_keychain: Option<String>,
     /// Where baton reads the key. The child still receives the harness-native
     /// variable, for example `GEMINI_API_KEY` for Antigravity.
     #[serde(default, alias = "apiKeyEnv", alias = "api_key_env")]
@@ -86,6 +95,7 @@ impl std::fmt::Debug for ProviderAuthFile {
         f.debug_struct("ProviderAuthFile")
             .field("mode", &self.mode)
             .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("api_key_keychain", &self.api_key_keychain)
             .field("api_key_env", &self.api_key_env)
             .field("api_base_url", &self.api_base_url)
             .field("api_source", &self.api_source)
@@ -943,6 +953,8 @@ pub struct EffectiveConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKeySource {
     ConfigFile,
+    /// A key stored in the OS keychain and named by `apiKeyKeychain`.
+    Keychain,
     HarnessConfig,
     Environment,
     /// A key supplied by the saved API recipe's `apiEnv` map.
@@ -954,6 +966,7 @@ impl ApiKeySource {
     pub fn as_str(self) -> &'static str {
         match self {
             ApiKeySource::ConfigFile => "config-file",
+            ApiKeySource::Keychain => "keychain",
             ApiKeySource::HarnessConfig => "harness-config",
             ApiKeySource::Environment => "environment",
             ApiKeySource::Recipe => "recipe",
@@ -1388,6 +1401,11 @@ fn resolve_provider_config_with_source_and_profile(
         })
         .unwrap_or(AuthMode::Subscription);
 
+    let keychain_key = file_provider
+        .as_ref()
+        .and_then(|auth| auth.api_key_keychain.as_deref())
+        .and_then(crate::keychain::load_cached)
+        .filter(|key| !key.trim().is_empty());
     let file_key = file_provider
         .as_ref()
         .and_then(|auth| auth.api_key.clone())
@@ -1396,7 +1414,9 @@ fn resolve_provider_config_with_source_and_profile(
     let env_key = std::env::var(&env_key_name)
         .ok()
         .filter(|key| !key.trim().is_empty());
-    let (api_key, key_source) = if file_key.is_some() {
+    let (api_key, key_source) = if keychain_key.is_some() {
+        (keychain_key, ApiKeySource::Keychain)
+    } else if file_key.is_some() {
         (file_key, ApiKeySource::ConfigFile)
     } else if harness_key.is_some() {
         (harness_key, ApiKeySource::HarnessConfig)
@@ -2061,6 +2081,46 @@ mod tests {
         let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
+    }
+
+    #[test]
+    fn a_keychain_account_wins_the_inline_key_and_reports_its_source() {
+        let home = tempfile::tempdir().unwrap();
+        let account = "codex-keychain-test";
+        crate::keychain::remember_for_test(account, Some("keychain-secret-value"));
+        std::fs::write(
+            config_path(home.path()),
+            format!(
+                r#"{{"codex":{{"mode":"api","apiKeyKeychain":"{account}","api_key":"inline-secret-value"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Keychain);
+        assert!(secret.key_present);
+        assert!(!format!("{secret:?}").contains("keychain-secret-value"));
+        assert!(!format!("{secret:?}").contains("inline-secret-value"));
+        crate::keychain::forget_for_test(account);
+    }
+
+    #[test]
+    fn a_missing_keychain_account_reports_no_key() {
+        let home = tempfile::tempdir().unwrap();
+        let account = "codex-keychain-missing-test";
+        crate::keychain::remember_for_test(account, None);
+        std::fs::write(
+            config_path(home.path()),
+            format!(
+                r#"{{"codex":{{"mode":"api","apiKeyKeychain":"{account}","apiKeyEnv":"BATON_TEST_ABSENT_KEYCHAIN_KEY"}}}}"#
+            ),
+        )
+        .unwrap();
+
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Missing);
+        assert!(!secret.key_present);
+        crate::keychain::forget_for_test(account);
     }
 
     #[test]

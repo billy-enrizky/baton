@@ -836,7 +836,7 @@ The socket request writes a `turn.submit_request` audit row named by the grant b
 
 `--approvals` lists pending approval requests. Add `--thread <id>` to filter the list. `--respond <request> --choice <choice>` answers one with the `approve` scope and writes an `approval.decide` row named by the grant. A wrong or already answered request answers `not_found`. A repeated key returns the stored answer with `replayed` set.
 
-`--questions` lists pending question requests. `--answer <request> --answers '<json>'` answers one with the `approve` scope. Prefix a value with `@` to read a file. The JSON object maps each prompt id to a string or an array of strings. A question answer writes a `question.answer` row named by the grant and records option labels and counts only, never custom text.
+`--questions` lists pending question requests. `--answer <request> --answers '<json>'` answers one with the `approve` scope. Prefix a value with `@` to read a file. A file may be UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM, so a PowerShell 5.1 export works without conversion. The JSON object maps each prompt id to a string or an array of strings. A question answer writes a `question.answer` row named by the grant and records option labels and counts only, never custom text.
 
 The local socket and attach are available on macOS and Linux. Windows uses `baton serve --stdio`.
 
@@ -868,7 +868,7 @@ baton --limit <n>                 # list or output limit
 baton --dry-run                   # inspect without running a turn
 ```
 
-`--plan` is the read-only permission mode, `--plan-file` feeds a plan to orchestration, and `/plan` shows the plan a harness reported.
+`--plan` is the read-only permission mode, `--plan-file` feeds a plan to orchestration, and `/plan` shows the plan a harness reported. Plan files, policy files, and custom command markdown accept UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM.
 
 ```sh
 baton                              # fresh session

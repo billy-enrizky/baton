@@ -438,7 +438,9 @@ pub fn load_from(path: &Path) -> Result<LoadedPolicy> {
     }
     let bytes = std::fs::read(path)
         .with_context(|| format!("cannot read policy file {}", path.display()))?;
-    let policy: Policy = serde_json::from_slice(&bytes)
+    let text = crate::text_input::decode(&bytes)
+        .with_context(|| format!("invalid policy text in {}", path.display()))?;
+    let policy: Policy = serde_json::from_str(&text)
         .with_context(|| format!("invalid policy JSON in {}", path.display()))?;
     validate(&policy)?;
     let fingerprint = Sha256::digest(&bytes)
@@ -648,6 +650,22 @@ mod tests {
             r#"{"schemaVersion":1,"organization":"Example Corp","limits":{"maxPermissionMode":"root"}}"#,
         );
         assert!(load_from(&cap).unwrap_err().to_string().contains("unknown"));
+    }
+
+    #[test]
+    fn policy_accepts_a_utf16_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policy.json");
+        let body = r#"{"schemaVersion":1,"organization":"Example Corp","limits":{}}"#;
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in body.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let loaded = load_from(&path).unwrap();
+
+        assert_eq!(loaded.organization(), "Example Corp");
     }
 
     #[test]

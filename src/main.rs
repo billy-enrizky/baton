@@ -4651,17 +4651,7 @@ fn run_attach(
         if messages || follow || after != 0 {
             anyhow::bail!("--answer cannot be combined with --messages, --follow, or --after");
         }
-        let raw = answers.ok_or_else(|| anyhow::anyhow!("--answer needs --answers"))?;
-        let raw = match raw.strip_prefix('@') {
-            Some(path) => std::fs::read_to_string(path)
-                .with_context(|| format!("read answers from {path}"))?,
-            None => raw,
-        };
-        let answers: Value =
-            serde_json::from_str(&raw).context("--answers is not a JSON object")?;
-        if !answers.is_object() {
-            anyhow::bail!("--answers must be a JSON object mapped by prompt id");
-        }
+        let answers = parse_answers(answers)?;
         let key = idempotency_key
             .as_deref()
             .filter(|key| !key.trim().is_empty())
@@ -6236,9 +6226,40 @@ fn guard_draft_thread(
     }))
 }
 
+/// Reads `--answers` from a literal or an `@file`, which may be UTF-16 text
+/// saved by Windows PowerShell.
+fn parse_answers(answers: Option<String>) -> Result<Value> {
+    let raw = answers.ok_or_else(|| anyhow::anyhow!("--answer needs --answers"))?;
+    let raw = match raw.strip_prefix('@') {
+        Some(path) => baton::text_input::read(std::path::Path::new(path))
+            .with_context(|| format!("read answers from {path}"))?,
+        None => raw,
+    };
+    let answers: Value = serde_json::from_str(&raw).context("--answers is not a JSON object")?;
+    if !answers.is_object() {
+        anyhow::bail!("--answers must be a JSON object mapped by prompt id");
+    }
+    Ok(answers)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_accept_a_utf16_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("answers.json");
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in "{\"features\":[\"CI\"]}".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let answers = parse_answers(Some(format!("@{}", path.display()))).unwrap();
+
+        assert_eq!(answers["features"][0], "CI");
+    }
 
     #[test]
     fn remote_commands_are_identified_for_the_policy_gate() {

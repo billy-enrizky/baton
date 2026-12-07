@@ -21853,7 +21853,7 @@ fn discover_custom_commands(home: &std::path::Path, cwd: &str) -> Vec<CustomComm
                 if path.extension().and_then(|ext| ext.to_str()) == Some("md") {
                     if let (Some(name), Ok(contents)) = (
                         path.file_stem().and_then(|name| name.to_str()),
-                        std::fs::read_to_string(&path),
+                        crate::text_input::read(&path),
                     ) {
                         let (label, template) = command_frontmatter(&contents);
                         commands.insert(
@@ -60647,6 +60647,31 @@ exit 1
             background_state.background_runs[&background.id].streaming_text,
             "FALLBACK TEXT\nFALLBACK TWO"
         );
+    }
+
+    #[test]
+    fn a_utf16_custom_command_is_discovered() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude").join("commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "My label\n\ntemplate text";
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in body.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(dir.join("demo.md"), bytes).unwrap();
+
+        let commands = discover_custom_commands(
+            home.path(),
+            cwd.path().to_str().expect("temporary path is UTF-8"),
+        );
+
+        let command = commands
+            .iter()
+            .find(|command| command.name == "/demo")
+            .expect("command discovered");
+        assert!(command.template.contains("template text"));
     }
 
     #[test]

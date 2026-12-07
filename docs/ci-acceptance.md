@@ -1,8 +1,39 @@
+# Baton CI acceptance record
+
+Status of record: 2026-12-07. Sections dated before this status are historical.
+Where a historical section conflicts with this status, this status wins. Do not
+infer a current number from a historical table.
+
+## 2026-12-07 status of record
+
+- Branch protection requires `Verify` and `Windows cross-check`. A failed
+  Windows job now blocks a merge even though `Verify` still does not inspect
+  `needs.windows.result`. The formal admission model omits `windows`; the
+  required check is the enforcement today.
+- Windows can still report success with a warning when apt cannot install
+  `gcc-mingw-w64-x86-64`. That explicit skip is an open gap, not a covered
+  target.
+- The 2026-11-24 p50/p95 table is a historical window. The current code-PR
+  samples are 76 seconds (run 47798783909) and 78 seconds (run 47799549231);
+  the post-change 100-run acceptance window is open. The one-minute p50 claim
+  is not currently proven.
+- The docs and ledger path measured 39 seconds on run 47802573084.
+- The integration matrix has 20 targets: 11 in `integration-1` and 9 in
+  `integration-2`. The committed inventory floors 154 and 96 still reflect the
+  earlier 18-target split; refreshing them is an open gate task.
+- The current workflow saves the rustup cache and the lint cache in Check. The
+  Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
+  `lib-1` through `lib-4`; it never runs. The cache paragraph below is
+  historical.
+- Open gaps: post-change p50 window, crate-split implementation contract,
+  Windows apt skip, integration floor refresh, and the historical status/cache
+  cleanup.
+
 ## 2026-12-06 Integration shard split
 
 The single integration job was the pull-request tail: 51 seconds on PR 47715413172 while Build took 45, so the run finished at 65 seconds. The six pull-request runs before the split took 65, 71, 72, 74, 79, and 80 seconds, a 73-second median.
 
-The 18 integration targets now run as two matrix shards, balanced by source size and binary count at nine targets each. Each shard names its targets explicitly, keeps one cargo build and run, and has its own inventory floor. The floors are 154 and 96, the Linux counts from run 47718030601, and they sum above the existing 213 aggregate floor. The workflow guard accepted the matrix change without any step, runner, timeout, or needs change.
+The matrix now has 20 integration targets: 11 in `integration-1` and 9 in `integration-2`. At the time of the original split it had 18 targets, nine per shard. Each shard names its targets explicitly, keeps one cargo build and run, and has its own inventory floor. The floors are 154 and 96, the Linux counts from run 47718030601; they predate the two later targets and are open for refresh.
 
 | Job | Before, PR 47715413172 | First cold main, 47718030601 | Warm dispatch, 47718223360 |
 |---|---:|---:|---:|
@@ -13,13 +44,13 @@ The 18 integration targets now run as two matrix shards, balanced by source size
 | Integration-2 | not present | 81s | 43s |
 | Whole run | 65s | 101s | 90s |
 
-A new matrix key is cold until main saves its cache, so the first main push paid one cold dependency build in each shard. The warm dispatch restores those caches: integration-1 is 38 seconds and integration-2 is 43, both below the 51-second single job and at or below Build. The dispatch also runs the per-test timing pass and artifact upload on lib-1, so its 75 seconds is not a pull-request number; ordinary pull requests skip that pass.
+A new matrix key is cold until main saves its cache, so the first main push paid one cold dependency build in each shard. The warm dispatch restores those caches: integration-1 is 38 seconds and integration-2 is 43, both below the 51-second single job. Integration-2 is above the 41-second warm Build. The dispatch also runs the per-test timing pass and artifact upload on lib-1, so its 75 seconds is not a pull-request number; ordinary pull requests skip that pass.
 
 Five warm pull requests measured the split: [47718503828](https://github.com/billy-enrizky/baton/actions/runs/47718503828), [47718791014](https://github.com/billy-enrizky/baton/actions/runs/47718791014), [47718977272](https://github.com/billy-enrizky/baton/actions/runs/47718977272), [47722752950](https://github.com/billy-enrizky/baton/actions/runs/47722752950), and [47726461807](https://github.com/billy-enrizky/baton/actions/runs/47726461807). They finished in 69, 75, 68, 74, and 78 seconds, a 74-second median against the 73-second pre-split median. Their longest integration shard was 44, 47, 52, 52, and 49 seconds, a 49-second median against the 51-second single job. The library shards were the longest job in three runs at 56 to 57 seconds.
 
 Decision: keep the split. The five-run integration median is 49 seconds, below the 51-second single-job baseline, so the integration targets have left the critical path. The whole-run median did not improve, 74 against 73, because the tail moved to the four library shards and the fixed job setup; the split is kept for the integration stage and as the base for the next lever, not for a whole-run win. The 65-second whole run and the one-minute median remain open. The remaining no-spend tail is the library shard compile, about 20 seconds per shard in front of a 5-second run, plus the fixed job setup. A larger runner stays the listed spend item, and a crate split that lets a shard compile less than the whole TUI is the structural alternative.
 
-# Baton CI acceptance record
+## Historical status and cache notes
 
 ## 2026-12-06 Incremental cache revert
 

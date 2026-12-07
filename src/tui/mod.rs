@@ -16729,22 +16729,37 @@ fn handoff_preview(
     // A configured agent is a single harness with its own history: there is no
     // other provider to hand off to, and the enum fallback would target one.
     state.thread.provider_key.builtin()?;
-    // A preview asks the user to approve context for another harness. When the
-    // last turn already belongs to the current harness, a lost native session
-    // is resumed automatically; do not block the send on a git status scan just
-    // to show a payload the user did not ask to inspect.
-    let last_provider = store
-        .lock()
-        .unwrap()
-        .list_messages(&state.thread.id)
-        .ok()
-        .and_then(|messages| {
-            messages
-                .into_iter()
-                .rev()
-                .find_map(|message| message.provider)
-        });
-    if last_provider.as_deref() == Some(state.thread.current_provider.as_str()) {
+    // A preview asks the user to approve context for another harness or
+    // account. When the last turn already belongs to the current harness and
+    // profile, a lost native session is resumed automatically; do not block the
+    // send on a git status scan just to show a payload the user did not ask to
+    // inspect.
+    let last = {
+        let guard = store.lock().unwrap();
+        let messages = guard.list_messages(&state.thread.id).ok()?;
+        let last_turn = messages.iter().rev().find(|message| message.turn > 0)?.turn;
+        let provider = messages
+            .iter()
+            .rev()
+            .find_map(|message| message.provider.clone());
+        let profile = guard
+            .get_turn_record(&state.thread.id, last_turn)
+            .ok()
+            .flatten()
+            .and_then(|turn| turn.profile);
+        (provider, profile)
+    };
+    let target_profile = match thread_profile(state, state.thread.current_provider) {
+        Some(name) if name.is_empty() => None,
+        Some(name) => Some(name),
+        None => crate::config::load_config_file(&state.home)
+            .as_ref()
+            .and_then(|file| {
+                crate::config::active_profile_name(file, state.thread.current_provider)
+            }),
+    };
+    if last.0.as_deref() == Some(state.thread.current_provider.as_str()) && last.1 == target_profile
+    {
         return None;
     }
     let preview = {
@@ -34727,6 +34742,97 @@ mod tests {
             engine_command_receiver.try_recv().is_err(),
             "cancelling sends nothing"
         );
+    }
+
+    fn state_with_codex_turn_at_profile(
+        home: &std::path::Path,
+        store: &Arc<Mutex<BatonStore>>,
+        turn_profile: &str,
+        thread_profile: &str,
+    ) -> TuiState {
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"profiles":{"codex":{"work":{},"personal":{}}}}"#,
+        )
+        .unwrap();
+        let mut state = test_state(home, store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        state.thread.current_model = None;
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .add_message(
+                    &state.thread.id,
+                    1,
+                    "user",
+                    Some("codex"),
+                    None,
+                    "older question",
+                )
+                .unwrap();
+            guard
+                .add_message(
+                    &state.thread.id,
+                    1,
+                    "assistant",
+                    Some("codex"),
+                    None,
+                    "older answer",
+                )
+                .unwrap();
+            guard
+                .start_turn_record_with_profile(
+                    &state.thread.id,
+                    1,
+                    ProviderId::Codex,
+                    None,
+                    Some(turn_profile),
+                )
+                .unwrap();
+            guard
+                .finish_turn_record(&state.thread.id, 1, TurnPhase::Completed, None)
+                .unwrap();
+            guard
+                .set_thread_profile(&state.thread.id, ProviderId::Codex, thread_profile)
+                .unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn a_profile_switch_on_the_same_harness_opens_a_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = state_with_codex_turn_at_profile(home.path(), &store, "work", "personal");
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        submit(&mut state, &store, &sender, "next".into());
+
+        let Overlay::HandoffPreview { pending } = &state.overlay else {
+            panic!("expected a profile switch preview");
+        };
+        assert_eq!(pending.unseen, 2);
+        assert_eq!(pending.provider, ProviderId::Codex);
+    }
+
+    #[test]
+    fn a_same_profile_lost_session_still_sends_without_a_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state =
+            state_with_codex_turn_at_profile(home.path(), &store, "personal", "personal");
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        submit(&mut state, &store, &sender, "next".into());
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.running && state.submit_pending);
+        assert!(state
+            .history
+            .iter()
+            .any(|row| row.role == "user" && row.text == "next" && row.id == 0));
+        assert!(receiver.try_recv().is_ok());
     }
 
     #[test]

@@ -154,6 +154,12 @@ if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-f
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-fail-closed-base.yml" 2>&1); then
+  echo "the unchanged windows skip shape was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 set +e
 output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-weakened.yml" 2>&1)
 code=$?

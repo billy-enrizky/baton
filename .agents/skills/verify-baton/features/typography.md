@@ -2,12 +2,15 @@
 
 ## Sub-features
 - Soft line breaks inside a paragraph are joined and reflowed to the terminal width. A hard break (two trailing spaces) and an indented continuation line keep their own row.
-- A fenced code block shows its language once above the block and paints every code row as a full-width tinted band. A bare fence shows no language row.
+- A fenced code block shows its language in a tinted header rule and paints every code row as a full-width tinted band. A bare fence uses the label `code`.
+- Rust, JavaScript, TypeScript, Python, shell, JSON, TOML, YAML, and diff blocks use a small renderer-owned highlighter. Keywords, strings, numbers, comments, function names, type names, and diff additions or removals have distinct colors.
+- Inline `*italic*`, `**bold**`, `~~strikethrough~~`, code, and links keep their meaning. Arithmetic asterisks and snake_case words stay literal.
+- Task list items render as `☑` or `☐`. Nested bullet levels use a smaller marker.
 - A Markdown link keeps its label and destination unless both strings are equal, in which case it is shown once.
 - A user prompt renders with an accent `›` gutter and no filled background block. Continuation rows use a two-space gutter.
 - An assistant identity row (`• provider | model`) appears once per response. It repeats only after a user prompt or when the identity changes.
 - The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
-- Tables keep their columns and alignment. Headings lose their `#` markers and render as accent bold text.
+- Tables keep their columns and alignment. Headings lose their `#` markers and use `▌`, `▎`, `▸`, or `›` by level.
 
 ## How to get to it
 Send any prompt. The reply renders in the transcript with the rules above. The PTY proof uses a fake Claude harness and a fixed Markdown reply.
@@ -15,6 +18,13 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 ## Proof
 - `tui::markdown::tests::soft_wrapped_paragraphs_reflow_to_the_terminal_width`
 - `tui::markdown::tests::fenced_code_names_its_language_and_fills_the_row`
+- `tui::markdown::tests::a_long_code_language_label_is_clipped_to_the_width`
+- `tui::markdown::tests::headings_use_a_level_prefix_instead_of_hashes`
+- `tui::markdown::tests::inline_italic_bold_and_strikethrough_carry_their_modifier`
+- `tui::markdown::tests::arithmetic_asterisks_and_snake_case_stay_literal`
+- `tui::markdown::tests::task_lists_get_checkboxes_and_nested_bullets_use_a_smaller_marker`
+- `tui::markdown::tests::rust_code_uses_distinct_token_colors`
+- `tui::markdown::tests::diff_code_tints_added_and_removed_lines`
 - `tui::markdown::tests::links_keep_the_label_and_url_unless_they_match`
 - `tui::markdown::tests::renders_tables_with_alignment_and_removes_markdown_pipes`
 - `tui::tests::user_messages_use_a_prompt_gutter_instead_of_a_filled_block`
@@ -22,7 +32,7 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::tests::a_persisted_final_reply_is_not_rendered_twice`
 - `tui::tests::a_persisted_reply_is_not_rendered_twice_after_a_trailing_diff_row`
 - `tui::tests::assistant_messages_render_basic_markdown`
-- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the reflowed paragraph once, no raw `##` marker, the file link once, the code language, the code body once, and exactly one stored assistant message.
+- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
 
 ### Formal
 ```sh
@@ -38,3 +48,4 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PA
 - A line that starts with indentation is treated as preformatted text and is not joined to the paragraph above it.
 - The dedupe compares the live buffer with the stored text exactly. A provider that rewrites the final text after the stored row lands can still show a second copy.
 - The typography probe is zero-cost: it uses a fake harness, not a model turn.
+- The highlighter is intentionally small and line-based. A multiline string, a nested block comment, or template interpolation can keep the default code color; the block and its width remain correct.

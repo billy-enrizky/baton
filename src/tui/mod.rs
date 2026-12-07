@@ -8344,8 +8344,8 @@ fn open_git_checks(state: &mut TuiState) {
 fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, title: Option<&str>) {
     state.overlay = Overlay::None;
     let cwd = git_cwd(state);
-    let root = match crate::git_workflow::inspect(&cwd) {
-        Ok(status) => status.root,
+    let (root, noun) = match crate::git_workflow::inspect(&cwd) {
+        Ok(status) => (status.root, status.forge.request_noun()),
         Err(error) => {
             state.notice = Some(git_line(&format!("git: {error}")));
             return;
@@ -8353,7 +8353,7 @@ fn open_git_pr_confirm(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, tit
     };
     if let Some(reason) = git_open_work(state, store, &root) {
         state.notice = Some(git_line(&format!(
-            "git: {reason}; wait for it before opening a pull request"
+            "git: {reason}; wait for it before opening a {noun}"
         )));
         return;
     }
@@ -8513,7 +8513,8 @@ fn create_git_pr(
                 .map(|number| format!(" #{number}"))
                 .unwrap_or_default();
             state.notice = Some(git_line(&format!(
-                "opened pull request{number} | {}{note}",
+                "opened {}{number} | {}{note}",
+                outcome.forge.request_noun(),
                 outcome.url
             )));
             state.overlay = Overlay::None;
@@ -24673,6 +24674,7 @@ fn draw_git_picker(
         ),
         None => "no upstream".to_string(),
     };
+    let noun = status.forge.request_noun();
     let rows = [
         (
             "Status".to_string(),
@@ -24711,18 +24713,18 @@ fn draw_git_picker(
         ),
         (
             "Checks".to_string(),
-            "GitHub pull request checks".to_string(),
+            status.forge.checks_label().to_string(),
         ),
         (
-            "Open pull request".to_string(),
-            "gh pr create with a title and body confirmation".to_string(),
+            format!("Open {noun}"),
+            "create with a title and body confirmation".to_string(),
         ),
         (
-            "Review pull request".to_string(),
+            format!("Review {noun}"),
             "approve, request changes, or comment".to_string(),
         ),
         (
-            "Merge pull request".to_string(),
+            status.forge.merge_label().to_string(),
             "squash, merge commit, or rebase after confirmation".to_string(),
         ),
         ("Cancel".to_string(), "esc".to_string()),
@@ -27747,7 +27749,8 @@ fn draw_git_pr_confirm(
     for (text, style) in [
         (
             format!(
-                "Pull request | {} | {} → {}/{} | {} commit(s) | enter create | esc back",
+                "{} | {} | {} → {}/{} | {} commit(s) | enter create | esc back",
+                plan.forge.request_title(),
                 git_line(&plan.repo),
                 git_line(&plan.branch),
                 git_line(&plan.remote),
@@ -55612,6 +55615,44 @@ exit 1
             .unwrap_or("")
             .contains("not inside a git repository"));
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn git_picker_uses_merge_request_labels_for_a_gitlab_remote() {
+        let repo = tempfile::tempdir().unwrap();
+        git_repo(repo.path());
+        let status = std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/example/repo.git",
+            ])
+            .current_dir(repo.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(repo.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/git");
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("GitLab merge request checks"), "{screen}");
+        assert!(screen.contains("Open merge request"), "{screen}");
+        assert!(screen.contains("Review merge request"), "{screen}");
+        assert!(screen.contains("Merge request"), "{screen}");
+
+        handle_command(&mut state, &store, &engine_command_sender, "/git checks");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("GitLab merge request checks are not supported yet"),
+            "{:?}",
+            state.notice
+        );
     }
 
     #[test]

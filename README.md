@@ -248,7 +248,7 @@ baton
 
 - At least one harness CLI on `PATH`.
 - Git, for worktrees and the git commands.
-- `gh`, for pull request checks, creation, review, merge, and `/task`.
+- `gh`, for pull request checks, creation, review, merge, and `/task`; `glab`, for GitLab merge request creation. A self-hosted GitLab whose host does not contain `gitlab` can set `BATON_FORGE=gitlab`.
 - Optional: `rg` for faster file and content search. Without it, `/files` uses `git ls-files` and `/grep` uses `git grep` in a repository.
 - Optional: `VISUAL` or `EDITOR` for opening files.
 - Optional: Node or any other runtime your harness or MCP servers need.
@@ -506,7 +506,7 @@ The orchestration view lists the coordinator and every planned worker as soon as
 | `/git commit [--staged] [message]` | Confirm and commit the repository or the staged index |
 | `/git push` | Pick a remote and push without force |
 | `/git checks` | List the current pull request's checks |
-| `/git pr [title]` | Preview and open a pull request |
+| `/git pr [title]` | Preview and open a pull request, or a GitLab merge request on a GitLab origin |
 | `/git review [action] [body]` | Use `approve`, `request-changes`, or `comment` |
 | `/git merge [method]` | Use `squash`, `merge`, or `rebase` on the pull request |
 

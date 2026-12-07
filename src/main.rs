@@ -2746,6 +2746,10 @@ fn main_result(started: Instant) -> Result<()> {
                 &grok_home,
                 scanner::SESSION_SCAN_LIMIT,
             ));
+            sessions.extend(scanner::scan_antigravity_sessions(
+                &paths::gemini_global_home(),
+                scanner::SESSION_SCAN_LIMIT,
+            ));
             let opencode = scanner::opencode_binary();
             sessions.extend(scanner::scan_opencode_sessions(
                 &opencode,

@@ -2,7 +2,8 @@
 
 ## Sub-features
 - A turn that switches harness attaches a handoff of the turns the target provider has not covered, capped at 24,000 characters. Configured secrets are redacted before the payload leaves the thread.
-- The TUI previews the payload. Enter sends with it, `n` sends without it, and Esc returns to the composer.
+- The TUI previews the payload when the target harness differs from the harness of the last stored message. Enter sends with it, `n` sends without it, and Esc returns to the composer.
+- A lost native session on the same harness sends immediately and the runtime builds the handoff without a preview. The provider did not change, so there is no cross-harness egress to approve.
 - On a terminal, `baton exec` prints the payload and asks `[y]es with handoff, [n]o handoff, [c]ancel`. Empty or unknown input cancels, so an accidental Enter never sends a turn.
 - `baton exec --yes` skips the question and sends with the handoff. `--no-handoff` sends the raw prompt. `--preview-handoff` prints the payload and exits without sending.
 - A new thread has no prior turns, so it never shows a handoff. A provider session that covered every prior turn also has nothing to preview.
@@ -10,6 +11,14 @@
 
 ## How to get to it (user POV)
 Switch a thread to a different harness, or run `baton exec -t <thread> -p <other-harness> "prompt"` on a terminal. Inspect the preview and answer `y`, `n`, or `c`. In a script, pass `--yes`, `--no-handoff`, or `--preview-handoff` so the command never waits for input.
+
+## Same-harness submit proof
+
+```sh
+uv run --no-project python scripts/submit_sync_probe.py --binary target/debug/baton
+```
+
+The probe seeds a stored thread with two Codex messages and no Codex session. It puts a fake `git` on PATH that sleeps five seconds on `status`, sends `next`, and requires `Thinking` within 1,000 ms. The installed 0.4.91 binary showed a handoff preview at 5,251 ms; the fixed build showed `Thinking` at 132 ms.
 
 ## Unit proof
 ```sh

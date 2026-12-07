@@ -282,9 +282,16 @@ fn replace_executable(exe: &Path, bytes: &[u8], version: &str) -> Result<()> {
         drop(file);
         std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755))
             .context("cannot make the update binary executable")?;
-        let output = std::process::Command::new(&temp)
+        let mut command = std::process::Command::new(&temp);
+        command
             .arg("--version")
-            .output()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Another test's fork can inherit the just-written file's handle until
+        // it execs. The shared test-only spawn retries that transient ETXTBSY;
+        // a production spawn gets one attempt.
+        let output = crate::git_workflow::spawn_child(&mut command, "the update binary")?
+            .wait_with_output()
             .context("cannot run the update binary")?;
         let text = format!(
             "{}{}",

@@ -1085,3 +1085,33 @@ crate, and the integration job reached 60 seconds on this run. The next
 no-spend lever remains a structural crate split that lets a shard compile less
 than the whole library. A larger runner is still the only measured way to
 shorten the compile materially, and it stays a spend item that is not enabled.
+
+## 2026-12-07 Timing map refresh and rejected cache sharing
+
+Dispatch run [47749560962](https://github.com/billy-enrizky/baton/actions/runs/47749560962)
+recorded 1,808 Linux test timings and 57.08 seconds of work. The map grew to
+56 new tests and replaced a stale map with 81.74 seconds of recorded work. The
+planner predicts 451 to 452 tests and 14.26 seconds per library shard, against
+the old prediction of 20.43 seconds.
+
+The map commit `df2709b` ran pull request CI
+[47749971126](https://github.com/billy-enrizky/baton/actions/runs/47749971126)
+in 73 seconds. The library shards were 56, 47, 58, and 55 seconds, with Test
+steps of 29, 28, 38, and 27 seconds. Setup, cache restore, and one compile per
+shard still dominate. The map is kept as current data, but it did not move the
+wall clock.
+
+A shared library cargo cache was tested and rejected. Cold branch dispatch
+[47751501344](https://github.com/billy-enrizky/baton/actions/runs/47751501344)
+finished in 111 seconds with library Test steps of 63 to 68 seconds. The warm
+branch dispatch [47751771589](https://github.com/billy-enrizky/baton/actions/runs/47751771589)
+finished in 86 seconds including the dispatch-only cache save; its library jobs
+were 45 to 50 seconds before that save. Pull request
+[47751978373](https://github.com/billy-enrizky/baton/actions/runs/47751978373)
+then reached 1 minute 29 seconds at the slowest library shard. The selection
+guard also rejected the step-level cache-key change under CI013, which is the
+intended protection against CI drift from a pull request. The experiment is
+closed without merge.
+
+The remaining measured levers are a structural crate split or a larger paid
+runner. The larger runner stays a spend item that is not enabled.

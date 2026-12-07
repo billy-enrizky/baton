@@ -50,6 +50,8 @@ impl ClaudeAdapter {
         Arc::new(move |input, session| Self::spawn_halves_tracked(input, session, &recorder))
     }
 
+    pub const CONVERSATION_NOT_FOUND: &'static str = "No conversation found with session ID:";
+
     pub fn command_args(input: &TurnStartInput, session: Option<&NativeSessionRef>) -> Vec<String> {
         let mut args = vec![
             "-p".to_string(),
@@ -675,6 +677,29 @@ impl BatonAdapter for ClaudeAdapter {
                     if let Some(tokens) = context_window_from_model_usage(message.get("modelUsage"))
                     {
                         let _ = emit.send(TurnEvent::ContextWindow { tokens });
+                    }
+                    let conversation_missing = message
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .is_some_and(|errors| {
+                            errors.iter().any(|error| {
+                                error.as_str().is_some_and(|error| {
+                                    error.starts_with(Self::CONVERSATION_NOT_FOUND)
+                                })
+                            })
+                        })
+                        || final_text.starts_with(Self::CONVERSATION_NOT_FOUND);
+                    if conversation_missing {
+                        // The stored session no longer exists. Fail this turn
+                        // with a typed error so the engine can clear the row and
+                        // the next message starts a fresh conversation.
+                        result = Err(anyhow::Error::new(
+                            crate::adapters::ProviderSessionMissing {
+                                provider: ProviderId::Claude.into(),
+                                session: session_id.clone(),
+                            },
+                        ));
+                        break;
                     }
                     if message.get("is_error").and_then(Value::as_bool) == Some(true) {
                         result = Err(anyhow::anyhow!(if final_text.is_empty() {

@@ -10,6 +10,27 @@ use crate::types::{
     QuestionPrompt, TurnUsage,
 };
 
+/// A provider reported that its saved native session no longer exists. The
+/// engine clears the stored row so the next turn starts a fresh session, and
+/// the failed turn names the provider and session instead of retrying forever.
+#[derive(Debug)]
+pub struct ProviderSessionMissing {
+    pub provider: crate::types::ProviderKey,
+    pub session: String,
+}
+
+impl std::fmt::Display for ProviderSessionMissing {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} lost its saved conversation {}; the next message starts a fresh session",
+            self.provider, self.session
+        )
+    }
+}
+
+impl std::error::Error for ProviderSessionMissing {}
+
 /// Explicit lifecycle for one provider adapter. The engine can read this
 /// without taking the adapter mutex, so a busy or stuck turn remains
 /// observable instead of looking like a locked black box.

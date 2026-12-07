@@ -1238,43 +1238,49 @@ pub fn recent_sessions(
 
 /// Lists Antigravity CLI sessions from `history.jsonl` metadata and each
 /// session's `.system_generated/logs/transcript.jsonl`.
+/// Antigravity history roots, CLI first. IDE conversations import as a
+/// reference; Baton starts a fresh `agy` session when the id is not resumable.
+const ANTIGRAVITY_HISTORY_ROOTS: [&str; 3] = ["antigravity-cli", "antigravity-ide", "antigravity"];
+
 pub fn scan_antigravity_sessions(gemini_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
-    let root = gemini_home.join("antigravity-cli").join("brain");
-    let history = antigravity_history(&gemini_home.join("antigravity-cli").join("history.jsonl"));
-    let mut candidates = Vec::new();
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(_) => return Vec::new(),
-    };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
+    let mut candidates: Vec<(i64, PathBuf, String, Option<String>)> = Vec::new();
+    for origin in ANTIGRAVITY_HISTORY_ROOTS {
+        let root = gemini_home.join(origin).join("brain");
+        let history = antigravity_history(&gemini_home.join(origin).join("history.jsonl"));
+        let entries = match std::fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let Some(id) = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(transcript) = antigravity_transcript_path(&dir) else {
+                continue;
+            };
+            let last_active_ms =
+                mtime_ms(&transcript).max(history.get(&id).map(|entry| entry.1).unwrap_or(0));
+            let cwd = history.get(&id).and_then(|entry| entry.0.clone());
+            candidates.push((last_active_ms, transcript, id, cwd));
         }
-        let Some(id) = dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_string)
-        else {
-            continue;
-        };
-        let Some(transcript) = antigravity_transcript_path(&dir) else {
-            continue;
-        };
-        let last_active_ms =
-            mtime_ms(&transcript).max(history.get(&id).map(|entry| entry.1).unwrap_or(0));
-        candidates.push((last_active_ms, transcript, id));
     }
-    candidates.sort_by_key(|(last_active_ms, _, _)| std::cmp::Reverse(*last_active_ms));
+    candidates.sort_by_key(|(last_active_ms, _, _, _)| std::cmp::Reverse(*last_active_ms));
     candidates.truncate(MAX_SCAN_FILES);
     let mut sessions = Vec::new();
-    for (last_active_ms, path, id) in candidates {
+    for (last_active_ms, path, id, cwd) in candidates {
         let Ok(contents) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let cwd = history.get(&id).and_then(|entry| entry.0.clone());
         if let Some(session) =
             parse_antigravity_transcript(&contents, &path, last_active_ms, &id, cwd)
         {
@@ -2045,8 +2051,28 @@ fi
         reply: &str,
         timestamp_ms: i64,
     ) {
+        seed_antigravity_session_at(
+            gemini_home,
+            "antigravity-cli",
+            id,
+            cwd,
+            prompt,
+            reply,
+            timestamp_ms,
+        );
+    }
+
+    fn seed_antigravity_session_at(
+        gemini_home: &Path,
+        origin: &str,
+        id: &str,
+        cwd: &Path,
+        prompt: &str,
+        reply: &str,
+        timestamp_ms: i64,
+    ) {
         let logs = gemini_home
-            .join("antigravity-cli")
+            .join(origin)
             .join("brain")
             .join(id)
             .join(".system_generated")
@@ -2083,7 +2109,7 @@ fi
         )
         .unwrap();
         std::fs::write(
-            gemini_home.join("antigravity-cli").join("history.jsonl"),
+            gemini_home.join(origin).join("history.jsonl"),
             json!({
                 "conversationId": id,
                 "workspace": cwd.to_string_lossy(),
@@ -2124,6 +2150,61 @@ fi
         assert_eq!(session.messages[0].text, "Fix the failing test");
         assert_eq!(session.messages[1].role, "assistant");
         assert_eq!(session.messages[1].text, "I fixed it");
+    }
+
+    #[test]
+    fn antigravity_scan_reads_the_ide_history_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join("gemini");
+        let cwd = dir.path().join("ide-project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_antigravity_session_at(
+            &gemini,
+            "antigravity-ide",
+            "agy-ide",
+            &cwd,
+            "IDE prompt",
+            "IDE reply",
+            1_700_000_000_000,
+        );
+
+        let sessions = scan_antigravity_sessions(&gemini, 10);
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, "agy-ide");
+        assert_eq!(sessions[0].title, "IDE prompt");
+        assert_eq!(sessions[0].cwd.as_deref(), Some(cwd.to_str().unwrap()));
+    }
+
+    #[test]
+    fn antigravity_scan_dedupes_a_conversation_across_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join("gemini");
+        let cwd = dir.path().join("shared-project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_antigravity_session_at(
+            &gemini,
+            "antigravity-cli",
+            "agy-shared",
+            &cwd,
+            "older cli prompt",
+            "older cli reply",
+            1_800_000_000_000,
+        );
+        seed_antigravity_session_at(
+            &gemini,
+            "antigravity-ide",
+            "agy-shared",
+            &cwd,
+            "newer ide prompt",
+            "newer ide reply",
+            1_900_000_000_000,
+        );
+
+        let sessions = scan_antigravity_sessions(&gemini, 10);
+
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].title, "newer ide prompt");
     }
 
     #[test]

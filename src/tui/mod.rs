@@ -1865,6 +1865,7 @@ pub struct TuiState {
     goal_paused: bool,
     custom_commands: Vec<CustomCommand>,
     home: std::path::PathBuf,
+    keychain: Option<crate::keychain::Keychain>,
     cursor_home: std::path::PathBuf,
     grok_home: std::path::PathBuf,
     memory_environment: crate::memory_files::MemoryEnvironment,
@@ -2144,6 +2145,7 @@ pub fn run_tui(
         goal_paused,
         custom_commands,
         home,
+        keychain: crate::keychain::Keychain::system(),
         cursor_home,
         grok_home,
         memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
@@ -25528,10 +25530,19 @@ fn apply_api_source(
         }
     }
     let (profile, name) = (target.mode_target(), target.name().to_string());
-    crate::config::update_config_file(&state.home, true, |file| {
+    let old_account = crate::config::load_config_file(&state.home).and_then(|file| {
+        crate::config::scoped_auth_entry(&file, provider, &name)
+            .and_then(|entry| entry.api_key_keychain.clone())
+    });
+    let key_write =
+        crate::keychain::store_api_key(state.keychain.as_ref(), provider, key.as_deref());
+    let inline_key = key_write.inline.clone();
+    let keychain_account = key_write.account.clone();
+    let saved = crate::config::update_config_file(&state.home, true, |file| {
         let entry = crate::config::scoped_auth_entry_mut(file, provider, &name)
             .ok_or_else(|| anyhow::anyhow!("{} has no profile {name}", provider_label(provider)))?;
-        entry.api_key = key;
+        entry.api_key = inline_key;
+        entry.api_key_keychain = keychain_account;
         entry.api_base_url = None;
         for name in recipe_env_names(provider) {
             entry.api_env.remove(name);
@@ -25569,14 +25580,28 @@ fn apply_api_source(
             crate::config::AuthMode::Api,
         );
         Ok(())
-    })
-    .map_err(|error| format!("cannot save config: {error}"))?;
+    });
+    if let Err(error) = saved {
+        if let Some(account) = key_write.account.as_deref() {
+            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+        }
+        return Err(format!("cannot save config: {error}"));
+    }
+    if let Some(account) = old_account.as_deref() {
+        if key_write.account.as_deref() != Some(account) {
+            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+        }
+    }
     state.banner_cache.borrow_mut().take();
-    state.notice = Some(format!(
+    let mut notice = format!(
         "{} api credentials saved ({})",
         provider_label(provider),
         source.label()
-    ));
+    );
+    if let Some(note) = &key_write.notice {
+        notice.push_str(&format!("; {note}"));
+    }
+    state.notice = Some(notice);
     Ok(())
 }
 
@@ -25952,7 +25977,9 @@ fn edit_profile_field(
         provider,
         crate::config::scoped_auth_entry(transaction.file(), provider, name),
     );
-    let (stored, notice) = match field {
+    let old_account = crate::config::scoped_auth_entry(transaction.file(), provider, name)
+        .and_then(|entry| entry.api_key_keychain.clone());
+    let (stored, notice, keychain_account) = match field {
         ProfileField::Mode => {
             return Err("edit the mode with the auth mode picker".into());
         }
@@ -25963,16 +25990,25 @@ fn edit_profile_field(
                 Some(value) => format!("key variable set to {value}"),
                 None => "key variable cleared".to_string(),
             };
-            (stored, notice)
+            (stored, notice, None)
         }
         ProfileField::ApiKey => {
             let stored =
                 crate::config::normalize_inline_api_key(raw).map_err(|error| error.to_string())?;
-            let notice = match &stored {
-                Some(_) => "api key set (inline)".to_string(),
-                None => "api key cleared".to_string(),
+            let key_write = crate::keychain::store_api_key(
+                state.keychain.as_ref(),
+                provider,
+                stored.as_deref(),
+            );
+            let notice = if stored.is_none() {
+                "api key cleared".to_string()
+            } else {
+                key_write
+                    .notice
+                    .clone()
+                    .unwrap_or_else(|| "api key set".to_string())
             };
-            (stored, notice)
+            (key_write.inline, notice, key_write.account)
         }
         ProfileField::Endpoint => {
             if !raw.trim().is_empty()
@@ -25993,14 +26029,17 @@ fn edit_profile_field(
                 ),
                 None => "endpoint cleared".to_string(),
             };
-            (stored, notice)
+            (stored, notice, None)
         }
     };
     let entry = crate::config::scoped_auth_entry_mut(transaction.file_mut(), provider, name)
         .ok_or_else(|| format!("{} has no profile {name}", provider_label(provider)))?;
     match field {
         ProfileField::KeyVariable => entry.api_key_env = stored,
-        ProfileField::ApiKey => entry.api_key = stored,
+        ProfileField::ApiKey => {
+            entry.api_key = stored;
+            entry.api_key_keychain = keychain_account;
+        }
         ProfileField::Endpoint => match (endpoint_env, stored) {
             (Some(env_name), Some(value)) => {
                 if entry.api_env.contains_key("AZURE_OPENAI_ENDPOINT")
@@ -26024,9 +26063,25 @@ fn edit_profile_field(
         },
         ProfileField::Mode => {}
     }
-    transaction
-        .commit()
-        .map_err(|error| format!("cannot save config: {error}"))?;
+    let new_account = if field == ProfileField::ApiKey {
+        crate::config::scoped_auth_entry(transaction.file(), provider, name)
+            .and_then(|entry| entry.api_key_keychain.clone())
+    } else {
+        None
+    };
+    if let Err(error) = transaction.commit() {
+        if let Some(account) = new_account.as_deref() {
+            let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+        }
+        return Err(format!("cannot save config: {error}"));
+    }
+    if field == ProfileField::ApiKey {
+        if let Some(account) = old_account.as_deref() {
+            if new_account.as_deref() != Some(account) {
+                let _ = crate::keychain::delete_account(state.keychain.as_ref(), account);
+            }
+        }
+    }
     state.banner_cache.borrow_mut().take();
     state.notice = Some(format!("{} {notice}", profile_target_label(provider, name)));
     Ok(())
@@ -26105,6 +26160,10 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     }
     let mut was_active = false;
     let mut cleared = None;
+    let old_account = crate::config::load_config_file(&state.home).and_then(|file| {
+        crate::config::scoped_auth_entry(&file, provider, name)
+            .and_then(|entry| entry.api_key_keychain.clone())
+    });
     let saved = crate::config::update_config_file(&state.home, true, |file| {
         was_active = crate::config::remove_profile(file, provider, name)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -26132,6 +26191,10 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     let cache_error = crate::models::remove_cached_catalog_for(&state.home, provider, name)
         .err()
         .map(|error| error.to_string());
+    let keychain_error = old_account
+        .as_deref()
+        .and_then(|account| crate::keychain::delete_account(state.keychain.as_ref(), account).err())
+        .map(|error| error.to_string());
     state.banner_cache.borrow_mut().take();
     if state.thread.current_provider == provider {
         state.context_windows.remove(&state.thread.id);
@@ -26145,6 +26208,9 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     }
     if let Some(error) = cache_error {
         notice.push_str(&format!("; cannot remove the model cache: {error}"));
+    }
+    if let Some(error) = keychain_error {
+        notice.push_str(&format!("; cannot remove the keychain key: {error}"));
     }
     state.notice = Some(notice);
     Ok(())
@@ -32732,6 +32798,7 @@ mod tests {
             goal_paused: false,
             custom_commands: Vec::new(),
             home: home.to_path_buf(),
+            keychain: None,
             cursor_home: crate::paths::cursor_global_home(),
             grok_home: crate::paths::grok_global_home(),
             memory_environment: crate::memory_files::MemoryEnvironment::for_test(
@@ -51499,7 +51566,7 @@ exit 1
         ));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
-            notice.contains("profile work api key set (inline)"),
+            notice.contains("profile work") && notice.contains("stored in config"),
             "{notice}"
         );
         assert!(!notice.contains("sk-live-secret"), "{notice}");
@@ -53110,6 +53177,171 @@ exit 1
         assert_eq!(entry.api_key.as_deref(), Some("probe-direct-key"));
         assert_eq!(entry.api_source.as_deref(), Some("direct"));
         assert!(entry.api_env.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_api_direct_form_stores_the_key_in_the_keychain() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let keychain_root = tempfile::tempdir().unwrap();
+        let script = crate::keychain::fake_security(keychain_root.path());
+        state.keychain = Some(crate::keychain::Keychain::with_command(
+            crate::keychain::Kind::Security,
+            script,
+        ));
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.input = "/auth codex api".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        type_text(&mut state, &store, &sender, "probe-keychain-key");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "notice={:?}",
+            state.notice
+        );
+
+        let raw = std::fs::read_to_string(home.path().join("config.json")).unwrap();
+        assert!(!raw.contains("probe-keychain-key"), "{raw}");
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert!(entry.api_key.is_none());
+        let first_account = entry
+            .api_key_keychain
+            .clone()
+            .expect("the keychain account is recorded");
+        assert!(first_account.starts_with("codex-"));
+        assert!(keychain_root
+            .path()
+            .join("store")
+            .join(&first_account)
+            .exists());
+        let secret = crate::config::provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, crate::config::ApiKeySource::Keychain);
+        assert!(secret.key_present);
+        assert!(!format!("{secret:?}").contains("probe-keychain-key"));
+
+        apply_api_source(
+            &mut state,
+            ProviderId::Codex,
+            &AuthTarget::Provider,
+            crate::config::ApiSource::Direct,
+            &["second-keychain-key".to_string()],
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        let second_account = entry
+            .api_key_keychain
+            .clone()
+            .expect("the replacement account is recorded");
+        assert_ne!(first_account, second_account);
+        assert!(
+            !keychain_root
+                .path()
+                .join("store")
+                .join(&first_account)
+                .exists(),
+            "the replaced keychain item was not deleted"
+        );
+        assert!(keychain_root
+            .path()
+            .join("store")
+            .join(&second_account)
+            .exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_edit_stores_and_clears_the_keychain_key() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.json"), r#"{"codex":{}}"#).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let keychain_root = tempfile::tempdir().unwrap();
+        let script = crate::keychain::fake_security(keychain_root.path());
+        state.keychain = Some(crate::keychain::Keychain::with_command(
+            crate::keychain::Kind::Security,
+            script,
+        ));
+
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::ApiKey,
+            "profile-keychain-key",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert!(entry.api_key.is_none());
+        let account = entry
+            .api_key_keychain
+            .clone()
+            .expect("the profile account is recorded");
+        assert!(keychain_root.path().join("store").join(&account).exists());
+
+        edit_profile_field(
+            &mut state,
+            ProviderId::Codex,
+            "default",
+            ProfileField::ApiKey,
+            "",
+        )
+        .unwrap();
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        let entry = &file.providers["codex"];
+        assert!(entry.api_key.is_none());
+        assert!(entry.api_key_keychain.is_none());
+        assert!(
+            !keychain_root.path().join("store").join(&account).exists(),
+            "clearing the key did not remove the keychain item"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_profile_removes_its_keychain_key() {
+        let home = tempfile::tempdir().unwrap();
+        let account = "codex-profile-delete-test";
+        std::fs::write(
+            home.path().join("config.json"),
+            format!(
+                r#"{{"profiles":{{"codex":{{"work":{{"mode":"api","apiKeyKeychain":"{account}"}}}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let keychain_root = tempfile::tempdir().unwrap();
+        let script = crate::keychain::fake_security(keychain_root.path());
+        let store_dir = keychain_root.path().join("store");
+        std::fs::write(store_dir.join(account), "secret").unwrap();
+        state.keychain = Some(crate::keychain::Keychain::with_command(
+            crate::keychain::Kind::Security,
+            script,
+        ));
+
+        delete_profile(&mut state, ProviderId::Codex, "work").unwrap();
+
+        let file = crate::config::load_config_file(home.path()).unwrap();
+        assert!(file
+            .profiles
+            .get("codex")
+            .is_none_or(|profiles| !profiles.contains_key("work")));
+        assert!(
+            !store_dir.join(account).exists(),
+            "deleting the profile left the keychain item"
+        );
     }
 
     #[test]

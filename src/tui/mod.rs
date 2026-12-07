@@ -2736,7 +2736,9 @@ pub fn run_tui(
                 cwd: state.thread.cwd.clone(),
             });
         }
-        drop_hidden_terminal_focus(&mut state);
+        if drop_hidden_terminal_focus(&mut state) {
+            redraw = true;
+        }
         // Sample after the first draw so startup is never delayed by a sampler;
         // the next frame shows the badge.
         let previous_pressure = state.host_pressure.clone();
@@ -8638,6 +8640,7 @@ fn resolve_thread_reference(store: &Arc<Mutex<BatonStore>>, reference: &str) -> 
 
 fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
     let previous = state.thread.id.clone();
+    let previous_cwd = state.thread.cwd.clone();
     let found = {
         let guard = store.lock().unwrap();
         guard.get_thread(thread_id).ok().flatten().or_else(|| {
@@ -8696,6 +8699,16 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.overlay = Overlay::None;
     state.restore_composer();
     state.restore_run_state();
+    let terminal_note = terminal_follow_note(restart_terminal_for_cwd(
+        state,
+        std::path::Path::new(&previous_cwd),
+        std::path::Path::new(&thread.cwd),
+    ));
+    if !terminal_note.is_empty() {
+        if let Some(notice) = &mut state.notice {
+            notice.push_str(&terminal_note);
+        }
+    }
     refresh_cwd_state(state, store, &thread.cwd);
     if swaps_pane && previous != state.thread.id {
         state.secondary_tab = Some(previous.clone());
@@ -8951,14 +8964,16 @@ fn terminal_key(
     TerminalOutcome::Handled
 }
 
-fn drop_hidden_terminal_focus(state: &mut TuiState) {
+fn drop_hidden_terminal_focus(state: &mut TuiState) -> bool {
     if state.terminal_focus
         && state.secondary_terminal.is_some()
         && !state.secondary_pane_fits.get()
     {
         state.terminal_focus = false;
         state.notice = Some("terminal hidden; widen the window or use /term".into());
+        return true;
     }
+    false
 }
 
 fn dispatch_terminal_event(
@@ -22022,6 +22037,91 @@ fn resolve_move_path(cwd: &str, raw: &str) -> std::path::PathBuf {
     }
 }
 
+enum TerminalFollow {
+    NotOpen,
+    Restarted,
+    Exited,
+    OtherDirectory,
+    Failed(String),
+}
+
+/// Keeps an open terminal in the active thread's directory. A pane opened for
+/// its own directory is left alone, and a new pane opens before the old one is
+/// dropped, so a failed restart keeps the working terminal.
+fn restart_terminal_for_cwd(
+    state: &mut TuiState,
+    old_cwd: &std::path::Path,
+    new_cwd: &std::path::Path,
+) -> TerminalFollow {
+    if state.secondary_terminal.is_some() {
+        let (follow, replacement) = {
+            let pane = state
+                .secondary_terminal
+                .as_ref()
+                .expect("checked a secondary terminal");
+            if pane.exit().is_some() {
+                (TerminalFollow::Exited, None)
+            } else if !same_directory(pane.cwd(), old_cwd) {
+                (TerminalFollow::OtherDirectory, None)
+            } else {
+                match pane.restart_at(new_cwd) {
+                    Ok(pane) => (TerminalFollow::Restarted, Some(pane)),
+                    Err(error) => (TerminalFollow::Failed(error.to_string()), None),
+                }
+            }
+        };
+        if let Some(pane) = replacement {
+            state.secondary_terminal = Some(Box::new(pane));
+        }
+        return follow;
+    }
+    if matches!(state.overlay, Overlay::Terminal { .. }) {
+        let Overlay::Terminal { pane } = std::mem::replace(&mut state.overlay, Overlay::None)
+        else {
+            unreachable!("matched a terminal overlay")
+        };
+        if pane.exit().is_some() {
+            state.overlay = Overlay::Terminal { pane };
+            return TerminalFollow::Exited;
+        }
+        if !same_directory(pane.cwd(), old_cwd) {
+            state.overlay = Overlay::Terminal { pane };
+            return TerminalFollow::OtherDirectory;
+        }
+        match pane.restart_at(new_cwd) {
+            Ok(restarted) => {
+                state.overlay = Overlay::Terminal {
+                    pane: Box::new(restarted),
+                };
+                TerminalFollow::Restarted
+            }
+            Err(error) => {
+                state.overlay = Overlay::Terminal { pane };
+                TerminalFollow::Failed(error.to_string())
+            }
+        }
+    } else {
+        TerminalFollow::NotOpen
+    }
+}
+
+fn same_directory(left: &std::path::Path, right: &std::path::Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+fn terminal_follow_note(follow: TerminalFollow) -> String {
+    match follow {
+        TerminalFollow::NotOpen => String::new(),
+        TerminalFollow::Restarted => "; restarted the terminal in the new directory".into(),
+        TerminalFollow::Exited => "; the terminal had already exited and was left open".into(),
+        TerminalFollow::OtherDirectory => "; the terminal stays in its own directory".into(),
+        TerminalFollow::Failed(error) => format!("; the terminal did not restart: {error}"),
+    }
+}
+
 fn apply_thread_move(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -22029,7 +22129,13 @@ fn apply_thread_move(
     cleared: usize,
     draft: bool,
 ) {
+    let previous_cwd = state.thread.cwd.clone();
     state.thread.cwd = cwd.clone();
+    let terminal_note = terminal_follow_note(restart_terminal_for_cwd(
+        state,
+        std::path::Path::new(&previous_cwd),
+        std::path::Path::new(&cwd),
+    ));
     state.branch_label = crate::handoff::git_branch_label(std::path::Path::new(&cwd));
     clear_diff_views(state);
     state.shell_output = None;
@@ -22042,7 +22148,7 @@ fn apply_thread_move(
         count => format!("; cleared {count} stored sessions"),
     };
     let kind = if draft { "draft thread" } else { "thread" };
-    state.notice = Some(format!("moved {kind} to {cwd}{sessions}"));
+    state.notice = Some(format!("moved {kind} to {cwd}{sessions}{terminal_note}"));
 }
 
 fn refresh_cwd_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, cwd: &str) {
@@ -63512,6 +63618,137 @@ exit 1
     }
 
     #[test]
+    fn moving_a_thread_restarts_the_terminal_in_the_new_directory() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/cat"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term --split");
+        assert!(
+            state.secondary_terminal.is_some(),
+            "no split terminal opened"
+        );
+        state.terminal_focus = false;
+
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target.path().canonicalize().unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/move {}", target_path.display()),
+        );
+
+        assert_eq!(state.thread.cwd, target_path.to_string_lossy());
+        let pane = state
+            .secondary_terminal
+            .as_ref()
+            .expect("the split terminal stayed open");
+        assert_eq!(pane.cwd(), target_path.as_path());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("restarted the terminal")),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn moving_a_thread_restarts_a_full_screen_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/cat"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term");
+        assert!(
+            matches!(state.overlay, Overlay::Terminal { .. }),
+            "no full-screen terminal opened"
+        );
+
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target.path().canonicalize().unwrap();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/move {}", target_path.display()),
+        );
+
+        let Overlay::Terminal { pane } = &state.overlay else {
+            panic!("the full-screen terminal stayed open");
+        };
+        assert_eq!(pane.cwd(), target_path.as_path());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("restarted the terminal")),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn opening_another_thread_restarts_the_terminal_in_its_directory() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::config::config_path(home.path()),
+            r#"{"terminal":{"shell":"/bin/cat"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/term --split");
+        assert!(
+            state.secondary_terminal.is_some(),
+            "no split terminal opened"
+        );
+        state.terminal_focus = false;
+
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target.path().canonicalize().unwrap();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: target_path.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &second.id);
+
+        let pane = state
+            .secondary_terminal
+            .as_ref()
+            .expect("the split terminal stayed open");
+        assert_eq!(pane.cwd(), target_path.as_path());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("restarted the terminal")),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
     fn the_terminal_keybinding_opens_full_screen_when_the_split_does_not_fit() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -63553,7 +63790,7 @@ exit 1
         state.terminal_focus = true;
         state.secondary_pane_fits.set(false);
 
-        drop_hidden_terminal_focus(&mut state);
+        assert!(drop_hidden_terminal_focus(&mut state));
 
         assert!(!state.terminal_focus);
         assert_eq!(

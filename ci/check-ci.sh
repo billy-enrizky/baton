@@ -344,8 +344,10 @@ elsif File.file?(base_path)
       head_job = head_job.merge("steps" => without_windows_steps(head_job["steps"]))
       base_job = base_job.merge("steps" => without_windows_steps(base_job["steps"]))
     end
-    if name == "windows"
+    if name == "windows" && canonical_steps(head_job) != canonical_steps(base_job)
       # The Windows job may move from a warned skip to a fail-closed setup.
+      # An unchanged job keeps its current shape; only a change must be
+      # fail-closed and keep the cross-check.
       # It must keep the cross-check command and must not keep an exit-0 skip.
       windows_steps = Array(head_job["steps"])
       windows_text = windows_steps.map { |step| step["run"].to_s }.join("\n")

@@ -516,7 +516,7 @@ jobs:
             partition: 4/4
             floor: test-inventory-floor-lib-4.txt
           - shard: integration-1
-            args: --test core --test claude_adapter --test harness --test claim --test registry_cli --test schedule_cli --test grep_cli --test runs_settle --test host --test logout_cli
+            args: --test core --test claude_adapter --test harness --test claim --test registry_cli --test schedule_cli --test grep_cli --test runs_settle --test host --test logout_cli --test move_cli
             partition: ""
             floor: test-inventory-floor-integration-1.txt
           - shard: integration-2

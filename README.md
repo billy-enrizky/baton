@@ -1030,6 +1030,8 @@ Codex rate limits also show a gateway or workspace spend cap when the account re
 
 For a subscription login, `/limits` runs `agy usage --json` with a private copied credential and shows every Gemini and Claude/GPT quota window. API-key billing has no account quota. The command requires Antigravity 1.5.22 or newer.
 
+Harnesses without an account-level read name their own usage path. Claude Code and Grok show `/usage` inside the harness, Cursor points at its usage dashboard, and OpenCode points at `opencode stats` for local token and cost totals.
+
 `contextWindows.<provider>.<model>` supplies an exact context window for a harness that does not report one. `/context` shows it as `configured`, and a model-reported window always wins. Values must be positive integers at most 100,000,000; a malformed, zero, negative, or oversized value is ignored without rejecting the rest of the config. The lookup uses the thread's effective model, including a `defaultModels` fallback, and counts only usage recorded for that provider and model.
 
 `/switch` lists the built-in harnesses and any configured ACP agents. Press `a` to add one: the form writes a name, a command, space-separated arguments, and an optional model to `~/.baton/config.json` under `agents`. The command is spawned directly and must speak ACP; shell metacharacters are refused. The new agent appears in `/switch` after the next Baton start. The current TUI marks it `restart to load` and refuses to switch to it. Add environment variables or arguments with spaces in `config.json` directly.

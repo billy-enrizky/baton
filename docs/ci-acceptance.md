@@ -13,11 +13,12 @@ infer a current number from a historical table.
   enforcement for a failed job.
 - Windows now fails when apt cannot install `gcc-mingw-w64-x86-64`; the job
   no longer reports a green run for a target it did not check.
-- The 2026-11-24 p50/p95 table is a historical window. The current code-PR
-  samples are 76 seconds (run 47798783909) and 78 seconds (run 47799549231);
-  the post-change 100-run acceptance window is open. The one-minute p50 claim
-  is not currently proven.
-- The docs and ledger path measured 39 seconds on run 47802573084.
+- The 2026-11-24 p50/p95 table is historical. The post-change window is now
+  measured below: 42 successful code PR runs after the integration split have a
+  75.0-second p50 and an 82.9-second p95. The code p50 target under 60 seconds
+  is missed; the p95 target under 120 seconds is met.
+- The docs and ledger population has 17 successful runs with a 31.0-second p50
+  and a 42.2-second p95.
 - The integration matrix has 20 targets: 11 in `integration-1` and 9 in
   `integration-2`. The floors are now 167 and 100, refreshed from run
   47860871732; the earlier 154 and 96 values reflected the 18-target split.
@@ -25,8 +26,9 @@ infer a current number from a historical table.
   Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
   `lib-1` through `lib-4`; it never runs. The cache paragraph below is
   historical.
-- Open gaps: post-change p50 window, crate-split implementation contract, and
-  the historical status/cache cleanup.
+- Open gaps: the code p50 is 75.0 seconds against the 60-second target; the
+  crate-split implementation contract is the remaining no-spend lever. The
+  historical status/cache cleanup also remains.
 
 ## 2026-12-06 Integration shard split
 
@@ -48,6 +50,25 @@ A new matrix key is cold until main saves its cache, so the first main push paid
 Five warm pull requests measured the split: [47718503828](https://github.com/billy-enrizky/baton/actions/runs/47718503828), [47718791014](https://github.com/billy-enrizky/baton/actions/runs/47718791014), [47718977272](https://github.com/billy-enrizky/baton/actions/runs/47718977272), [47722752950](https://github.com/billy-enrizky/baton/actions/runs/47722752950), and [47726461807](https://github.com/billy-enrizky/baton/actions/runs/47726461807). They finished in 69, 75, 68, 74, and 78 seconds, a 74-second median against the 73-second pre-split median. Their longest integration shard was 44, 47, 52, 52, and 49 seconds, a 49-second median against the 51-second single job. The library shards were the longest job in three runs at 56 to 57 seconds.
 
 Decision: keep the split. The five-run integration median is 49 seconds, below the 51-second single-job baseline, so the integration targets have left the critical path. The whole-run median did not improve, 74 against 73, because the tail moved to the four library shards and the fixed job setup; the split is kept for the integration stage and as the base for the next lever, not for a whole-run win. The 65-second whole run and the one-minute median remain open. The remaining no-spend tail is the library shard compile, about 20 seconds per shard in front of a 5-second run, plus the fixed job setup. A larger runner stays the listed spend item, and a crate split that lets a shard compile less than the whole TUI is the structural alternative.
+
+## 2026-12-07 post-change pull-request window
+
+Population: successful pull-request runs created at or after
+`2026-12-06T23:42:00Z`, after the integration split, with a completed `Verify`
+job. Metric: run creation to `Verify` completion, from the GitHub Actions API.
+A branch whose name starts with `docs/` is the docs population; every other
+branch is the code population.
+
+| Population | Runs | p50 | p95 | Min | Max |
+|---|---:|---:|---:|---:|---:|
+| Code | 42 | 75.0s | 82.9s | 25.0s | 96.0s |
+| Docs | 17 | 31.0s | 42.2s | 25.0s | 43.0s |
+| All | 59 | 72.0s | 82.1s | 25.0s | 96.0s |
+
+Three runs were skipped because the jobs API returned HTTP 502; they are not in
+the counts. The 25-second code minimum is a narrow test-only run and does not
+move the p50. The code p50 misses the 60-second target by 15 seconds; the p95
+meets the 120-second target by 37.1 seconds.
 
 ## Historical status and cache notes
 

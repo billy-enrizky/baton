@@ -38,7 +38,7 @@ Baton asks for a remote, shows the branch and the ahead count, and pushes with `
 /git checks
 ```
 
-The view lists every check on the current pull request with its bucket, state, and description. A pending check is reported as pending, not as a failure.
+The view lists every check on the current request with its bucket, state, and description. GitHub reads check runs; GitLab reads the merge request pipeline and its jobs. A pending check is reported as pending, not as a failure.
 
 ## Open a pull request
 
@@ -46,7 +46,7 @@ The view lists every check on the current pull request with its bucket, state, a
 /git pr [title]
 ```
 
-The preview names the repository, base branch, head branch, title, body, and HEAD. Baton rereads both remote branches and runs `gh pr create` only when they still match. The body lists commits newest first and drops the oldest subjects when it reaches the size limit.
+The preview names the repository, base branch, head branch, title, body, and HEAD. Baton rereads both remote branches and runs `gh pr create` or `glab mr create` only when they still match. The body lists commits newest first and drops the oldest subjects when it reaches the size limit.
 
 ## Merge a pull request
 
@@ -54,7 +54,7 @@ The preview names the repository, base branch, head branch, title, body, and HEA
 /git merge
 ```
 
-The picker offers Squash and merge, Create a merge commit, Rebase and merge, and Cancel. The confirmation names the method and HEAD. The merge rereads the pull request and refuses a changed number, a closed or conflicting pull request, or a moved head.
+The picker offers Squash, Merge, Rebase, and Cancel. The confirmation names the method and HEAD. The merge rereads the request and refuses a changed number, a closed or conflicting request, or a moved head. GitHub uses `gh pr merge`; GitLab uses `glab mr merge --sha --yes --auto-merge=false`, where plain Merge uses the project merge method and Rebase means rebase before merge.
 
 ## Ship orchestration work
 

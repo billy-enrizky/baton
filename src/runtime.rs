@@ -1644,11 +1644,22 @@ async fn execute_turn(
                 "thread_id": thread_id,
                 "provider": key.as_str(),
                 "model": model,
+                "profile": turn_profile,
                 "drain_queued": drain_queued,
             }),
         )?;
         let turn = store
-            .submit_turn_with_audit(thread_id, &key, Some(&model), text, drain_queued, &audit)?
+            .submit_turn_with_audit(
+                thread_id,
+                &key,
+                crate::store::TurnSelection {
+                    model: Some(&model),
+                    profile: turn_profile.as_deref(),
+                },
+                text,
+                drain_queued,
+                &audit,
+            )?
             .0;
         (prior, turn, session)
     };
@@ -3101,6 +3112,74 @@ mod tests {
             .unwrap()
             .covered_turn;
         assert_eq!(covered, 3, "a completed turn advances the marker");
+    }
+
+    #[tokio::test]
+    async fn a_turn_record_keeps_the_profile_that_ran_it() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "profile turn".into(),
+                cwd: cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&thread.id, ProviderId::Codex, "work")
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Codex,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Codex), 0)]);
+        let provider_claims: ProviderClaims = Arc::new(Mutex::new(HashMap::new()));
+        let (_cancel_sender, cancel_receiver) = tokio::sync::watch::channel(false);
+        let (engine_sender, _engine_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        execute_turn(
+            &store,
+            &home.path().to_path_buf(),
+            &adapters,
+            &adapter_indices,
+            &provider_claims,
+            cancel_receiver,
+            &thread.id,
+            "next",
+            PermissionMode::Default,
+            false,
+            None,
+            false,
+            &engine_sender,
+            &turn_sender,
+        )
+        .await
+        .expect("turn completes");
+        let turn = store
+            .lock()
+            .unwrap()
+            .get_turn_record(&thread.id, 1)
+            .unwrap()
+            .expect("turn record");
+        assert_eq!(turn.profile.as_deref(), Some("work"));
     }
 
     #[tokio::test]

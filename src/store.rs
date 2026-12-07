@@ -104,6 +104,8 @@ pub struct TurnRow {
     pub provider: ProviderId,
     pub provider_key: crate::types::ProviderKey,
     pub model: Option<String>,
+    /// The named profile that ran this turn, if any.
+    pub profile: Option<String>,
     pub phase: TurnPhase,
     pub error: Option<String>,
     pub provider_turn_id: Option<String>,
@@ -112,6 +114,12 @@ pub struct TurnRow {
     pub owner_pid: Option<u32>,
     pub owner_start: Option<String>,
     pub owner_grant_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TurnSelection<'a> {
+    pub model: Option<&'a str>,
+    pub profile: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,7 +633,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 21;
+pub const SCHEMA_VERSION: i64 = 22;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -695,6 +703,7 @@ CREATE TABLE IF NOT EXISTS turns (
   turn INTEGER NOT NULL,
   provider TEXT NOT NULL,
   model TEXT,
+  profile TEXT,
   phase TEXT NOT NULL,
   error TEXT,
   provider_turn_id TEXT,
@@ -1041,6 +1050,7 @@ SELECT
     provider_sessions.profile,
     provider_processes.process_start,
     turns.owner_grant_id,
+    turns.profile,
     turns.owner_pid,
     turns.owner_start,
     recent_files.seq,
@@ -1092,6 +1102,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("provider_sessions", "profile"),
     ("provider_processes", "process_start"),
     ("turns", "owner_grant_id"),
+    ("turns", "profile"),
     ("turns", "owner_pid"),
     ("turns", "owner_start"),
     ("recent_files", "seq"),
@@ -1162,6 +1173,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_processes", "process_start", "TEXT")?;
     ensure_column(db, "threads", "role", "TEXT")?;
     ensure_column(db, "turns", "owner_grant_id", "TEXT")?;
+    ensure_column(db, "turns", "profile", "TEXT")?;
     ensure_column(db, "turns", "owner_pid", "INTEGER")?;
     ensure_column(db, "turns", "owner_start", "TEXT")?;
     ensure_column(db, "recent_files", "seq", "INTEGER NOT NULL DEFAULT 0")?;
@@ -3756,6 +3768,7 @@ impl BatonStore {
             provider_key: crate::types::ProviderKey::from_stored(&provider),
             provider: ProviderId::parse(&provider).unwrap_or(ProviderId::Claude),
             model: row.get(3)?,
+            profile: row.get(12)?,
             phase: TurnPhase::parse(&phase).unwrap_or(TurnPhase::Unverified),
             error: row.get(5)?,
             provider_turn_id: row.get(6)?,
@@ -3775,15 +3788,27 @@ impl BatonStore {
         provider: impl Into<crate::types::ProviderKey>,
         model: Option<&str>,
     ) -> Result<()> {
+        self.start_turn_record_with_profile(thread_id, turn, provider, model, None)
+    }
+
+    pub fn start_turn_record_with_profile(
+        &self,
+        thread_id: &str,
+        turn: i64,
+        provider: impl Into<crate::types::ProviderKey>,
+        model: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<()> {
         let provider: crate::types::ProviderKey = provider.into();
         let owner_pid = i64::from(std::process::id());
         let owner_start = crate::process::current_process_start();
         self.write_execute(
-            r#"INSERT INTO turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
-               VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)
+            r#"INSERT INTO turns (thread_id, turn, provider, model, profile, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
+               VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)
                ON CONFLICT (thread_id, turn) DO UPDATE SET
                  provider = excluded.provider,
                  model = excluded.model,
+                 profile = excluded.profile,
                  phase = 'running',
                  error = NULL,
                  provider_turn_id = NULL,
@@ -3796,6 +3821,7 @@ impl BatonStore {
                 turn,
                 provider.as_str(),
                 model,
+                profile,
                 now_iso(),
                 owner_pid,
                 owner_start
@@ -3811,7 +3837,7 @@ impl BatonStore {
         &self,
         thread_id: &str,
         provider: impl Into<crate::types::ProviderKey>,
-        model: Option<&str>,
+        selection: TurnSelection<'_>,
         text: &str,
         drain_queued: bool,
         event: &NewAuditEvent,
@@ -3819,7 +3845,8 @@ impl BatonStore {
         let created_at = now_iso();
         let provider: crate::types::ProviderKey = provider.into();
         let tx = self.write()?;
-        let turn = Self::insert_turn_on(&tx, thread_id, provider.clone(), model, text, drain_queued)?;
+        let turn =
+            Self::insert_turn_on(&tx, thread_id, provider.clone(), selection, text, drain_queued)?;
         let id = Self::insert_audit_event_in(&tx, event, &created_at)?;
         tx.commit()?;
         Ok((turn, Self::audit_event_row(id, created_at, event)))
@@ -3837,7 +3864,11 @@ impl BatonStore {
         drain_queued: bool,
     ) -> Result<i64> {
         let tx = self.write()?;
-        let turn = Self::insert_turn_on(&tx, thread_id, provider, model, text, drain_queued)?;
+        let selection = TurnSelection {
+            model,
+            profile: None,
+        };
+        let turn = Self::insert_turn_on(&tx, thread_id, provider, selection, text, drain_queued)?;
         tx.commit()?;
         Ok(turn)
     }
@@ -3849,7 +3880,7 @@ impl BatonStore {
         tx: &Connection,
         thread_id: &str,
         provider: impl Into<crate::types::ProviderKey>,
-        model: Option<&str>,
+        selection: TurnSelection<'_>,
         text: &str,
         drain_queued: bool,
     ) -> Result<i64> {
@@ -3864,16 +3895,17 @@ impl BatonStore {
         )?;
         tx.execute(
             "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, ?, 'user', ?, ?, ?, ?)",
-            params![thread_id, turn, provider.as_str(), model, text, now_iso()],
+            params![thread_id, turn, provider.as_str(), selection.model, text, now_iso()],
         )?;
         let owner_pid = i64::from(std::process::id());
         let owner_start = crate::process::current_process_start();
         tx.execute(
-            r#"INSERT INTO turns (thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
-               VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)
+            r#"INSERT INTO turns (thread_id, turn, provider, model, profile, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start)
+               VALUES (?, ?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, ?, ?)
                ON CONFLICT (thread_id, turn) DO UPDATE SET
                  provider = excluded.provider,
                  model = excluded.model,
+                 profile = excluded.profile,
                  phase = 'running',
                  error = NULL,
                  provider_turn_id = NULL,
@@ -3881,7 +3913,16 @@ impl BatonStore {
                  ended_at = NULL,
                  owner_pid = excluded.owner_pid,
                  owner_start = excluded.owner_start"#,
-            params![thread_id, turn, provider.as_str(), model, now_iso(), owner_pid, owner_start],
+            params![
+                thread_id,
+                turn,
+                provider.as_str(),
+                selection.model,
+                selection.profile,
+                now_iso(),
+                owner_pid,
+                owner_start
+            ],
         )?;
         tx.execute(
             "UPDATE threads SET updated_at = ? WHERE id = ?",
@@ -3940,7 +3981,7 @@ impl BatonStore {
     pub fn get_turn_record(&self, thread_id: &str, turn: i64) -> Result<Option<TurnRow>> {
         self.db
             .query_row(
-                "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id FROM turns WHERE thread_id = ? AND turn = ?",
+                "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id, profile FROM turns WHERE thread_id = ? AND turn = ?",
                 params![thread_id, turn],
                 Self::map_turn,
             )
@@ -3950,7 +3991,7 @@ impl BatonStore {
 
     pub fn list_turn_records(&self, thread_id: &str) -> Result<Vec<TurnRow>> {
         let mut statement = self.db.prepare(
-            "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id FROM turns WHERE thread_id = ? ORDER BY turn",
+            "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id, profile FROM turns WHERE thread_id = ? ORDER BY turn",
         )?;
         let rows = statement
             .query_map(params![thread_id], Self::map_turn)?
@@ -4595,7 +4636,7 @@ impl BatonStore {
         let rows = match cwd {
             Some(cwd) => {
                 let mut statement = self.db.prepare(
-                    "SELECT tu.thread_id, tu.turn, tu.provider, tu.model, tu.phase, tu.error, tu.provider_turn_id, tu.started_at, tu.ended_at, tu.owner_pid, tu.owner_start, tu.owner_grant_id
+                    "SELECT tu.thread_id, tu.turn, tu.provider, tu.model, tu.phase, tu.error, tu.provider_turn_id, tu.started_at, tu.ended_at, tu.owner_pid, tu.owner_start, tu.owner_grant_id, tu.profile
                      FROM turns tu JOIN threads t ON t.id = tu.thread_id
                      WHERE t.cwd = ? AND tu.phase IN ('queued', 'running', 'settling') ORDER BY tu.started_at",
                 )?;
@@ -4606,7 +4647,7 @@ impl BatonStore {
             }
             None => {
                 let mut statement = self.db.prepare(
-                    "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id
+                    "SELECT thread_id, turn, provider, model, phase, error, provider_turn_id, started_at, ended_at, owner_pid, owner_start, owner_grant_id, profile
                      FROM turns WHERE phase IN ('queued', 'running', 'settling') ORDER BY started_at",
                 )?;
                 let rows = statement
@@ -7359,6 +7400,31 @@ mod tests {
     }
 
     #[test]
+    fn a_current_version_store_repairs_a_missing_turn_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE turns DROP COLUMN profile;")
+            .unwrap();
+        drop(db);
+        let store = BatonStore::open(&path).unwrap();
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('turns') WHERE name = 'profile'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            columns, 1,
+            "the completeness probe adds the missing profile"
+        );
+    }
+
+    #[test]
     fn a_current_version_store_repairs_a_missing_thread_role() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.sqlite");
@@ -8925,7 +8991,7 @@ CREATE TABLE audit_events (
             .submit_turn_with_audit(
                 &thread.id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "hello",
                 false,
                 &invalid
@@ -8939,7 +9005,7 @@ CREATE TABLE audit_events (
             .submit_turn_with_audit(
                 &thread.id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "hello",
                 false,
                 &event(&thread.id),
@@ -8958,7 +9024,7 @@ CREATE TABLE audit_events (
             .submit_turn_with_audit(
                 &thread.id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "again",
                 false,
                 &event(&thread.id),
@@ -9802,7 +9868,7 @@ CREATE TABLE audit_events (
                 &tx,
                 &first_thread_id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "first",
                 false,
             )
@@ -9872,7 +9938,7 @@ CREATE TABLE audit_events (
                 store.submit_turn_with_audit(
                     &thread_id,
                     ProviderId::Codex,
-                    None,
+                    Default::default(),
                     "audited race",
                     false,
                     &event,

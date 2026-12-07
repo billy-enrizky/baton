@@ -28,7 +28,7 @@ A user with two accounts or two gateways had to edit `~/.baton/config.json` and 
 
 Goals: store alternate auth entries by name, create and delete one per provider without editing JSON, select one per provider, name the selected entry in every surface that describes billing, keep `/auth` writes honest when a profile is active, and refuse unsafe names before they reach the file system. A malformed config stays untouched. A profile never changes the harness-native environment variable contract.
 
-Non-goals: per-profile `defaultModels`; keychain integration; provider login. A profile starts from a clone of an existing entry, an edit, a rename, or a hand-authored `config.json` entry.
+A profile switch on the current thread clears its native sessions and makes the next turn preview the handoff, because the account is a new egress target. Non-goals: per-profile `defaultModels`; MCP OAuth keychain storage; provider login. A profile starts from a clone of an existing entry, an edit, a rename, or a hand-authored `config.json` entry.
 
 ## Config shape
 

@@ -300,6 +300,7 @@ mod tests {
             provider_key: ProviderId::Codex.into(),
             provider: ProviderId::Codex,
             model: Some("model".into()),
+            profile: None,
             phase,
             error: None,
             provider_turn_id: None,

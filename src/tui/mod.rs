@@ -7031,6 +7031,27 @@ fn age_label(reported_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+/// The place a harness exposes plan usage when it has no account-level read
+/// Baton can call. The report names it instead of telling the user to refresh
+/// a read that will never return data.
+fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
+    match provider {
+        ProviderId::Claude => {
+            Some("run /usage inside Claude Code; Baton has no account-level read")
+        }
+        ProviderId::Cursor => {
+            Some("open the Cursor usage dashboard; cursor-agent has no usage command")
+        }
+        ProviderId::Grok => {
+            Some("run /usage inside grok; its CLI cannot print plan usage to Baton")
+        }
+        ProviderId::OpenCode => {
+            Some("run opencode stats for local token and cost totals; no account quota is exposed")
+        }
+        ProviderId::Codex | ProviderId::Antigravity => None,
+    }
+}
+
 fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let now = chrono::Utc::now();
     let mut ordered = vec![state.thread.current_provider];
@@ -7043,10 +7064,21 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let mut seen = false;
     for provider in ordered {
         let Some(info) = state.rate_limits.get(&provider) else {
-            let reason = if provider == state.thread.current_provider {
-                "no rate-limit data yet | run /limits again or start a turn"
-            } else {
-                "no rate-limit data from this harness | /limits refreshes or start a turn"
+            let reason = match (
+                provider == state.thread.current_provider,
+                rate_limit_guidance(provider),
+            ) {
+                (true, Some(guidance)) => format!("no rate-limit data yet | {guidance}"),
+                (true, None) => {
+                    "no rate-limit data yet | run /limits again or start a turn".to_string()
+                }
+                (false, Some(guidance)) => {
+                    format!("no rate-limit data from this harness | {guidance}")
+                }
+                (false, None) => {
+                    "no rate-limit data from this harness | /limits refreshes or start a turn"
+                        .to_string()
+                }
             };
             lines.push(format!("{} | {reason}", provider.as_str()));
             continue;
@@ -46160,7 +46192,9 @@ exit 1
         handle_command(&mut state, &store, &engine_command_sender, "/limits");
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("claude | no rate-limit data yet | run /limits again or start a turn"),
+            text.contains(
+                "claude | no rate-limit data yet | run /usage inside Claude Code; Baton has no account-level read"
+            ),
             "{text}"
         );
         assert!(
@@ -46183,6 +46217,37 @@ exit 1
         for provider in PROVIDERS {
             assert!(text.contains(provider.as_str()), "{text}");
         }
+    }
+
+    #[test]
+    fn limits_names_the_in_harness_usage_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Grok;
+        let report = rate_limit_lines(&state).join("\n");
+        assert!(
+            report.contains("grok | no rate-limit data yet | run /usage inside grok"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "claude | no rate-limit data from this harness | run /usage inside Claude Code"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "codex | no rate-limit data from this harness | /limits refreshes or start a turn"
+            ),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "opencode | no rate-limit data from this harness | run opencode stats for local token and cost totals; no account quota is exposed"
+            ),
+            "{report}"
+        );
     }
 
     #[test]

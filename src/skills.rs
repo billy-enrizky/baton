@@ -26,6 +26,12 @@ pub enum SkillInstallOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkillPublishOutcome {
+    Published(PathBuf),
+    AlreadyPublished(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillRemoveOutcome {
     Removed(PathBuf),
     NotInstalled(PathBuf),
@@ -234,6 +240,74 @@ fn install_skill_with_limits(
         destination,
         updated: true,
     })
+}
+
+/// Copies a project skill into the user's global skill root. A skill that is
+/// already there is left untouched; this is not an overwrite path.
+pub fn publish_skill(source: &Path, root: &Path) -> Result<SkillPublishOutcome> {
+    publish_skill_with_limits(source, root, CopyLimits::default())
+}
+
+fn publish_skill_with_limits(
+    source: &Path,
+    root: &Path,
+    limits: CopyLimits,
+) -> Result<SkillPublishOutcome> {
+    let name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_safe_skill_name(name))
+        .ok_or_else(|| anyhow::anyhow!("skill directory name cannot be published"))?;
+    if is_reserved_skill_name(name) {
+        bail!("skill name is reserved");
+    }
+    let source_meta = fs::symlink_metadata(source)
+        .with_context(|| format!("cannot inspect skill source {}", source.display()))?;
+    if source_meta.file_type().is_symlink() {
+        bail!("skill source is a symlink");
+    }
+    if !source_meta.is_dir() {
+        bail!("skill source is not a directory");
+    }
+    if !source.join("SKILL.md").is_file() && !source.join("skill.md").is_file() {
+        bail!("skill source has no SKILL.md");
+    }
+
+    reject_symlinked_destination(root)?;
+    fs::create_dir_all(root)
+        .with_context(|| format!("cannot create skill root {}", root.display()))?;
+    reject_symlinked_destination(root)?;
+    let destination = root.join(name);
+    match fs::symlink_metadata(&destination) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                bail!("global skill destination is not a regular directory");
+            }
+            return Ok(SkillPublishOutcome::AlreadyPublished(destination));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", destination.display()))
+        }
+    }
+
+    let staging = transient_path(root, STAGING_PREFIX, name);
+    let mut progress = CopyProgress { files: 0, bytes: 0 };
+    if let Err(error) = copy_tree(source, &staging, limits, &mut progress, 0) {
+        remove_owned_tree(&staging);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&staging, &destination) {
+        remove_owned_tree(&staging);
+        return Err(error).with_context(|| {
+            format!(
+                "cannot move staged skill {} into {}",
+                staging.display(),
+                destination.display()
+            )
+        });
+    }
+    Ok(SkillPublishOutcome::Published(destination))
 }
 
 pub fn remove_skill(cwd: &Path, harness: &str, name: &str) -> Result<SkillRemoveOutcome> {
@@ -495,6 +569,70 @@ mod tests {
             fs::read_to_string(destination.join("notes.txt")).unwrap(),
             "asset\n"
         );
+    }
+
+    #[test]
+    fn publish_copies_a_project_skill_into_the_global_root() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let global = root.path().join("global");
+        fs::create_dir_all(&project).unwrap();
+        let source = skill(&project.join(".claude/skills"), "demo", "project version\n");
+        fs::write(source.join("notes.txt"), "asset\n").unwrap();
+
+        let outcome = publish_skill(&source, &global).unwrap();
+        let SkillPublishOutcome::Published(destination) = outcome else {
+            panic!("expected publish");
+        };
+        assert_eq!(destination, global.join("demo"));
+        assert_eq!(
+            fs::read_to_string(destination.join("SKILL.md")).unwrap(),
+            "project version\n"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.join("notes.txt")).unwrap(),
+            "asset\n"
+        );
+    }
+
+    #[test]
+    fn publish_refuses_an_existing_global_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let global = root.path().join("global");
+        fs::create_dir_all(&project).unwrap();
+        let source = skill(&project.join(".claude/skills"), "demo", "project version\n");
+        let existing = skill(&global, "demo", "global version\n");
+
+        let outcome = publish_skill(&source, &global).unwrap();
+        assert_eq!(
+            outcome,
+            SkillPublishOutcome::AlreadyPublished(existing.clone())
+        );
+        assert_eq!(
+            fs::read_to_string(existing.join("SKILL.md")).unwrap(),
+            "global version\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_a_symlinked_global_root() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let outside = root.path().join("outside");
+        let link = root.path().join("global-link");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let source = skill(&project.join(".claude/skills"), "demo", "project version\n");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let error = publish_skill(&source, &link).unwrap_err();
+        assert!(
+            error.to_string().contains("not a regular directory"),
+            "{error}"
+        );
+        assert!(!outside.join("demo").exists());
     }
 
     #[test]

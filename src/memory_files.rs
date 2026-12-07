@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -326,6 +327,29 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         ));
     }
 
+    let mut claude_seen = HashSet::new();
+    let claude_rows = {
+        let mut rows = Vec::with_capacity(claude_rows.len());
+        for row in claude_rows {
+            let path = match &row.action {
+                MemoryAction::OpenFile { path } if path.is_file() => Some(path.clone()),
+                _ => None,
+            };
+            rows.push(row);
+            if let Some(path) = path {
+                rows.extend(import_rows(
+                    &path,
+                    &root,
+                    env,
+                    &mut claude_seen,
+                    0,
+                    &mut warnings,
+                ));
+            }
+        }
+        rows
+    };
+
     let mut codex_rows = Vec::new();
     let fallbacks = codex_fallback_filenames(env, &mut warnings);
     let user_override = env.codex_home.join("AGENTS.override.md");
@@ -509,6 +533,112 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         auto_memory,
         warnings,
     }
+}
+
+/// Rows for files a Claude memory file pulls in with `@path` lines. The list
+/// is read-only, resolves relative to the importing file, follows the same
+/// five-level limit as Claude, and stops on a cycle. A missing or unreadable
+/// import becomes a warning instead of an openable row.
+fn import_rows(
+    path: &Path,
+    project_root: &Path,
+    env: &MemoryEnvironment,
+    seen: &mut HashSet<PathBuf>,
+    depth: usize,
+    warnings: &mut Vec<String>,
+) -> Vec<MemoryRow> {
+    const MAX_IMPORT_DEPTH: usize = 5;
+    const MAX_IMPORT_BYTES: u64 = 1_048_576;
+
+    if depth > MAX_IMPORT_DEPTH {
+        warnings.push(format!(
+            "stopped imports at depth {MAX_IMPORT_DEPTH} in {}",
+            display_path(path, &env.home_dir)
+        ));
+        return Vec::new();
+    }
+    let Ok(canonical) = std::fs::canonicalize(path) else {
+        return Vec::new();
+    };
+    if !seen.insert(canonical.clone()) {
+        return Vec::new();
+    }
+    let Ok(metadata) = std::fs::metadata(&canonical) else {
+        return Vec::new();
+    };
+    if !metadata.is_file() {
+        return Vec::new();
+    }
+    if metadata.len() > MAX_IMPORT_BYTES {
+        warnings.push(format!(
+            "skipped imports in {}: file is larger than 1 MiB",
+            display_path(&canonical, &env.home_dir)
+        ));
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&canonical) else {
+        warnings.push(format!(
+            "skipped imports in {}: file is not readable UTF-8",
+            display_path(&canonical, &env.home_dir)
+        ));
+        return Vec::new();
+    };
+    let parent = canonical.parent().unwrap_or(project_root);
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Some(raw) = line.trim().strip_prefix('@') else {
+            continue;
+        };
+        let target = raw.trim();
+        if target.is_empty() || target.starts_with("http://") || target.starts_with("https://") {
+            continue;
+        }
+        let resolved = if let Some(rest) = target.strip_prefix("~/") {
+            env.home_dir.join(rest)
+        } else if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            parent.join(target)
+        };
+        let Ok(imported) = std::fs::canonicalize(&resolved) else {
+            warnings.push(format!(
+                "missing import {target} in {}",
+                display_path(&canonical, &env.home_dir)
+            ));
+            continue;
+        };
+        if !imported.is_file() {
+            warnings.push(format!(
+                "import {target} in {} is not a file",
+                display_path(&canonical, &env.home_dir)
+            ));
+            continue;
+        }
+        let label = if let Ok(relative) = imported.strip_prefix(project_root) {
+            format!("L {}", relative.display())
+        } else {
+            format!("L {}", display_path(&imported, &env.home_dir))
+        };
+        let importer = if let Ok(relative) = canonical.strip_prefix(project_root) {
+            relative.display().to_string()
+        } else {
+            display_path(&canonical, &env.home_dir)
+        };
+        rows.push(memory_path_row(
+            &label,
+            imported.clone(),
+            &format!("@-imported by {importer}"),
+        ));
+        rows.extend(import_rows(
+            &imported,
+            project_root,
+            env,
+            seen,
+            depth + 1,
+            warnings,
+        ));
+    }
+    rows
 }
 
 fn auto_memory_detail(state: &AutoMemoryState) -> String {
@@ -1324,6 +1454,51 @@ mod tests {
 
     fn environment(root: &Path) -> MemoryEnvironment {
         MemoryEnvironment::for_test(root.join("claude"), root.join("codex"), root.to_path_buf())
+    }
+
+    #[test]
+    fn claude_imports_are_listed_under_the_importing_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "@AGENTS.md\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "agents\n").unwrap();
+        let env = environment(&root);
+        let listing = discover(&root, &env);
+        let (_, row) = listing
+            .rows()
+            .into_iter()
+            .find(|(_, row)| row.label == "L AGENTS.md")
+            .expect("imported AGENTS.md row");
+        assert!(
+            row.detail.contains("@-imported by CLAUDE.md"),
+            "{}",
+            row.detail
+        );
+        assert!(matches!(row.action, MemoryAction::OpenFile { .. }));
+    }
+
+    #[test]
+    fn claude_import_cycles_stop_and_missing_imports_warn() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "@A.md\n@missing.md\n").unwrap();
+        std::fs::write(root.join("A.md"), "@CLAUDE.md\n").unwrap();
+        let env = environment(&root);
+        let listing = discover(&root, &env);
+        let labels = listing
+            .rows()
+            .into_iter()
+            .map(|(_, row)| row.label.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(labels.iter().filter(|label| *label == "L A.md").count(), 1);
+        assert!(
+            listing
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("missing import missing.md")),
+            "{:?}",
+            listing.warnings
+        );
     }
 
     fn auto_memory_policy(value: bool, locked: bool) -> crate::policy::LoadedPolicy {

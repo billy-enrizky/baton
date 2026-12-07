@@ -20,8 +20,8 @@ infer a current number from a historical table.
   is not currently proven.
 - The docs and ledger path measured 39 seconds on run 47802573084.
 - The integration matrix has 20 targets: 11 in `integration-1` and 9 in
-  `integration-2`. The committed inventory floors 154 and 96 still reflect the
-  earlier 18-target split; refreshing them is an open gate task.
+  `integration-2`. The floors are now 167 and 100, refreshed from run
+  47860871732; the earlier 154 and 96 values reflected the 18-target split.
 - The current workflow saves the rustup cache and the lint cache in Check. The
   Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
   `lib-1` through `lib-4`; it never runs. The cache paragraph below is

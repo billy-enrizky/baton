@@ -86,10 +86,10 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/git status` | Show the branch, upstream, changes, and operation state |
 | `/git commit [--staged] [message]` | Commit the repository or the staged index |
 | `/git push` | Pick a remote and push without force |
-| `/git checks` | List the current pull request's checks |
-| `/git pr [title]` | Preview and open a pull request, or a GitLab merge request on a GitLab origin; checks, review, and merge remain GitHub-only and a GitLab origin says so |
-| `/git review [approve, request-changes, comment] [body]` | Review a pull request |
-| `/git merge [squash, merge, rebase]` | Merge a pull request |
+| `/git checks` | List GitHub pull request checks or GitLab pipeline jobs for the current request |
+| `/git pr [title]` | Preview and open a pull request, or a GitLab merge request on a GitLab origin |
+| `/git review [approve, request-changes, comment] [body]` | Review a pull request or merge request; GitLab request changes posts a resolvable discussion that blocks merge when the project requires resolved threads |
+| `/git merge [squash, merge, rebase]` | Merge a pull request or merge request |
 
 ## Memory, skills, and session
 

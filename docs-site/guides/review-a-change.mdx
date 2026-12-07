@@ -55,7 +55,7 @@ Long diff rows wrap at the terminal width.
 /git review
 ```
 
-The picker offers Approve, Request changes, and Comment. Approve confirms and runs `gh pr review --approve` only when your local HEAD still matches the pull request head. Request changes and Comment put `/git review <action> ` in the composer so you can write the body.
+The picker offers Approve, Request changes, and Comment. Approve confirms and runs `gh pr review --approve` or `glab mr approve` only when your local HEAD still matches the request head. Request changes and Comment put `/git review <action> ` in the composer so you can write the body. On GitLab, Request changes posts a resolvable discussion that blocks merge when the project requires resolved threads; Comment posts a non-resolvable note.
 
 ## Next
 

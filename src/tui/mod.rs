@@ -625,6 +625,7 @@ struct SkillChoice {
     path: std::path::PathBuf,
     project: bool,
     disabled: bool,
+    global_root: Option<std::path::PathBuf>,
 }
 
 fn skills_project_root(state: &TuiState) -> String {
@@ -6190,7 +6191,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/settings", _) => Some("settings (no arguments)"),
         ("/keymap", _) => Some("keymap (no arguments; opens the keymap picker)"),
         ("/skills", _) => {
-            Some("skills (enter insert | i install | u update | d remove)")
+            Some("skills (enter insert | i install | u update | d remove | p publish | x off/on)")
         }
         ("/rename", _) => Some("rename <title>"),
         ("/snippets", _) => Some(
@@ -11272,6 +11273,15 @@ fn handle_key(
                     })
                     .unwrap_or(false);
                 if !updated {
+                    state.overlay = Overlay::SkillsPicker { selected, skills };
+                }
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                let published = skills
+                    .get(selected)
+                    .map(|skill| publish_selected_skill(state, skill))
+                    .unwrap_or(false);
+                if !published {
                     state.overlay = Overlay::SkillsPicker { selected, skills };
                 }
             }
@@ -18696,13 +18706,20 @@ fn handle_command(
             };
             let skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
                 .into_iter()
-                .map(|skill| SkillChoice {
-                    name: skill.name.clone(),
-                    source: skill.source,
-                    description: skill.description,
-                    path: skill.path.clone(),
-                    project: sync::is_project_skill(&cwd, &skill.path),
-                    disabled: disabled.contains(&skill.name),
+                .map(|skill| {
+                    let project = sync::is_project_skill(&cwd, &skill.path);
+                    let global_root = project
+                        .then(|| sync::global_skill_root(&skill.source).ok())
+                        .flatten();
+                    SkillChoice {
+                        name: skill.name.clone(),
+                        source: skill.source,
+                        description: skill.description,
+                        path: skill.path.clone(),
+                        project,
+                        disabled: disabled.contains(&skill.name),
+                        global_root,
+                    }
                 })
                 .collect();
             if skills.is_empty() {
@@ -23671,6 +23688,45 @@ fn insert_skill(state: &mut TuiState, name: &str, source: &str) -> bool {
     true
 }
 
+fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
+    use crate::skills::SkillPublishOutcome;
+
+    if !skill.project {
+        state.notice = Some(format!("${} is already a global skill", skill.name));
+        return false;
+    }
+    let Some(root) = skill.global_root.as_deref() else {
+        state.notice = Some(format!(
+            "cannot resolve the global {} skill directory",
+            skill.source
+        ));
+        return false;
+    };
+    match crate::skills::publish_skill(&skill.path, root) {
+        Ok(SkillPublishOutcome::Published(destination)) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!(
+                "published ${} to {}",
+                skill.name,
+                destination.display()
+            ));
+            true
+        }
+        Ok(SkillPublishOutcome::AlreadyPublished(destination)) => {
+            state.notice = Some(format!(
+                "${} is already published at {}",
+                skill.name,
+                destination.display()
+            ));
+            false
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot publish ${}: {error}", skill.name));
+            false
+        }
+    }
+}
+
 fn install_selected_skill(
     state: &mut TuiState,
     skill: &SkillChoice,
@@ -23825,13 +23881,20 @@ fn draw_skills_picker(
     } else {
         String::new()
     };
-    let mut lines: Vec<Line> = vec![Line::styled(
+    let long_footer = format!(
+        "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | p publish | x off/on | esc close",
+        skills.len()
+    );
+    let footer = if long_footer.chars().count() <= area.width as usize {
+        long_footer
+    } else {
         format!(
-            "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | x off/on | esc close",
+            "skills {}/{} | ↑↓ | enter | i install | u update | d remove | p publish | x off/on | esc",
+            selected + 1,
             skills.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+        )
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
     let description_budget = (area.width as usize).saturating_sub(46).clamp(8, 80);
     for (index, skill) in skills.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
@@ -32504,6 +32567,7 @@ mod tests {
             path: std::path::PathBuf::from("/skill"),
             project: false,
             disabled: false,
+            global_root: None,
         }
     }
     use crate::types::QuestionOption;
@@ -39524,6 +39588,7 @@ mod tests {
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
                     disabled: false,
+                    global_root: None,
                 },
                 SkillChoice {
                     name: "spoof".into(),
@@ -39532,6 +39597,7 @@ mod tests {
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
                     disabled: false,
+                    global_root: None,
                 },
                 SkillChoice {
                     name: "long".into(),
@@ -39540,6 +39606,7 @@ mod tests {
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
                     disabled: false,
+                    global_root: None,
                 },
             ],
         };
@@ -39576,6 +39643,7 @@ mod tests {
             path: source.clone(),
             project: false,
             disabled: false,
+            global_root: None,
         };
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SkillsPicker {
@@ -39624,6 +39692,80 @@ mod tests {
     }
 
     #[test]
+    fn skills_picker_publishes_a_project_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source = home.path().join("project/.claude/skills/demo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "project version\n").unwrap();
+        let global_root = home.path().join("global-skills");
+        let choice = SkillChoice {
+            name: "demo".into(),
+            source: "claude".into(),
+            description: None,
+            path: source,
+            project: true,
+            disabled: false,
+            global_root: Some(global_root.clone()),
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![choice],
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(
+            std::fs::read_to_string(global_root.join("demo/SKILL.md")).unwrap(),
+            "project version\n"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("published $demo"));
+    }
+
+    #[test]
+    fn skills_picker_refuses_publish_for_a_global_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let choice = SkillChoice {
+            name: "demo".into(),
+            source: "codex".into(),
+            description: None,
+            path: home.path().join("global/demo"),
+            project: false,
+            disabled: false,
+            global_root: None,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![choice],
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+        );
+        assert!(matches!(state.overlay, Overlay::SkillsPicker { .. }));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("already a global skill"));
+    }
+
+    #[test]
     fn skills_picker_explains_a_refused_install_or_update() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -39643,6 +39785,7 @@ mod tests {
                 path: project,
                 project: true,
                 disabled: false,
+                global_root: None,
             }],
         };
         handle_key(
@@ -39670,6 +39813,7 @@ mod tests {
                 path: source,
                 project: false,
                 disabled: false,
+                global_root: None,
             }],
         };
         handle_key(
@@ -39703,6 +39847,7 @@ mod tests {
             path: project.clone(),
             project: true,
             disabled: false,
+            global_root: None,
         };
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SkillsPicker {
@@ -40457,19 +40602,21 @@ JSON
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
                     disabled: false,
+                    global_root: None,
                 })
                 .collect(),
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
-        assert!(text.contains("skills (10) | 10/10"), "{text}");
+        assert!(text.contains("skills 10/10"), "{text}");
         assert!(text.contains("❯ skill-9 (codex | global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
         assert!(!text.contains("skill-0 (codex | global)"), "{text}");
-        assert!(text.contains("enter insert"), "{text}");
+        assert!(text.contains("enter"), "{text}");
         assert!(text.contains("i install"), "{text}");
         assert!(text.contains("u update"), "{text}");
         assert!(text.contains("d remove"), "{text}");
-        assert!(text.contains("esc close"), "{text}");
+        assert!(text.contains("p publish"), "{text}");
+        assert!(text.contains("esc"), "{text}");
 
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(
@@ -40499,6 +40646,7 @@ JSON
                     path: std::path::PathBuf::from("/skill"),
                     project: false,
                     disabled: false,
+                    global_root: None,
                 })
                 .collect(),
         };

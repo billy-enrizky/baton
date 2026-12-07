@@ -123,7 +123,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |
 | Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
-| One-shot shell command and Shell mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the thread count |
+| One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the persisted rows and thread count |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
 | Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |

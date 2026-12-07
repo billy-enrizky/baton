@@ -170,6 +170,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "named provider profiles: /profile [provider [name|default]]",
     ),
     ("/login", "sign in to a harness: /login [provider]"),
+    ("/logout", "sign out of a harness: /logout [provider]"),
     (
         "/roles",
         "inspect orchestrator, planner, implementor, and reviewer roles",
@@ -1370,6 +1371,9 @@ enum Overlay {
     LoginPicker {
         selected: usize,
     },
+    LogoutPicker {
+        selected: usize,
+    },
     AuthSourcePicker {
         provider: ProviderId,
         target: AuthTarget,
@@ -1716,6 +1720,12 @@ enum PendingLogin {
     /// Antigravity's sign-in is an ACP `authenticate` request; the server opens
     /// the browser and answers when the login completes.
     Antigravity,
+    Logout {
+        provider: ProviderId,
+        command: Vec<&'static str>,
+    },
+    /// Antigravity has no CLI logout, so Baton removes its isolated tokens.
+    AntigravityLogout,
 }
 
 struct ShellEvent {
@@ -2540,6 +2550,31 @@ pub fn run_tui(
                                 Ok(summary) => summary,
                                 Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
                                     "Antigravity login failed: {error}"
+                                ))
+                                .into_owned(),
+                            }
+                        }
+                        PendingLogin::Logout { provider, command } => {
+                            println!("running: {}", command.join(" "));
+                            let run_result = std::process::Command::new(command[0])
+                                .args(&command[1..])
+                                .status();
+                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                                Ok(status) if status.success() => {
+                                    format!("{provider} logout finished")
+                                }
+                                Ok(status) => format!("{provider} logout exited with {status}"),
+                                Err(error) => {
+                                    format!("cannot run {}: {error}", command.join(" "))
+                                }
+                            })
+                            .into_owned()
+                        }
+                        PendingLogin::AntigravityLogout => {
+                            match crate::antigravity_profile::logout(&state.home) {
+                                Ok(summary) => summary,
+                                Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+                                    "Antigravity logout failed: {error}"
                                 ))
                                 .into_owned(),
                             }
@@ -6031,7 +6066,7 @@ fn is_complete_command(input: &str) -> bool {
     }
     let mut parts = input.split_whitespace();
     match (parts.next(), parts.next(), parts.next()) {
-        (Some("/auth" | "/profile" | "/switch" | "/login"), Some(value), None) => {
+        (Some("/auth" | "/profile" | "/switch" | "/login" | "/logout"), Some(value), None) => {
             ProviderId::parse(value).is_some()
         }
         (Some("/git"), Some("review" | "merge"), None) => true,
@@ -6065,6 +6100,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/auth", _) => Some("auth [<provider> [subscription|api]]"),
         ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
         ("/login", _) => Some("login [<provider>]"),
+        ("/logout", _) => Some("logout [<provider>]"),
         ("/new", _) => Some("new [title]"),
         ("/fork", _) => Some("fork [--turn N] [title]"),
         ("/btw", _) => Some("btw [prompt]"),
@@ -6414,6 +6450,19 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     match crate::cli::login_command(provider) {
                         Some(command) => format!("run {}", command.join(" ")),
                         None => "Google sign-in or API key".to_string(),
+                    },
+                );
+            }
+        }
+        "/logout" => {
+            for provider in PROVIDERS {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    provider.as_str(),
+                    match crate::cli::logout_command(provider) {
+                        Some(command) => format!("run {}", command.join(" ")),
+                        None => "remove the isolated sign-in".to_string(),
                     },
                 );
             }
@@ -8643,6 +8692,7 @@ fn open_command_palette(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         ),
         ("Billing mode", "subscription or API per harness", "/auth"),
         ("Sign in", "run a harness login", "/login"),
+        ("Sign out", "sign out of a harness", "/logout"),
         ("Memory", "open instruction and rule files", "/memory"),
         (
             "Skills",
@@ -12299,6 +12349,25 @@ fn handle_key(
             }
             _ => {
                 state.overlay = Overlay::LoginPicker { selected };
+            }
+        },
+        Overlay::LogoutPicker { mut selected } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                selected = (selected + PROVIDERS.len() - 1) % PROVIDERS.len();
+                state.overlay = Overlay::LogoutPicker { selected };
+            }
+            KeyCode::Down => {
+                selected = (selected + 1) % PROVIDERS.len();
+                state.overlay = Overlay::LogoutPicker { selected };
+            }
+            KeyCode::Enter => {
+                if let Some(provider) = PROVIDERS.get(selected).copied() {
+                    start_logout(state, provider);
+                }
+            }
+            _ => {
+                state.overlay = Overlay::LogoutPicker { selected };
             }
         },
         Overlay::AuthSourcePicker {
@@ -18931,6 +19000,14 @@ fn handle_command(
             },
             _ => state.notice = Some(format!("usage: /{}", login_usage())),
         },
+        "/logout" => match (args.first().map(String::as_str), args.len()) {
+            (None, _) => state.overlay = Overlay::LogoutPicker { selected: 0 },
+            (Some(provider), 1) => match ProviderId::parse(provider) {
+                Some(parsed) => start_logout(state, parsed),
+                None => state.notice = Some(format!("usage: /{}", logout_usage())),
+            },
+            _ => state.notice = Some(format!("usage: /{}", logout_usage())),
+        },
         "/new" => {
             let title = if args.is_empty() {
                 "New thread".to_string()
@@ -21121,6 +21198,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 PROVIDERS.len() + 5 + usize::from(!prompt.trim().is_empty())
             }
             Overlay::LoginPicker { .. } => PROVIDERS.len() + 4,
+            Overlay::LogoutPicker { .. } => PROVIDERS.len() + 4,
             Overlay::AuthSourcePicker {
                 provider, target, ..
             } => auth_source_rows(state, *provider, target).len() + 4,
@@ -21541,6 +21619,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 error.as_deref(),
             ),
             Overlay::LoginPicker { selected } => draw_login_picker(frame, chunks[2], *selected),
+            Overlay::LogoutPicker { selected } => draw_logout_picker(frame, chunks[2], *selected),
             Overlay::AuthSourcePicker {
                 provider,
                 target,
@@ -24877,6 +24956,15 @@ fn login_usage() -> String {
     format!("login <{providers}>")
 }
 
+fn logout_usage() -> String {
+    let providers = PROVIDERS
+        .iter()
+        .map(|provider| provider.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("logout <{providers}>")
+}
+
 /// The exact command and browser step a sign-in row names. The harness owns the
 /// window; Baton hands it the terminal and resumes after it exits.
 fn login_handoff(provider: ProviderId) -> String {
@@ -24893,6 +24981,18 @@ fn login_handoff(provider: ProviderId) -> String {
     }
 }
 
+/// The exact command and credential effect a sign-out row names.
+fn logout_handoff(provider: ProviderId) -> String {
+    match crate::cli::logout_command(provider) {
+        Some(command) => format!(
+            "{} | {}",
+            command.join(" "),
+            crate::cli::logout_note(provider)
+        ),
+        None => format!("isolated profile | {}", crate::cli::logout_note(provider)),
+    }
+}
+
 /// Queues the harness sign-in for the event loop, which owns the terminal
 /// handle. Each harness runs its own login; Antigravity answers an ACP
 /// `authenticate` request named `oauth-personal`, which opens the browser.
@@ -24905,6 +25005,21 @@ fn start_login(state: &mut TuiState, provider: ProviderId) {
     match crate::cli::login_command(provider) {
         Some(command) => state.pending_login = Some(PendingLogin::Command { provider, command }),
         None => state.pending_login = Some(PendingLogin::Antigravity),
+    }
+}
+
+/// Queues the harness sign-out for the event loop. The harness owns its own
+/// credential store; Antigravity has no CLI command, so Baton removes the
+/// isolated token files itself.
+fn start_logout(state: &mut TuiState, provider: ProviderId) {
+    state.overlay = Overlay::None;
+    if auth_change_blocked(state) {
+        state.notice = Some("wait for the current work to finish before signing out".into());
+        return;
+    }
+    match crate::cli::logout_command(provider) {
+        Some(command) => state.pending_login = Some(PendingLogin::Logout { provider, command }),
+        None => state.pending_login = Some(PendingLogin::AntigravityLogout),
     }
 }
 
@@ -25931,6 +26046,43 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         let detail = match crate::cli::login_command(*provider) {
             Some(_) => format!("run {}", login_handoff(*provider)),
             None => login_handoff(*provider),
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            format!("{cursor} {} | {detail}", provider_label(*provider)),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
+    let count = PROVIDERS.len();
+    let selected = selected.min(count.saturating_sub(1));
+    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let start = if count <= visible {
+        0
+    } else {
+        selected.saturating_sub(visible / 2).min(count - visible)
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "sign out | ↑↓ select | enter run | esc close",
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
+        let detail = match crate::cli::logout_command(*provider) {
+            Some(_) => format!("run {}", logout_handoff(*provider)),
+            None => logout_handoff(*provider),
         };
         let cursor = if index == selected { "❯" } else { " " };
         let style = if index == selected {
@@ -32592,6 +32744,8 @@ mod tests {
             "/profile codex",
             "/login",
             "/login ",
+            "/logout",
+            "/logout ",
             "/model ",
             "/git",
             "/git review",
@@ -32629,7 +32783,14 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        for command in ["/switch ", "/auth ", "/profile ", "/login ", "/multi "] {
+        for command in [
+            "/switch ",
+            "/auth ",
+            "/profile ",
+            "/login ",
+            "/logout ",
+            "/multi ",
+        ] {
             state.input = command.to_string();
             let rendered = suggestions_for(&state)
                 .into_iter()
@@ -32715,12 +32876,12 @@ mod tests {
         // handler accepts, so a new provider, mode, or effort level cannot
         // appear in one place without the other.
         for command in [
-            "/switch", "/effort", "/mode", "/auth", "/login", "/multi", "/snooze",
+            "/switch", "/effort", "/mode", "/auth", "/login", "/logout", "/multi", "/snooze",
         ] {
             state.input = format!("{command} ");
             let choices = first_args(&argument_suggestions(&state, command), command);
             let expected: Vec<String> = match command {
-                "/switch" | "/login" | "/multi" => {
+                "/switch" | "/login" | "/logout" | "/multi" => {
                     PROVIDERS.iter().map(|p| p.as_str().to_string()).collect()
                 }
                 "/effort" => EFFORT_VALUES.iter().map(|v| v.to_string()).collect(),
@@ -51938,6 +52099,9 @@ exit 1
                 );
             }
             PendingLogin::Antigravity => panic!("expected the Claude login command"),
+            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+                panic!("expected a login")
+            }
         }
         let file = crate::config::load_config_file(home.path()).unwrap();
         assert_eq!(
@@ -52100,6 +52264,9 @@ exit 1
                 assert_eq!(*command, ["codex", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
+            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+                panic!("expected a login")
+            }
         }
     }
 
@@ -52123,6 +52290,9 @@ exit 1
                 assert_eq!(*command, ["cursor-agent", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
+            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+                panic!("expected a login")
+            }
         }
     }
 
@@ -52146,6 +52316,148 @@ exit 1
     }
 
     #[test]
+    fn logout_picker_names_every_harness_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::LogoutPicker { selected: 1 };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert_eq!(text.matches('❯').count(), 1, "{text}");
+        for provider in PROVIDERS {
+            assert!(
+                text.contains(&provider_label(provider)),
+                "{provider} missing: {text}"
+            );
+        }
+        for command in [
+            "run claude auth logout | clears stored credentials",
+            "run codex logout | clears stored credentials",
+            "run cursor-agent logout | clears stored credentials",
+            "run grok logout | clears stored credentials",
+            "run opencode auth logout | provider picker",
+        ] {
+            assert!(text.contains(command), "{command} missing: {text}");
+        }
+        assert!(
+            text.contains("antigravity | isolated profile | removes the isolated sign-in"),
+            "{text}"
+        );
+        assert!(text.contains("enter run"), "{text}");
+    }
+
+    #[test]
+    fn logout_picker_enter_queues_the_selected_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::LogoutPicker { selected: 1 };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        match state.pending_login.as_ref().expect("queued logout") {
+            PendingLogin::Logout { provider, command } => {
+                assert_eq!(*provider, ProviderId::Codex);
+                assert_eq!(*command, ["codex", "logout"]);
+            }
+            PendingLogin::Command { .. } | PendingLogin::Antigravity => {
+                panic!("expected a CLI logout")
+            }
+            PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
+        }
+    }
+
+    #[test]
+    fn logout_command_line_queues_a_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/logout cursor".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(state.input.is_empty(), "Enter must run the command");
+        match state.pending_login.as_ref().expect("queued logout") {
+            PendingLogin::Logout { provider, command } => {
+                assert_eq!(*provider, ProviderId::Cursor);
+                assert_eq!(*command, ["cursor-agent", "logout"]);
+            }
+            PendingLogin::Command { .. } | PendingLogin::Antigravity => {
+                panic!("expected a CLI logout")
+            }
+            PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
+        }
+    }
+
+    #[test]
+    fn logout_antigravity_queues_the_profile_logout() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/logout antigravity".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(matches!(
+            state.pending_login,
+            Some(PendingLogin::AntigravityLogout)
+        ));
+    }
+
+    #[test]
+    fn logout_refuses_a_running_turn_and_extra_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/logout codex".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(state.pending_login.is_none(), "running turn must refuse");
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("wait for the current work"),
+            "{:?}",
+            state.notice
+        );
+        state.running = false;
+        state.notice = None;
+        state.input = "/logout codex now".to_string();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        assert!(state.pending_login.is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("usage: /logout"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
     fn auth_subscription_queues_the_harness_login() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -52164,6 +52476,9 @@ exit 1
                 assert_eq!(*command, ["codex", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
+            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+                panic!("expected a login")
+            }
         }
         assert_eq!(
             crate::config::resolve_provider_config_pinned(

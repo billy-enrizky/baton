@@ -31,6 +31,8 @@ The TUI opens in the configured default session mode, which is orchestrate until
 
 Inside the workspace, `/login` opens the same choice as a picker. It runs the selected harness login, which opens that harness's browser sign-in, then returns to Baton with the result.
 
+`/logout` opens a sign-out picker, and `baton logout <provider>` runs the same action from a terminal. Codex, Claude Code, Cursor, Grok, and OpenCode clear their own stored credentials. Antigravity has no CLI logout, so Baton removes only its two isolated token files and keeps the rest of the profile.
+
 | Provider | Command | Notes |
 |---|---|---|
 | Codex | `baton login codex` | Runs `codex login`; the harness opens the browser. |

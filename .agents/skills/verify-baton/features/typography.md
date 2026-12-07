@@ -1,0 +1,40 @@
+# Transcript typography
+
+## Sub-features
+- Soft line breaks inside a paragraph are joined and reflowed to the terminal width. A hard break (two trailing spaces) and an indented continuation line keep their own row.
+- A fenced code block shows its language once above the block and paints every code row as a full-width tinted band. A bare fence shows no language row.
+- A Markdown link keeps its label and destination unless both strings are equal, in which case it is shown once.
+- A user prompt renders with an accent `›` gutter and no filled background block. Continuation rows use a two-space gutter.
+- An assistant identity row (`• provider | model`) appears once per response. It repeats only after a user prompt or when the identity changes.
+- The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
+- Tables keep their columns and alignment. Headings lose their `#` markers and render as accent bold text.
+
+## How to get to it
+Send any prompt. The reply renders in the transcript with the rules above. The PTY proof uses a fake Claude harness and a fixed Markdown reply.
+
+## Proof
+- `tui::markdown::tests::soft_wrapped_paragraphs_reflow_to_the_terminal_width`
+- `tui::markdown::tests::fenced_code_names_its_language_and_fills_the_row`
+- `tui::markdown::tests::links_keep_the_label_and_url_unless_they_match`
+- `tui::markdown::tests::renders_tables_with_alignment_and_removes_markdown_pipes`
+- `tui::tests::user_messages_use_a_prompt_gutter_instead_of_a_filled_block`
+- `tui::tests::repeated_assistant_identity_renders_once_per_response`
+- `tui::tests::a_persisted_final_reply_is_not_rendered_twice`
+- `tui::tests::a_persisted_reply_is_not_rendered_twice_after_a_trailing_diff_row`
+- `tui::tests::assistant_messages_render_basic_markdown`
+- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the reflowed paragraph once, no raw `##` marker, the file link once, the code language, the code body once, and exactly one stored assistant message.
+
+### Formal
+```sh
+JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PATH \
+  TLA2TOOLS_JAR=/path/to/tla2tools.jar \
+  bash local_docs/verification/transcript-presentation-state-machine/run.sh
+```
+
+`transcript-presentation-state-machine` covers the label fold, the stored-reply handoff, and the live stream. It checks `LabelsExact`, `PersistedHidesLive`, `StoredReplyVisible`, and `FinalRenderedOnce`. The `Label`, `Live`, and `Stored` mutants fail their named invariants.
+
+## Gotchas
+- A hard break is a line that ends with two spaces. Removing those spaces lets the paragraph reflow.
+- A line that starts with indentation is treated as preformatted text and is not joined to the paragraph above it.
+- The dedupe compares the live buffer with the stored text exactly. A provider that rewrites the final text after the stored row lands can still show a second copy.
+- The typography probe is zero-cost: it uses a fake harness, not a model turn.

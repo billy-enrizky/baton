@@ -5,6 +5,7 @@
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::rc::Rc;
+use unicode_width::UnicodeWidthStr;
 
 use super::COLORS;
 
@@ -101,7 +102,9 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                         label,
                         base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED),
                     );
-                    push_plain(&mut spans, &format!(" ({url})"), base.fg(COLORS.muted));
+                    if label != url {
+                        push_plain(&mut spans, &format!(" ({url})"), base.fg(COLORS.muted));
+                    }
                     rest = &after[url_start + url_end + 1..];
                     continue;
                 }
@@ -152,6 +155,37 @@ fn list_prefix(line: &str) -> Option<(String, &str)> {
         }
     }
     None
+}
+
+fn fenced_code_language(line: &str) -> Option<Option<&str>> {
+    let trimmed = line.trim_start();
+    let rest = trimmed
+        .strip_prefix("```")
+        .or_else(|| trimmed.strip_prefix("~~~"))?;
+    let language = rest.split_whitespace().next().unwrap_or_default();
+    Some((!language.is_empty()).then_some(language))
+}
+
+fn starts_markdown_block(line: &str, next: Option<&str>) -> bool {
+    let trimmed = line.trim_start();
+    if fenced_code_language(line).is_some()
+        || heading(line).is_some()
+        || list_prefix(line).is_some()
+        || horizontal_rule(line)
+        || trimmed.starts_with("> ")
+    {
+        return true;
+    }
+    table_cells(line).is_some()
+        && next
+            .and_then(table_cells)
+            .is_some_and(|separator| table_separator(&separator))
+}
+
+fn starts_plain_paragraph(line: &str, next: Option<&str>) -> bool {
+    !line.trim().is_empty()
+        && line.trim_start().len() == line.len()
+        && !starts_markdown_block(line, next)
 }
 
 fn horizontal_rule(line: &str) -> bool {
@@ -381,17 +415,29 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
     while index < raw_lines.len() {
         let line = raw_lines[index];
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_code = !in_code;
+        if let Some(language) = fenced_code_language(line) {
+            if in_code {
+                in_code = false;
+            } else {
+                in_code = true;
+                if let Some(language) = language {
+                    lines.push(Line::styled(
+                        format!("  {language}"),
+                        Style::default()
+                            .fg(COLORS.secondary)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                }
+            }
             index += 1;
             continue;
         }
         if in_code {
             let expanded = line.replace('\t', "    ");
-            lines.extend(wrap_spans(
-                vec![Span::styled(format!("  {expanded}"), code_style())],
-                width,
-            ));
+            let content = format!("  {expanded}");
+            let padding = width.saturating_sub(content.width());
+            let padded = format!("{content}{}", " ".repeat(padding));
+            lines.extend(wrap_spans(vec![Span::styled(padded, code_style())], width));
             index += 1;
             continue;
         }
@@ -467,11 +513,20 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             index += 1;
             continue;
         }
+        let mut paragraph = line.to_string();
+        index += 1;
+        while index < raw_lines.len()
+            && !paragraph.ends_with("  ")
+            && starts_plain_paragraph(raw_lines[index], raw_lines.get(index + 1).copied())
+        {
+            paragraph.push(' ');
+            paragraph.push_str(raw_lines[index].trim());
+            index += 1;
+        }
         lines.extend(wrap_spans(
-            inline_spans(line, Style::default().fg(COLORS.text)),
+            inline_spans(&paragraph, Style::default().fg(COLORS.text)),
             width,
         ));
-        index += 1;
     }
     if lines.is_empty() {
         lines.push(Line::default());
@@ -622,9 +677,41 @@ mod tests {
     }
 
     #[test]
-    fn links_keep_the_label_and_url() {
+    fn links_keep_the_label_and_url_unless_they_match() {
         let rendered = text(&render("[docs](https://example.com)", 80));
         assert_eq!(rendered, "docs (https://example.com)");
+        let file = text(&render("[src/main.rs](src/main.rs)", 80));
+        assert_eq!(file, "src/main.rs");
+    }
+
+    #[test]
+    fn soft_wrapped_paragraphs_reflow_to_the_terminal_width() {
+        let lines = render(
+            "A paragraph that the model\nwrapped early\nfor no reason.",
+            80,
+        );
+        assert_eq!(lines.len(), 1, "{}", text(&lines));
+        assert_eq!(
+            text(&lines),
+            "A paragraph that the model wrapped early for no reason."
+        );
+    }
+
+    #[test]
+    fn fenced_code_names_its_language_and_fills_the_row() {
+        let lines = render("```rust\nlet x = 1;\n```", 24);
+        let rendered = text(&lines);
+        assert!(rendered.starts_with("  rust\n"), "{rendered}");
+        let code_row = lines
+            .iter()
+            .find(|line| text(std::slice::from_ref(line)).contains("let x = 1;"))
+            .expect("code row");
+        let code_width: usize = code_row.spans.iter().map(|span| span.content.width()).sum();
+        assert_eq!(code_width, 24, "the code band fills the width");
+        assert!(code_row
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(COLORS.code_bg)));
     }
 
     #[test]

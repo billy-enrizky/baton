@@ -30196,6 +30196,16 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         banner: format!("{banner:?}"),
     };
     let spinner = SPINNER_FRAMES[spinner_frame];
+    // The stored reply lands within the last few rows (a turn can append a
+    // diff or tool row after it), so a short tail scan is O(1) per frame and
+    // cannot match an identical reply from an older turn.
+    let streaming_is_persisted = !state.streaming_text.is_empty()
+        && state
+            .history
+            .iter()
+            .rev()
+            .take(8)
+            .any(|message| message.role == "assistant" && message.text == state.streaming_text);
 
     // Live turn activity flows right after the newest message, in the
     // transcript itself rather than a separate panel above the composer.
@@ -30243,7 +30253,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             ),
         });
     }
-    if !state.streaming_text.is_empty() {
+    if !state.streaming_text.is_empty() && !streaming_is_persisted {
         live.extend(markdown::render(
             &state.streaming_text,
             width.saturating_sub(2),
@@ -32189,6 +32199,7 @@ impl TuiState {
         let wrap = |text: &str| -> Vec<String> { wrap_transcript_text(text, width) };
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
         let mut message_lines: Vec<(i64, usize)> = Vec::new();
+        let mut last_assistant_label: Option<String> = None;
         let expand_label = self
             .keymap
             .binding("expand_diffs")
@@ -32255,21 +32266,47 @@ impl TuiState {
                 continue;
             }
             if message.role == "user" {
-                for line in wrap(&message.text) {
-                    all_lines.push(Line::styled(
-                        line,
-                        Style::default().fg(COLORS.text).bg(COLORS.user_bg),
-                    ));
+                last_assistant_label = None;
+                let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
+                for (line_index, line) in wrap_transcript_text(&sanitized, width.saturating_sub(2))
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut spans = Vec::new();
+                    if line_index == 0 {
+                        spans.push(Span::styled(
+                            "› ",
+                            Style::default()
+                                .fg(COLORS.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ));
+                    } else {
+                        spans.push(Span::raw("  "));
+                    }
+                    spans.push(Span::styled(line, Style::default().fg(COLORS.text)));
+                    all_lines.push(Line::from(spans));
                 }
             } else {
-                all_lines.push(Line::styled(
-                    format!(
-                        "{} | {}",
-                        message.provider.as_deref().unwrap_or("?"),
-                        message.model.as_deref().unwrap_or("?")
-                    ),
-                    Style::default().fg(COLORS.muted),
-                ));
+                let label = match (message.provider.as_deref(), message.model.as_deref()) {
+                    (Some(provider), Some(model)) => Some(format!("{provider} | {model}")),
+                    (Some(provider), None) => Some(provider.to_string()),
+                    (None, Some(model)) => Some(model.to_string()),
+                    (None, None) => None,
+                };
+                if let Some(label) = label {
+                    if last_assistant_label.as_deref() != Some(label.as_str()) {
+                        all_lines.push(Line::from(vec![
+                            Span::styled(
+                                "• ",
+                                Style::default()
+                                    .fg(COLORS.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(label.clone(), Style::default().fg(COLORS.muted)),
+                        ]));
+                    }
+                    last_assistant_label = Some(label);
+                }
                 let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let rendered = self
                     .markdown_cache
@@ -38330,6 +38367,115 @@ mod tests {
             (0..buffer.area.width).any(|x| buffer.get(x, code_row as u16).bg == COLORS.code_bg),
             "code row carries a tinted background"
         );
+    }
+
+    #[test]
+    fn user_messages_use_a_prompt_gutter_instead_of_a_filled_block() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "user".into(),
+            provider: None,
+            model: None,
+            text: "hello world".into(),
+            created_at: String::new(),
+        }];
+        let buffer = render_state(&state, 80, 30);
+        let lines = buffer_lines(&buffer);
+        let row = lines
+            .iter()
+            .position(|line| line.contains("› hello world"))
+            .expect("user prompt row");
+        assert!(
+            !(0..buffer.area.width).any(|x| buffer[(x, row as u16)].bg == COLORS.user_bg),
+            "the user prompt must not be a filled block"
+        );
+    }
+
+    #[test]
+    fn a_persisted_final_reply_is_not_rendered_twice() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "assistant".into(),
+            provider: Some("claude".into()),
+            model: Some("claude-test".into()),
+            text: "FINAL_BODY".into(),
+            created_at: String::new(),
+        }];
+        state.streaming_text = "FINAL_BODY".into();
+        state.running = true;
+        state.provider_finished = true;
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("FINAL_BODY").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_persisted_reply_is_not_rendered_twice_after_a_trailing_diff_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 1,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: Some("claude".into()),
+                model: Some("claude-test".into()),
+                text: "FINAL_BODY".into(),
+                created_at: String::new(),
+            },
+            diff_message_for_turn(&thread_id, 1, "tail"),
+        ];
+        state.streaming_text = "FINAL_BODY".into();
+        state.running = true;
+        state.provider_finished = true;
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert_eq!(text.matches("FINAL_BODY").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn repeated_assistant_identity_renders_once_per_response() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![
+            MessageRow {
+                id: 1,
+                thread_id: thread_id.clone(),
+                turn: 1,
+                role: "assistant".into(),
+                provider: Some("codex".into()),
+                model: Some("m".into()),
+                text: "first part".into(),
+                created_at: String::new(),
+            },
+            MessageRow {
+                id: 2,
+                thread_id,
+                turn: 1,
+                role: "assistant".into(),
+                provider: Some("codex".into()),
+                model: Some("m".into()),
+                text: "second part".into(),
+                created_at: String::new(),
+            },
+        ];
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("• codex | m").count(), 1, "{text}");
+        assert!(text.contains("first part"), "{text}");
+        assert!(text.contains("second part"), "{text}");
     }
 
     #[test]

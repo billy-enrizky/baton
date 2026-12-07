@@ -17,16 +17,21 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, binary_identity, pump, reap, set_size
 
-REPLY = """## Result
+REPLY = """# Formatting
+
+## Result
 
 This paragraph was wrapped early
 by the fake harness.
 
 - **fast** response
+- [x] syntax highlighting
 - [src/main.rs](src/main.rs)
 
 ```rust
-fn main() {}
+fn main() {
+    let answer = 42; // proof
+}
 ```
 """
 
@@ -38,16 +43,21 @@ if "--version" in sys.argv:
     print("claude 0.0.0")
     sys.exit(0)
 
-reply = """## Result
+reply = """# Formatting
+
+## Result
 
 This paragraph was wrapped early
 by the fake harness.
 
 - **fast** response
+- [x] syntax highlighting
 - [src/main.rs](src/main.rs)
 
 ```rust
-fn main() {}
+fn main() {
+    let answer = 42; // proof
+}
 ```
 """
 
@@ -143,7 +153,7 @@ def main() -> int:
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
-        checks.append(("turn completed", wait_for_screen(master, "fn main() {}", args.timeout, transcript, args.width, args.height)))
+        checks.append(("turn completed", wait_for_screen(master, "let answer = 42; // proof", args.timeout, transcript, args.width, args.height)))
         time.sleep(1.0)
         pump(master, 0.2, transcript)
         rendered = screen_text(transcript, args.width, args.height)
@@ -155,10 +165,22 @@ def main() -> int:
                 rendered.count("This paragraph was wrapped early by the fake harness.") == 1,
             )
         )
-        checks.append(("heading marker stripped", "## Result" not in rendered))
+        checks.append(("heading marker stripped", "## Result" not in rendered and "# Formatting" not in rendered))
+        checks.append(
+            (
+                "heading levels visible",
+                "▌ Formatting" in rendered and "▎ Result" in rendered,
+            )
+        )
+        checks.append(("task checkbox", "☑ syntax highlighting" in rendered))
         checks.append(("file link once", rendered.count("src/main.rs") == 1 and "(src/main.rs)" not in rendered))
-        checks.append(("code language", any(line.strip() == "rust" for line in rendered.splitlines())))
-        checks.append(("code body once", rendered.count("fn main() {}") == 1))
+        checks.append(
+            (
+                "code language",
+                any(line.strip().startswith("rust ") for line in rendered.splitlines()),
+            )
+        )
+        checks.append(("code body once", rendered.count("let answer = 42; // proof") == 1))
     finally:
         try:
             os.write(master, b"\x03")

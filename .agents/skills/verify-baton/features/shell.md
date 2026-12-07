@@ -5,7 +5,7 @@
 - Terminal mode replaces the welcome logo with a terminal card that names the thread mode. The composer border, `!` glyph, status line, and footer name Terminal mode. File mentions and slash completion stay off so shell syntax remains literal; Esc leaves the mode.
 - stdout and stderr are captured together, sanitized for terminal control sequences, and capped at 64 KB. The result is marked truncated when the cap is reached.
 - The command runs on a background thread with a 60-second timeout. The TUI stays responsive and shows the running command in the same thread transcript.
-- The transcript keeps a `Terminal | <mode> thread` header, the exact `!<command>`, the exit status, and the output behind a `│` gutter. The command and result are two adjacent persisted rows with turn 0, so they survive a tab switch and a restart without entering provider context. `/clear` removes the block.
+- The transcript keeps a `Terminal | <mode> thread` header, the exact `!<command>`, the exit status, and the output behind a `│` gutter. The command and result are two adjacent persisted rows with turn 0, so they survive a tab switch and a restart without entering provider context. `/clear` dismisses transient panels and leaves the stored block in place.
 - The event carries its originating thread id, so switching tabs cannot move a late result into another thread.
 - One command runs at a time; a second `!` line is refused with a notice.
 - A prompt snippet whose body starts with `!` runs through the same shell path after `{{args}}` and `{{cwd}}` expand. The snippet is not submitted to the harness.

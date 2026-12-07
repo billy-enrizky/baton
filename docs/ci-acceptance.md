@@ -1113,5 +1113,6 @@ guard also rejected the step-level cache-key change under CI013, which is the
 intended protection against CI drift from a pull request. The experiment is
 closed without merge.
 
-The remaining measured levers are a structural crate split or a larger paid
-runner. The larger runner stays a spend item that is not enabled.
+The remaining unmeasured options are a structural crate split or a larger
+paid runner. Neither has a recorded measurement. The larger runner stays a
+spend item that is not enabled.

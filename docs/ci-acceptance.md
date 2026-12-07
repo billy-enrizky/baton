@@ -11,9 +11,8 @@ infer a current number from a historical table.
   `needs.windows.result`. The formal admission model now includes `windows`
   and its six mutants still fail as expected; the required check is the
   enforcement for a failed job.
-- Windows can still report success with a warning when apt cannot install
-  `gcc-mingw-w64-x86-64`. That explicit skip is an open gap, not a covered
-  target.
+- Windows now fails when apt cannot install `gcc-mingw-w64-x86-64`; the job
+  no longer reports a green run for a target it did not check.
 - The 2026-11-24 p50/p95 table is a historical window. The current code-PR
   samples are 76 seconds (run 47798783909) and 78 seconds (run 47799549231);
   the post-change 100-run acceptance window is open. The one-minute p50 claim
@@ -26,9 +25,8 @@ infer a current number from a historical table.
   Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
   `lib-1` through `lib-4`; it never runs. The cache paragraph below is
   historical.
-- Open gaps: post-change p50 window, crate-split implementation contract,
-  Windows apt skip, integration floor refresh, and the historical status/cache
-  cleanup.
+- Open gaps: post-change p50 window, crate-split implementation contract, and
+  the historical status/cache cleanup.
 
 ## 2026-12-06 Integration shard split
 

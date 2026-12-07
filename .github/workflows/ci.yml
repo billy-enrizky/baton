@@ -387,31 +387,18 @@ jobs:
             fi
             echo "apt attempt $attempt stalled or failed; retrying" >&2
           done
-          # The mirror has hung with no error output for two full attempts. A
-          # runner that cannot install a compiler cannot verify the target, and
-          # failing every main push would hide real regressions behind a red
-          # main. The skip is annotated and summarised, never silent.
+          # A runner that cannot install a compiler cannot verify the target.
+          # Fail the required Windows check instead of reporting a green run
+          # for a target that was never compiled.
           if [ "$installed" != 1 ]; then
-            echo "::warning title=Windows cross-check skipped::apt could not install gcc-mingw-w64-x86-64 within its budget; the Windows target was not checked"
-            {
-              echo "### Windows cross-check skipped"
-              echo "apt could not install gcc-mingw-w64-x86-64 within its budget."
-              echo "The Windows target was not checked in this run."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "installed=false" >> "$GITHUB_OUTPUT"
-            exit 0
+            echo "::error title=Windows cross-check failed::apt could not install gcc-mingw-w64-x86-64 within its budget; the Windows target was not checked"
+            exit 1
           fi
           "$RUNNER_TEMP/trusted-ci/budget.sh" 120 rustup target add x86_64-pc-windows-gnu
           echo "installed=true" >> "$GITHUB_OUTPUT"
       - name: Windows cross-check
         run: |
           set -euo pipefail
-          # CI012 forbids a step-level `if` on a required command, so the skip
-          # decision lives here and keeps the step and its command in place.
-          if [ '${{ steps.windows-setup.outputs.installed }}' != 'true' ]; then
-            echo "no cross compiler on this runner; the Windows target is unchecked"
-            exit 0
-          fi
           "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo check --locked --target x86_64-pc-windows-gnu
       - name: Verify trusted tools are unchanged
         run: |

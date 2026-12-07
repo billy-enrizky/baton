@@ -13,6 +13,8 @@
 - Baton inherits the global MCP configuration into its isolated Antigravity profile before the next `agy acp` start. A missing global file removes only a matching dangling Baton link. A directory or profile-owned file at the profile path is never replaced.
 - ACP `fs/read_text_file` is advertised read-only: relative paths resolve against the active session workspace, canonical paths must stay inside it, and reads are bounded to 8 MiB of UTF-8 text with optional line and limit
 - An `agy` exit fails the active turn, rejects pending client requests immediately, cancels an open question, and forces a fresh runtime on the next turn
+- `baton import` and `/sessions antigravity` read the user's Gemini home (`GEMINI_HOME` or `~/.gemini`). They scan `antigravity-cli`, `antigravity-ide`, and `antigravity`, each with `history.jsonl` and `brain/<id>/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`). User records unwrap `<USER_REQUEST>`; assistant records are `MODEL` + `PLANNER_RESPONSE`. A duplicate conversation across roots keeps the newest transcript.
+- A stored Antigravity id may not exist in Baton's isolated profile, and an IDE id is a reference rather than a CLI session. A turn with a stored id tries `session/resume`, then `session/load`, then `session/new`; the fresh id replaces the stored one.
 
 ## How to get to it
 ```sh
@@ -54,6 +56,14 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `tests/acp_adapter.rs::antigravity_reads_limits_from_the_usage_command`
 - `scripts/antigravity_limits_probe.py`
 - `local_docs/verification/antigravity-usage-credential-state-machine`, 12 generated states, 7 distinct states, and three caught mutants
+- `scanner::tests::antigravity_scan_reads_the_history_workspace_and_user_request`
+- `scanner::tests::antigravity_scan_skips_a_session_without_a_user_turn`
+- `scanner::tests::antigravity_scan_reads_the_ide_history_root`
+- `scanner::tests::antigravity_scan_dedupes_a_conversation_across_roots`
+- `scanner::tests::recent_sessions_with_native_lists_antigravity_and_skips_imported`
+- `scripts/sessions_picker_probe.py`, 19 checks including both roots, the IDE row, and the import
+- `tests/acp_adapter.rs::a_lost_acp_session_starts_a_fresh_one`
+- `local_docs/verification/acp-session-fallback-state-machine`, 18 generated states, 7 distinct states, and the stale-session mutant
 
 ## Gotchas
 - The base URL is the host root. `agy` appends `/v1beta/models/...`; adding `/v1` returns HTTP 404.

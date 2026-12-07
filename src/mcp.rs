@@ -91,7 +91,10 @@ pub(crate) struct OrchestrationStart {
 
 #[cfg(test)]
 type OrchestrationRunner = Box<
-    dyn Fn(&OrchestrationRequest, &std::sync::atomic::AtomicBool) -> Result<orchestrate::RunReport>
+    dyn Fn(
+            &OrchestrationRequest,
+            &orchestrate::OrchestrationCancel,
+        ) -> Result<orchestrate::RunReport>
         + Send
         + Sync,
 >;
@@ -676,13 +679,13 @@ impl McpServer {
     }
 
     fn run_orchestration(&self, request: &OrchestrationRequest) -> Result<orchestrate::RunReport> {
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = Arc::new(orchestrate::OrchestrationCancel::new());
         let (finished_sender, finished_receiver) = std::sync::mpsc::channel();
         let watcher_cancel = cancel.clone();
         let timeout = request.timeout;
         let watcher = std::thread::spawn(move || {
             if finished_receiver.recv_timeout(timeout).is_err() {
-                watcher_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                watcher_cancel.cancel();
             }
         });
         #[cfg(test)]
@@ -3811,12 +3814,12 @@ mod tests {
         let observed_clone = observed.clone();
         let server = server.with_orchestration_runner(Box::new(move |_request, cancel| {
             for _ in 0..500 {
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.is_cancelled() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            observed_clone.store(cancel.load(Ordering::Relaxed), Ordering::Relaxed);
+            observed_clone.store(cancel.is_cancelled(), Ordering::Relaxed);
             Err(anyhow::anyhow!(orchestrate::CANCELLED_ERROR))
         }));
         let (is_error, value) = tool_result(

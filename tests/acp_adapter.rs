@@ -132,6 +132,115 @@ async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::Dup
     }
 }
 
+async fn fake_acp_agent_cancelled(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    by_state_update: bool,
+    wait_for_cancel: bool,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    let mut prompt_id: Option<Value> = None;
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": 2 } }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "cancel-session" } }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                prompt_id = id.clone();
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "cancel-session",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-cancelled",
+                                "title": "bash sleep 99",
+                                "status": "in_progress"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                if !wait_for_cancel {
+                    if by_state_update {
+                        send(
+                            &mut write,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": "cancel-session",
+                                    "update": {
+                                        "sessionUpdate": "state_update",
+                                        "state": "idle",
+                                        "stopReason": "cancelled"
+                                    }
+                                }
+                            }),
+                        )
+                        .await;
+                    } else {
+                        send(
+                            &mut write,
+                            json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "cancelled" } }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            "session/cancel" => {
+                if let Some(id) = id {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                if let Some(id) = prompt_id.take() {
+                    send(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "cancelled" } }),
+                    )
+                    .await;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn fake_acp_agent_reads_client_file(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
@@ -456,6 +565,161 @@ async fn fake_acp_plan(
             _ => {}
         }
     }
+}
+
+async fn cancelled_turn_events(by_state_update: bool) -> Vec<TurnEvent> {
+    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
+        Arc::new(move |_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_cancelled(
+                server_read,
+                server_write,
+                by_state_update,
+                false,
+            ));
+            Ok(halves)
+        });
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "thread".into(),
+                cwd: "/work".into(),
+                model: "model".into(),
+                effort: None,
+                prompt: "sleep".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("a cancelled turn returns instead of hanging")
+    .expect("the adapter reports the cancellation as an event");
+    event_receiver.try_iter().collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_interrupt_handle_cancels_a_running_acp_turn() {
+    let spawner: Arc<dyn Fn(&[(String, String)]) -> anyhow::Result<TransportHalves> + Send + Sync> =
+        Arc::new(|_auth_env: &[(String, String)]| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_cancelled(
+                server_read,
+                server_write,
+                false,
+                true,
+            ));
+            Ok(halves)
+        });
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, spawner);
+    let handle = adapter.interrupt_handle();
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let turn = tokio::spawn(async move {
+        adapter
+            .start_turn(
+                baton::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "model".into(),
+                    effort: None,
+                    prompt: "sleep".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            )
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match event_receiver.recv_timeout(Duration::from_millis(50)) {
+            Ok(TurnEvent::ToolStarted { .. }) => break,
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the tool never started"
+                );
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the adapter closed before the tool started");
+            }
+        }
+    }
+    handle();
+    tokio::time::timeout(Duration::from_secs(3), turn)
+        .await
+        .expect("the interrupt ends the turn")
+        .expect("the turn task did not panic")
+        .expect("a cancelled prompt is reported as an event");
+    let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnInterrupted { reason }
+                if reason.as_deref() == Some("turn cancelled")
+        )),
+        "the interrupt handle produced an interrupted turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the interrupt handle did not complete the turn: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_acp_prompt_is_an_interrupted_turn() {
+    let events = cancelled_turn_events(false).await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::ToolStarted { .. })),
+        "the open tool was reported: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnInterrupted { reason }
+                if reason.as_deref() == Some("turn cancelled")
+        )),
+        "a cancelled stop reason interrupts the turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "a cancelled stop reason is not a completed turn: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_acp_state_update_is_an_interrupted_turn() {
+    let events = cancelled_turn_events(true).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::TurnInterrupted { reason }
+                if reason.as_deref() == Some("turn cancelled")
+        )),
+        "an idle state update with a cancelled stop reason interrupts the turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "an idle state update with a cancelled stop reason is not completed: {events:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -564,6 +564,9 @@ enum ToolStatus {
     Running,
     Done,
     Failed,
+    /// The turn ended before this tool reported a result. The row stays visible
+    /// so the user sees which tool was cut off, but it never looks active.
+    Stopped,
 }
 
 #[derive(Debug, Clone)]
@@ -4736,6 +4739,17 @@ fn push_worker_message(streaming_text: &mut String, text: &str) {
     push_text_delta(streaming_text, text);
 }
 
+/// A terminal turn owns no running tool after it settles. A provider that ends
+/// a turn without a completion would otherwise leave a spinner-like row behind.
+fn stop_running_tools(lines: &mut Vec<ToolLine>) {
+    for line in lines
+        .iter_mut()
+        .filter(|line| line.status == ToolStatus::Running)
+    {
+        line.status = ToolStatus::Stopped;
+    }
+}
+
 fn track_tool_started(
     lines: &mut Vec<ToolLine>,
     id: Option<String>,
@@ -5017,12 +5031,14 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
                 set_terminal_text(&mut state.streaming_text, final_text);
                 state.provider_finished = true;
             }
+            stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
         }
         TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
             if state.running {
                 state.provider_finished = true;
             }
+            stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
         }
     }
@@ -5172,10 +5188,12 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
         TurnEvent::TurnCompleted { final_text, .. } => {
             run.provider_finished = true;
             set_terminal_text(&mut run.streaming_text, final_text);
+            stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
         }
         TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
             run.provider_finished = true;
+            stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
         }
         _ => {}
@@ -24572,6 +24590,7 @@ fn agent_entries(state: &TuiState) -> Vec<AgentEntry> {
             ToolStatus::Running => "running",
             ToolStatus::Done => "done",
             ToolStatus::Failed => "failed",
+            ToolStatus::Stopped => "stopped",
         };
         if entries
             .iter()
@@ -29582,6 +29601,10 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 format!("✗ {}", tool_line.label),
                 Style::default().fg(COLORS.error),
             ),
+            ToolStatus::Stopped => Line::styled(
+                format!("■ {} (stopped)", tool_line.label),
+                Style::default().fg(COLORS.muted),
+            ),
         });
     }
     if !state.streaming_text.is_empty() {
@@ -31134,6 +31157,10 @@ fn draw_secondary_pane(
                 ToolStatus::Failed => Line::styled(
                     format!("✗ {}", tool_line.label),
                     Style::default().fg(COLORS.error),
+                ),
+                ToolStatus::Stopped => Line::styled(
+                    format!("■ {} (stopped)", tool_line.label),
+                    Style::default().fg(COLORS.muted),
                 ),
             };
             lines.push(line);
@@ -60575,6 +60602,102 @@ exit 1
             background_state.background_runs[&background.id].streaming_text,
             "FALLBACK TEXT\nFALLBACK TWO"
         );
+    }
+
+    #[test]
+    fn a_terminal_turn_stops_a_running_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        track_tool_started(
+            &mut state.tool_lines,
+            Some("tc-1".to_string()),
+            "bash".to_string(),
+            Some("sleep 99".to_string()),
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnInterrupted {
+                reason: Some("turn cancelled".to_string()),
+            },
+        );
+
+        assert!(matches!(state.tool_lines[0].status, ToolStatus::Stopped));
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("bash sleep 99 (stopped)"), "{text}");
+        assert!(!state.needs_animation(), "a stopped tool must not animate");
+    }
+
+    #[test]
+    fn a_completed_turn_stops_a_tool_that_never_reported_a_result() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        track_tool_started(
+            &mut state.tool_lines,
+            Some("tc-2".to_string()),
+            "edit".to_string(),
+            Some("src/lib.rs".to_string()),
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "done".to_string(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+
+        assert!(matches!(state.tool_lines[0].status, ToolStatus::Stopped));
+        assert!(!state.needs_animation(), "a stopped tool must not animate");
+    }
+
+    #[test]
+    fn a_background_turn_stops_its_running_tool() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let background = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "background".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        state.open_tabs.push(OpenThreadTab {
+            thread: background.clone(),
+        });
+        let run = state
+            .background_runs
+            .entry(background.id.clone())
+            .or_default();
+        run.running = true;
+        track_tool_started(
+            &mut run.tool_lines,
+            Some("tc-3".to_string()),
+            "grep".to_string(),
+            None,
+        );
+
+        apply_background_turn_event(
+            &mut state,
+            &background.id,
+            TurnEvent::TurnFailed {
+                error: "agent exited".to_string(),
+            },
+        );
+
+        let run = &state.background_runs[&background.id];
+        assert!(matches!(run.tool_lines[0].status, ToolStatus::Stopped));
     }
 
     #[test]

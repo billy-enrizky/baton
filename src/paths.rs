@@ -56,6 +56,19 @@ pub fn grok_global_home() -> PathBuf {
         .join(".grok")
 }
 
+/// The user's Gemini home, where Antigravity CLI keeps history and transcripts.
+pub fn gemini_global_home() -> PathBuf {
+    if let Ok(gemini_home) = std::env::var("GEMINI_HOME") {
+        let trimmed = gemini_home.trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".gemini")
+}
+
 pub fn opencode_global_config_dir() -> PathBuf {
     if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = config_home.trim().to_string();

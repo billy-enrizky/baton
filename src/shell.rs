@@ -57,7 +57,7 @@ pub fn run_with_shell_cancel(
 ) -> Result<ShellResult> {
     let command = command.trim();
     if command.is_empty() {
-        bail!("usage: !<shell command>");
+        bail!("usage: !<terminal command>");
     }
     let mut cmd = Command::new(shell);
     #[cfg(windows)]
@@ -169,7 +169,7 @@ mod tests {
         let cwd = std::env::temp_dir();
         let error =
             run_with_shell(Path::new("/bin/sh"), &cwd, "   ", Duration::from_secs(1)).unwrap_err();
-        assert!(format!("{error:#}").contains("usage: !<shell command>"));
+        assert!(format!("{error:#}").contains("usage: !<terminal command>"));
     }
 
     #[cfg(unix)]

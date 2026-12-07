@@ -224,6 +224,49 @@ def main() -> int:
         )
         + "\n"
     )
+    agy_ide_session = "probe-antigravity-ide-session"
+    agy_ide_logs = (
+        gemini
+        / "antigravity-ide"
+        / "brain"
+        / agy_ide_session
+        / ".system_generated"
+        / "logs"
+    )
+    agy_ide_logs.mkdir(parents=True)
+    (agy_ide_logs / "transcript.jsonl").write_text(
+        "".join(
+            json.dumps(record) + "\n"
+            for record in [
+                {
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-01T11:59:00.000Z",
+                    "content": "<USER_REQUEST>\nantigravity ide prompt\n</USER_REQUEST>",
+                },
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-01T11:59:01.000Z",
+                    "content": "antigravity ide reply",
+                    "model": "gemini-4-neon-high",
+                },
+            ]
+        )
+    )
+    (gemini / "antigravity-ide" / "history.jsonl").write_text(
+        json.dumps(
+            {
+                "conversationId": agy_ide_session,
+                "workspace": str(workdir),
+                "display": "antigravity ide prompt",
+                "timestamp": 1796108300000,
+            }
+        )
+        + "\n"
+    )
+    os.utime(agy_logs / "transcript.jsonl", (1796108400, 1796108400))
+    os.utime(agy_ide_logs / "transcript.jsonl", (1796108300, 1796108300))
     fake_opencode = root / "opencode"
     fake_opencode.write_text(
         "#!/bin/sh\n"
@@ -308,7 +351,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("picker lists the session", wait_for_screen(master, "resume me from the picker", args.timeout, transcript, args.width, args.height)))
-        checks.append(("picker lists all five providers", wait_for_screen(master, "sessions (5)", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker lists all six sessions", wait_for_screen(master, "sessions (6)", args.timeout, transcript, args.width, args.height)))
         checks.append(("picker names its actions", wait_for_screen(master, "enter import and open | esc close", args.timeout, transcript, args.width, args.height)))
         os.write(master, b"\x1b")
         time.sleep(0.2)
@@ -347,7 +390,9 @@ def main() -> int:
         type_text("/sessions antigravity")
         time.sleep(0.3)
         os.write(master, b"\r")
+        checks.append(("antigravity picker lists both roots", wait_for_screen(master, "sessions (2)", args.timeout, transcript, args.width, args.height)))
         checks.append(("antigravity picker lists the session", wait_for_screen(master, "antigravity probe prompt", args.timeout, transcript, args.width, args.height)))
+        checks.append(("antigravity ide row", wait_for_screen(master, "antigravity ide prompt", args.timeout, transcript, args.width, args.height)))
         os.write(master, b"\r")
         checks.append(("antigravity import notice", wait_for_screen(master, "imported antigravity", args.timeout, transcript, args.width, args.height)))
         checks.append(("antigravity transcript", wait_for_screen(master, "antigravity probe reply", args.timeout, transcript, args.width, args.height)))

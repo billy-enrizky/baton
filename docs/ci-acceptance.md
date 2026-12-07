@@ -74,8 +74,13 @@ Dispatch run [47898513306](https://github.com/billy-enrizky/baton/actions/runs/4
 passed every job with the new step. The compiler step took 58 seconds and the
 cross-check 25 seconds, for a 1 minute 58 second job. That is 1 minute 57
 seconds faster than the apt rerun and removes the mirror failure mode. The
-dispatch is the whole-workflow proof because the Selection guard requires an
-explicit owner approval for a workflow change.
+selection guard accepted the compiler-step change because it validates and then
+excludes those two steps from the wiring comparison.
+
+Main run [47899585779](https://github.com/billy-enrizky/baton/actions/runs/47899585779)
+then passed every required job at `341a321`. The compiler step took 10 seconds
+and the cross-check 25 seconds, for a 67 second Windows job. The whole main run
+finished in 2 minutes 38 seconds.
 
 ## 2026-12-07 post-change pull-request window
 

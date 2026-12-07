@@ -1134,6 +1134,7 @@ pub struct SessionSources<'a> {
     pub codex_sessions: &'a Path,
     pub cursor_home: Option<&'a Path>,
     pub grok_home: Option<&'a Path>,
+    pub gemini_home: Option<&'a Path>,
     pub opencode_bin: Option<&'a str>,
 }
 
@@ -1166,6 +1167,11 @@ pub fn recent_sessions_with_native(
     if all || provider == Some(ProviderId::Grok) {
         if let Some(home) = sources.grok_home {
             sessions.extend(scan_grok_sessions(home, SESSION_SCAN_LIMIT));
+        }
+    }
+    if all || provider == Some(ProviderId::Antigravity) {
+        if let Some(home) = sources.gemini_home {
+            sessions.extend(scan_antigravity_sessions(home, SESSION_SCAN_LIMIT));
         }
     }
     if all || provider == Some(ProviderId::OpenCode) {
@@ -1203,6 +1209,7 @@ pub fn recent_sessions_with_opencode(
             codex_sessions,
             cursor_home: None,
             grok_home: None,
+            gemini_home: None,
             opencode_bin,
         },
         provider,
@@ -1226,6 +1233,183 @@ pub fn recent_sessions(
         None,
         provider,
         limit,
+    )
+}
+
+/// Lists Antigravity CLI sessions from `history.jsonl` metadata and each
+/// session's `.system_generated/logs/transcript.jsonl`.
+pub fn scan_antigravity_sessions(gemini_home: &Path, limit: usize) -> Vec<DiscoveredSession> {
+    let root = gemini_home.join("antigravity-cli").join("brain");
+    let history = antigravity_history(&gemini_home.join("antigravity-cli").join("history.jsonl"));
+    let mut candidates = Vec::new();
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(id) = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(transcript) = antigravity_transcript_path(&dir) else {
+            continue;
+        };
+        let last_active_ms =
+            mtime_ms(&transcript).max(history.get(&id).map(|entry| entry.1).unwrap_or(0));
+        candidates.push((last_active_ms, transcript, id));
+    }
+    candidates.sort_by_key(|(last_active_ms, _, _)| std::cmp::Reverse(*last_active_ms));
+    candidates.truncate(MAX_SCAN_FILES);
+    let mut sessions = Vec::new();
+    for (last_active_ms, path, id) in candidates {
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let cwd = history.get(&id).and_then(|entry| entry.0.clone());
+        if let Some(session) =
+            parse_antigravity_transcript(&contents, &path, last_active_ms, &id, cwd)
+        {
+            sessions.push(session);
+        }
+    }
+    let mut seen = HashSet::new();
+    sessions
+        .into_iter()
+        .filter(|session| seen.insert(session.native_session_id.clone()))
+        .take(limit)
+        .collect()
+}
+
+fn antigravity_transcript_path(session_dir: &Path) -> Option<PathBuf> {
+    let logs = session_dir.join(".system_generated").join("logs");
+    ["transcript.jsonl", "transcript_full.jsonl"]
+        .iter()
+        .map(|name| logs.join(name))
+        .find(|path| path.is_file())
+}
+
+fn antigravity_history(path: &Path) -> HashMap<String, (Option<String>, i64)> {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let mut history: HashMap<String, (Option<String>, i64)> = HashMap::new();
+    for line in contents.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(id) = record
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let workspace = record
+            .get("workspace")
+            .and_then(Value::as_str)
+            .map(antigravity_workspace)
+            .filter(|workspace| !workspace.is_empty());
+        let timestamp = record.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+        let entry = history.entry(id.to_string()).or_insert((None, 0));
+        if entry.0.is_none() {
+            entry.0 = workspace;
+        }
+        entry.1 = entry.1.max(timestamp);
+    }
+    history
+}
+
+fn antigravity_workspace(value: &str) -> String {
+    let value = value.trim();
+    value
+        .strip_prefix("file://")
+        .unwrap_or(value)
+        .trim()
+        .to_string()
+}
+
+fn antigravity_user_text(content: &str) -> String {
+    let opener = "<USER_REQUEST>";
+    let Some(start) = content.find(opener) else {
+        return content.trim().to_string();
+    };
+    let body = &content[start + opener.len()..];
+    let end = body.find("</USER_REQUEST>").unwrap_or(body.len());
+    body[..end].trim().to_string()
+}
+
+fn parse_antigravity_transcript(
+    contents: &str,
+    path: &Path,
+    last_active_ms: i64,
+    session_id: &str,
+    cwd: Option<String>,
+) -> Option<DiscoveredSession> {
+    let fallback_timestamp = chrono::DateTime::from_timestamp_millis(last_active_ms)
+        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+        .unwrap_or_default();
+    let mut model: Option<String> = None;
+    let mut messages: Vec<(String, String, String, bool)> = Vec::new();
+    for line in contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(MAX_RECORDS)
+    {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let created_at = normalize_timestamp(
+            record.get("created_at").and_then(Value::as_str),
+            &fallback_timestamp,
+        );
+        let source = record.get("source").and_then(Value::as_str).unwrap_or("");
+        let kind = record.get("type").and_then(Value::as_str).unwrap_or("");
+        let content = record.get("content").and_then(Value::as_str).unwrap_or("");
+        if (source == "USER_EXPLICIT" || source == "USER")
+            && (kind == "USER_INPUT" || kind == "REQUEST")
+        {
+            let text = antigravity_user_text(content);
+            if !text.is_empty() {
+                messages.push(("user".to_string(), text, created_at, false));
+            }
+        } else if source == "MODEL" && kind == "PLANNER_RESPONSE" {
+            let text = content.trim();
+            if !text.is_empty() {
+                messages.push(("assistant".to_string(), text.to_string(), created_at, false));
+            }
+        }
+        if model.is_none() {
+            model = record
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string);
+        }
+        if messages.len() >= MAX_MESSAGES {
+            break;
+        }
+    }
+    finish_session(
+        ProviderId::Antigravity,
+        session_id.to_string(),
+        None,
+        model,
+        cwd,
+        messages,
+        &fallback_timestamp,
+        path.to_path_buf(),
+        last_active_ms,
     )
 }
 
@@ -1542,6 +1726,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: Some(dir.path()),
                 grok_home: None,
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Cursor),
@@ -1562,6 +1747,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: Some(dir.path()),
                 grok_home: None,
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Cursor),
@@ -1647,6 +1833,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: Some(dir.path()),
                 grok_home: None,
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Cursor),
@@ -1665,6 +1852,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: Some(dir.path()),
                 grok_home: None,
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Cursor),
@@ -1849,6 +2037,165 @@ fi
         assert_eq!(sessions[1].model.as_deref(), Some("grok-4.6"));
     }
 
+    fn seed_antigravity_session(
+        gemini_home: &Path,
+        id: &str,
+        cwd: &Path,
+        prompt: &str,
+        reply: &str,
+        timestamp_ms: i64,
+    ) {
+        let logs = gemini_home
+            .join("antigravity-cli")
+            .join("brain")
+            .join(id)
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let records = [
+            json!({
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "created_at": "2026-12-01T09:00:00.000Z",
+                "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>")
+            }),
+            json!({
+                "source": "MODEL",
+                "type": "GENERIC",
+                "created_at": "2026-12-01T09:00:01.000Z",
+                "content": "internal step"
+            }),
+            json!({
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-01T09:00:02.000Z",
+                "content": reply,
+                "model": "gemini-4-neon-high"
+            }),
+        ];
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            records
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            gemini_home.join("antigravity-cli").join("history.jsonl"),
+            json!({
+                "conversationId": id,
+                "workspace": cwd.to_string_lossy(),
+                "display": prompt,
+                "timestamp": timestamp_ms
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn antigravity_scan_reads_the_history_workspace_and_user_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join("gemini");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_antigravity_session(
+            &gemini,
+            "agy-1",
+            &cwd,
+            "Fix the failing test",
+            "I fixed it",
+            1_796_108_400_000,
+        );
+
+        let sessions = scan_antigravity_sessions(&gemini, 10);
+
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.provider, ProviderId::Antigravity);
+        assert_eq!(session.native_session_id, "agy-1");
+        assert_eq!(session.title, "Fix the failing test");
+        assert_eq!(session.cwd.as_deref(), Some(cwd.to_str().unwrap()));
+        assert_eq!(session.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(session.messages.len(), 2, "{:?}", session.messages);
+        assert_eq!(session.messages[0].role, "user");
+        assert_eq!(session.messages[0].text, "Fix the failing test");
+        assert_eq!(session.messages[1].role, "assistant");
+        assert_eq!(session.messages[1].text, "I fixed it");
+    }
+
+    #[test]
+    fn antigravity_scan_skips_a_session_without_a_user_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join("gemini");
+        let logs = gemini
+            .join("antigravity-cli")
+            .join("brain")
+            .join("agy-empty")
+            .join(".system_generated")
+            .join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            json!({
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "no user asked",
+                "created_at": "2026-12-01T09:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(scan_antigravity_sessions(&gemini, 10).is_empty());
+    }
+
+    #[test]
+    fn recent_sessions_with_native_lists_antigravity_and_skips_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let gemini = dir.path().join("gemini");
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(&cwd).unwrap();
+        seed_antigravity_session(
+            &gemini,
+            "agy-recent",
+            &cwd,
+            "antigravity prompt",
+            "antigravity reply",
+            1_700_000_000_000,
+        );
+        let claude = dir.path().join("claude");
+        let codex = dir.path().join("codex");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::create_dir_all(&codex).unwrap();
+        let store = BatonStore::memory().unwrap();
+        let sources = || SessionSources {
+            claude_projects: &claude,
+            codex_sessions: &codex,
+            cursor_home: None,
+            grok_home: None,
+            gemini_home: Some(&gemini),
+            opencode_bin: None,
+        };
+        let sessions =
+            recent_sessions_with_native(&store, sources(), Some(ProviderId::Antigravity), 10)
+                .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].native_session_id, "agy-recent");
+
+        let thread = store
+            .import_discovered_session(&sessions[0], cwd.to_str().unwrap(), "fallback")
+            .unwrap();
+        assert_eq!(thread.current_provider, ProviderId::Antigravity);
+        assert!(
+            recent_sessions_with_native(&store, sources(), Some(ProviderId::Antigravity), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn recent_sessions_with_native_lists_grok_and_skips_imported() {
         let dir = tempfile::tempdir().unwrap();
@@ -1875,6 +2222,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: None,
                 grok_home: Some(dir.path()),
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Grok),
@@ -1893,6 +2241,7 @@ fi
                 codex_sessions: &codex,
                 cursor_home: None,
                 grok_home: Some(dir.path()),
+                gemini_home: None,
                 opencode_bin: None,
             },
             Some(ProviderId::Grok),

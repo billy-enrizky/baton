@@ -201,7 +201,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
-    ("/sessions", "resume a Claude, Codex, Cursor, Grok, or OpenCode session in a new thread"),
+    ("/sessions", "resume a Claude, Codex, Cursor, Grok, Antigravity, or OpenCode session in a new thread"),
     ("/remote", "read a paired host's threads and a thread transcript"),
     ("/projects", "recent projects across the local store"),
     ("/pane", "show another open tab in a second pane"),
@@ -6140,7 +6140,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
-        ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|opencode]"),
+        ("/sessions", _) => Some("sessions [claude|codex|cursor|grok|antigravity|opencode]"),
         ("/remote", _) => Some("remote <pairing-url>"),
         ("/review", _) => Some("review [turn]"),
         ("/diff", _) => Some("diff [turn]"),
@@ -6845,6 +6845,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ("codex", "import a Codex session"),
                 ("cursor", "import a Cursor session"),
                 ("grok", "import a Grok session"),
+                ("antigravity", "import an Antigravity session"),
                 ("opencode", "import an OpenCode session"),
             ] {
                 push_suggestion(&mut suggestions, command, provider, description);
@@ -19788,15 +19789,18 @@ fn handle_command(
                 (Some("codex"), 1) => Some(ProviderId::Codex),
                 (Some("cursor"), 1) => Some(ProviderId::Cursor),
                 (Some("grok"), 1) => Some(ProviderId::Grok),
+                (Some("antigravity"), 1) => Some(ProviderId::Antigravity),
                 (Some("opencode"), 1) => Some(ProviderId::OpenCode),
                 (Some(other), 1) => {
                     state.notice = Some(format!(
-                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, /sessions grok, or /sessions opencode, not {other}"
+                        "use /sessions, /sessions claude, /sessions codex, /sessions cursor, /sessions grok, /sessions antigravity, or /sessions opencode, not {other}"
                     ));
                     return;
                 }
                 _ => {
-                    state.notice = Some("use /sessions [claude|codex|cursor|grok|opencode]".into());
+                    state.notice = Some(
+                        "use /sessions [claude|codex|cursor|grok|antigravity|opencode]".into(),
+                    );
                     return;
                 }
             };
@@ -19804,6 +19808,7 @@ fn handle_command(
             let codex_sessions = crate::paths::codex_global_home().join("sessions");
             let cursor_home = state.cursor_home.clone();
             let grok_home = state.grok_home.clone();
+            let gemini_home = crate::paths::gemini_global_home();
             let scanned = {
                 let guard = store.lock().unwrap();
                 let opencode = crate::scanner::opencode_binary();
@@ -19814,6 +19819,7 @@ fn handle_command(
                         codex_sessions: &codex_sessions,
                         cursor_home: Some(&cursor_home),
                         grok_home: Some(&grok_home),
+                        gemini_home: Some(&gemini_home),
                         opencode_bin: Some(opencode.as_str()),
                     },
                     provider,
@@ -33109,7 +33115,14 @@ mod tests {
         state.input = "/sessions ".to_string();
         assert_eq!(
             first_args(&suggestions_for(&state), "/sessions"),
-            vec!["claude", "codex", "cursor", "grok", "opencode"]
+            vec![
+                "claude",
+                "codex",
+                "cursor",
+                "grok",
+                "antigravity",
+                "opencode"
+            ]
         );
     }
 

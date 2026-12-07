@@ -2560,9 +2560,13 @@ pub fn run_tui(
                                 .args(&command[1..])
                                 .status();
                             crate::sanitize::sanitize_terminal_text(&match run_result {
-                                Ok(status) if status.success() => {
-                                    format!("{provider} logout finished")
-                                }
+                                Ok(status) if status.success() => format!(
+                                    "{provider} logout finished{}",
+                                    clear_signed_out_provider_sessions(
+                                        &store.lock().unwrap(),
+                                        provider
+                                    )
+                                ),
                                 Ok(status) => format!("{provider} logout exited with {status}"),
                                 Err(error) => {
                                     format!("cannot run {}: {error}", command.join(" "))
@@ -2572,7 +2576,13 @@ pub fn run_tui(
                         }
                         PendingLogin::AntigravityLogout => {
                             match crate::antigravity_profile::logout(&state.home) {
-                                Ok(summary) => summary,
+                                Ok(summary) => format!(
+                                    "{summary}{}",
+                                    clear_signed_out_provider_sessions(
+                                        &store.lock().unwrap(),
+                                        ProviderId::Antigravity
+                                    )
+                                ),
                                 Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
                                     "Antigravity logout failed: {error}"
                                 ))
@@ -25025,6 +25035,21 @@ fn start_logout(state: &mut TuiState, provider: ProviderId) {
 
 fn auth_change_blocked(state: &TuiState) -> bool {
     state.running || state.orchestration_pending
+}
+
+/// Removes every native session Baton stored for a provider that just signed
+/// out, so its next turn starts fresh instead of resuming a credential the
+/// harness dropped. Returns the notice tail appended to the logout result.
+fn clear_signed_out_provider_sessions(store: &BatonStore, provider: ProviderId) -> String {
+    match store.clear_provider_sessions_for_provider(provider) {
+        Ok(0) => String::new(),
+        Ok(1) => "; cleared 1 stored session".to_string(),
+        Ok(cleared) => format!("; cleared {cleared} stored sessions"),
+        Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
+            "; could not clear stored sessions: {error}"
+        ))
+        .into_owned(),
+    }
 }
 
 fn resolved_provider_config_for_target(
@@ -52414,6 +52439,45 @@ exit 1
             state.pending_login,
             Some(PendingLogin::AntigravityLogout)
         ));
+    }
+
+    #[test]
+    fn logout_clears_every_stored_session_for_the_provider() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "logout".to_string(),
+                cwd: "/tmp/project".to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .upsert_provider_session(&thread.id, ProviderId::Codex, "codex-native", None, None)
+            .unwrap();
+        store
+            .upsert_provider_session(&thread.id, ProviderId::Claude, "claude-native", None, None)
+            .unwrap();
+
+        let notice = clear_signed_out_provider_sessions(&store, ProviderId::Codex);
+        assert_eq!(notice, "; cleared 1 stored session");
+        assert!(store
+            .get_provider_session(&thread.id, ProviderId::Codex)
+            .unwrap()
+            .is_none());
+        assert!(
+            store
+                .get_provider_session(&thread.id, ProviderId::Claude)
+                .unwrap()
+                .is_some(),
+            "another harness keeps its session"
+        );
+        assert_eq!(
+            clear_signed_out_provider_sessions(&store, ProviderId::Codex),
+            "",
+            "nothing left to clear adds no notice"
+        );
     }
 
     #[test]

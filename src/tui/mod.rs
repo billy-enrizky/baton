@@ -128,6 +128,11 @@ const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(32);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Sustained terminal output is coalesced into one frame per interval.
 const TERMINAL_FRAME_INTERVAL: Duration = Duration::from_millis(32);
+/// A burst of input should paint once. Drain events already queued up to this
+/// bound so a continuous stream still yields frames, and wait only a moment for
+/// the next event before painting.
+const MAX_EVENTS_PER_FRAME: usize = 64;
+const EVENT_DRAIN_WAIT: Duration = Duration::from_millis(1);
 
 fn terminal_frame_due(pending: bool, last: Instant) -> bool {
     pending && last.elapsed() >= TERMINAL_FRAME_INTERVAL
@@ -2410,6 +2415,11 @@ pub fn run_tui(
     let mut redraw = true;
     let mut last_terminal_draw = Instant::now();
     let mut terminal_frame_pending = false;
+    // A frame counter lets a PTY probe prove that a burst of input paints once
+    // instead of once per event. It is off unless explicitly requested.
+    let debug_frames = std::env::var_os("BATON_DEBUG_FRAMES").is_some();
+    let mut frames_drawn = 0u64;
+    let mut events_handled = 0u64;
     while !state.quit {
         // Engine lifecycle first. A TurnStarted applied after a provider
         // question would clear the freshly queued overlay before it renders.
@@ -2600,30 +2610,29 @@ pub fn run_tui(
         match wait {
             TuiWait::Event(Some(Ok(event))) => {
                 redraw = true;
-                match event {
-                    Event::Key(key) => {
-                        if key.kind == KeyEventKind::Press {
-                            if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
-                                if input_owns_secret(&state)
-                                    || matches!(
-                                        &state.overlay,
-                                        Overlay::AuthValue {
-                                            field: AuthField::Endpoint,
-                                            ..
-                                        }
-                                    )
-                                {
-                                    eprintln!("baton key: <redacted secret field>");
-                                } else {
-                                    eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
-                                }
-                            }
-                            handle_key(&mut state, &store, &engine_command_sender, key);
+                events_handled += 1;
+                dispatch_terminal_event(&mut state, &store, &engine_command_sender, event);
+                // A burst of keys or mouse motion should paint once. Drain the
+                // events already queued, bounded so a continuous stream still
+                // yields frames.
+                let mut drained = 1;
+                while drained < MAX_EVENTS_PER_FRAME {
+                    let next = event_runtime.block_on(async {
+                        tokio::time::timeout(EVENT_DRAIN_WAIT, events.next()).await
+                    });
+                    match next {
+                        Ok(Some(Ok(event))) => {
+                            drained += 1;
+                            events_handled += 1;
+                            dispatch_terminal_event(
+                                &mut state,
+                                &store,
+                                &engine_command_sender,
+                                event,
+                            );
                         }
+                        _ => break,
                     }
-                    Event::Mouse(mouse) => handle_mouse(&mut state, mouse),
-                    Event::Paste(text) => handle_paste(&mut state, &text),
-                    _ => {}
                 }
             }
             TuiWait::Event(Some(Err(error))) => return Err(error.into()),
@@ -2665,6 +2674,7 @@ pub fn run_tui(
         if redraw {
             spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
             terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+            frames_drawn += 1;
             redraw = false;
             last_terminal_draw = Instant::now();
             terminal_frame_pending = false;
@@ -2691,6 +2701,9 @@ pub fn run_tui(
         }
     }
 
+    if debug_frames {
+        eprintln!("baton frames={frames_drawn} events={events_handled}");
+    }
     terminal::disable_raw_mode()?;
     let _ = execute!(
         terminal.backend_mut(),
@@ -8836,6 +8849,39 @@ fn drop_hidden_terminal_focus(state: &mut TuiState) {
     {
         state.terminal_focus = false;
         state.notice = Some("terminal hidden; widen the window or use /term".into());
+    }
+}
+
+fn dispatch_terminal_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    event: Event,
+) {
+    match event {
+        Event::Key(key) => {
+            if key.kind == KeyEventKind::Press {
+                if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
+                    if input_owns_secret(state)
+                        || matches!(
+                            &state.overlay,
+                            Overlay::AuthValue {
+                                field: AuthField::Endpoint,
+                                ..
+                            }
+                        )
+                    {
+                        eprintln!("baton key: <redacted secret field>");
+                    } else {
+                        eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
+                    }
+                }
+                handle_key(state, store, engine_command_sender, key);
+            }
+        }
+        Event::Mouse(mouse) => handle_mouse(state, mouse),
+        Event::Paste(text) => handle_paste(state, &text),
+        _ => {}
     }
 }
 

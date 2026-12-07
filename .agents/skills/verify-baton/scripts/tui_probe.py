@@ -21,12 +21,14 @@ import time
 from pathlib import Path
 
 
-def binary_identity(binary: Path) -> dict[str, str | None]:
-    identity: dict[str, str | None] = {
+def binary_identity(binary: Path) -> dict[str, str | bool | None]:
+    identity: dict[str, str | bool | None] = {
         "path": str(binary),
         "sha256": None,
         "version": None,
-        "source_commit": None,
+        "binary_commit": None,
+        "repo_commit": None,
+        "provenance_match": None,
     }
     try:
         identity["sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -40,7 +42,10 @@ def binary_identity(binary: Path) -> dict[str, str | None]:
             timeout=5,
         )
         if version.returncode == 0:
-            identity["version"] = version.stdout.strip() or None
+            rendered = version.stdout.strip()
+            identity["version"] = rendered or None
+            match = re.search(r"\(([0-9a-f]{40})\)", rendered)
+            identity["binary_commit"] = match.group(1) if match else None
     except (OSError, subprocess.SubprocessError):
         pass
     root = Path(__file__).resolve().parents[4]
@@ -52,9 +57,13 @@ def binary_identity(binary: Path) -> dict[str, str | None]:
             timeout=5,
         )
         if commit.returncode == 0:
-            identity["source_commit"] = commit.stdout.strip() or None
+            identity["repo_commit"] = commit.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         pass
+    binary_commit = identity["binary_commit"]
+    repo_commit = identity["repo_commit"]
+    if isinstance(binary_commit, str) and isinstance(repo_commit, str):
+        identity["provenance_match"] = binary_commit == repo_commit
     return identity
 
 

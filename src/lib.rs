@@ -65,4 +65,5 @@ pub mod tui;
 pub mod types;
 pub mod updater;
 pub mod usage;
+pub mod version;
 pub mod worktree;

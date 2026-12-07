@@ -24,7 +24,7 @@ Inside the workspace, type what you want to do, or /help for common paths.";
 #[derive(Parser, Clone)]
 #[command(
     name = "baton",
-    version,
+    version = crate::version::VERSION,
     about = "One terminal CLI for every coding agent harness. Same thread, any model, native prompt caching.",
     after_help = QUICK_START,
     disable_help_subcommand = true
@@ -1073,6 +1073,13 @@ mod tests {
             Err(error) => error,
         };
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn version_output_names_the_build_commit() {
+        let rendered = <Cli as clap::CommandFactory>::command().render_version();
+        assert!(rendered.contains(crate::version::COMMIT), "{rendered}");
+        assert!(rendered.contains(env!("CARGO_PKG_VERSION")), "{rendered}");
     }
 
     #[test]

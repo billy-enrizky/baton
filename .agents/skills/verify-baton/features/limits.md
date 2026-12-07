@@ -7,7 +7,8 @@ A harness that reports rate limits shows them, including before the first turn; 
 - `/limits` asks the current harness for a live snapshot, then opens a scrollable report. The current harness comes first, then every other built-in harness.
 - A Codex snapshot shows the plan or gateway name, when it was reported, the primary and secondary windows with used percent, window length, and reset time, any credit balance, and any USD or credit spend cap with its reached state.
 - An Antigravity subscription snapshot shows each named Gemini and Claude/GPT window with used percent, window length, and reset time. API-key billing has no account quota.
-- The current harness with no snapshot says to run `/limits` again or start a turn. Another harness with no snapshot says `/limits` refreshes or start a turn.
+- A harness that has no account-level read names where its usage lives. Claude Code and Grok direct the user to `/usage` inside the harness, Cursor points at its usage dashboard, and OpenCode points at `opencode stats` for local token and cost totals while stating that no account quota is exposed. Codex and Antigravity keep the refresh hint because they have a live read.
+- The current harness with no snapshot starts with `no rate-limit data yet`. Another harness with no snapshot starts with `no rate-limit data from this harness`.
 - When no harness has data, the report starts with `no rate-limit data yet`.
 - While the read is in flight, the report ends with `refreshing rate limits from <harness>`. A failure names the harness and the reason instead of leaving the line pending.
 - An older response never replaces the result of a newer `/limits` request.
@@ -31,6 +32,7 @@ cargo test --locked --lib pressing_limits_again_does_not_start_a_second_read
 cargo test --locked --lib a_failed_rate_limit_read_is_named_in_the_report
 cargo test --locked --lib limits_reports_a_codex_snapshot
 cargo test --locked --lib limits_names_every_harness_without_data
+cargo test --locked --lib limits_names_the_in_harness_usage_command
 cargo test --locked --lib a_rate_limit_event_updates_the_limits_view
 cargo test --locked --lib a_rate_limit_event_persists_for_the_next_session
 cargo test --locked --lib rate_limits_round_trip_and_skip_invalid_rows
@@ -38,9 +40,10 @@ cargo test --locked --lib rate_limit_events_carry_the_snapshot
 cargo test --locked --test codex_adapter codex_adapter_reads_rate_limits_without_a_turn
 uv run --no-project python scripts/limits_probe.py --binary target/debug/baton
 uv run --no-project python scripts/antigravity_limits_probe.py --binary target/debug/baton
+uv run --no-project python scripts/limits_guidance_probe.py --binary target/debug/baton
 ```
 
-The parser tests feed the Codex `account/rateLimits/updated` shape and the `account/rateLimits/read` response, including the per-limit `codex` snapshot, the default fallback, a missing secondary reset, a USD gateway cap, a reached cap, the default credit unit, an unlimited cap, and an empty payload. The Antigravity parser maps grouped buckets, ignores the Unix epoch reset, rejects an old CLI with the update message, and returns no quota in API-key mode. `antigravity-usage-credential-state-machine` checks that preparation never leaves a stale usage token, a current token always has an account source, and the command runs only with a source; three mutants are caught. The adapter test proves Antigravity invokes `agy usage` without starting ACP. The engine test proves the request reaches the adapter and returns a `RateLimitsLoaded` event. The TUI tests prove the live request, the in-flight line, a delivered snapshot, named windows, a named failure, and stale-response rejection. The Codex PTY probe drives two `/limits` requests against a fake app-server on an unsaved thread and requires the gateway spend line to change with each snapshot. The Antigravity PTY probe drives two `/limits` requests against a fake `agy usage` command and requires the second grouped snapshot to replace the first. The store test proves the row round-trips, a newer snapshot replaces it, and invalid or unknown rows are skipped. The stream test proves the JSON event shape for `--stream-json`.
+The parser tests feed the Codex `account/rateLimits/updated` shape and the `account/rateLimits/read` response, including the per-limit `codex` snapshot, the default fallback, a missing secondary reset, a USD gateway cap, a reached cap, the default credit unit, an unlimited cap, and an empty payload. The Antigravity parser maps grouped buckets, ignores the Unix epoch reset, rejects an old CLI with the update message, and returns no quota in API-key mode. `antigravity-usage-credential-state-machine` checks that preparation never leaves a stale usage token, a current token always has an account source, and the command runs only with a source; three mutants are caught. The adapter test proves Antigravity invokes `agy usage` without starting ACP. The engine test proves the request reaches the adapter and returns a `RateLimitsLoaded` event. The TUI tests prove the live request, the in-flight line, a delivered snapshot, named windows, a named failure, and stale-response rejection. The Codex PTY probe drives two `/limits` requests against a fake app-server on an unsaved thread and requires the gateway spend line to change with each snapshot. The Antigravity PTY probe drives two `/limits` requests against a fake `agy usage` command and requires the second grouped snapshot to replace the first. The guidance PTY probe opens `/limits` on a Grok thread and requires the Grok `/usage` line and the Claude Code `/usage` line, so a harness with no live read is not told to refresh forever. The store test proves the row round-trips, a newer snapshot replaces it, and invalid or unknown rows are skipped. The stream test proves the JSON event shape for `--stream-json`.
 
 ## Gotchas
 
@@ -48,4 +51,4 @@ The parser tests feed the Codex `account/rateLimits/updated` shape and the `acco
 - The live read is refused for an API-key account that is not signed in to a Codex account. The report names the app-server reason instead of showing a blank or estimated window.
 - Antigravity copies the isolated OAuth token into `<profile>/usage-home/.gemini/antigravity-cli/antigravity-oauth-token` before each read, so a changed sign-in cannot show the previous account. A missing token asks the user to sign in.
 - Reset times are Unix seconds from the provider, formatted in local time.
-- Codex and Antigravity report these windows to Baton. Other harnesses say so rather than estimating. Antigravity needs 1.5.22 or newer and an OAuth subscription login.
+- Codex and Antigravity report these windows to Baton. Other harnesses say so rather than estimating. Grok's CLI rejects `grok usage` with a message to run `/usage` inside Grok, so Baton repeats that path instead of inventing a window. Antigravity needs 1.5.22 or newer and an OAuth subscription login.

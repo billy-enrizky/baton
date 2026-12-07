@@ -627,13 +627,16 @@ fn store_home(path: &Path) -> Option<PathBuf> {
 
 pub const SCHEMA_VERSION: i64 = 21;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
-    "Upgrade Baton with `brew upgrade billy-enrizky/baton/baton` or the curl installer at ",
-    "https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh",
+    "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
+    "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
+    "`curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh`, ",
+    "then reopen Baton. If it already shows the newer release, remove the older `baton` ",
+    "earlier in PATH.",
 );
 
 fn schema_too_new(version: i64) -> anyhow::Error {
     anyhow::anyhow!(
-        "schema_too_new: store schema {version}, binary expects {SCHEMA_VERSION}. {SCHEMA_UPGRADE_STEP}"
+        "schema_too_new: store schema {version}, this binary expects {SCHEMA_VERSION}. {SCHEMA_UPGRADE_STEP}"
     )
 }
 
@@ -9191,7 +9194,7 @@ CREATE TABLE audit_events (
 
         assert!(
             message.starts_with(&format!(
-                "schema_too_new: store schema {store_schema}, binary expects {SCHEMA_VERSION}"
+                "schema_too_new: store schema {store_schema}, this binary expects {SCHEMA_VERSION}"
             )),
             "{message}"
         );
@@ -9200,8 +9203,13 @@ CREATE TABLE audit_events (
             "{message}"
         );
         assert!(
-            message
-                .contains("https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh"),
+            message.contains(
+                "curl -fsSL https://raw.githubusercontent.com/billy-enrizky/baton/main/install.sh | sh"
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("remove the older `baton` earlier in PATH"),
             "{message}"
         );
     }

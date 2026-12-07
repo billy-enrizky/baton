@@ -9,7 +9,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::Terminal;
 use std::io::Write as _;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
@@ -1958,7 +1957,7 @@ pub struct TuiState {
     model_request_id: u64,
     banner_cache: std::cell::RefCell<Option<(String, Vec<Line<'static>>)>>,
     orchestration_pending: bool,
-    orchestration_cancel: Arc<AtomicBool>,
+    orchestration_cancel: Arc<crate::orchestrate::OrchestrationCancel>,
     orchestration_cancelling: bool,
     orchestration_workers: Vec<OrchestrationWorkerView>,
     orchestration_planner: Option<OrchestrationPlannerView>,
@@ -2212,7 +2211,7 @@ pub fn run_tui(
         model_request_id: 0,
         banner_cache: std::cell::RefCell::new(None),
         orchestration_pending: false,
-        orchestration_cancel: Arc::new(AtomicBool::new(false)),
+        orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
         orchestration_cancelling: false,
         orchestration_workers: Vec::new(),
         orchestration_planner: None,
@@ -4524,7 +4523,7 @@ fn start_orchestration_preview(
         model: model.clone(),
         status: "planning".into(),
     });
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
     let sender = state.orchestration_sender.clone();
@@ -4688,7 +4687,7 @@ fn start_orchestration(
         model: model.clone(),
         status: "planned".into(),
     });
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
     state.orchestration_workers.clear();
     state.orchestration_report = None;
@@ -8934,7 +8933,7 @@ fn handle_key(
             return;
         }
         if state.orchestration_pending {
-            state.orchestration_cancel.store(true, Ordering::Relaxed);
+            state.orchestration_cancel.cancel();
             state.orchestration_cancelling = true;
             state.notice = Some("cancelling orchestration...".into());
             return;
@@ -32378,7 +32377,7 @@ mod tests {
             model_request_id: 0,
             banner_cache: std::cell::RefCell::new(None),
             orchestration_pending: false,
-            orchestration_cancel: Arc::new(AtomicBool::new(false)),
+            orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
             orchestration_cancelling: false,
             orchestration_workers: Vec::new(),
             orchestration_planner: None,
@@ -59881,7 +59880,7 @@ exit 1
         assert!(!state.quit);
         assert!(state.exit_armed.is_none());
         assert!(state.orchestration_cancelling);
-        assert!(state.orchestration_cancel.load(Ordering::Relaxed));
+        assert!(state.orchestration_cancel.is_cancelled());
         assert!(
             state
                 .notice

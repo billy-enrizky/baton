@@ -82,13 +82,46 @@ struct CommandResult {
     cancelled: bool,
 }
 
+fn cancelled_exit_status() -> std::process::ExitStatus {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(130 << 8)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::process::ExitStatus::default()
+    }
+}
+
+/// The result of a command that was cancelled after its worker was admitted
+/// but before its process started. No child is spawned, so no provider step
+/// can run after the cancel is observed.
+fn cancelled_before_start() -> CommandResult {
+    CommandResult {
+        status: cancelled_exit_status(),
+        stdout: Vec::new(),
+        stderr: Vec::new(),
+        cancelled: true,
+    }
+}
+
 /// Runs a provider command in its own process group. The poll loop lets a
 /// cancellation reach the whole group, including the provider child that
-/// `baton exec` started.
+/// `baton exec` started. A cancel observed before the spawn returns a
+/// cancelled result without starting the process.
 fn run_command_cancellable(
     mut command: Command,
     cancel: Option<&AtomicBool>,
 ) -> std::io::Result<CommandResult> {
+    if is_cancelled(cancel) {
+        return Ok(cancelled_before_start());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -157,6 +190,9 @@ fn run_command_cancellable_streaming(
     cancel: Option<&AtomicBool>,
     on_line: &(dyn Fn(&str) + Sync),
 ) -> std::io::Result<CommandResult> {
+    if is_cancelled(cancel) {
+        return Ok(cancelled_before_start());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -8693,5 +8729,45 @@ printf 'worker\n' > worker.txt",
             trimmed.split_whitespace().count()
         );
         assert!(trimmed.ends_with("..."), "{trimmed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_command_never_spawns() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("marker");
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("touch {}", marker.display())]);
+        let cancel = AtomicBool::new(true);
+
+        let result = run_command_cancellable(command, Some(&cancel)).unwrap();
+
+        assert!(result.cancelled);
+        assert!(!result.status.success());
+        assert!(
+            !marker.exists(),
+            "a cancelled command must not start a child"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_streaming_command_never_reports_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("marker");
+        let mut command = Command::new("sh");
+        command.args(["-c", &format!("echo started; touch {}", marker.display())]);
+        let cancel = AtomicBool::new(true);
+        let lines = std::sync::Mutex::new(Vec::new());
+        let record = |line: &str| lines.lock().unwrap().push(line.to_string());
+
+        let result = run_command_cancellable_streaming(command, Some(&cancel), &record).unwrap();
+
+        assert!(result.cancelled);
+        assert!(lines.lock().unwrap().is_empty());
+        assert!(
+            !marker.exists(),
+            "a cancelled command must not start a child"
+        );
     }
 }

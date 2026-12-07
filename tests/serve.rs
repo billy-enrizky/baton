@@ -370,7 +370,7 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .submit_turn_with_audit(
                 &thread.id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "child work",
                 false,
                 &turn_event(&thread.id),
@@ -425,7 +425,7 @@ fn serve_shutdown_settles_work_from_stopped_owners() {
             .submit_turn_with_audit(
                 &host_thread.id,
                 ProviderId::Codex,
-                None,
+                Default::default(),
                 "host work",
                 false,
                 &turn_event(&host_thread.id),

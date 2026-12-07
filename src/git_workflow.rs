@@ -22,6 +22,59 @@ const BUSY_SPAWN_ATTEMPTS: usize = 20;
 #[cfg(test)]
 const BUSY_SPAWN_DELAY: Duration = Duration::from_millis(10);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forge {
+    GitHub,
+    GitLab,
+}
+
+impl Forge {
+    /// A repository on `gitlab.com` uses the GitLab CLI. A self-hosted host
+    /// that does not contain `gitlab` can set `BATON_FORGE=gitlab`.
+    pub fn from_remote(url: &str) -> Self {
+        if let Ok(value) = std::env::var("BATON_FORGE") {
+            match value.trim().to_ascii_lowercase().as_str() {
+                "gitlab" => return Self::GitLab,
+                "github" => return Self::GitHub,
+                _ => {}
+            }
+        }
+        if url.to_ascii_lowercase().contains("gitlab") {
+            Self::GitLab
+        } else {
+            Self::GitHub
+        }
+    }
+
+    pub fn request_noun(self) -> &'static str {
+        match self {
+            Self::GitHub => "pull request",
+            Self::GitLab => "merge request",
+        }
+    }
+
+    pub fn request_title(self) -> &'static str {
+        match self {
+            Self::GitHub => "Pull request",
+            Self::GitLab => "Merge request",
+        }
+    }
+
+    pub fn checks_label(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub pull request checks",
+            Self::GitLab => "GitLab merge request checks",
+        }
+    }
+
+    pub fn merge_label(self) -> &'static str {
+        match self {
+            Self::GitHub => "Merge pull request",
+            Self::GitLab => "Merge request",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatus {
     pub root: PathBuf,
@@ -34,6 +87,7 @@ pub struct GitStatus {
     pub untracked: Vec<String>,
     pub operation: Option<String>,
     pub conflicts: bool,
+    pub forge: Forge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +207,7 @@ pub struct PullRequestPlan {
     pub body: String,
     pub commit_count: usize,
     pub commits: Vec<String>,
+    pub forge: Forge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +325,7 @@ pub struct PrMergePlan {
 pub struct PullRequestOutcome {
     pub url: String,
     pub number: Option<u64>,
+    pub forge: Forge,
 }
 
 impl GitStatus {
@@ -355,6 +411,10 @@ pub fn inspect(cwd: &Path) -> Result<GitStatus> {
     };
     let operation = in_progress_operation(&root)?;
     let entries = status_entries(&root)?;
+    let forge = git_text(&root, &["remote", "get-url", "origin"])
+        .ok()
+        .map(|url| Forge::from_remote(&url))
+        .unwrap_or(Forge::GitHub);
 
     Ok(GitStatus {
         root,
@@ -367,6 +427,7 @@ pub fn inspect(cwd: &Path) -> Result<GitStatus> {
         untracked: entries.untracked,
         operation,
         conflicts: entries.conflicts,
+        forge,
     })
 }
 
@@ -667,8 +728,18 @@ pub(crate) fn gh_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("gh"))
 }
 
+pub(crate) fn glab_binary() -> PathBuf {
+    std::env::var_os("BATON_GLAB_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("glab"))
+}
+
 fn checks_with(cwd: &Path, gh: &Path) -> Result<PullRequestChecks> {
-    let root = repo_root(cwd)?;
+    let status = inspect(cwd)?;
+    if status.forge == Forge::GitLab {
+        bail!("GitLab merge request checks are not supported yet; use glab ci status");
+    }
+    let root = status.root;
     let view = run_gh(
         &root,
         gh,
@@ -755,6 +826,11 @@ fn plan_review_with(
     gh: &Path,
 ) -> Result<PrReviewPlan> {
     let status = inspect(cwd)?;
+    if status.forge == Forge::GitLab {
+        bail!(
+            "GitLab merge request review is not supported yet; use glab mr approve or glab mr note"
+        );
+    }
     if status.branch.starts_with("detached at ") {
         bail!("detached HEAD; check out the pull request branch before reviewing");
     }
@@ -878,6 +954,9 @@ pub fn plan_merge(cwd: &Path, method: PrMergeMethod) -> Result<PrMergePlan> {
 
 fn plan_merge_with(cwd: &Path, method: PrMergeMethod, gh: &Path) -> Result<PrMergePlan> {
     let status = inspect(cwd)?;
+    if status.forge == Forge::GitLab {
+        bail!("GitLab merge request merge is not supported yet; use glab mr merge");
+    }
     if status.branch.starts_with("detached at ") {
         bail!("detached HEAD; check out the pull request branch before merging");
     }
@@ -1019,82 +1098,169 @@ fn run_gh_allow_no_pr(root: &Path, gh: &Path, args: &[&str]) -> Result<Option<Ve
     )
 }
 
+fn glab_merge_request_exists(root: &Path, glab: &Path, branch: &str) -> Result<Option<String>> {
+    let list = run_glab(
+        root,
+        glab,
+        &["mr", "list", "--source-branch", branch, "--output", "json"],
+    )?;
+    let list: Vec<Value> =
+        serde_json::from_slice(&list).context("glab mr list returned invalid JSON")?;
+    Ok(list
+        .first()
+        .map(|value| string_field(value, "web_url"))
+        .filter(|url| !url.is_empty()))
+}
+
+fn run_glab(root: &Path, glab: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let label = format!("{} {}", glab.display(), args.join(" "));
+    let output = run_command_with_timeout(glab_command(root, glab, args), &label, GH_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let command = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    bail!(
+        "glab {command} failed: {}",
+        if stderr.is_empty() {
+            "no error output"
+        } else {
+            &stderr
+        }
+    )
+}
+
+pub(crate) fn glab_command(root: &Path, glab: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(glab);
+    command
+        .args(args)
+        .current_dir(root)
+        .env("NO_COLOR", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
 pub fn plan_pr(cwd: &Path, title: Option<&str>) -> Result<PullRequestPlan> {
-    plan_pr_with(cwd, title, &gh_binary())
+    plan_pr_with_forge(cwd, title, &gh_binary(), &glab_binary())
 }
 
 pub(crate) fn plan_pr_with(cwd: &Path, title: Option<&str>, gh: &Path) -> Result<PullRequestPlan> {
+    plan_pr_with_forge(cwd, title, gh, &glab_binary())
+}
+
+pub(crate) fn plan_pr_with_forge(
+    cwd: &Path,
+    title: Option<&str>,
+    gh: &Path,
+    glab: &Path,
+) -> Result<PullRequestPlan> {
     let status = inspect(cwd)?;
     if status.branch.starts_with("detached at ") {
-        bail!("detached HEAD; check out a branch before opening a pull request");
+        bail!("detached HEAD; check out a branch before opening a request");
     }
     if let Some(operation) = status.operation.as_deref() {
-        bail!("{operation} is in progress; finish it before opening a pull request");
+        bail!("{operation} is in progress; finish it before opening a request");
     }
     if status.conflicts {
-        bail!("unresolved conflicts; resolve them before opening a pull request");
+        bail!("unresolved conflicts; resolve them before opening a request");
     }
     let root = status.root;
     let remotes = git_text(&root, &["remote"])?;
     if !remotes.lines().any(|remote| remote.trim() == "origin") {
-        bail!("no origin remote; push the branch to origin before opening a pull request");
+        bail!("no origin remote; push the branch to origin before opening a request");
     }
-    let origin_url = remote_url_for_gh(&git_text(&root, &["remote", "get-url", "origin"])?);
-    let view = run_gh(
-        &root,
-        gh,
-        &[
-            "repo",
-            "view",
-            &origin_url,
-            "--json",
-            "nameWithOwner,defaultBranchRef",
-        ],
-        false,
-    )?;
-    let view: Value =
-        serde_json::from_slice(&view).context("gh repo view returned invalid JSON")?;
-    let repo = string_field(&view, "nameWithOwner");
-    if repo.is_empty() {
-        bail!("gh repo view did not return a repository name");
-    }
-    let base = view
-        .get("defaultBranchRef")
-        .and_then(|value| value.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .context("gh repo view did not return a default branch")?
-        .to_string();
-    let base_head = git_text(&root, &["rev-parse", "--verify", &format!("origin/{base}")])
-        .with_context(|| {
-            format!("cannot resolve origin/{base}; fetch before opening a pull request")
-        })?;
-    if let Some(existing) = run_gh_allow_no_pr(
-        &root,
-        gh,
-        &[
-            "pr",
-            "view",
-            &status.branch,
-            "--repo",
-            &repo,
-            "--json",
-            "url,number,state",
-        ],
-    )? {
-        let existing: Value =
-            serde_json::from_slice(&existing).context("gh pr view returned invalid JSON")?;
-        let url = string_field(&existing, "url");
-        bail!(
-            "a pull request already exists for {}: {}",
-            status.branch,
-            if url.is_empty() {
-                "see gh pr view"
-            } else {
-                &url
+    let origin_url = git_text(&root, &["remote", "get-url", "origin"])?;
+    let forge = Forge::from_remote(&origin_url);
+    let noun = forge.request_noun();
+    let (repo, base) = match forge {
+        Forge::GitHub => {
+            let origin_url = remote_url_for_gh(&origin_url);
+            let view = run_gh(
+                &root,
+                gh,
+                &[
+                    "repo",
+                    "view",
+                    &origin_url,
+                    "--json",
+                    "nameWithOwner,defaultBranchRef",
+                ],
+                false,
+            )?;
+            let view: Value =
+                serde_json::from_slice(&view).context("gh repo view returned invalid JSON")?;
+            let repo = string_field(&view, "nameWithOwner");
+            if repo.is_empty() {
+                bail!("gh repo view did not return a repository name");
             }
-        );
+            let base = view
+                .get("defaultBranchRef")
+                .and_then(|value| value.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .context("gh repo view did not return a default branch")?
+                .to_string();
+            (repo, base)
+        }
+        Forge::GitLab => {
+            let view = run_glab(
+                &root,
+                glab,
+                &["repo", "view", &origin_url, "--output", "json"],
+            )?;
+            let view: Value =
+                serde_json::from_slice(&view).context("glab repo view returned invalid JSON")?;
+            let repo = string_field(&view, "path_with_namespace");
+            if repo.is_empty() {
+                bail!("glab repo view did not return a repository name");
+            }
+            let base = string_field(&view, "default_branch");
+            if base.is_empty() {
+                bail!("glab repo view did not return a default branch");
+            }
+            (repo, base)
+        }
+    };
+    let base_head = git_text(&root, &["rev-parse", "--verify", &format!("origin/{base}")])
+        .with_context(|| format!("cannot resolve origin/{base}; fetch before opening a {noun}"))?;
+    match forge {
+        Forge::GitHub => {
+            if let Some(existing) = run_gh_allow_no_pr(
+                &root,
+                gh,
+                &[
+                    "pr",
+                    "view",
+                    &status.branch,
+                    "--repo",
+                    &repo,
+                    "--json",
+                    "url,number,state",
+                ],
+            )? {
+                let existing: Value = serde_json::from_slice(&existing)
+                    .context("gh pr view returned invalid JSON")?;
+                let url = string_field(&existing, "url");
+                bail!(
+                    "a pull request already exists for {}: {}",
+                    status.branch,
+                    if url.is_empty() {
+                        "see gh pr view"
+                    } else {
+                        &url
+                    }
+                );
+            }
+        }
+        Forge::GitLab => {
+            if let Some(url) = glab_merge_request_exists(&root, glab, &status.branch)? {
+                bail!(
+                    "a merge request already exists for {}: {url}",
+                    status.branch
+                );
+            }
+        }
     }
     let range = format!("origin/{base}..HEAD");
     let ahead = git_text(&root, &["rev-list", "--count", &range])?
@@ -1148,14 +1314,23 @@ pub(crate) fn plan_pr_with(cwd: &Path, title: Option<&str>, gh: &Path) -> Result
         body,
         commit_count: ahead,
         commits,
+        forge,
     })
 }
 
 pub fn create_pr(plan: &PullRequestPlan) -> Result<PullRequestOutcome> {
-    create_pr_with(plan, &gh_binary())
+    create_pr_with_forge(plan, &gh_binary(), &glab_binary())
 }
 
 pub(crate) fn create_pr_with(plan: &PullRequestPlan, gh: &Path) -> Result<PullRequestOutcome> {
+    create_pr_with_forge(plan, gh, &glab_binary())
+}
+
+pub(crate) fn create_pr_with_forge(
+    plan: &PullRequestPlan,
+    gh: &Path,
+    glab: &Path,
+) -> Result<PullRequestOutcome> {
     let status = inspect(&plan.root)?;
     if status.branch != plan.branch {
         bail!(
@@ -1196,35 +1371,69 @@ pub(crate) fn create_pr_with(plan: &PullRequestPlan, gh: &Path) -> Result<PullRe
             plan.branch
         );
     }
-    let output = run_gh(
-        &plan.root,
-        gh,
-        &[
-            "pr",
-            "create",
-            "--repo",
-            &plan.repo,
-            "--base",
-            &plan.base,
-            "--head",
-            &plan.branch,
-            "--title",
-            &plan.title,
-            "--body",
-            &plan.body,
-        ],
-        false,
-    )?;
+    let output = match plan.forge {
+        Forge::GitHub => run_gh(
+            &plan.root,
+            gh,
+            &[
+                "pr",
+                "create",
+                "--repo",
+                &plan.repo,
+                "--base",
+                &plan.base,
+                "--head",
+                &plan.branch,
+                "--title",
+                &plan.title,
+                "--body",
+                &plan.body,
+            ],
+            false,
+        )?,
+        Forge::GitLab => run_glab(
+            &plan.root,
+            glab,
+            &[
+                "mr",
+                "create",
+                "--title",
+                &plan.title,
+                "--description",
+                &plan.body,
+                "--source-branch",
+                &plan.branch,
+                "--target-branch",
+                &plan.base,
+                "--yes",
+                "--no-editor",
+            ],
+        )?,
+    };
     let output = String::from_utf8_lossy(&output);
     let url = output
         .lines()
         .rev()
         .map(str::trim)
         .find(|line| line.starts_with("https://"))
-        .context("gh pr create returned no pull request URL")?
+        .with_context(|| {
+            format!(
+                "{} returned no {} URL",
+                if plan.forge == Forge::GitHub {
+                    "gh pr create"
+                } else {
+                    "glab mr create"
+                },
+                plan.forge.request_noun()
+            )
+        })?
         .to_string();
     let number = url.rsplit('/').next().and_then(|part| part.parse().ok());
-    Ok(PullRequestOutcome { url, number })
+    Ok(PullRequestOutcome {
+        url,
+        number,
+        forge: plan.forge,
+    })
 }
 
 fn pull_request_text(
@@ -3072,6 +3281,126 @@ exit 1"#,
         git(repo.path(), &["commit", "-q", "-m", "Move head"]);
         let error = create_pr_with(&plan, &gh).unwrap_err();
         assert!(error.to_string().contains("HEAD moved"), "{error}");
+    }
+
+    #[test]
+    fn forge_detection_uses_the_origin_host() {
+        assert_eq!(
+            Forge::from_remote("https://github.com/example/repo.git"),
+            Forge::GitHub
+        );
+        assert_eq!(
+            Forge::from_remote("git@gitlab.com:example/repo.git"),
+            Forge::GitLab
+        );
+        assert_eq!(
+            Forge::from_remote("https://gitlab.example.test/group/repo.git"),
+            Forge::GitLab
+        );
+    }
+
+    fn gitlab_pr_repo() -> (tempfile::TempDir, tempfile::TempDir) {
+        let repo = repo();
+        let bare = bare_remote();
+        add_remote(repo.path(), "origin", bare.path());
+        git(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+        git(repo.path(), &["checkout", "-q", "-b", "feat/pr"]);
+        std::fs::write(repo.path().join("feature.txt"), "feature\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "Add feature"]);
+        git(repo.path(), &["push", "-q", "-u", "origin", "feat/pr"]);
+        git(
+            repo.path(),
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://gitlab.com/example/repo.git",
+            ],
+        );
+        (repo, bare)
+    }
+
+    #[test]
+    fn gitlab_plan_and_create_use_glab_and_name_a_merge_request() {
+        let (repo, bare) = gitlab_pr_repo();
+        let log = repo.path().join("glab.log");
+        let glab = fake_gh(
+            repo.path(),
+            "fake-glab",
+            &format!(
+                r#"if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{{"path_with_namespace":"example/repo","default_branch":"main"}}'
+  exit 0
+fi
+if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
+  printf '[]\n'
+  exit 0
+fi
+if [ "$1" = "mr" ] && [ "$2" = "create" ]; then
+  printf '%s\n' "$*" > '{}'
+  printf 'https://gitlab.com/example/repo/-/merge_requests/42\n'
+  exit 0
+fi
+exit 1"#,
+                log.display()
+            ),
+        );
+        let plan =
+            plan_pr_with_forge(repo.path(), Some("GitLab title"), Path::new("gh"), &glab).unwrap();
+        assert_eq!(plan.forge, Forge::GitLab);
+        assert_eq!(plan.repo, "example/repo");
+        assert_eq!(plan.base, "main");
+        assert_eq!(plan.branch, "feat/pr");
+
+        git(
+            repo.path(),
+            &["remote", "set-url", "origin", bare.path().to_str().unwrap()],
+        );
+        let outcome = create_pr_with_forge(&plan, Path::new("gh"), &glab).unwrap();
+        assert_eq!(outcome.forge, Forge::GitLab);
+        assert_eq!(
+            outcome.url,
+            "https://gitlab.com/example/repo/-/merge_requests/42"
+        );
+        assert_eq!(outcome.number, Some(42));
+        let logged = std::fs::read_to_string(&log).unwrap();
+        for value in [
+            "mr create",
+            "--title GitLab title",
+            "--source-branch feat/pr",
+            "--target-branch main",
+            "--description ## Summary",
+            "--yes",
+            "--no-editor",
+        ] {
+            assert!(logged.contains(value), "missing {value} in {logged}");
+        }
+    }
+
+    #[test]
+    fn gitlab_plan_refuses_an_existing_merge_request() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let glab = fake_gh(
+            repo.path(),
+            "fake-glab-existing",
+            r#"if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s
+' '{"path_with_namespace":"example/repo","default_branch":"main"}'
+  exit 0
+fi
+if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
+  printf '%s
+' '[{"web_url":"https://gitlab.com/example/repo/-/merge_requests/7"}]'
+  exit 0
+fi
+exit 1"#,
+        );
+        let error = plan_pr_with_forge(repo.path(), None, Path::new("gh"), &glab).unwrap_err();
+        assert!(
+            error.to_string().contains("a merge request already exists"),
+            "{error}"
+        );
     }
 
     #[test]

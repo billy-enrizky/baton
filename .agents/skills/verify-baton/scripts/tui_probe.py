@@ -288,6 +288,7 @@ def main() -> int:
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--warmup", type=float, default=3.0)
     parser.add_argument("--timeout", type=float, default=12.0)
+    parser.add_argument("--settle", type=float, default=0.5)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
 
@@ -343,7 +344,7 @@ def main() -> int:
         debug(f"sent {len(args.key)} extra key(s)")
         # The screen parser consumes the whole ANSI stream from startup, so it
         # reconstructs the final screen without a forced resize.
-        pump(master, 0.5, transcript)
+        pump(master, args.settle, transcript)
         screen_text = bytes(transcript).decode("utf-8", "replace")
         screen = Screen(args.width, args.height)
         screen.feed(screen_text)

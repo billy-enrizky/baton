@@ -13,6 +13,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::config::resolve_config;
+use crate::git_workflow::{self, Forge};
 use crate::roles::{RoleId, RoleRegistry, RoleSpec};
 use crate::store::{BatonStore, OrchestrationRunRow, OrchestrationTaskRow, RunVerdict};
 
@@ -3485,59 +3486,34 @@ fn remote_name(root: &Path) -> Result<String> {
     }
 }
 
-fn gh_binary(override_path: Option<&Path>) -> PathBuf {
-    override_path
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("BATON_GH_BIN").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("gh"))
-}
-
-fn extract_url(stdout: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(stdout)
-        .split_whitespace()
-        .find(|token| token.starts_with("https://") || token.starts_with("http://"))
-        .map(|token| {
-            token
-                .trim_matches(|character: char| matches!(character, ')' | ',' | '.' | ';'))
-                .to_string()
-        })
-}
-
-fn existing_pr_url(gh: &Path, root: &Path, branch: &str) -> Option<String> {
-    let output = Command::new(gh)
-        .args([
-            "pr", "list", "--head", branch, "--state", "all", "--json", "url", "--limit", "1",
-        ])
-        .current_dir(root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    value
-        .as_array()?
-        .first()?
-        .get("url")?
-        .as_str()
-        .map(str::to_string)
-}
-
 pub fn open_prs(
     store: &BatonStore,
     cwd: &Path,
     run_id: &str,
     selection: &[usize],
 ) -> Result<ShipReport> {
-    open_prs_with_gh(store, cwd, run_id, selection, None)
+    open_prs_with_binaries(store, cwd, run_id, selection, None, None, None)
 }
 
+#[cfg(test)]
 fn open_prs_with_gh(
     store: &BatonStore,
     cwd: &Path,
     run_id: &str,
     selection: &[usize],
     gh_bin: Option<&Path>,
+) -> Result<ShipReport> {
+    open_prs_with_binaries(store, cwd, run_id, selection, gh_bin, None, None)
+}
+
+fn open_prs_with_binaries(
+    store: &BatonStore,
+    cwd: &Path,
+    run_id: &str,
+    selection: &[usize],
+    gh_bin: Option<&Path>,
+    glab_bin: Option<&Path>,
+    forge_override: Option<Forge>,
 ) -> Result<ShipReport> {
     let run_id = resolve_run_id(store, run_id)?;
     let repo_root = worktree::repo_root(cwd)?;
@@ -3557,7 +3533,20 @@ fn open_prs_with_gh(
     }
     let remote = remote_name(&repo_root)?;
     let base = current_branch(&repo_root)?;
-    let gh = gh_binary(gh_bin);
+    // Read the configured URL, not the insteadOf-rewritten one. A rewrite
+    // can point sends at a mirror while the forge is still GitLab.
+    let remote_url = git_stdout(
+        &repo_root,
+        &["config", "--get", &format!("remote.{remote}.url")],
+    )
+    .with_context(|| format!("cannot read the URL for remote {remote}"))?;
+    let forge = forge_override.unwrap_or_else(|| Forge::from_remote(&remote_url));
+    let gh = gh_bin
+        .map(Path::to_path_buf)
+        .unwrap_or_else(git_workflow::gh_binary);
+    let glab = glab_bin
+        .map(Path::to_path_buf)
+        .unwrap_or_else(git_workflow::glab_binary);
     let short_run = run_id.chars().take(8).collect::<String>();
     let mut report = ShipReport {
         run_id,
@@ -3585,7 +3574,7 @@ fn open_prs_with_gh(
             report.skipped.push(SkippedTask {
                 index,
                 title: task.title.clone(),
-                reason: format!("PR already recorded: {pr_url}"),
+                reason: format!("{} already recorded: {pr_url}", forge.request_short()),
             });
             continue;
         }
@@ -3629,12 +3618,14 @@ fn open_prs_with_gh(
             });
             continue;
         }
-        if let Some(pr_url) = existing_pr_url(&gh, &repo_root, branch) {
+        if let Some(pr_url) =
+            git_workflow::existing_branch_request(forge, &repo_root, branch, &gh, &glab)
+        {
             store.mark_orchestration_task_pr(&task.id, &pr_url)?;
             report.skipped.push(SkippedTask {
                 index,
                 title: task.title.clone(),
-                reason: format!("PR already exists: {pr_url}"),
+                reason: format!("{} already exists: {pr_url}", forge.request_short()),
             });
             continue;
         }
@@ -3647,44 +3638,28 @@ Harness: {}/{}
 Created by baton orchestration.",
             task.title, task.provider, task.model
         );
-        let output = Command::new(&gh)
-            .args([
-                "pr", "create", "--base", &base, "--head", branch, "--title", &title, "--body",
-                &body,
-            ])
-            .current_dir(&repo_root)
-            .output();
-        let output = match output {
-            Ok(output) => output,
+        let pr_url = match git_workflow::open_branch_request(
+            &git_workflow::BranchRequest {
+                forge,
+                root: &repo_root,
+                repo: None,
+                branch,
+                base: &base,
+                title: &title,
+                body: &body,
+            },
+            &gh,
+            &glab,
+        ) {
+            Ok(outcome) => outcome.url,
             Err(error) => {
                 report.failed.push(SkippedTask {
                     index,
                     title: task.title.clone(),
-                    reason: format!("cannot run {}: {error}", gh.display()),
+                    reason: error.to_string(),
                 });
                 continue;
             }
-        };
-        if !output.status.success() {
-            let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            report.failed.push(SkippedTask {
-                index,
-                title: task.title.clone(),
-                reason: if detail.is_empty() {
-                    format!("gh exited with {}", output.status)
-                } else {
-                    format!("gh failed: {detail}")
-                },
-            });
-            continue;
-        }
-        let Some(pr_url) = extract_url(&output.stdout) else {
-            report.failed.push(SkippedTask {
-                index,
-                title: task.title.clone(),
-                reason: "gh created a PR but did not print a URL".to_string(),
-            });
-            continue;
         };
         store.mark_orchestration_task_pr(&task.id, &pr_url)?;
         report.opened.push(ShippedTask {
@@ -7114,6 +7089,47 @@ exit 1
         path
     }
 
+    fn fake_glab(root: &Path) -> PathBuf {
+        let path = root.join("fake-glab");
+        let log = root.join("glab.log");
+        let script = format!(
+            r#"#!/bin/sh
+set -eu
+LOG='{log}'
+printf '%s
+' "$*" >> "$LOG"
+if [ "$1" = "mr" ] && [ "$2" = "list" ]; then
+  printf '%s
+' '[]'
+  exit 0
+fi
+if [ "$1" = "mr" ] && [ "$2" = "create" ]; then
+  branch=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--source-branch" ]; then branch="$arg"; fi
+    prev="$arg"
+  done
+  slug=$(printf '%s' "$branch" | tr '/' '-')
+  printf 'https://gitlab.com/example/repo/-/merge_requests/%s
+' "$slug"
+  exit 0
+fi
+printf 'unexpected glab args: %s
+' "$*" >&2
+exit 1
+"#,
+            log = log.display()
+        );
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
     fn fake_gh_with_existing_pr(root: &Path, url: &str) -> PathBuf {
         let path = root.join("fake-gh-existing");
         let script = format!(
@@ -8229,6 +8245,93 @@ printf 'worker\n' > worker.txt",
                 .count(),
             2,
             "a retry must not create duplicate PRs"
+        );
+    }
+
+    #[test]
+    fn ships_a_completed_worker_branch_to_gitlab() {
+        let plan = r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"codex","prompt":"do one"}]}"#;
+        let body = "printf 'one\n' > one.txt";
+        let (repo, home, store, report) = run_fixture(plan, body);
+        assert_eq!(report.tasks.len(), 1);
+        assert_eq!(report.tasks[0].status, "completed");
+
+        let remote = home.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        git_at(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://gitlab.com/example/repo.git",
+            ],
+        );
+        // Keep the configured URL on GitLab while sends reach the local bare
+        // repository, so the test proves forge detection rather than an
+        // injected override.
+        git_at(
+            repo.path(),
+            &[
+                "config",
+                &format!("url.{}.insteadOf", remote.to_string_lossy()),
+                "https://gitlab.com/example/repo.git",
+            ],
+        );
+        let gh = fake_gh(home.path());
+        let glab = fake_glab(home.path());
+        let short_run = &report.run_id[..8];
+
+        let shipped = open_prs_with_binaries(
+            &store,
+            repo.path(),
+            short_run,
+            &[],
+            Some(&gh),
+            Some(&glab),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            shipped.opened.len(),
+            1,
+            "the worker branch opens a merge request: opened={:?} skipped={:?} failed={:?}",
+            shipped.opened,
+            shipped.skipped,
+            shipped.failed
+        );
+        assert!(
+            shipped.opened[0]
+                .pr_url
+                .starts_with("https://gitlab.com/example/repo/-/merge_requests/"),
+            "the recorded URL is a merge request: {}",
+            shipped.opened[0].pr_url
+        );
+        let tasks = store.list_orchestration_tasks(&report.run_id).unwrap();
+        assert!(tasks[0]
+            .pr_url
+            .as_deref()
+            .is_some_and(|url| url.contains("merge_requests")));
+
+        let log = std::fs::read_to_string(home.path().join("glab.log")).unwrap();
+        assert!(log.contains("mr create"), "glab creates the request: {log}");
+        assert!(
+            log.contains("--source-branch"),
+            "the worker branch is the source: {log}"
+        );
+        assert!(
+            log.contains("--target-branch"),
+            "the checked-out branch is the target: {log}"
+        );
+        let gh_log = std::fs::read_to_string(home.path().join("gh.log")).unwrap_or_default();
+        assert!(
+            !gh_log.contains("pr create"),
+            "a GitLab origin must not call the GitHub CLI: {gh_log}"
         );
     }
 

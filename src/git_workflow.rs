@@ -60,6 +60,14 @@ impl Forge {
         }
     }
 
+    /// A two-letter label for status lines where the full noun does not fit.
+    pub fn request_short(self) -> &'static str {
+        match self {
+            Self::GitHub => "PR",
+            Self::GitLab => "MR",
+        }
+    }
+
     pub fn checks_label(self) -> &'static str {
         match self {
             Self::GitHub => "GitHub pull request checks",
@@ -1834,40 +1842,73 @@ pub(crate) fn create_pr_with_forge(
             plan.branch
         );
     }
-    let output = match plan.forge {
-        Forge::GitHub => run_gh(
-            &plan.root,
-            gh,
-            &[
-                "pr",
-                "create",
-                "--repo",
-                &plan.repo,
-                "--base",
-                &plan.base,
-                "--head",
-                &plan.branch,
-                "--title",
-                &plan.title,
-                "--body",
-                &plan.body,
-            ],
-            false,
-        )?,
+    open_branch_request(
+        &BranchRequest {
+            forge: plan.forge,
+            root: &plan.root,
+            repo: Some(&plan.repo),
+            branch: &plan.branch,
+            base: &plan.base,
+            title: &plan.title,
+            body: &plan.body,
+        },
+        gh,
+        glab,
+    )
+}
+
+pub(crate) struct BranchRequest<'a> {
+    pub forge: Forge,
+    pub root: &'a Path,
+    pub repo: Option<&'a str>,
+    pub branch: &'a str,
+    pub base: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+}
+
+/// Opens one pull or merge request for a branch. The plan path passes the
+/// repository so `gh` never guesses, and the orchestration ship path omits it
+/// because it already runs in the repository root.
+pub(crate) fn open_branch_request(
+    request: &BranchRequest<'_>,
+    gh: &Path,
+    glab: &Path,
+) -> Result<PullRequestOutcome> {
+    let BranchRequest {
+        forge,
+        root,
+        repo,
+        branch,
+        base,
+        title,
+        body,
+    } = *request;
+    let output = match forge {
+        Forge::GitHub => {
+            let mut args = vec!["pr", "create"];
+            if let Some(repo) = repo {
+                args.extend(["--repo", repo]);
+            }
+            args.extend([
+                "--base", base, "--head", branch, "--title", title, "--body", body,
+            ]);
+            run_gh(root, gh, &args, false)?
+        }
         Forge::GitLab => run_glab(
-            &plan.root,
+            root,
             glab,
             &[
                 "mr",
                 "create",
                 "--title",
-                &plan.title,
+                title,
                 "--description",
-                &plan.body,
+                body,
                 "--source-branch",
-                &plan.branch,
+                branch,
                 "--target-branch",
-                &plan.base,
+                base,
                 "--yes",
                 "--no-editor",
             ],
@@ -1882,21 +1923,53 @@ pub(crate) fn create_pr_with_forge(
         .with_context(|| {
             format!(
                 "{} returned no {} URL",
-                if plan.forge == Forge::GitHub {
-                    "gh pr create"
-                } else {
-                    "glab mr create"
+                match forge {
+                    Forge::GitHub => "gh pr create",
+                    Forge::GitLab => "glab mr create",
                 },
-                plan.forge.request_noun()
+                forge.request_noun()
             )
         })?
         .to_string();
     let number = url.rsplit('/').next().and_then(|part| part.parse().ok());
-    Ok(PullRequestOutcome {
-        url,
-        number,
-        forge: plan.forge,
-    })
+    Ok(PullRequestOutcome { url, number, forge })
+}
+
+/// Finds an existing request for a branch. A lookup that fails is treated as
+/// absent; the create command then reports a duplicate with the forge's own
+/// message instead of hiding an outage.
+pub(crate) fn existing_branch_request(
+    forge: Forge,
+    root: &Path,
+    branch: &str,
+    gh: &Path,
+    glab: &Path,
+) -> Option<String> {
+    match forge {
+        Forge::GitHub => {
+            let output = gh_command(
+                root,
+                gh,
+                &[
+                    "pr", "list", "--head", branch, "--state", "all", "--json", "url", "--limit",
+                    "1",
+                ],
+            )
+            .output()
+            .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let value: Value = serde_json::from_slice(&output.stdout).ok()?;
+            value
+                .as_array()?
+                .first()?
+                .get("url")?
+                .as_str()
+                .map(str::to_string)
+        }
+        Forge::GitLab => glab_merge_request_exists(root, glab, branch).ok().flatten(),
+    }
 }
 
 fn pull_request_text(

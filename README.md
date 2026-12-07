@@ -556,7 +556,7 @@ Integration merges approved worker branches in plan order into a clean source ch
 baton orchestrate --open-prs <run-id>
 ```
 
-Shipping pushes each approved worker branch and opens one pull request against the source checkout's current branch. It is idempotent: merged tasks and recorded PRs are skipped, and an existing PR for the same branch is linked.
+Shipping pushes each approved worker branch and opens one pull request or merge request against the source checkout's current branch. Baton reads the forge from the origin URL: a GitHub origin uses `gh pr create`, and a GitLab origin uses `glab mr create`, with the worker branch as the source and the checked-out branch as the target. It is idempotent: merged tasks and recorded requests are skipped, and an existing request for the same branch is linked.
 
 ### 8.6 Follow-ups
 

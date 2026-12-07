@@ -32,7 +32,7 @@ When you switch to a harness that has no native session for the thread, Baton bu
 
 ## Keys
 
-Baton reads a key from `~/.baton/config.json`, the harness's own settings, or the environment, in that order. In API mode it passes the key to the harness process. `baton secret check` names the winning source and never prints the key.
+Baton reads a key from the OS keychain when the entry names a keychain account, then `~/.baton/config.json`, the harness's own settings, or the environment. In API mode it passes the key to the harness process. A key saved from `/auth` goes to the keychain when one is available; the config file then carries only an account reference. If the keychain is unavailable, the key stays inline with a notice. `baton secret check` names the winning source and never prints the key.
 
 Baton does not write keys into the transcript. A harness message or a command output that echoes a key is shown as the harness sent it, so check the preview before you share a transcript.
 

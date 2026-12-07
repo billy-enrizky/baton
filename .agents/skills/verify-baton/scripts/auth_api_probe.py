@@ -28,10 +28,14 @@ spec.loader.exec_module(probe)
 
 
 class Drive:
-    def __init__(self, binary: str, home: Path, cwd: Path) -> None:
+    def __init__(
+        self, binary: str, home: Path, cwd: Path, extra_env: dict[str, str] | None = None
+    ) -> None:
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
         env["TERM"] = "xterm-256color"
+        if extra_env:
+            env.update(extra_env)
         self.home = home
         self.transcript = bytearray()
         pid, master = pty.fork()
@@ -97,6 +101,62 @@ class Drive:
             pass
 
 
+def install_fake_keychain(home: Path) -> tuple[Path, dict[str, str]]:
+    root = home / "keychain"
+    root.mkdir(parents=True, exist_ok=True)
+    script = home / "security"
+    script.write_text(
+        "#!/bin/sh\n"
+        f"root='{root}'\n"
+        "command=\"$1\"\n"
+        "shift\n"
+        "account=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -a) account=\"$2\"; shift 2 ;;\n"
+        "    -w) shift ;;\n"
+        "    *) shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "case \"$command\" in\n"
+        "  add-generic-password)\n"
+        "    IFS= read -r first\n"
+        "    IFS= read -r second\n"
+        "    [ \"$first\" = \"$second\" ] || exit 1\n"
+        "    printf '%s' \"$first\" > \"$root/$account\" ;;\n"
+        "  find-generic-password)\n"
+        "    [ -f \"$root/$account\" ] || exit 44\n"
+        "    cat \"$root/$account\" ;;\n"
+        "  delete-generic-password)\n"
+        "    [ -f \"$root/$account\" ] || exit 44\n"
+        "    rm -f \"$root/$account\" ;;\n"
+        "  *) exit 2 ;;\n"
+        "esac\n"
+    )
+    script.chmod(0o755)
+    return root, {
+        "BATON_KEYCHAIN_COMMAND": str(script),
+        "BATON_KEYCHAIN_KIND": "security",
+    }
+
+
+def keychain_account(entry: dict) -> str:
+    account = entry.get("apiKeyKeychain")
+    if not account:
+        raise RuntimeError(f"keychain account not stored: {entry}")
+    if entry.get("api_key"):
+        raise RuntimeError(f"an inline key survived keychain storage: {entry}")
+    return account
+
+
+def assert_keychain_secret(root: Path, account: str, secret: str) -> None:
+    path = root / account
+    if not path.exists():
+        raise RuntimeError(f"keychain item missing: {account}")
+    if path.read_text() != secret:
+        raise RuntimeError(f"keychain item has the wrong value: {account}")
+
+
 def read_config(home: Path) -> dict:
     path = home / "config.json"
     if not path.exists():
@@ -131,7 +191,8 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             )
             + "\n"
         )
-        drive = Drive(binary, home, cwd)
+        keychain_root, keychain_env = install_fake_keychain(home)
+        drive = Drive(binary, home, cwd, keychain_env)
         if not probe.wait_for(drive.master, "Ask anything", timeout, drive.transcript):
             raise RuntimeError("TUI never became ready")
         drive.pump(3.0)
@@ -166,8 +227,10 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError("the direct key was not saved")
         config = read_config(home)
         entry = config.get("codex", {})
-        if entry.get("mode") != "api" or entry.get("api_key") != direct_key:
-            raise RuntimeError(f"direct key not stored: {entry}")
+        if entry.get("mode") != "api":
+            raise RuntimeError(f"direct mode not stored: {entry}")
+        direct_account = keychain_account(entry)
+        assert_keychain_secret(keychain_root, direct_account, direct_key)
         if entry.get("apiSource") != "direct":
             raise RuntimeError(f"direct source not stored: {entry}")
         steps.append("direct")
@@ -190,8 +253,10 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if not drive.wait_for("api credentials saved (Vercel AI Gateway)", timeout):
             raise RuntimeError("the gateway recipe was not saved")
         entry = read_config(home).get("codex", {})
-        if entry.get("api_key") != gateway_key:
-            raise RuntimeError(f"gateway key not stored: {entry}")
+        gateway_account = keychain_account(entry)
+        assert_keychain_secret(keychain_root, gateway_account, gateway_key)
+        if (keychain_root / direct_account).exists():
+            raise RuntimeError("the replaced direct key was not deleted")
         if entry.get("apiEnv", {}).get("OPENAI_BASE_URL") != "https://ai-gateway.vercel.sh/v1":
             raise RuntimeError(f"gateway endpoint not stored: {entry}")
         steps.append("vercel")
@@ -207,7 +272,7 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if not drive.wait_for("api credentials saved (Amazon Bedrock)", timeout):
             raise RuntimeError("the bedrock recipe was not saved")
         entry = read_config(home).get("claude", {})
-        if entry.get("mode") != "api" or entry.get("api_key"):
+        if entry.get("mode") != "api" or entry.get("api_key") or entry.get("apiKeyKeychain"):
             raise RuntimeError(f"bedrock entry is wrong: {entry}")
         if entry.get("apiEnv", {}).get("AWS_REGION") != "us-east-1":
             raise RuntimeError(f"bedrock region not stored: {entry}")
@@ -230,8 +295,12 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if not drive.wait_for("api credentials saved (Azure OpenAI)", timeout):
             raise RuntimeError("the azure recipe was not saved")
         entry = read_config(home).get("codex", {})
-        if entry.get("mode") != "api" or entry.get("api_key") != azure_key:
+        if entry.get("mode") != "api":
             raise RuntimeError(f"azure entry is wrong: {entry}")
+        azure_account = keychain_account(entry)
+        assert_keychain_secret(keychain_root, azure_account, azure_key)
+        if (keychain_root / gateway_account).exists():
+            raise RuntimeError("the replaced gateway key was not deleted")
         if entry.get("apiSource") != "azure":
             raise RuntimeError(f"azure source not stored: {entry}")
         azure_env = entry.get("apiEnv", {})
@@ -256,8 +325,10 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
         if not drive.wait_for("api credentials saved (third-party endpoint)", timeout):
             raise RuntimeError("the third-party recipe was not saved")
         entry = read_config(home).get("grok", {})
-        if entry.get("mode") != "api" or entry.get("api_key") != third_party_key:
+        if entry.get("mode") != "api":
             raise RuntimeError(f"third-party entry is wrong: {entry}")
+        third_party_account = keychain_account(entry)
+        assert_keychain_secret(keychain_root, third_party_account, third_party_key)
         if entry.get("apiSource") != "third-party":
             raise RuntimeError(f"third-party source not stored: {entry}")
         if entry.get("api_base_url") != third_party_endpoint:
@@ -285,12 +356,17 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             raise RuntimeError("the profile recipe was not saved")
         config = read_config(home)
         work = config.get("profiles", {}).get("codex", {}).get("work", {})
-        if work.get("mode") != "api" or work.get("api_key") != profile_key:
+        if work.get("mode") != "api":
             raise RuntimeError(f"profile recipe not stored: {work}")
+        profile_account = keychain_account(work)
+        assert_keychain_secret(keychain_root, profile_account, profile_key)
         if work.get("apiSource") != "direct":
             raise RuntimeError(f"profile source not stored: {work}")
-        if config.get("codex", {}).get("api_key") != azure_key:
+        provider_entry = config.get("codex", {})
+        if provider_entry.get("apiKeyKeychain") != azure_account:
             raise RuntimeError("the profile recipe touched the provider entry")
+        if not (keychain_root / azure_account).exists():
+            raise RuntimeError("the profile recipe deleted the provider key")
         steps.append("profile")
 
         exit_code = drive.quit()
@@ -304,6 +380,13 @@ def run(binary: str, evidence: Path, timeout: float) -> dict:
             "steps": steps,
             "exit_code": exit_code,
             "config_mode": oct(mode),
+            "keychain_accounts": [
+                direct_account,
+                gateway_account,
+                azure_account,
+                third_party_account,
+                profile_account,
+            ],
             "raw_key_on_screen": any(
                 key in raw
                 for key in (

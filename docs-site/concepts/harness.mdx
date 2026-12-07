@@ -39,7 +39,7 @@ A harness is the coding agent CLI that performs a turn. Baton does not bundle a 
 Each harness authenticates in one of two ways.
 
 - **Subscription:** the harness uses its own login, and Baton only starts it.
-- **API key:** Baton passes a key from `~/.baton/config.json` or the environment to the harness process.
+- **API key:** Baton passes a key from the OS keychain, `~/.baton/config.json`, or the environment to the harness process.
 
 `/auth` shows and changes the billing mode for a harness. `/login` starts the harness's own sign-in flow. See [Harnesses and auth](/guides/harnesses-and-auth) for the key lookup order.
 

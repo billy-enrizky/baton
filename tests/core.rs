@@ -2852,6 +2852,98 @@ fn store_clears_every_provider_session_for_one_provider() {
 }
 
 #[test]
+fn store_move_thread_updates_cwd_and_clears_sessions() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "move".into(),
+            cwd: "/tmp/old".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let other = store
+        .create_thread(NewThread {
+            title: "other".into(),
+            cwd: "/tmp/other".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .upsert_provider_session(&thread.id, ProviderId::Codex, "codex-1", None, None)
+        .unwrap();
+    store
+        .upsert_provider_session(&thread.id, ProviderId::Claude, "claude-1", None, None)
+        .unwrap();
+    store
+        .upsert_provider_session(&other.id, ProviderId::Codex, "codex-other", None, None)
+        .unwrap();
+
+    let cleared = store.move_thread_cwd(&thread.id, "/tmp/new").unwrap();
+
+    assert_eq!(cleared, 2, "both providers on the moved thread are cleared");
+    assert_eq!(
+        store.get_thread(&thread.id).unwrap().unwrap().cwd,
+        "/tmp/new"
+    );
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_provider_session(&thread.id, ProviderId::Claude)
+        .unwrap()
+        .is_none());
+    assert!(
+        store
+            .get_provider_session(&other.id, ProviderId::Codex)
+            .unwrap()
+            .is_some(),
+        "another thread keeps its session"
+    );
+    assert!(store.move_thread_cwd("missing", "/tmp/nope").is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_thread_preserves_the_git_index() {
+    let repo = tempfile::tempdir().unwrap();
+    let new_dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).to_string()
+    };
+    run(&["init", "-q"]);
+    std::fs::write(repo.path().join("staged.txt"), "staged\n").unwrap();
+    run(&["add", "staged.txt"]);
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "move index".into(),
+            cwd: repo.path().to_string_lossy().to_string(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+
+    store
+        .move_thread_cwd(&thread.id, &new_dir.path().to_string_lossy())
+        .unwrap();
+
+    let staged = run(&["diff", "--cached", "--name-only"]);
+    assert!(staged.lines().any(|line| line == "staged.txt"), "{staged}");
+}
+
+#[test]
 fn role_pin_refuses_a_thread_with_turns_at_the_write() {
     let store = BatonStore::memory().unwrap();
     let thread = store

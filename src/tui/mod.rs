@@ -177,6 +177,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/role", "pin this empty thread to one role's prompt and model"),
     ("/new", "start a new thread"),
+    ("/move", "move this thread to a directory: /move <path>"),
     ("/rename", "rename the current thread"),
     ("/fork", "branch this conversation into a new thread"),
     (
@@ -6112,6 +6113,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/login", _) => Some("login [<provider>]"),
         ("/logout", _) => Some("logout [<provider>]"),
         ("/new", _) => Some("new [title]"),
+        ("/move", _) => Some("move <path>"),
         ("/fork", _) => Some("fork [--turn N] [title]"),
         ("/btw", _) => Some("btw [prompt]"),
         ("/merge-back", _) => Some("merge-back [prompt]"),
@@ -6475,6 +6477,22 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         None => "remove the isolated sign-in".to_string(),
                     },
                 );
+            }
+        }
+        "/move" => {
+            let rows = {
+                let store = state.store.lock().unwrap();
+                crate::projects::list(&store, 10).unwrap_or_default()
+            };
+            for row in rows {
+                if row.root != state.thread.cwd {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        &row.root,
+                        format!("move to {}", row.name),
+                    );
+                }
             }
         }
         "/goal" => {
@@ -19028,6 +19046,51 @@ fn handle_command(
             start_draft_thread(state, store, title, cwd);
             state.notice = Some("new thread, unsaved until you send a message".into());
         }
+        "/move" => {
+            if args.is_empty() {
+                state.notice = Some("use /move <path>".into());
+                return;
+            }
+            if auth_change_blocked(state) {
+                state.notice = Some("wait for the current work to finish before moving".into());
+                return;
+            }
+            let requested = resolve_move_path(&state.thread.cwd, &args.join(" "));
+            let target = match requested.canonicalize() {
+                Ok(path) if path.is_dir() => path.to_string_lossy().to_string(),
+                Ok(_) => {
+                    state.notice = Some(format!("not a directory: {}", requested.display()));
+                    return;
+                }
+                Err(error) => {
+                    state.notice = Some(format!("cannot move to {}: {error}", requested.display()));
+                    return;
+                }
+            };
+            let current = std::path::Path::new(&state.thread.cwd)
+                .canonicalize()
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or_else(|_| state.thread.cwd.clone());
+            if target == current {
+                state.notice = Some(format!("already in {target}"));
+                return;
+            }
+            let stored = store.lock().unwrap().get_thread(&state.thread.id);
+            match stored {
+                Ok(Some(_)) => {
+                    let moved = store
+                        .lock()
+                        .unwrap()
+                        .move_thread_cwd(&state.thread.id, &target);
+                    match moved {
+                        Ok(cleared) => apply_thread_move(state, store, target, cleared, false),
+                        Err(error) => state.notice = Some(format!("cannot move thread: {error}")),
+                    }
+                }
+                Ok(None) => apply_thread_move(state, store, target, 0, true),
+                Err(error) => state.notice = Some(format!("cannot move thread: {error}")),
+            }
+        }
         "/rename" => {
             let title = crate::sanitize::sanitize_single_line(&args.join(" "));
             let title: String = title.trim().chars().take(80).collect();
@@ -21941,6 +22004,47 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
 /// Reloads the state that belongs to a working directory. A tab can point at a
 /// different worktree or task checkout, so prompt history, custom commands, and
 /// the cached banner must follow the thread.
+fn resolve_move_path(cwd: &str, raw: &str) -> std::path::PathBuf {
+    let raw = raw.trim();
+    let expanded = if raw == "~" {
+        dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|home| home.join(rest))
+            .unwrap_or_else(|| std::path::PathBuf::from(raw))
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        std::path::Path::new(cwd).join(expanded)
+    }
+}
+
+fn apply_thread_move(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    cwd: String,
+    cleared: usize,
+    draft: bool,
+) {
+    state.thread.cwd = cwd.clone();
+    state.branch_label = crate::handoff::git_branch_label(std::path::Path::new(&cwd));
+    clear_diff_views(state);
+    state.shell_output = None;
+    state.scroll_offset = 0;
+    refresh_cwd_state(state, store, &cwd);
+    state.sync_active_tab();
+    let sessions = match cleared {
+        0 => String::new(),
+        1 => "; cleared 1 stored session".to_string(),
+        count => format!("; cleared {count} stored sessions"),
+    };
+    let kind = if draft { "draft thread" } else { "thread" };
+    state.notice = Some(format!("moved {kind} to {cwd}{sessions}"));
+}
+
 fn refresh_cwd_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, cwd: &str) {
     state.prompt_history = store
         .lock()
@@ -52477,6 +52581,174 @@ exit 1
             clear_signed_out_provider_sessions(&store, ProviderId::Codex),
             "",
             "nothing left to clear adds no notice"
+        );
+    }
+
+    #[test]
+    fn move_command_updates_cwd_and_clears_sessions() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&thread_id, ProviderId::Codex, "codex-old", None, None)
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&thread_id, ProviderId::Claude, "claude-old", None, None)
+            .unwrap();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, &format!("/move {target_path}"));
+
+        assert_eq!(state.thread.cwd, target_path);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&thread_id)
+                .unwrap()
+                .unwrap()
+                .cwd,
+            target_path
+        );
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread_id, ProviderId::Codex)
+            .unwrap()
+            .is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_provider_session(&thread_id, ProviderId::Claude)
+            .unwrap()
+            .is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("cleared 2 stored sessions"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn move_command_moves_a_draft_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        start_draft_thread(
+            &mut state,
+            &store,
+            "draft".to_string(),
+            home.path().to_string_lossy().to_string(),
+        );
+        let draft_id = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, &format!("/move {target_path}"));
+
+        assert_eq!(state.thread.cwd, target_path);
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&draft_id)
+            .unwrap()
+            .is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("draft thread"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn move_command_refuses_work_and_a_missing_path() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.running = true;
+        let original = state.thread.cwd.clone();
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!("/move {}", target.path().display()),
+        );
+        assert_eq!(state.thread.cwd, original);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("wait for the current work"));
+        state.running = false;
+        state.notice = None;
+        handle_command(&mut state, &store, &sender, "/move /definitely/not/here");
+        assert_eq!(state.thread.cwd, original);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot move"));
+    }
+
+    #[test]
+    fn move_completion_offers_registered_projects() {
+        let home = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other project".to_string(),
+                cwd: target_path.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.input = "/move ".to_string();
+        let suggestions = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(
+            suggestions.iter().any(|value| value.contains(&target_path)),
+            "{suggestions:?}"
         );
     }
 

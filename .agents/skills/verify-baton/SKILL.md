@@ -106,6 +106,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Thread move and session clear | `scripts/move_probe.py` | zero, seeded store and the real TUI |
 | Managed policy locked settings | `scripts/policy_settings_probe.py` | zero, drives `/settings` and `/status` under a policy |
 | Managed auto-memory policy and Claude turn environment | `scripts/memory_policy_probe.py`, `scripts/memory_policy_turn_probe.py` | zero, drives `/memory` and a fake Claude turn |
+| Claude `@` imports in `/memory` | `scripts/memory_import_probe.py` | zero, drives `/memory` with a project `CLAUDE.md` that imports `AGENTS.md` |
 | Managed policy provider allowlist | `scripts/policy_provider_probe.py` | zero, drives `/switch` and `/multi` under a policy |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |

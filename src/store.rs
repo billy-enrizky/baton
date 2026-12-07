@@ -2868,6 +2868,26 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Moves a thread to a new directory and drops every native session for
+    /// it in one transaction. A provider session names a conversation tied to
+    /// the old working tree, so it must not survive the move.
+    pub fn move_thread_cwd(&self, id: &str, cwd: &str) -> Result<usize> {
+        let write = self.write()?;
+        let changed = write.execute(
+            "UPDATE threads SET cwd = ?, updated_at = ? WHERE id = ?",
+            params![cwd, now_iso(), id],
+        )?;
+        if changed == 0 {
+            anyhow::bail!("thread {id} not found");
+        }
+        let cleared = write.execute(
+            "DELETE FROM provider_sessions WHERE thread_id = ?",
+            params![id],
+        )?;
+        write.commit()?;
+        Ok(cleared)
+    }
+
     pub fn set_thread_session_mode(&self, id: &str, mode: SessionMode) -> Result<()> {
         self.write_execute(
             "UPDATE threads SET session_mode = ?, updated_at = ? WHERE id = ?",

@@ -176,7 +176,9 @@ def run(
             return result
 
         probe.set_size(master, 120, 34)
-        if not probe.wait_for(master, "Ask anything", 15, transcript):
+        if not probe.wait_for(master, "Ask anything", timeout, transcript):
+            (evidence / "timeout-screen.txt").write_text(screen_text() + "\n")
+            (evidence / "transcript.raw").write_bytes(bytes(transcript))
             raise RuntimeError("TUI never became ready")
         probe.pump(master, 3.0, transcript)
 
@@ -189,8 +191,8 @@ def run(
             "antigravity": 5,
         }[provider]
 
-        def wait_screen(needle: str, seconds: float = 15.0) -> str:
-            deadline = time.time() + seconds
+        def wait_screen(needle: str, seconds: float | None = None) -> str:
+            deadline = time.time() + (timeout if seconds is None else seconds)
             text = ""
             while time.time() < deadline:
                 data = probe.read_available(master)
@@ -200,6 +202,10 @@ def run(
                 if needle in text:
                     return text
                 time.sleep(0.05)
+            # Keep the screen that failed the wait. Cleanup removes the
+            # temporary home and shim, so the evidence must be written first.
+            (evidence / "timeout-screen.txt").write_text(text + "\n")
+            (evidence / "transcript.raw").write_bytes(bytes(transcript))
             raise RuntimeError(f"screen never showed {needle!r}: {text[-2000:]}")
 
         if surface in ("picker-auth", "picker-login", "picker-api"):

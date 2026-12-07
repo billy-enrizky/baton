@@ -527,9 +527,9 @@ pub enum Commands {
         mode: Option<String>,
     },
     /// Sign in to a provider
-    Login {
-        provider: String,
-    },
+    Login { provider: String },
+    /// Sign out of a provider
+    Logout { provider: String },
     /// Inspect where each provider's API key comes from, without printing it
     Secret {
         #[command(subcommand)]
@@ -738,6 +738,29 @@ pub fn login_command(provider: ProviderId) -> Option<Vec<&'static str>> {
         ProviderId::Grok => Some(vec!["grok", "login", "--oauth"]),
         ProviderId::OpenCode => Some(vec!["opencode", "auth", "login"]),
         ProviderId::Antigravity => None,
+    }
+}
+
+/// The logout command for a provider. Antigravity has no CLI logout; its
+/// isolated profile token is removed by `antigravity_profile::logout`.
+pub fn logout_command(provider: ProviderId) -> Option<Vec<&'static str>> {
+    match provider {
+        ProviderId::Codex => Some(vec!["codex", "logout"]),
+        ProviderId::Claude => Some(vec!["claude", "auth", "logout"]),
+        ProviderId::Cursor => Some(vec!["cursor-agent", "logout"]),
+        ProviderId::Grok => Some(vec!["grok", "logout"]),
+        ProviderId::OpenCode => Some(vec!["opencode", "auth", "logout"]),
+        ProviderId::Antigravity => None,
+    }
+}
+
+/// The step each harness owns during sign-out. The TUI names this in
+/// `/logout`, so a provider picker is never hidden behind a single command.
+pub fn logout_note(provider: ProviderId) -> &'static str {
+    match provider {
+        ProviderId::OpenCode => "provider picker",
+        ProviderId::Antigravity => "removes the isolated sign-in",
+        _ => "clears stored credentials",
     }
 }
 
@@ -1304,6 +1327,50 @@ mod tests {
                     "{provider} must keep its environment"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn logout_commands_clear_each_harness_session() {
+        assert_eq!(
+            logout_command(ProviderId::Codex),
+            Some(vec!["codex", "logout"])
+        );
+        assert_eq!(
+            logout_command(ProviderId::Claude),
+            Some(vec!["claude", "auth", "logout"])
+        );
+        assert_eq!(
+            logout_command(ProviderId::Cursor),
+            Some(vec!["cursor-agent", "logout"])
+        );
+        assert_eq!(
+            logout_command(ProviderId::Grok),
+            Some(vec!["grok", "logout"])
+        );
+        assert_eq!(
+            logout_command(ProviderId::OpenCode),
+            Some(vec!["opencode", "auth", "logout"])
+        );
+        assert_eq!(logout_command(ProviderId::Antigravity), None);
+        assert_eq!(logout_note(ProviderId::OpenCode), "provider picker");
+        assert_eq!(
+            logout_note(ProviderId::Antigravity),
+            "removes the isolated sign-in"
+        );
+        for provider in ProviderId::all() {
+            if *provider != ProviderId::OpenCode && *provider != ProviderId::Antigravity {
+                assert_eq!(logout_note(*provider), "clears stored credentials");
+            }
+        }
+    }
+
+    #[test]
+    fn logout_accepts_a_provider() {
+        let cli = Cli::try_parse_from(["baton", "logout", "codex"]).unwrap();
+        match cli.command {
+            Some(Commands::Logout { provider }) => assert_eq!(provider, "codex"),
+            _ => panic!("expected logout"),
         }
     }
 

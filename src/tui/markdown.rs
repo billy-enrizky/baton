@@ -1,13 +1,13 @@
 //! Small Markdown renderer for assistant text. It deliberately covers the
-//! shapes coding agents emit most often: headings, lists, blockquotes, fenced
-//! code, inline code, bold text, and links. Unknown syntax stays literal.
-
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use std::rc::Rc;
-use unicode_width::UnicodeWidthStr;
+//! shapes coding agents emit most often: level-aware headings, task and nested
+//! lists, blockquotes, fenced code with a small syntax highlighter, inline
+//! code, bold, italic, strikethrough, tables, and links. Unknown syntax stays
+//! literal.
 
 use super::COLORS;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use std::rc::Rc;
 
 fn code_style() -> Style {
     Style::default().fg(COLORS.text).bg(COLORS.code_bg)
@@ -15,6 +15,10 @@ fn code_style() -> Style {
 
 fn inline_code_style() -> Style {
     Style::default().fg(COLORS.secondary).bg(COLORS.code_bg)
+}
+
+fn code_token_style(color: Color) -> Style {
+    code_style().fg(color)
 }
 
 fn flush_text(spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Option<Style>) {
@@ -80,6 +84,28 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                 continue;
             }
         }
+        if let Some(after) = rest.strip_prefix("__") {
+            if let Some(end) = after.find("__") {
+                push_plain(&mut spans, &plain, base);
+                plain.clear();
+                push_plain(&mut spans, &after[..end], base.add_modifier(Modifier::BOLD));
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("~~") {
+            if let Some(end) = after.find("~~") {
+                push_plain(&mut spans, &plain, base);
+                plain.clear();
+                push_plain(
+                    &mut spans,
+                    &after[..end],
+                    base.fg(COLORS.muted).add_modifier(Modifier::CROSSED_OUT),
+                );
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
         if let Some(after) = rest.strip_prefix('`') {
             if let Some(end) = after.find('`') {
                 push_plain(&mut spans, &plain, base);
@@ -110,6 +136,46 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                 }
             }
         }
+        if let Some(after) = rest.strip_prefix('*') {
+            if let Some(end) = after.find('*') {
+                let inner = &after[..end];
+                if !inner.is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                    && !inner.starts_with('*')
+                    && plain
+                        .chars()
+                        .last()
+                        .is_none_or(|character| !character.is_alphanumeric())
+                {
+                    push_plain(&mut spans, &plain, base);
+                    plain.clear();
+                    push_plain(&mut spans, inner, base.add_modifier(Modifier::ITALIC));
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('_') {
+            if let Some(end) = after.find('_') {
+                let inner = &after[..end];
+                if !inner.is_empty()
+                    && !inner.starts_with(char::is_whitespace)
+                    && !inner.ends_with(char::is_whitespace)
+                    && !inner.starts_with('_')
+                    && plain
+                        .chars()
+                        .last()
+                        .is_none_or(|character| !character.is_alphanumeric())
+                {
+                    push_plain(&mut spans, &plain, base);
+                    plain.clear();
+                    push_plain(&mut spans, inner, base.add_modifier(Modifier::ITALIC));
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
         let character = rest.chars().next().expect("non-empty rest");
         plain.push(character);
         rest = &rest[character.len_utf8()..];
@@ -121,7 +187,7 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
     spans
 }
 
-fn heading(line: &str) -> Option<&str> {
+fn heading(line: &str) -> Option<(usize, &str)> {
     let trimmed = line.trim_start();
     let level = trimmed
         .chars()
@@ -136,22 +202,44 @@ fn heading(line: &str) -> Option<&str> {
     if without_closing.ends_with(' ') {
         content = without_closing.trim_end();
     }
-    (!content.is_empty()).then_some(content)
+    (!content.is_empty()).then_some((level, content))
 }
 
-fn list_prefix(line: &str) -> Option<(String, &str)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    Bullet,
+    Ordered,
+    Todo(bool),
+}
+
+fn list_prefix(line: &str) -> Option<(String, ListKind, &str)> {
     let indent_len = line.len() - line.trim_start().len();
     let indent = &line[..indent_len];
     let rest = &line[indent_len..];
     for marker in ["- ", "* ", "+ "] {
         if let Some(content) = rest.strip_prefix(marker) {
-            return Some((format!("{indent}• "), content));
+            if let Some(task) = content.strip_prefix("[ ] ") {
+                return Some((format!("{indent}☐ "), ListKind::Todo(false), task));
+            }
+            if let Some(task) = content
+                .strip_prefix("[x] ")
+                .or_else(|| content.strip_prefix("[X] "))
+            {
+                return Some((format!("{indent}☑ "), ListKind::Todo(true), task));
+            }
+            let depth = indent.chars().filter(|character| *character == ' ').count() / 2;
+            let bullet = if depth == 0 { '•' } else { '◦' };
+            return Some((format!("{indent}{bullet} "), ListKind::Bullet, content));
         }
     }
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 {
         if let Some(content) = rest.get(digits..).and_then(|tail| tail.strip_prefix(". ")) {
-            return Some((format!("{indent}{}. ", &rest[..digits]), content));
+            return Some((
+                format!("{indent}{}. ", &rest[..digits]),
+                ListKind::Ordered,
+                content,
+            ));
         }
     }
     None
@@ -164,6 +252,350 @@ fn fenced_code_language(line: &str) -> Option<Option<&str>> {
         .or_else(|| trimmed.strip_prefix("~~~"))?;
     let language = rest.split_whitespace().next().unwrap_or_default();
     Some((!language.is_empty()).then_some(language))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodeLanguage {
+    Rust,
+    JavaScript,
+    TypeScript,
+    Python,
+    Shell,
+    Json,
+    Toml,
+    Yaml,
+    Diff,
+    Other,
+}
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
+];
+const JS_KEYWORDS: &[&str] = &[
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "of",
+    "private",
+    "protected",
+    "public",
+    "readonly",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "type",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "yield",
+];
+const PYTHON_KEYWORDS: &[&str] = &[
+    "and", "as", "async", "await", "break", "class", "continue", "def", "del", "elif", "else",
+    "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with",
+    "yield",
+];
+const SHELL_KEYWORDS: &[&str] = &[
+    "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function", "if", "in",
+    "local", "readonly", "return", "then", "until", "while",
+];
+const JSON_KEYWORDS: &[&str] = &["false", "null", "true"];
+const TOML_KEYWORDS: &[&str] = &["false", "true"];
+const YAML_KEYWORDS: &[&str] = &["false", "null", "true"];
+
+fn code_language(language: Option<&str>) -> CodeLanguage {
+    match language
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "rs" | "rust" => CodeLanguage::Rust,
+        "js" | "javascript" | "jsx" => CodeLanguage::JavaScript,
+        "ts" | "typescript" | "tsx" => CodeLanguage::TypeScript,
+        "py" | "python" => CodeLanguage::Python,
+        "sh" | "bash" | "zsh" | "shell" | "console" => CodeLanguage::Shell,
+        "json" | "jsonc" => CodeLanguage::Json,
+        "toml" => CodeLanguage::Toml,
+        "yaml" | "yml" => CodeLanguage::Yaml,
+        "diff" | "patch" => CodeLanguage::Diff,
+        _ => CodeLanguage::Other,
+    }
+}
+
+fn code_comment(language: CodeLanguage) -> Option<&'static str> {
+    match language {
+        CodeLanguage::Rust | CodeLanguage::JavaScript | CodeLanguage::TypeScript => Some("//"),
+        CodeLanguage::Python | CodeLanguage::Shell | CodeLanguage::Toml | CodeLanguage::Yaml => {
+            Some("#")
+        }
+        _ => None,
+    }
+}
+
+fn code_keywords(language: CodeLanguage) -> &'static [&'static str] {
+    match language {
+        CodeLanguage::Rust => RUST_KEYWORDS,
+        CodeLanguage::JavaScript | CodeLanguage::TypeScript => JS_KEYWORDS,
+        CodeLanguage::Python => PYTHON_KEYWORDS,
+        CodeLanguage::Shell => SHELL_KEYWORDS,
+        CodeLanguage::Json => JSON_KEYWORDS,
+        CodeLanguage::Toml => TOML_KEYWORDS,
+        CodeLanguage::Yaml => YAML_KEYWORDS,
+        _ => &[],
+    }
+}
+
+fn is_code_word_start(character: char) -> bool {
+    character.is_alphabetic() || character == '_'
+}
+
+fn is_code_word(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+fn flush_code_text(spans: &mut Vec<Span<'static>>, text: &mut String) {
+    if !text.is_empty() {
+        spans.push(Span::styled(std::mem::take(text), code_style()));
+    }
+}
+
+fn quoted_code_end(chars: &[char], start: usize, quote: char) -> usize {
+    let mut index = start + 1;
+    while index < chars.len() {
+        if chars[index] == '\\' {
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+        if chars[index] == quote {
+            return index + 1;
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+fn highlight_diff_line(line: &str) -> Vec<Span<'static>> {
+    let style = if line.starts_with("+++") || line.starts_with("---") {
+        code_token_style(COLORS.secondary).add_modifier(Modifier::BOLD)
+    } else if line.starts_with("@@") {
+        code_token_style(COLORS.accent)
+    } else if line.starts_with('+') {
+        code_token_style(COLORS.success)
+    } else if line.starts_with('-') {
+        code_token_style(COLORS.error)
+    } else {
+        code_style()
+    };
+    vec![Span::styled(line.to_string(), style)]
+}
+
+fn highlight_code_line(line: &str, language: CodeLanguage) -> Vec<Span<'static>> {
+    if language == CodeLanguage::Diff {
+        return highlight_diff_line(line);
+    }
+    if language == CodeLanguage::Shell {
+        if let Some(command) = line.strip_prefix("$ ") {
+            return vec![
+                Span::styled(
+                    "$ ",
+                    code_token_style(COLORS.success).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(command.to_string(), code_style()),
+            ];
+        }
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let first_nonspace = chars
+        .iter()
+        .position(|character| !character.is_whitespace())
+        .unwrap_or(0);
+    let mut spans = Vec::new();
+    let mut plain = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if let Some(marker) = code_comment(language) {
+            let marker: Vec<char> = marker.chars().collect();
+            let comments_here = chars[index..].starts_with(&marker)
+                && (marker[0] != '#' || index == 0 || chars[index - 1].is_whitespace());
+            if comments_here {
+                flush_code_text(&mut spans, &mut plain);
+                spans.push(Span::styled(
+                    chars[index..].iter().collect::<String>(),
+                    code_token_style(COLORS.muted).add_modifier(Modifier::ITALIC),
+                ));
+                break;
+            }
+        }
+
+        let character = chars[index];
+        if matches!(character, '"' | '\'' | '`')
+            && (character != '\'' || language != CodeLanguage::Rust)
+        {
+            flush_code_text(&mut spans, &mut plain);
+            let end = quoted_code_end(&chars, index, character);
+            spans.push(Span::styled(
+                chars[index..end].iter().collect::<String>(),
+                code_token_style(COLORS.success),
+            ));
+            index = end;
+            continue;
+        }
+
+        if character.is_ascii_digit()
+            && (index == 0 || !is_code_word(chars[index.saturating_sub(1)]))
+        {
+            flush_code_text(&mut spans, &mut plain);
+            let start = index;
+            index += 1;
+            while index < chars.len()
+                && (chars[index].is_ascii_alphanumeric()
+                    || matches!(chars[index], '.' | '_' | 'x' | 'X'))
+            {
+                index += 1;
+            }
+            spans.push(Span::styled(
+                chars[start..index].iter().collect::<String>(),
+                code_token_style(COLORS.warning),
+            ));
+            continue;
+        }
+
+        if is_code_word_start(character) {
+            flush_code_text(&mut spans, &mut plain);
+            let start = index;
+            index += 1;
+            while index < chars.len() && is_code_word(chars[index]) {
+                index += 1;
+            }
+            let word = chars[start..index].iter().collect::<String>();
+            let next = chars[index..]
+                .iter()
+                .find(|character| !character.is_whitespace())
+                .copied();
+            let style = if code_keywords(language).contains(&word.as_str()) {
+                code_token_style(COLORS.secondary).add_modifier(Modifier::BOLD)
+            } else if next == Some('(')
+                || (language == CodeLanguage::Shell && start == first_nonspace)
+            {
+                code_token_style(COLORS.accent)
+            } else if matches!(language, CodeLanguage::Rust | CodeLanguage::TypeScript)
+                && word.chars().next().is_some_and(char::is_uppercase)
+            {
+                code_token_style(COLORS.secondary)
+            } else if start == first_nonspace
+                && ((language == CodeLanguage::Toml && next == Some('='))
+                    || (language == CodeLanguage::Yaml && next == Some(':')))
+            {
+                code_token_style(COLORS.accent)
+            } else {
+                code_style()
+            };
+            spans.push(Span::styled(word, style));
+            continue;
+        }
+
+        plain.push(character);
+        index += 1;
+    }
+    flush_code_text(&mut spans, &mut plain);
+    if spans.is_empty() {
+        spans.push(Span::styled(String::new(), code_style()));
+    }
+    spans
+}
+
+fn code_header_line(language: Option<&str>, width: usize) -> Line<'static> {
+    let mut label = language
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or("code");
+    let label_width = width.saturating_sub(3);
+    if label.chars().count() > label_width {
+        label = &label[..label
+            .char_indices()
+            .nth(label_width)
+            .map(|(index, _)| index)
+            .unwrap_or(label.len())];
+    }
+    let badge = format!("{label} ");
+    let used = 2 + badge.chars().count();
+    let mut spans = vec![
+        Span::styled("  ", code_style()),
+        Span::styled(
+            badge,
+            Style::default()
+                .fg(COLORS.secondary)
+                .bg(COLORS.code_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if used < width {
+        spans.push(Span::styled(
+            "─".repeat(width - used),
+            Style::default().fg(COLORS.border).bg(COLORS.code_bg),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line<'static>> {
+    let expanded = line.replace('\t', "    ");
+    let wrapped = wrap_spans(
+        highlight_code_line(&expanded, language),
+        width.saturating_sub(2).max(1),
+    );
+    wrapped
+        .into_iter()
+        .map(|line| {
+            let mut used = 2usize;
+            let mut spans = vec![Span::styled("  ", code_style())];
+            for span in line.spans {
+                used += span.content.chars().count();
+                spans.push(span);
+            }
+            if used < width {
+                spans.push(Span::styled(" ".repeat(width - used), code_style()));
+            }
+            Line::from(spans)
+        })
+        .collect()
 }
 
 fn starts_markdown_block(line: &str, next: Option<&str>) -> bool {
@@ -411,6 +843,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         .collect::<Vec<_>>();
     let mut lines = Vec::new();
     let mut in_code = false;
+    let mut fence_kind = CodeLanguage::Other;
     let mut index = 0usize;
     while index < raw_lines.len() {
         let line = raw_lines[index];
@@ -418,26 +851,17 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         if let Some(language) = fenced_code_language(line) {
             if in_code {
                 in_code = false;
+                fence_kind = CodeLanguage::Other;
             } else {
                 in_code = true;
-                if let Some(language) = language {
-                    lines.push(Line::styled(
-                        format!("  {language}"),
-                        Style::default()
-                            .fg(COLORS.secondary)
-                            .add_modifier(Modifier::BOLD),
-                    ));
-                }
+                fence_kind = code_language(language);
+                lines.push(code_header_line(language, width));
             }
             index += 1;
             continue;
         }
         if in_code {
-            let expanded = line.replace('\t', "    ");
-            let content = format!("  {expanded}");
-            let padding = width.saturating_sub(content.width());
-            let padded = format!("{content}{}", " ".repeat(padding));
-            lines.extend(wrap_spans(vec![Span::styled(padded, code_style())], width));
+            lines.extend(code_body_lines(line, fence_kind, width));
             index += 1;
             continue;
         }
@@ -486,14 +910,26 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             index += 1;
             continue;
         }
-        if let Some(content) = heading(line) {
+        if let Some((level, content)) = heading(line) {
+            let (prefix, prefix_color, text_color) = match level {
+                1 => ("▌ ", COLORS.accent, COLORS.accent),
+                2 => ("▎ ", COLORS.secondary, COLORS.secondary),
+                3 => ("▸ ", COLORS.accent, COLORS.text),
+                _ => ("› ", COLORS.muted, COLORS.text),
+            };
             lines.extend(wrap_spans(
-                vec![Span::styled(
-                    content.to_string(),
-                    Style::default()
-                        .fg(COLORS.accent)
-                        .add_modifier(Modifier::BOLD),
-                )],
+                vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(prefix_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        content.to_string(),
+                        Style::default().fg(text_color).add_modifier(Modifier::BOLD),
+                    ),
+                ],
                 width,
             ));
             index += 1;
@@ -506,8 +942,14 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             index += 1;
             continue;
         }
-        if let Some((prefix, content)) = list_prefix(line) {
-            let mut spans = vec![Span::styled(prefix, Style::default().fg(COLORS.accent))];
+        if let Some((prefix, kind, content)) = list_prefix(line) {
+            let prefix_style = match kind {
+                ListKind::Bullet => Style::default().fg(COLORS.accent),
+                ListKind::Ordered => Style::default().fg(COLORS.secondary),
+                ListKind::Todo(false) => Style::default().fg(COLORS.muted),
+                ListKind::Todo(true) => Style::default().fg(COLORS.success),
+            };
+            let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
             lines.extend(wrap_spans(spans, width));
             index += 1;
@@ -574,6 +1016,7 @@ impl MarkdownCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     fn text(lines: &[Line<'static>]) -> String {
         lines
@@ -701,7 +1144,14 @@ mod tests {
     fn fenced_code_names_its_language_and_fills_the_row() {
         let lines = render("```rust\nlet x = 1;\n```", 24);
         let rendered = text(&lines);
-        assert!(rendered.starts_with("  rust\n"), "{rendered}");
+        assert!(rendered.starts_with("  rust "), "{rendered}");
+        let header = &lines[0];
+        let header_width: usize = header.spans.iter().map(|span| span.content.width()).sum();
+        assert_eq!(header_width, 24, "the language header fills the width");
+        assert!(header
+            .spans
+            .iter()
+            .all(|span| span.style.bg == Some(COLORS.code_bg)));
         let code_row = lines
             .iter()
             .find(|line| text(std::slice::from_ref(line)).contains("let x = 1;"))
@@ -712,6 +1162,120 @@ mod tests {
             .spans
             .iter()
             .all(|span| span.style.bg == Some(COLORS.code_bg)));
+    }
+
+    #[test]
+    fn a_long_code_language_label_is_clipped_to_the_width() {
+        let lines = render(
+            "```a-very-long-language-name-that-does-not-fit\nlet x = 1;\n```",
+            16,
+        );
+        assert!(lines.iter().all(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>()
+                <= 16
+        }));
+    }
+
+    #[test]
+    fn headings_use_a_level_prefix_instead_of_hashes() {
+        let rendered = text(&render("# One\n## Two\n### Three\n#### Four", 80));
+        assert!(rendered.contains("▌ One"), "{rendered}");
+        assert!(rendered.contains("▎ Two"), "{rendered}");
+        assert!(rendered.contains("▸ Three"), "{rendered}");
+        assert!(rendered.contains("› Four"), "{rendered}");
+        assert!(!rendered.contains('#'), "{rendered}");
+    }
+
+    #[test]
+    fn inline_italic_bold_and_strikethrough_carry_their_modifier() {
+        let lines = render("*italic* **bold** ~~gone~~", 80);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing span {needle}: {spans:?}"))
+        };
+        assert!(span("italic").style.add_modifier.contains(Modifier::ITALIC));
+        assert!(span("bold").style.add_modifier.contains(Modifier::BOLD));
+        assert!(span("gone")
+            .style
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT));
+    }
+
+    #[test]
+    fn arithmetic_asterisks_and_snake_case_stay_literal() {
+        let lines = render("2 * 3 * 4 and foo_bar_baz", 80);
+        assert_eq!(text(&lines), "2 * 3 * 4 and foo_bar_baz");
+        assert!(lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .all(|span| !span.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn task_lists_get_checkboxes_and_nested_bullets_use_a_smaller_marker() {
+        let rendered = text(&render("- [ ] todo\n- [x] done\n  - nested", 80));
+        assert!(rendered.contains("☐ todo"), "{rendered}");
+        assert!(rendered.contains("☑ done"), "{rendered}");
+        assert!(rendered.contains("  ◦ nested"), "{rendered}");
+        assert!(!rendered.contains("[ ]"), "{rendered}");
+        assert!(!rendered.contains("[x]"), "{rendered}");
+    }
+
+    #[test]
+    fn rust_code_uses_distinct_token_colors() {
+        let lines = render(
+            "```rust\nlet answer = \"yes\"; // note\nfn main() { let n = 42; }\n```",
+            80,
+        );
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing span {needle}: {spans:?}"))
+        };
+        assert_eq!(span("let").style.fg, Some(COLORS.secondary));
+        assert_eq!(span("\"yes\"").style.fg, Some(COLORS.success));
+        assert_eq!(span("42").style.fg, Some(COLORS.warning));
+        assert_eq!(span("// note").style.fg, Some(COLORS.muted));
+        assert!(span("// note")
+            .style
+            .add_modifier
+            .contains(Modifier::ITALIC));
+        assert_eq!(span("main").style.fg, Some(COLORS.accent));
+        assert!(spans
+            .iter()
+            .filter(|span| !span.content.is_empty())
+            .all(|span| span.style.bg == Some(COLORS.code_bg)));
+    }
+
+    #[test]
+    fn diff_code_tints_added_and_removed_lines() {
+        let lines = render("```diff\n+added\n-removed\n```", 40);
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        assert!(spans
+            .iter()
+            .any(|span| span.content == "+added" && span.style.fg == Some(COLORS.success)));
+        assert!(spans
+            .iter()
+            .any(|span| span.content == "-removed" && span.style.fg == Some(COLORS.error)));
     }
 
     #[test]

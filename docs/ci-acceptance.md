@@ -1116,3 +1116,27 @@ closed without merge.
 The remaining unmeasured options are a structural crate split or a larger
 paid runner. Neither has a recorded measurement. The larger runner stays a
 spend item that is not enabled.
+
+## 2026-12-07 Pull-request critical path, measured
+
+Run 47798783909 (PR 845, code change) finished in 76 seconds. The critical
+shard was `Test (lib-2)` at 58 seconds: 26 seconds of checkout, toolchain, and
+cache restore; 23 seconds to compile the library test harness for
+`cargo test --lib -- --list`; 4.09 seconds to run 460 tests; and about 4
+seconds of inventory and timing capture. `Test (lib-1)` and `Test (lib-4)` took
+50 seconds, `Test (integration-1)` 44, `Test (integration-2)` 36, `Check` 38,
+and `Build` 41. `Verify` took 5 seconds and started 3 seconds after the last
+shard. A docs and ledger pull request, run 47802573084, finished in 39 seconds
+with `Selection guard` at 19 and `Verify` at 5.
+
+The test profile already sets `debug = 0`, so a debug-info cut has no remaining
+headroom. A single compile distributed to the four library shards does not win:
+the prepare job pays the same 26 seconds of setup and 23 seconds of compile,
+then every shard pays for an artifact download. A local `sccache` 0.21.0
+experiment measured a 41-second cold build and a 33-second warm build across
+separate target directories with a 45 percent Rust cache-hit rate, which is not
+a CI win because `Swatinem/rust-cache` already restores the dependency target.
+
+The remaining no-spend lever is a crate split that removes the TUI test module
+from the library harness. The remaining lever that costs money is a larger
+runner. The larger runner stays a spend item and is not enabled.

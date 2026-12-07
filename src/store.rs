@@ -5002,6 +5002,36 @@ impl BatonStore {
         Ok(id)
     }
 
+    /// Stores one terminal command and its captured result as two adjacent
+    /// transcript rows. Both rows carry turn 0 so a later harness handoff does
+    /// not treat local terminal output as conversation context.
+    pub fn add_terminal_result(
+        &self,
+        thread_id: &str,
+        command: &str,
+        status: &str,
+        output: &str,
+    ) -> Result<(i64, i64)> {
+        let write = self.write()?;
+        let created_at = now_iso();
+        write.execute(
+            "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell', NULL, NULL, ?, ?)",
+            params![thread_id, command, created_at],
+        )?;
+        let command_id = write.last_insert_rowid();
+        write.execute(
+            "INSERT INTO messages (thread_id, turn, role, provider, model, text, created_at) VALUES (?, 0, 'shell-output', NULL, NULL, ?, ?)",
+            params![thread_id, format!("{status}\n{output}"), created_at],
+        )?;
+        let output_id = write.last_insert_rowid();
+        write.execute(
+            "UPDATE threads SET updated_at = ? WHERE id = ?",
+            params![created_at, thread_id],
+        )?;
+        write.commit()?;
+        Ok((command_id, output_id))
+    }
+
     pub fn list_recent_messages(&self, thread_id: &str, limit: usize) -> Result<Vec<MessageRow>> {
         let mut statement = self.db.prepare(
             "SELECT id, thread_id, turn, role, provider, model, text, created_at
@@ -8962,6 +8992,35 @@ CREATE TABLE audit_events (
             store.list_messages_after(&thread.id, 0, 10).unwrap().len(),
             3
         );
+    }
+
+    #[test]
+    fn terminal_result_rows_are_adjacent_and_stay_out_of_turn_context() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "terminal".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+
+        let (command_id, output_id) = store
+            .add_terminal_result(&thread.id, "printf hello", "exit 0", "hello\n")
+            .unwrap();
+
+        let rows = store.list_messages(&thread.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, command_id);
+        assert_eq!(rows[0].role, "shell");
+        assert_eq!(rows[0].turn, 0);
+        assert_eq!(rows[0].text, "printf hello");
+        assert_eq!(rows[1].id, output_id);
+        assert_eq!(rows[1].role, "shell-output");
+        assert_eq!(rows[1].turn, 0);
+        assert_eq!(rows[1].text, "exit 0\nhello\n");
     }
 
     #[test]

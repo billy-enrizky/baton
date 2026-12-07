@@ -248,7 +248,7 @@ baton
 
 - At least one harness CLI on `PATH`.
 - Git, for worktrees and the git commands.
-- `gh`, for pull request checks, creation, review, merge, and `/task`; `glab`, for GitLab merge request creation. A self-hosted GitLab whose host does not contain `gitlab` can set `BATON_FORGE=gitlab`.
+- `gh`, for GitHub pull request checks, creation, review, merge, and `/task`; `glab`, for GitLab merge request checks, creation, review, and merge. A self-hosted GitLab whose host does not contain `gitlab` can set `BATON_FORGE=gitlab`.
 - Optional: `rg` for faster file and content search. Without it, `/files` uses `git ls-files` and `/grep` uses `git grep` in a repository.
 - Optional: `VISUAL` or `EDITOR` for opening files.
 - Optional: Node or any other runtime your harness or MCP servers need.
@@ -505,10 +505,10 @@ The orchestration view lists the coordinator and every planned worker as soon as
 | `/git status` | Show branch, upstream, changes, and operation state |
 | `/git commit [--staged] [message]` | Confirm and commit the repository or the staged index |
 | `/git push` | Pick a remote and push without force |
-| `/git checks` | List the current pull request's checks |
+| `/git checks` | List GitHub pull request checks or GitLab pipeline jobs |
 | `/git pr [title]` | Preview and open a pull request, or a GitLab merge request on a GitLab origin |
-| `/git review [action] [body]` | Use `approve`, `request-changes`, or `comment` |
-| `/git merge [method]` | Use `squash`, `merge`, or `rebase` on the pull request |
+| `/git review [action] [body]` | Use `approve`, `request-changes`, or `comment`; on GitLab, request changes posts a resolvable discussion |
+| `/git merge [method]` | Use `squash`, `merge`, or `rebase` on the pull request or merge request |
 
 ### 7.7 Memory, skills, and settings
 
@@ -638,19 +638,19 @@ Cron is five fields in UTC: minute, hour, day of month, month, and weekday. Each
 
 ### 9.2 Checks
 
-`/git checks` reads the current pull request with `gh` and lists every check with its bucket, state, and description.
+`/git checks` reads the current request and lists every check with its bucket, state, and description. GitHub uses `gh pr checks`. GitLab uses the merge request pipeline and its jobs, including manual and allow-failure states.
 
 ### 9.3 Open a pull request
 
-`/git pr [title]` previews the repository, base, branch, title, body, and HEAD. It rereads both remote branches and runs `gh pr create` only when they still match the preview.
+`/git pr [title]` previews the repository, base, branch, title, body, and HEAD. It rereads both remote branches and runs `gh pr create` or `glab mr create` only when they still match the preview.
 
 ### 9.4 Review a pull request
 
-`/git review` opens Approve, Request changes, and Comment. Approve confirms and runs `gh pr review --approve` only when the local HEAD still matches the pull request head. Request changes and Comment put `/git review <action> ` in the composer for the body.
+`/git review` opens Approve, Request changes, and Comment. Approve confirms and runs `gh pr review --approve` or `glab mr approve` only when the local HEAD still matches the request head. Request changes and Comment put `/git review <action> ` in the composer for the body. On GitLab, Request changes posts a resolvable discussion that blocks merge when the project requires resolved threads; Comment posts a non-resolvable note.
 
 ### 9.5 Merge a pull request
 
-`/git merge` opens Squash and merge, Create a merge commit, Rebase and merge, and Cancel. The confirmation names the method and HEAD. The merge rereads the pull request and refuses a changed number, a non-open state, a conflicting state, or a moved head.
+`/git merge` opens Squash, Merge, Rebase, and Cancel. The confirmation names the method and HEAD. The merge rereads the request and refuses a changed number, a non-open state, a conflicting state, or a moved head. GitHub uses `gh pr merge`; GitLab uses `glab mr merge --sha --yes --auto-merge=false`, where plain Merge uses the project merge method and Rebase means rebase before merge.
 
 ### 9.6 Safety rules
 

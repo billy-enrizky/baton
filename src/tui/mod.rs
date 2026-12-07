@@ -8407,7 +8407,8 @@ fn create_git_merge(
                 }),
             ));
             state.notice = Some(git_line(&format!(
-                "merged pull request #{} ({} method) | {}{note}",
+                "merged {} #{} ({} method) | {}{note}",
+                plan.forge.request_noun(),
                 plan.number,
                 plan.method.as_str(),
                 plan.url
@@ -8462,13 +8463,21 @@ fn create_git_review(
             ));
             let notice = match plan.action {
                 crate::git_workflow::PrReviewAction::Approve => {
-                    format!("approved pull request #{}", plan.number)
+                    format!("approved {} #{}", plan.forge.request_noun(), plan.number)
                 }
                 crate::git_workflow::PrReviewAction::RequestChanges => {
-                    format!("requested changes on pull request #{}", plan.number)
+                    format!(
+                        "requested changes on {} #{}",
+                        plan.forge.request_noun(),
+                        plan.number
+                    )
                 }
                 crate::git_workflow::PrReviewAction::Comment => {
-                    format!("commented on pull request #{}", plan.number)
+                    format!(
+                        "commented on {} #{}",
+                        plan.forge.request_noun(),
+                        plan.number
+                    )
                 }
             };
             state.notice = Some(git_line(&format!("{notice} | {}{note}", plan.url)));
@@ -8488,7 +8497,8 @@ fn create_git_pr(
 ) {
     if let Some(reason) = git_open_work(state, store, &plan.root) {
         state.notice = Some(git_line(&format!(
-            "git: {reason}; wait for it before opening a pull request"
+            "git: {reason}; wait for it before opening a {}",
+            plan.forge.request_noun()
         )));
         open_git_picker(state, store);
         return;
@@ -21644,6 +21654,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     .map(|body| body.lines().count().min(10))
                     .unwrap_or(0)
                     + 8
+                    + usize::from(
+                        plan.forge == crate::git_workflow::Forge::GitLab
+                            && plan.action == crate::git_workflow::PrReviewAction::RequestChanges,
+                    )
             }
             Overlay::RolesPicker { roles, .. } => roles.len() + 6,
             Overlay::CopyPicker { replies, .. } => replies.len().min(8) + 4,
@@ -24404,13 +24418,13 @@ fn git_scroll_key(code: KeyCode, scroll: usize, max: usize) -> Option<usize> {
 
 fn draw_git_merge_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     let rows = [
-        ("Squash and merge", "one commit on the base branch"),
-        ("Create a merge commit", "keep the branch history"),
-        ("Rebase and merge", "replay the commits onto the base"),
+        ("Squash", "one commit on the base branch"),
+        ("Merge", "use the project merge method"),
+        ("Rebase", "replay the commits onto the base"),
         ("Cancel", "esc"),
     ];
     let mut lines = vec![Line::styled(
-        "Merge pull request | ↑↓ select | enter | esc close",
+        "Merge | ↑↓ select | enter | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in rows.iter().enumerate() {
@@ -24439,9 +24453,10 @@ fn draw_git_merge_confirm(
     let lines = vec![
         Line::styled(
             format!(
-                "Merge pull request #{} | {} | enter confirms | esc cancels",
+                "{} #{} | {} | enter confirms | esc cancels",
+                plan.forge.request_title(),
                 plan.number,
-                plan.method.label()
+                plan.method.label_for(plan.forge)
             ),
             Style::default()
                 .fg(COLORS.secondary)
@@ -24483,13 +24498,13 @@ fn draw_git_merge_confirm(
 
 fn draw_git_review_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
     let rows = [
-        ("Approve", "approve the current pull request"),
-        ("Request changes", "return the composer for a reason"),
-        ("Comment", "return the composer for a comment"),
+        ("Approve", "approve the current request"),
+        ("Request changes", "post a blocking review discussion"),
+        ("Comment", "post a non-blocking review note"),
         ("Cancel", "esc"),
     ];
     let mut lines = vec![Line::styled(
-        "Review pull request | ↑↓ select | enter | esc close",
+        "Review | ↑↓ select | enter | esc close",
         Style::default().fg(COLORS.muted),
     )];
     for (index, (label, detail)) in rows.iter().enumerate() {
@@ -24520,7 +24535,8 @@ fn draw_git_review_confirm(
     let mut lines = vec![
         Line::styled(
             format!(
-                "Review pull request #{} | {} | enter confirms | esc cancels",
+                "{} #{} | {} | enter confirms | esc cancels",
+                plan.forge.request_title(),
                 plan.number,
                 plan.action.label()
             ),
@@ -24569,6 +24585,14 @@ fn draw_git_review_confirm(
         }
     } else {
         state.git_pr_scroll_max.set(0);
+    }
+    if plan.forge == crate::git_workflow::Forge::GitLab
+        && plan.action == crate::git_workflow::PrReviewAction::RequestChanges
+    {
+        lines.push(Line::styled(
+            "GitLab records this as a resolvable discussion that blocks merge when required",
+            Style::default().fg(COLORS.warning),
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -27781,7 +27805,8 @@ fn draw_git_checks(
     let mut lines = vec![
         Line::styled(
             format!(
-                "Git checks | #{} {} | {}{position} | ↑↓ scroll | esc close",
+                "{} checks | #{} {} | {}{position} | ↑↓ scroll | esc close",
+                pr.forge.request_title(),
                 pr.number,
                 git_line(&pr.title),
                 git_line(&pr.state)
@@ -27800,7 +27825,7 @@ fn draw_git_checks(
     ];
     if report.checks.is_empty() {
         lines.push(Line::styled(
-            "no checks reported for this pull request",
+            format!("no checks reported for this {}", pr.forge.request_noun()),
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -55774,17 +55799,48 @@ exit 1
         assert!(screen.contains("Open merge request"), "{screen}");
         assert!(screen.contains("Review merge request"), "{screen}");
         assert!(screen.contains("Merge request"), "{screen}");
+    }
 
-        handle_command(&mut state, &store, &engine_command_sender, "/git checks");
+    #[test]
+    fn gitlab_confirmations_name_merge_requests_and_blocking_reviews() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::GitMergeConfirm {
+            plan: Box::new(crate::git_workflow::PrMergePlan {
+                root: home.path().to_path_buf(),
+                number: 42,
+                url: "https://gitlab.com/example/repo/-/merge_requests/42".into(),
+                title: "Add merge".into(),
+                method: crate::git_workflow::PrMergeMethod::Squash,
+                branch: "feat/pr".into(),
+                head_oid: "0123456789abcdef".into(),
+                forge: crate::git_workflow::Forge::GitLab,
+            }),
+        };
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(screen.contains("Merge request #42 | Squash"), "{screen}");
+
+        state.overlay = Overlay::GitReviewConfirm {
+            plan: Box::new(crate::git_workflow::PrReviewPlan {
+                root: home.path().to_path_buf(),
+                number: 42,
+                url: "https://gitlab.com/example/repo/-/merge_requests/42".into(),
+                title: "Add review".into(),
+                action: crate::git_workflow::PrReviewAction::RequestChanges,
+                body: Some("Add a test.".into()),
+                branch: "feat/pr".into(),
+                head_oid: "0123456789abcdef".into(),
+                forge: crate::git_workflow::Forge::GitLab,
+            }),
+            scroll: 0,
+        };
+        let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            state
-                .notice
-                .as_deref()
-                .unwrap_or("")
-                .contains("GitLab merge request checks are not supported yet"),
-            "{:?}",
-            state.notice
+            screen.contains("Merge request #42 | Request changes"),
+            "{screen}"
         );
+        assert!(screen.contains("resolvable discussion"), "{screen}");
     }
 
     #[test]
@@ -56004,12 +56060,7 @@ exit 1
             Overlay::GitMergePicker { selected: 0 }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        for value in [
-            "Merge pull request",
-            "Squash and merge",
-            "Create a merge commit",
-            "Rebase and merge",
-        ] {
+        for value in ["Merge |", "Squash", "Merge", "Rebase"] {
             assert!(text.contains(value), "{value} missing: {text}");
         }
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
@@ -56019,7 +56070,7 @@ exit 1
         assert_eq!(plan.method, crate::git_workflow::PrMergeMethod::Squash);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
-            text.contains("Merge pull request #42 | Squash and merge"),
+            text.contains("Pull request #42 | Squash and merge"),
             "{text}"
         );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
@@ -56109,12 +56160,7 @@ exit 1
             Overlay::GitReviewPicker { selected: 0 }
         ));
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        for value in [
-            "Review pull request",
-            "Approve",
-            "Request changes",
-            "Comment",
-        ] {
+        for value in ["Review |", "Approve", "Request changes", "Comment"] {
             assert!(text.contains(value), "{value} missing: {text}");
         }
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
@@ -56124,7 +56170,7 @@ exit 1
         assert_eq!(plan.number, 42);
         assert_eq!(plan.action, crate::git_workflow::PrReviewAction::Approve);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Review pull request #42 | Approve"), "{text}");
+        assert!(text.contains("Pull request #42 | Approve"), "{text}");
         assert!(text.contains("head:"), "{text}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(matches!(state.overlay, Overlay::None));
@@ -56229,7 +56275,7 @@ exit 1
         assert_eq!(report.pr.number, 42);
         assert_eq!(report.checks.len(), 2);
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("Git checks | #42"), "{text}");
+        assert!(text.contains("Pull request checks | #42"), "{text}");
         assert!(text.contains("✓ Test | SUCCESS"), "{text}");
         assert!(text.contains("○ Lint | PENDING | waiting"), "{text}");
 

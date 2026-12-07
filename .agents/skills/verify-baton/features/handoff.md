@@ -2,8 +2,8 @@
 
 ## Sub-features
 - A turn that switches harness attaches a handoff of the turns the target provider has not covered, capped at 24,000 characters. Configured secrets are redacted before the payload leaves the thread.
-- The TUI previews the payload when the target harness differs from the harness of the last stored message. Enter sends with it, `n` sends without it, and Esc returns to the composer.
-- A lost native session on the same harness sends immediately and the runtime builds the handoff without a preview. The provider did not change, so there is no cross-harness egress to approve.
+- The TUI previews the payload when the target harness or the target profile differs from the last stored turn. Enter sends with it, `n` sends without it, and Esc returns to the composer.
+- A lost native session on the same harness and profile sends immediately and the runtime builds the handoff without a preview. Neither the provider nor the account changed.
 - On a terminal, `baton exec` prints the payload and asks `[y]es with handoff, [n]o handoff, [c]ancel`. Empty or unknown input cancels, so an accidental Enter never sends a turn.
 - `baton exec --yes` skips the question and sends with the handoff. `--no-handoff` sends the raw prompt. `--preview-handoff` prints the payload and exits without sending.
 - A new thread has no prior turns, so it never shows a handoff. A provider session that covered every prior turn also has nothing to preview.
@@ -19,6 +19,8 @@ uv run --no-project python scripts/submit_sync_probe.py --binary target/debug/ba
 ```
 
 The probe seeds a stored thread with two Codex messages and no Codex session. It puts a fake `git` on PATH that sleeps five seconds on `status`, sends `next`, and requires `Thinking` within 1,000 ms. The installed 0.4.91 binary showed a handoff preview at 5,251 ms; the fixed build showed `Thinking` at 132 ms.
+
+For the profile boundary, run `uv run --no-project python scripts/profile_preview_probe.py --binary target/debug/baton`. It seeds a completed Codex turn under profile `work`, pins the thread to `personal`, sends `next`, and requires the real TUI to show `handoff preview` and `go to codex`.
 
 ## Unit proof
 ```sh

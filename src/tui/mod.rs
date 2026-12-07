@@ -16727,6 +16727,24 @@ fn handoff_preview(
     // A configured agent is a single harness with its own history: there is no
     // other provider to hand off to, and the enum fallback would target one.
     state.thread.provider_key.builtin()?;
+    // A preview asks the user to approve context for another harness. When the
+    // last turn already belongs to the current harness, a lost native session
+    // is resumed automatically; do not block the send on a git status scan just
+    // to show a payload the user did not ask to inspect.
+    let last_provider = store
+        .lock()
+        .unwrap()
+        .list_messages(&state.thread.id)
+        .ok()
+        .and_then(|messages| {
+            messages
+                .into_iter()
+                .rev()
+                .find_map(|message| message.provider)
+        });
+    if last_provider.as_deref() == Some(state.thread.current_provider.as_str()) {
+        return None;
+    }
     let preview = {
         let guard = store.lock().unwrap();
         crate::handoff::preview_from_store(
@@ -33256,6 +33274,12 @@ mod tests {
         key
     }
 
+    fn point_handoff_at_codex(state: &mut TuiState) {
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        state.thread.current_model = None;
+    }
+
     fn state_with_prior_turn(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> TuiState {
         let state = test_state(home, store, Vec::new());
         {
@@ -34566,6 +34590,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = state_with_prior_turn(home.path(), &store);
+        point_handoff_at_codex(&mut state);
         let (engine_command_sender, mut engine_command_receiver) =
             tokio::sync::mpsc::unbounded_channel();
 
@@ -34593,6 +34618,7 @@ mod tests {
             let home = tempfile::tempdir().unwrap();
             let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
             let mut state = state_with_prior_turn(home.path(), &store);
+            point_handoff_at_codex(&mut state);
             let (engine_command_sender, mut engine_command_receiver) =
                 tokio::sync::mpsc::unbounded_channel();
             submit(&mut state, &store, &engine_command_sender, "next".into());
@@ -34618,6 +34644,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = state_with_prior_turn(home.path(), &store);
+        point_handoff_at_codex(&mut state);
         let (engine_command_sender, mut engine_command_receiver) =
             tokio::sync::mpsc::unbounded_channel();
         submit(&mut state, &store, &engine_command_sender, "next".into());
@@ -34668,6 +34695,43 @@ mod tests {
             matches!(state.overlay, Overlay::None),
             "a caught-up provider needs no handoff"
         );
+    }
+
+    #[test]
+    fn a_lost_session_on_the_same_harness_sends_without_a_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = state_with_prior_turn(home.path(), &store);
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+
+        submit(&mut state, &store, &engine_command_sender, "next".into());
+
+        assert!(
+            matches!(state.overlay, Overlay::None),
+            "the same harness needs no switch preview"
+        );
+        assert!(state.running, "the send did not start a turn");
+        assert!(state.submit_pending, "the submit is not pending");
+        assert!(
+            state
+                .history
+                .iter()
+                .any(|row| row.role == "user" && row.text == "next" && row.id == 0),
+            "the pending message was not shown"
+        );
+        match engine_command_receiver
+            .try_recv()
+            .expect("the submit is dispatched")
+        {
+            EngineCommand::Submit {
+                text, skip_handoff, ..
+            } => {
+                assert_eq!(text, "next");
+                assert!(!skip_handoff, "the runtime still builds the handoff");
+            }
+            _ => panic!("expected a submit"),
+        }
     }
 
     #[test]

@@ -3526,6 +3526,21 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Deletes every stored native session for one provider across all
+    /// threads and returns how many rows were removed. A successful sign-out
+    /// drops the credentials behind those sessions, so this keeps a later
+    /// turn from resuming one.
+    pub fn clear_provider_sessions_for_provider(
+        &self,
+        provider: impl Into<crate::types::ProviderKey>,
+    ) -> Result<usize> {
+        let provider = provider.into();
+        self.write_execute(
+            "DELETE FROM provider_sessions WHERE provider = ?",
+            params![provider.as_str()],
+        )
+    }
+
     /// Records how far this provider's native session has read the thread.
     pub fn mark_provider_session_covered(
         &self,

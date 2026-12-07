@@ -514,7 +514,7 @@ The orchestration view lists the coordinator and every planned worker as soon as
 
 | Command | What it does |
 |---|---|
-| `/memory` | Open instruction files, rules, auto-memory topics, parent `CLAUDE.md` or `AGENTS.md` files from the repository root down to the working directory, and Codex `project_doc_fallback_filenames` files at the working directory and its parents; a managed policy can lock auto-memory and make the toggle read-only |
+| `/memory` | Open instruction files, Claude `@` imports, rules, auto-memory topics, parent `CLAUDE.md` or `AGENTS.md` files from the repository root down to the working directory, and Codex `project_doc_fallback_filenames` files at the working directory and its parents; a managed policy can lock auto-memory and make the toggle read-only |
 | `/skills` | Pick a Claude or Codex skill, insert its invocation, install, update, publish, or remove its project copy, or disable it for this project |
 | `/mcp` | List, add, remove, toggle, or sync MCP servers; stdio or remote HTTP entries, environment references, and a disabled flag |
 | `/init` | Create a starter `CLAUDE.md` project memory file |
@@ -664,7 +664,7 @@ Cron is five fields in UTC: minute, hour, day of month, month, and weekday. Each
 
 ### 10.1 Memory files
 
-`/memory` lists Claude user, project, local, and rule files; Codex user instructions and overrides; project `AGENTS.md` and `AGENTS.override.md`; and the project auto-memory index and topics. Enter opens the selected file or creates it first. Auto-memory toggles Claude's `autoMemoryEnabled` setting.
+`/memory` lists Claude user, project, local, and rule files; Codex user instructions and overrides; project `AGENTS.md` and `AGENTS.override.md`; and the project auto-memory index and topics. A Claude `@path` import appears under its importing file as `L path` with `@-imported by`; imported files are openable like direct rows. Enter opens the selected file or creates it first. Auto-memory toggles Claude's `autoMemoryEnabled` setting.
 
 ### 10.2 Skills
 

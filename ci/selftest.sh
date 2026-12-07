@@ -148,6 +148,22 @@ if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-m
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-fail-closed-head.yml" 2>&1); then
+  echo "the fail-closed windows change was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/windows-fail-closed-base.yml" "$root/fixtures/check-ci/windows-weakened.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
+  echo "the weakened windows cross-check was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/test-shard-matrix.yml" 2>&1); then
   echo "a recorded-time test matrix was refused" >&2
   printf '%s\n' "$output" >&2

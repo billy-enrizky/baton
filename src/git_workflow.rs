@@ -177,6 +177,7 @@ pub struct PullRequestSummary {
     pub mergeable: String,
     pub head_ref: String,
     pub draft: bool,
+    pub forge: Forge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,6 +267,7 @@ pub struct PrReviewPlan {
     pub body: Option<String>,
     pub branch: String,
     pub head_oid: String,
+    pub forge: Forge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,11 +295,14 @@ impl PrMergeMethod {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Squash => "Squash and merge",
-            Self::Merge => "Create a merge commit",
-            Self::Rebase => "Rebase and merge",
+    pub fn label_for(self, forge: Forge) -> &'static str {
+        match (forge, self) {
+            (Forge::GitHub, Self::Squash) => "Squash and merge",
+            (Forge::GitHub, Self::Merge) => "Create a merge commit",
+            (Forge::GitHub, Self::Rebase) => "Rebase and merge",
+            (Forge::GitLab, Self::Squash) => "Squash",
+            (Forge::GitLab, Self::Merge) => "Merge with project method",
+            (Forge::GitLab, Self::Rebase) => "Rebase before merge",
         }
     }
 
@@ -319,6 +324,7 @@ pub struct PrMergePlan {
     pub method: PrMergeMethod,
     pub branch: String,
     pub head_oid: String,
+    pub forge: Forge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -719,7 +725,7 @@ fn push_arguments(plan: &PushPlan) -> Vec<String> {
 }
 
 pub fn checks(cwd: &Path) -> Result<PullRequestChecks> {
-    checks_with(cwd, &gh_binary())
+    checks_with_forge(cwd, &gh_binary(), &glab_binary())
 }
 
 pub(crate) fn gh_binary() -> PathBuf {
@@ -734,14 +740,22 @@ pub(crate) fn glab_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("glab"))
 }
 
+#[cfg(test)]
 fn checks_with(cwd: &Path, gh: &Path) -> Result<PullRequestChecks> {
+    checks_with_forge(cwd, gh, &glab_binary())
+}
+
+fn checks_with_forge(cwd: &Path, gh: &Path, glab: &Path) -> Result<PullRequestChecks> {
     let status = inspect(cwd)?;
-    if status.forge == Forge::GitLab {
-        bail!("GitLab merge request checks are not supported yet; use glab ci status");
+    match status.forge {
+        Forge::GitHub => github_checks(&status.root, gh),
+        Forge::GitLab => gitlab_checks(&status.root, glab, &status.branch),
     }
-    let root = status.root;
+}
+
+fn github_checks(root: &Path, gh: &Path) -> Result<PullRequestChecks> {
     let view = run_gh(
-        &root,
+        root,
         gh,
         &[
             "pr",
@@ -767,9 +781,10 @@ fn checks_with(cwd: &Path, gh: &Path) -> Result<PullRequestChecks> {
             .get("isDraft")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        forge: Forge::GitHub,
     };
     let checks = run_gh(
-        &root,
+        root,
         gh,
         &[
             "pr",
@@ -806,6 +821,157 @@ fn checks_with(cwd: &Path, gh: &Path) -> Result<PullRequestChecks> {
     Ok(PullRequestChecks { pr, checks })
 }
 
+fn gitlab_merge_request_view(root: &Path, glab: &Path, branch: &str) -> Result<Value> {
+    let view = run_glab(root, glab, &["mr", "view", branch, "--output", "json"])?;
+    serde_json::from_slice(&view).context("glab mr view returned invalid JSON")
+}
+
+fn gitlab_checks(root: &Path, glab: &Path, branch: &str) -> Result<PullRequestChecks> {
+    let view = gitlab_merge_request_view(root, glab, branch)?;
+    let number = view
+        .get("iid")
+        .and_then(Value::as_u64)
+        .context("glab mr view did not return a merge request number")?;
+    let pr = PullRequestSummary {
+        number,
+        title: string_field(&view, "title"),
+        url: string_field(&view, "web_url"),
+        state: gitlab_state(&view),
+        mergeable: gitlab_mergeable(&view),
+        head_ref: string_field(&view, "source_branch"),
+        draft: gitlab_draft(&view),
+        forge: Forge::GitLab,
+    };
+    let status = run_glab_allow_no_pipeline(
+        root,
+        glab,
+        &["ci", "status", "--branch", branch, "--output", "json"],
+    )?;
+    let Some(status) = status else {
+        return Ok(PullRequestChecks {
+            pr,
+            checks: Vec::new(),
+        });
+    };
+    let status: Value =
+        serde_json::from_slice(&status).context("glab ci status returned invalid JSON")?;
+    let pipeline = status.get("pipeline").unwrap_or(&Value::Null);
+    let mut checks = Vec::new();
+    if pipeline.is_object() {
+        let state = string_field(pipeline, "status");
+        let link = string_field(pipeline, "web_url");
+        checks.push(PullRequestCheck {
+            name: "pipeline".to_string(),
+            bucket: gitlab_pipeline_bucket(&state).to_string(),
+            state,
+            description: pipeline
+                .get("id")
+                .and_then(Value::as_u64)
+                .map(|id| format!("pipeline #{id}"))
+                .unwrap_or_default(),
+            link: if link.is_empty() { None } else { Some(link) },
+        });
+    }
+    if let Some(jobs) = status.get("jobs").and_then(Value::as_array) {
+        for job in jobs.iter().take(199) {
+            let name = string_field(job, "name");
+            if name.is_empty() {
+                continue;
+            }
+            let state = string_field(job, "status");
+            let stage = string_field(job, "stage");
+            let allow_failure = job
+                .get("allow_failure")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut description = stage;
+            if allow_failure {
+                if !description.is_empty() {
+                    description.push_str(" | ");
+                }
+                description.push_str("allow failure");
+            }
+            let link = string_field(job, "web_url");
+            checks.push(PullRequestCheck {
+                name,
+                bucket: gitlab_job_bucket(&state).to_string(),
+                state,
+                description,
+                link: if link.is_empty() { None } else { Some(link) },
+            });
+        }
+    }
+    Ok(PullRequestChecks { pr, checks })
+}
+
+fn gitlab_state(view: &Value) -> String {
+    match string_field(view, "state").to_ascii_lowercase().as_str() {
+        "opened" => "OPEN".to_string(),
+        "merged" => "MERGED".to_string(),
+        "closed" => "CLOSED".to_string(),
+        "locked" => "LOCKED".to_string(),
+        state => state.to_ascii_uppercase(),
+    }
+}
+
+fn gitlab_is_open(view: &Value) -> bool {
+    string_field(view, "state").eq_ignore_ascii_case("opened")
+}
+
+fn gitlab_draft(view: &Value) -> bool {
+    view.get("draft")
+        .and_then(Value::as_bool)
+        .or_else(|| view.get("work_in_progress").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn gitlab_head_oid(view: &Value) -> String {
+    let sha = string_field(view, "sha");
+    if !sha.is_empty() {
+        return sha;
+    }
+    view.get("diff_refs")
+        .and_then(|value| value.get("head_sha"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn gitlab_mergeable(view: &Value) -> String {
+    if view
+        .get("has_conflicts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return "CONFLICTING".to_string();
+    }
+    let status = string_field(view, "detailed_merge_status");
+    match status.to_ascii_lowercase().as_str() {
+        "mergeable" | "can_be_merged" => "MERGEABLE".to_string(),
+        "" => "UNKNOWN".to_string(),
+        _ => status.to_ascii_uppercase(),
+    }
+}
+
+fn gitlab_conflicting(view: &Value) -> bool {
+    gitlab_mergeable(view) == "CONFLICTING"
+}
+
+fn gitlab_job_bucket(state: &str) -> &'static str {
+    match state.to_ascii_lowercase().as_str() {
+        "success" => "pass",
+        "failed" => "fail",
+        "canceled" | "cancelled" => "cancel",
+        "skipped" | "manual" => "skipping",
+        "created" | "waiting_for_resource" | "preparing" | "pending" | "running" => "pending",
+        _ => "unknown",
+    }
+}
+
+fn gitlab_pipeline_bucket(state: &str) -> &'static str {
+    gitlab_job_bucket(state)
+}
+
 fn string_field(value: &Value, key: &str) -> String {
     value
         .get(key)
@@ -816,23 +982,30 @@ fn string_field(value: &Value, key: &str) -> String {
 }
 
 pub fn plan_review(cwd: &Path, action: PrReviewAction, body: Option<&str>) -> Result<PrReviewPlan> {
-    plan_review_with(cwd, action, body, &gh_binary())
+    plan_review_with_forge(cwd, action, body, &gh_binary(), &glab_binary())
 }
 
+#[cfg(test)]
 fn plan_review_with(
     cwd: &Path,
     action: PrReviewAction,
     body: Option<&str>,
     gh: &Path,
 ) -> Result<PrReviewPlan> {
+    plan_review_with_forge(cwd, action, body, gh, &glab_binary())
+}
+
+fn plan_review_with_forge(
+    cwd: &Path,
+    action: PrReviewAction,
+    body: Option<&str>,
+    gh: &Path,
+    glab: &Path,
+) -> Result<PrReviewPlan> {
     let status = inspect(cwd)?;
-    if status.forge == Forge::GitLab {
-        bail!(
-            "GitLab merge request review is not supported yet; use glab mr approve or glab mr note"
-        );
-    }
+    let noun = status.forge.request_noun();
     if status.branch.starts_with("detached at ") {
-        bail!("detached HEAD; check out the pull request branch before reviewing");
+        bail!("detached HEAD; check out the {noun} branch before reviewing");
     }
     if let Some(operation) = status.operation.as_deref() {
         bail!("{operation} is in progress; finish it before reviewing");
@@ -842,7 +1015,34 @@ fn plan_review_with(
     }
     let root = status.root;
     let head = git_text(&root, &["rev-parse", "HEAD"])?.trim().to_string();
-    let view = pull_request_view(&root, gh)?;
+    let body = body.map(str::trim).filter(|body| !body.is_empty());
+    if action.needs_body() && body.is_none() {
+        bail!(
+            "{} needs a body; use `/git review {} <text>`",
+            action.label(),
+            action.as_str()
+        );
+    }
+    if let Some(body) = body {
+        if body.chars().count() > MAX_REVIEW_BODY_CHARS {
+            bail!("review body exceeds {MAX_REVIEW_BODY_CHARS} characters");
+        }
+    }
+    match status.forge {
+        Forge::GitHub => github_review_plan(&root, &head, &status.branch, action, body, gh),
+        Forge::GitLab => gitlab_review_plan(&root, &head, &status.branch, action, body, glab),
+    }
+}
+
+fn github_review_plan(
+    root: &Path,
+    head: &str,
+    branch: &str,
+    action: PrReviewAction,
+    body: Option<&str>,
+    gh: &Path,
+) -> Result<PrReviewPlan> {
+    let view = pull_request_view(root, gh)?;
     let number = view
         .get("number")
         .and_then(Value::as_u64)
@@ -859,50 +1059,104 @@ fn plan_review_with(
         bail!("pull request #{number} is a draft; mark it ready before approving");
     }
     let head_ref = string_field(&view, "headRefName");
-    if head_ref != status.branch {
+    if head_ref != branch {
         bail!(
             "current branch {} is not the pull request head {head_ref}; check out the PR branch",
-            status.branch
+            branch
         );
     }
     let head_oid = string_field(&view, "headRefOid");
     if head_oid != head {
         bail!(
             "local HEAD {} has moved from pull request head {}; push before reviewing",
-            short_oid(&head),
+            short_oid(head),
             short_oid(&head_oid)
         );
     }
-    let body = body.map(str::trim).filter(|body| !body.is_empty());
-    if action.needs_body() && body.is_none() {
-        bail!(
-            "{} needs a body; use `/git review {} <text>`",
-            action.label(),
-            action.as_str()
-        );
-    }
-    if let Some(body) = body {
-        if body.chars().count() > MAX_REVIEW_BODY_CHARS {
-            bail!("review body exceeds {MAX_REVIEW_BODY_CHARS} characters");
-        }
-    }
     Ok(PrReviewPlan {
-        root,
+        root: root.to_path_buf(),
         number,
         url: string_field(&view, "url"),
         title: string_field(&view, "title"),
         action,
         body: body.map(str::to_string),
-        branch: status.branch,
+        branch: branch.to_string(),
         head_oid,
+        forge: Forge::GitHub,
+    })
+}
+
+fn gitlab_review_plan(
+    root: &Path,
+    head: &str,
+    branch: &str,
+    action: PrReviewAction,
+    body: Option<&str>,
+    glab: &Path,
+) -> Result<PrReviewPlan> {
+    let view = gitlab_merge_request_view(root, glab, branch)?;
+    let number = view
+        .get("iid")
+        .and_then(Value::as_u64)
+        .context("glab mr view did not return a merge request number")?;
+    let state = gitlab_state(&view);
+    if !gitlab_is_open(&view) {
+        bail!("merge request #{number} is {state}; only an open merge request can be reviewed");
+    }
+    if gitlab_draft(&view) && action == PrReviewAction::Approve {
+        bail!("merge request #{number} is a draft; mark it ready before approving");
+    }
+    let head_ref = string_field(&view, "source_branch");
+    if head_ref != branch {
+        bail!(
+            "current branch {branch} is not the merge request head {head_ref}; check out the MR branch"
+        );
+    }
+    let head_oid = gitlab_head_oid(&view);
+    if head_oid.is_empty() {
+        bail!("glab mr view did not return a merge request head SHA");
+    }
+    if head_oid != head {
+        bail!(
+            "local HEAD {} has moved from merge request head {}; push before reviewing",
+            short_oid(head),
+            short_oid(&head_oid)
+        );
+    }
+    Ok(PrReviewPlan {
+        root: root.to_path_buf(),
+        number,
+        url: string_field(&view, "web_url"),
+        title: string_field(&view, "title"),
+        action,
+        body: body.map(str::to_string),
+        branch: branch.to_string(),
+        head_oid,
+        forge: Forge::GitLab,
     })
 }
 
 pub fn review(plan: &PrReviewPlan) -> Result<()> {
-    review_with(plan, &gh_binary())
+    review_with_forge(plan, &gh_binary(), &glab_binary())
 }
 
+#[cfg(test)]
 fn review_with(plan: &PrReviewPlan, gh: &Path) -> Result<()> {
+    review_with_forge(plan, gh, &glab_binary())
+}
+
+fn review_with_forge(plan: &PrReviewPlan, gh: &Path, glab: &Path) -> Result<()> {
+    let status = inspect(&plan.root)?;
+    if status.forge != plan.forge {
+        bail!("the request forge changed; reopen the review preview");
+    }
+    match plan.forge {
+        Forge::GitHub => github_review(plan, gh),
+        Forge::GitLab => gitlab_review(plan, glab),
+    }
+}
+
+fn github_review(plan: &PrReviewPlan, gh: &Path) -> Result<()> {
     let view = pull_request_view(&plan.root, gh)?;
     let number = view
         .get("number")
@@ -929,6 +1183,65 @@ fn review_with(plan: &PrReviewPlan, gh: &Path) -> Result<()> {
     Ok(())
 }
 
+fn gitlab_review(plan: &PrReviewPlan, glab: &Path) -> Result<()> {
+    let view = gitlab_merge_request_view(&plan.root, glab, &plan.branch)?;
+    let number = view
+        .get("iid")
+        .and_then(Value::as_u64)
+        .context("glab mr view did not return a merge request number")?;
+    if number != plan.number {
+        bail!("the current merge request changed; reopen the review preview");
+    }
+    if !gitlab_is_open(&view) {
+        bail!("merge request #{} is {}", plan.number, gitlab_state(&view));
+    }
+    let head_oid = gitlab_head_oid(&view);
+    if head_oid != plan.head_oid {
+        bail!("merge request head moved; reopen the review preview");
+    }
+    let number = plan.number.to_string();
+    match plan.action {
+        PrReviewAction::Approve => {
+            run_glab(
+                &plan.root,
+                glab,
+                &[
+                    "mr",
+                    "approve",
+                    number.as_str(),
+                    "--sha",
+                    plan.head_oid.as_str(),
+                ],
+            )?;
+        }
+        PrReviewAction::Comment | PrReviewAction::RequestChanges => {
+            let body = plan
+                .body
+                .as_deref()
+                .context("a GitLab review note needs a body")?;
+            let resolvable = if plan.action == PrReviewAction::RequestChanges {
+                "--resolvable=true"
+            } else {
+                "--resolvable=false"
+            };
+            run_glab(
+                &plan.root,
+                glab,
+                &[
+                    "mr",
+                    "note",
+                    "create",
+                    number.as_str(),
+                    "--message",
+                    body,
+                    resolvable,
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn pull_request_view(root: &Path, gh: &Path) -> Result<Value> {
     let view = run_gh(
         root,
@@ -949,16 +1262,24 @@ fn short_oid(oid: &str) -> &str {
 }
 
 pub fn plan_merge(cwd: &Path, method: PrMergeMethod) -> Result<PrMergePlan> {
-    plan_merge_with(cwd, method, &gh_binary())
+    plan_merge_with_forge(cwd, method, &gh_binary(), &glab_binary())
 }
 
+#[cfg(test)]
 fn plan_merge_with(cwd: &Path, method: PrMergeMethod, gh: &Path) -> Result<PrMergePlan> {
+    plan_merge_with_forge(cwd, method, gh, &glab_binary())
+}
+
+fn plan_merge_with_forge(
+    cwd: &Path,
+    method: PrMergeMethod,
+    gh: &Path,
+    glab: &Path,
+) -> Result<PrMergePlan> {
     let status = inspect(cwd)?;
-    if status.forge == Forge::GitLab {
-        bail!("GitLab merge request merge is not supported yet; use glab mr merge");
-    }
+    let noun = status.forge.request_noun();
     if status.branch.starts_with("detached at ") {
-        bail!("detached HEAD; check out the pull request branch before merging");
+        bail!("detached HEAD; check out the {noun} branch before merging");
     }
     if let Some(operation) = status.operation.as_deref() {
         bail!("{operation} is in progress; finish it before merging");
@@ -968,7 +1289,20 @@ fn plan_merge_with(cwd: &Path, method: PrMergeMethod, gh: &Path) -> Result<PrMer
     }
     let root = status.root;
     let head = git_text(&root, &["rev-parse", "HEAD"])?.trim().to_string();
-    let view = pull_request_view(&root, gh)?;
+    match status.forge {
+        Forge::GitHub => github_merge_plan(&root, &head, &status.branch, method, gh),
+        Forge::GitLab => gitlab_merge_plan(&root, &head, &status.branch, method, glab),
+    }
+}
+
+fn github_merge_plan(
+    root: &Path,
+    head: &str,
+    branch: &str,
+    method: PrMergeMethod,
+    gh: &Path,
+) -> Result<PrMergePlan> {
+    let view = pull_request_view(root, gh)?;
     let number = view
         .get("number")
         .and_then(Value::as_u64)
@@ -985,17 +1319,17 @@ fn plan_merge_with(cwd: &Path, method: PrMergeMethod, gh: &Path) -> Result<PrMer
         bail!("pull request #{number} is a draft; mark it ready before merging");
     }
     let head_ref = string_field(&view, "headRefName");
-    if head_ref != status.branch {
+    if head_ref != branch {
         bail!(
             "current branch {} is not the pull request head {head_ref}; check out the PR branch",
-            status.branch
+            branch
         );
     }
     let head_oid = string_field(&view, "headRefOid");
     if head_oid != head {
         bail!(
             "local HEAD {} has moved from pull request head {}; push before merging",
-            short_oid(&head),
+            short_oid(head),
             short_oid(&head_oid)
         );
     }
@@ -1003,21 +1337,91 @@ fn plan_merge_with(cwd: &Path, method: PrMergeMethod, gh: &Path) -> Result<PrMer
         bail!("pull request #{number} has conflicts; resolve them before merging");
     }
     Ok(PrMergePlan {
-        root,
+        root: root.to_path_buf(),
         number,
         url: string_field(&view, "url"),
         title: string_field(&view, "title"),
         method,
-        branch: status.branch,
+        branch: branch.to_string(),
         head_oid,
+        forge: Forge::GitHub,
+    })
+}
+
+fn gitlab_merge_plan(
+    root: &Path,
+    head: &str,
+    branch: &str,
+    method: PrMergeMethod,
+    glab: &Path,
+) -> Result<PrMergePlan> {
+    let view = gitlab_merge_request_view(root, glab, branch)?;
+    let number = view
+        .get("iid")
+        .and_then(Value::as_u64)
+        .context("glab mr view did not return a merge request number")?;
+    if !gitlab_is_open(&view) {
+        bail!(
+            "merge request #{number} is {}; only an open merge request can be merged",
+            gitlab_state(&view)
+        );
+    }
+    if gitlab_draft(&view) {
+        bail!("merge request #{number} is a draft; mark it ready before merging");
+    }
+    let head_ref = string_field(&view, "source_branch");
+    if head_ref != branch {
+        bail!(
+            "current branch {branch} is not the merge request head {head_ref}; check out the MR branch"
+        );
+    }
+    let head_oid = gitlab_head_oid(&view);
+    if head_oid.is_empty() {
+        bail!("glab mr view did not return a merge request head SHA");
+    }
+    if head_oid != head {
+        bail!(
+            "local HEAD {} has moved from merge request head {}; push before merging",
+            short_oid(head),
+            short_oid(&head_oid)
+        );
+    }
+    if gitlab_conflicting(&view) {
+        bail!("merge request #{number} has conflicts; resolve them before merging");
+    }
+    Ok(PrMergePlan {
+        root: root.to_path_buf(),
+        number,
+        url: string_field(&view, "web_url"),
+        title: string_field(&view, "title"),
+        method,
+        branch: branch.to_string(),
+        head_oid,
+        forge: Forge::GitLab,
     })
 }
 
 pub fn merge(plan: &PrMergePlan) -> Result<()> {
-    merge_with(plan, &gh_binary())
+    merge_with_forge(plan, &gh_binary(), &glab_binary())
 }
 
+#[cfg(test)]
 fn merge_with(plan: &PrMergePlan, gh: &Path) -> Result<()> {
+    merge_with_forge(plan, gh, &glab_binary())
+}
+
+fn merge_with_forge(plan: &PrMergePlan, gh: &Path, glab: &Path) -> Result<()> {
+    let status = inspect(&plan.root)?;
+    if status.forge != plan.forge {
+        bail!("the request forge changed; reopen the merge preview");
+    }
+    match plan.forge {
+        Forge::GitHub => github_merge(plan, gh),
+        Forge::GitLab => gitlab_merge(plan, glab),
+    }
+}
+
+fn github_merge(plan: &PrMergePlan, gh: &Path) -> Result<()> {
     let view = pull_request_view(&plan.root, gh)?;
     let number = view
         .get("number")
@@ -1044,6 +1448,44 @@ fn merge_with(plan: &PrMergePlan, gh: &Path) -> Result<()> {
         &["pr", "merge", number.as_str(), plan.method.gh_flag()],
         false,
     )?;
+    Ok(())
+}
+
+fn gitlab_merge(plan: &PrMergePlan, glab: &Path) -> Result<()> {
+    let view = gitlab_merge_request_view(&plan.root, glab, &plan.branch)?;
+    let number = view
+        .get("iid")
+        .and_then(Value::as_u64)
+        .context("glab mr view did not return a merge request number")?;
+    if number != plan.number {
+        bail!("the current merge request changed; reopen the merge preview");
+    }
+    if !gitlab_is_open(&view) {
+        bail!("merge request #{} is {}", plan.number, gitlab_state(&view));
+    }
+    if gitlab_conflicting(&view) {
+        bail!("merge request #{} now has conflicts", plan.number);
+    }
+    let head_oid = gitlab_head_oid(&view);
+    if head_oid != plan.head_oid {
+        bail!("merge request head moved; reopen the merge preview");
+    }
+    let number = plan.number.to_string();
+    let mut args = vec![
+        "mr",
+        "merge",
+        number.as_str(),
+        "--sha",
+        plan.head_oid.as_str(),
+        "--yes",
+        "--auto-merge=false",
+    ];
+    match plan.method {
+        PrMergeMethod::Squash => args.push("--squash"),
+        PrMergeMethod::Merge => {}
+        PrMergeMethod::Rebase => args.push("--rebase"),
+    }
+    run_glab(&plan.root, glab, &args)?;
     Ok(())
 }
 
@@ -1119,6 +1561,27 @@ fn run_glab(root: &Path, glab: &Path, args: &[&str]) -> Result<Vec<u8>> {
         return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let command = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    bail!(
+        "glab {command} failed: {}",
+        if stderr.is_empty() {
+            "no error output"
+        } else {
+            &stderr
+        }
+    )
+}
+
+fn run_glab_allow_no_pipeline(root: &Path, glab: &Path, args: &[&str]) -> Result<Option<Vec<u8>>> {
+    let label = format!("{} {}", glab.display(), args.join(" "));
+    let output = run_command_with_timeout(glab_command(root, glab, args), &label, GH_TIMEOUT)?;
+    if output.status.success() {
+        return Ok(Some(output.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.to_lowercase().contains("no pipeline found") {
+        return Ok(None);
+    }
     let command = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     bail!(
         "glab {command} failed: {}",
@@ -3399,6 +3862,278 @@ exit 1"#,
         let error = plan_pr_with_forge(repo.path(), None, Path::new("gh"), &glab).unwrap_err();
         assert!(
             error.to_string().contains("a merge request already exists"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn gitlab_checks_read_the_merge_request_and_pipeline_jobs() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let glab = fake_gh(
+            repo.path(),
+            "fake-glab-checks",
+            &format!(
+                r#"if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{{"iid":42,"title":"Add checks","web_url":"https://gitlab.com/example/repo/-/merge_requests/42","state":"opened","detailed_merge_status":"mergeable","has_conflicts":false,"source_branch":"feat/pr","sha":"{head}","draft":false}}'
+  exit 0
+fi
+if [ "$1" = "ci" ] && [ "$2" = "status" ]; then
+  printf '%s\n' '{{"pipeline":{{"id":7,"status":"success","web_url":"https://gitlab.com/example/repo/-/pipelines/7"}},"jobs":[{{"id":1,"name":"test","stage":"test","status":"success","allow_failure":false,"web_url":"https://gitlab.com/example/repo/-/jobs/1"}},{{"id":2,"name":"lint","stage":"check","status":"failed","allow_failure":true,"web_url":""}}]}}'
+  exit 0
+fi
+exit 1"#
+            ),
+        );
+
+        let report = checks_with_forge(repo.path(), Path::new("gh"), &glab).unwrap();
+        assert_eq!(report.pr.forge, Forge::GitLab);
+        assert_eq!(report.pr.number, 42);
+        assert_eq!(report.pr.state, "OPEN");
+        assert_eq!(report.pr.mergeable, "MERGEABLE");
+        assert_eq!(report.pr.head_ref, "feat/pr");
+        assert_eq!(report.checks.len(), 3);
+        assert_eq!(report.checks[0].name, "pipeline");
+        assert_eq!(report.checks[0].bucket, "pass");
+        assert_eq!(report.checks[1].name, "test");
+        assert_eq!(report.checks[1].bucket, "pass");
+        assert_eq!(report.checks[2].name, "lint");
+        assert_eq!(report.checks[2].bucket, "fail");
+        assert_eq!(report.checks[2].description, "check | allow failure");
+        assert_eq!(report.checks[2].link, None);
+    }
+
+    #[test]
+    fn gitlab_checks_treat_a_missing_pipeline_as_an_empty_list() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let glab = fake_gh(
+            repo.path(),
+            "fake-glab-no-pipeline",
+            r#"if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"iid":42,"title":"No pipeline","web_url":"u","state":"opened","detailed_merge_status":"mergeable","has_conflicts":false,"source_branch":"feat/pr","sha":"0000000000000000000000000000000000000000","draft":false}'
+  exit 0
+fi
+if [ "$1" = "ci" ] && [ "$2" = "status" ]; then
+  printf 'no pipeline found for branch feat/pr\n' >&2
+  exit 1
+fi
+exit 1"#,
+        );
+        let report = checks_with_forge(repo.path(), Path::new("gh"), &glab).unwrap();
+        assert!(report.checks.is_empty());
+    }
+
+    fn gitlab_request_glab(
+        repo: &Path,
+        head: &str,
+        state: &str,
+        draft: bool,
+        mergeable: &str,
+        conflicts: bool,
+        log_name: &str,
+    ) -> PathBuf {
+        let log = repo.join(log_name);
+        let script = r#"if [ "$1" = "mr" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"iid":42,"title":"GitLab request","web_url":"https://gitlab.com/example/repo/-/merge_requests/42","state":"__STATE__","detailed_merge_status":"__MERGEABLE__","has_conflicts":__CONFLICTS__,"source_branch":"feat/pr","sha":"__HEAD__","draft":__DRAFT__}'
+  exit 0
+fi
+if [ "$1" = "mr" ] && { [ "$2" = "approve" ] || [ "$2" = "note" ] || [ "$2" = "merge" ]; }; then
+  printf '%s\n' "$*" >> '__LOG__'
+  exit 0
+fi
+exit 1"#
+            .replace("__STATE__", state)
+            .replace("__MERGEABLE__", mergeable)
+            .replace("__CONFLICTS__", if conflicts { "true" } else { "false" })
+            .replace("__HEAD__", head)
+            .replace("__DRAFT__", if draft { "true" } else { "false" })
+            .replace("__LOG__", &log.display().to_string());
+        fake_gh(repo, "fake-glab-request", &script)
+    }
+
+    #[test]
+    fn gitlab_review_plans_and_runs_approve_comment_and_blocking_note() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let glab = gitlab_request_glab(
+            repo.path(),
+            &head,
+            "opened",
+            false,
+            "mergeable",
+            false,
+            "review-args.txt",
+        );
+
+        let plan = plan_review_with_forge(
+            repo.path(),
+            PrReviewAction::Approve,
+            None,
+            Path::new("gh"),
+            &glab,
+        )
+        .unwrap();
+        assert_eq!(plan.forge, Forge::GitLab);
+        assert_eq!(plan.number, 42);
+        review_with_forge(&plan, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("review-args.txt")).unwrap();
+        assert!(args.contains("mr approve 42 --sha"), "{args}");
+
+        std::fs::remove_file(repo.path().join("review-args.txt")).unwrap();
+        let comment = plan_review_with_forge(
+            repo.path(),
+            PrReviewAction::Comment,
+            Some("Please explain"),
+            Path::new("gh"),
+            &glab,
+        )
+        .unwrap();
+        review_with_forge(&comment, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("review-args.txt")).unwrap();
+        assert!(
+            args.contains("mr note create 42 --message Please explain"),
+            "{args}"
+        );
+        assert!(args.contains("--resolvable=false"), "{args}");
+
+        std::fs::remove_file(repo.path().join("review-args.txt")).unwrap();
+        let blocking = plan_review_with_forge(
+            repo.path(),
+            PrReviewAction::RequestChanges,
+            Some("Add a test"),
+            Path::new("gh"),
+            &glab,
+        )
+        .unwrap();
+        review_with_forge(&blocking, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("review-args.txt")).unwrap();
+        assert!(args.contains("--resolvable=true"), "{args}");
+
+        let moved = gitlab_request_glab(
+            repo.path(),
+            "0000000000000000000000000000000000000000",
+            "opened",
+            false,
+            "mergeable",
+            false,
+            "moved-review-args.txt",
+        );
+        let error = review_with_forge(&plan, Path::new("gh"), &moved).unwrap_err();
+        assert!(error.to_string().contains("head moved"), "{error}");
+    }
+
+    #[test]
+    fn gitlab_merge_plans_and_runs_squash_rebase_and_plain_merge() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let glab = gitlab_request_glab(
+            repo.path(),
+            &head,
+            "opened",
+            false,
+            "mergeable",
+            false,
+            "merge-args.txt",
+        );
+
+        let plan =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Squash, Path::new("gh"), &glab)
+                .unwrap();
+        assert_eq!(plan.forge, Forge::GitLab);
+        merge_with_forge(&plan, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("merge-args.txt")).unwrap();
+        for value in [
+            "mr merge 42",
+            "--sha",
+            "--yes",
+            "--auto-merge=false",
+            "--squash",
+        ] {
+            assert!(args.contains(value), "missing {value} in {args}");
+        }
+
+        std::fs::remove_file(repo.path().join("merge-args.txt")).unwrap();
+        let rebase =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Rebase, Path::new("gh"), &glab)
+                .unwrap();
+        merge_with_forge(&rebase, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("merge-args.txt")).unwrap();
+        assert!(args.contains("--rebase"), "{args}");
+
+        std::fs::remove_file(repo.path().join("merge-args.txt")).unwrap();
+        let plain =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Merge, Path::new("gh"), &glab)
+                .unwrap();
+        merge_with_forge(&plain, Path::new("gh"), &glab).unwrap();
+        let args = std::fs::read_to_string(repo.path().join("merge-args.txt")).unwrap();
+        assert!(!args.contains("--squash"), "{args}");
+        assert!(!args.contains("--rebase"), "{args}");
+    }
+
+    #[test]
+    fn gitlab_merge_refuses_conflicts_drafts_and_moved_heads() {
+        let (repo, _bare) = gitlab_pr_repo();
+        let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        let conflicting = gitlab_request_glab(
+            repo.path(),
+            &head,
+            "opened",
+            false,
+            "conflict",
+            true,
+            "conflict-args.txt",
+        );
+        let error = plan_merge_with_forge(
+            repo.path(),
+            PrMergeMethod::Squash,
+            Path::new("gh"),
+            &conflicting,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("has conflicts"), "{error}");
+
+        let draft = gitlab_request_glab(
+            repo.path(),
+            &head,
+            "opened",
+            true,
+            "mergeable",
+            false,
+            "draft-args.txt",
+        );
+        let error =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Squash, Path::new("gh"), &draft)
+                .unwrap_err();
+        assert!(error.to_string().contains("draft"), "{error}");
+
+        let moved = gitlab_request_glab(
+            repo.path(),
+            "0000000000000000000000000000000000000000",
+            "opened",
+            false,
+            "mergeable",
+            false,
+            "moved-args.txt",
+        );
+        let error =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Squash, Path::new("gh"), &moved)
+                .unwrap_err();
+        assert!(error.to_string().contains("has moved"), "{error}");
+
+        let merged = gitlab_request_glab(
+            repo.path(),
+            &head,
+            "merged",
+            false,
+            "mergeable",
+            false,
+            "merged-args.txt",
+        );
+        let error =
+            plan_merge_with_forge(repo.path(), PrMergeMethod::Squash, Path::new("gh"), &merged)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("only an open merge request"),
             "{error}"
         );
     }

@@ -745,6 +745,15 @@ fn scan_skill_root(root: &Path, source: &str) -> Vec<DiscoveredSkill> {
     skills
 }
 
+/// The global skill root for a harness, matching the roots used by the scan.
+pub fn global_skill_root(harness: &str) -> Result<PathBuf> {
+    match harness {
+        "claude" => Ok(crate::paths::claude_global_settings_dir().join("skills")),
+        "codex" => Ok(crate::paths::codex_global_home().join("skills")),
+        _ => bail!("skill harness must be claude or codex"),
+    }
+}
+
 pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
     let mut skills = scan_skill_root(claude_root, "claude");
     for skill in scan_skill_root(codex_root, "codex") {

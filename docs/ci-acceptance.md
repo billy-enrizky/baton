@@ -8,8 +8,9 @@ infer a current number from a historical table.
 
 - Branch protection requires `Verify` and `Windows cross-check`. A failed
   Windows job now blocks a merge even though `Verify` still does not inspect
-  `needs.windows.result`. The formal admission model omits `windows`; the
-  required check is the enforcement today.
+  `needs.windows.result`. The formal admission model now includes `windows`
+  and its six mutants still fail as expected; the required check is the
+  enforcement for a failed job.
 - Windows can still report success with a warning when apt cannot install
   `gcc-mingw-w64-x86-64`. That explicit skip is an open gap, not a covered
   target.

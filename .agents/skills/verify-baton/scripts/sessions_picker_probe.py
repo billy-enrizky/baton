@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove /sessions imports Claude, Cursor, Grok, and OpenCode sessions."""
+"""Prove /sessions imports Claude, Cursor, Grok, Antigravity, and OpenCode sessions."""
 
 from __future__ import annotations
 
@@ -182,6 +182,48 @@ def main() -> int:
             ]
         )
     )
+    gemini = root / "gemini"
+    agy_session = "probe-antigravity-session"
+    agy_logs = (
+        gemini
+        / "antigravity-cli"
+        / "brain"
+        / agy_session
+        / ".system_generated"
+        / "logs"
+    )
+    agy_logs.mkdir(parents=True)
+    (agy_logs / "transcript.jsonl").write_text(
+        "".join(
+            json.dumps(record) + "\n"
+            for record in [
+                {
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-01T12:00:00.000Z",
+                    "content": "<USER_REQUEST>\nantigravity probe prompt\n</USER_REQUEST>",
+                },
+                {
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-01T12:00:01.000Z",
+                    "content": "antigravity probe reply",
+                    "model": "gemini-4-neon-high",
+                },
+            ]
+        )
+    )
+    (gemini / "antigravity-cli" / "history.jsonl").write_text(
+        json.dumps(
+            {
+                "conversationId": agy_session,
+                "workspace": str(workdir),
+                "display": "antigravity probe prompt",
+                "timestamp": 1796108400000,
+            }
+        )
+        + "\n"
+    )
     fake_opencode = root / "opencode"
     fake_opencode.write_text(
         "#!/bin/sh\n"
@@ -235,6 +277,7 @@ def main() -> int:
         env["CLAUDE_CONFIG_DIR"] = str(claude)
         env["CODEX_HOME"] = str(root / "codex-empty")
         env["BATON_OPENCODE_BIN"] = str(fake_opencode)
+        env["GEMINI_HOME"] = str(gemini)
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
@@ -265,7 +308,7 @@ def main() -> int:
         time.sleep(0.3)
         os.write(master, b"\r")
         checks.append(("picker lists the session", wait_for_screen(master, "resume me from the picker", args.timeout, transcript, args.width, args.height)))
-        checks.append(("picker lists all four providers", wait_for_screen(master, "sessions (4)", args.timeout, transcript, args.width, args.height)))
+        checks.append(("picker lists all five providers", wait_for_screen(master, "sessions (5)", args.timeout, transcript, args.width, args.height)))
         checks.append(("picker names its actions", wait_for_screen(master, "enter import and open | esc close", args.timeout, transcript, args.width, args.height)))
         os.write(master, b"\x1b")
         time.sleep(0.2)
@@ -300,6 +343,14 @@ def main() -> int:
         os.write(master, b"\r")
         checks.append(("grok import notice", wait_for_screen(master, "imported grok", args.timeout, transcript, args.width, args.height)))
         checks.append(("grok transcript", wait_for_screen(master, "grok probe reply", args.timeout, transcript, args.width, args.height)))
+
+        type_text("/sessions antigravity")
+        time.sleep(0.3)
+        os.write(master, b"\r")
+        checks.append(("antigravity picker lists the session", wait_for_screen(master, "antigravity probe prompt", args.timeout, transcript, args.width, args.height)))
+        os.write(master, b"\r")
+        checks.append(("antigravity import notice", wait_for_screen(master, "imported antigravity", args.timeout, transcript, args.width, args.height)))
+        checks.append(("antigravity transcript", wait_for_screen(master, "antigravity probe reply", args.timeout, transcript, args.width, args.height)))
     finally:
         try:
             os.write(master, b"\x03")

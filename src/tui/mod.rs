@@ -1242,6 +1242,14 @@ enum Overlay {
         selected: usize,
         skills: Vec<SkillChoice>,
     },
+    SnippetsPicker {
+        selected: usize,
+    },
+    SnippetRemoveConfirm {
+        selected: usize,
+        name: String,
+        global: bool,
+    },
     MemoryPicker {
         selected: usize,
         listing: Box<crate::memory_files::MemoryListing>,
@@ -7598,6 +7606,24 @@ fn snippet_scope_label(global: bool) -> &'static str {
     }
 }
 
+/// Returns the scope of a snippet Baton can remove. A `.claude/commands` file
+/// is owned by Claude, so it has no removable scope here.
+fn snippet_remove_scope(state: &TuiState, short: &str) -> Option<bool> {
+    let project = std::path::PathBuf::from(&state.thread.cwd)
+        .join(".baton")
+        .join("commands")
+        .join(format!("{short}.md"));
+    if project.is_file() {
+        return Some(false);
+    }
+    let global = state
+        .home
+        .join(".baton")
+        .join("commands")
+        .join(format!("{short}.md"));
+    global.is_file().then_some(true)
+}
+
 fn write_snippet(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -11378,6 +11404,98 @@ fn handle_key(
             }
             _ => {
                 state.overlay = Overlay::SkillRemoveConfirm { selected, skills };
+            }
+        },
+        Overlay::SnippetsPicker { mut selected } => {
+            let count = state.custom_commands.len();
+            if count > 0 {
+                selected = selected.min(count - 1);
+            } else {
+                selected = 0;
+            }
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up if count > 0 => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::SnippetsPicker { selected };
+                }
+                KeyCode::Down if count > 0 => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::SnippetsPicker { selected };
+                }
+                KeyCode::Home => {
+                    state.overlay = Overlay::SnippetsPicker { selected: 0 };
+                }
+                KeyCode::End => {
+                    state.overlay = Overlay::SnippetsPicker {
+                        selected: count.saturating_sub(1),
+                    };
+                }
+                KeyCode::Enter => {
+                    let Some(command) = state.custom_commands.get(selected) else {
+                        state.overlay = Overlay::SnippetsPicker { selected: 0 };
+                        return;
+                    };
+                    let name = command.name.clone();
+                    state.overlay = Overlay::None;
+                    state.set_input(format!("{name} "));
+                    state.notice = Some(format!(
+                        "snippet {name} inserted; add arguments, then enter"
+                    ));
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') => {
+                    state.overlay = Overlay::None;
+                    state.set_input("/snippets add ".to_string());
+                    state.notice = Some("type <name> <template>, then enter".into());
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    let Some(command) = state.custom_commands.get(selected) else {
+                        state.overlay = Overlay::SnippetsPicker { selected: 0 };
+                        return;
+                    };
+                    let short = command.name.trim_start_matches('/').to_string();
+                    match snippet_remove_scope(state, &short) {
+                        Some(global) => {
+                            state.overlay = Overlay::SnippetRemoveConfirm {
+                                selected,
+                                name: short,
+                                global,
+                            };
+                        }
+                        None => {
+                            state.notice = Some(format!(
+                                "{} is not a project or global .baton snippet; remove it from its source directory",
+                                command.name
+                            ));
+                            state.overlay = Overlay::SnippetsPicker { selected };
+                        }
+                    }
+                }
+                _ => {
+                    state.overlay = Overlay::SnippetsPicker { selected };
+                }
+            }
+        }
+        Overlay::SnippetRemoveConfirm {
+            selected,
+            name,
+            global,
+        } => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                state.overlay = Overlay::SnippetsPicker { selected };
+            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                let notice = remove_snippet(state, store, &name, global);
+                let next = selected.min(state.custom_commands.len().saturating_sub(1));
+                state.notice = Some(notice);
+                state.overlay = Overlay::SnippetsPicker { selected: next };
+            }
+            _ => {
+                state.overlay = Overlay::SnippetRemoveConfirm {
+                    selected,
+                    name,
+                    global,
+                };
             }
         },
         Overlay::MemoryPicker {
@@ -18676,7 +18794,10 @@ fn handle_command(
             }
         }
         "/snippets" => match args.first().map(String::as_str) {
-            None | Some("list") if args.len() <= 1 => {
+            None => {
+                state.overlay = Overlay::SnippetsPicker { selected: 0 };
+            }
+            Some("list") if args.len() <= 1 => {
                 state.notice = Some(snippets_notice(state));
             }
             Some("add") => {
@@ -21383,6 +21504,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::McpTogglePicker { servers, .. } => servers.len().min(8) + 4,
             Overlay::SkillsPicker { skills, .. } => skills.len().min(8) + 4,
             Overlay::SkillRemoveConfirm { .. } => 5,
+            Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 4,
+            Overlay::SnippetRemoveConfirm { .. } => 5,
             Overlay::MemoryPicker { listing, .. } => {
                 let warning_lines =
                     listing.warnings.len().min(3) + usize::from(listing.warnings.len() > 3);
@@ -21668,6 +21791,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SkillRemoveConfirm { selected, skills } => {
                 draw_skill_remove_confirm(frame, chunks[2], skills.get(*selected))
+            }
+            Overlay::SnippetsPicker { selected } => {
+                draw_snippets_picker(frame, chunks[2], state, *selected)
+            }
+            Overlay::SnippetRemoveConfirm { name, global, .. } => {
+                draw_snippet_remove_confirm(frame, chunks[2], name, *global)
             }
             Overlay::MemoryPicker { selected, listing } => {
                 draw_memory_picker(frame, chunks[2], listing, *selected)
@@ -23877,6 +24006,91 @@ fn draw_skill_remove_confirm(frame: &mut ratatui::Frame, area: Rect, skill: Opti
         ),
         Line::styled(
             "the global copy is unchanged | y remove | esc cancel",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.warning));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
+    let commands = &state.custom_commands;
+    let visible = (area.height.saturating_sub(3) as usize).clamp(1, 8);
+    let selected = selected.min(commands.len().saturating_sub(1));
+    let start = if commands.is_empty() || commands.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible - 1)
+            .min(commands.len() - visible)
+    };
+    let position = if commands.len() > visible {
+        format!(" | {}/{}", selected + 1, commands.len())
+    } else {
+        String::new()
+    };
+    let footer = if commands.is_empty() {
+        "snippets | no snippets yet | a add | esc close".to_string()
+    } else {
+        format!(
+            "snippets ({}){position} | ↑↓ select | enter insert | a add | d remove | esc close",
+            commands.len()
+        )
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
+    for (index, command) in commands.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let short = command.name.trim_start_matches('/');
+        let scope = snippet_source(state, short).unwrap_or("unknown");
+        let text = command
+            .label
+            .as_deref()
+            .unwrap_or_else(|| command.template.lines().next().unwrap_or_default());
+        let preview: String = crate::sanitize::sanitize_single_line(text)
+            .chars()
+            .take(60)
+            .collect();
+        lines.push(Line::styled(
+            format!("{cursor} {:<18} {:<14} {preview}", command.name, scope),
+            style,
+        ));
+    }
+    if commands.is_empty() {
+        lines.push(Line::styled(
+            "press a to add a project snippet under .baton/commands",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_snippet_remove_confirm(frame: &mut ratatui::Frame, area: Rect, name: &str, global: bool) {
+    let scope = snippet_scope_label(global);
+    let lines = vec![
+        Line::styled(
+            format!("remove {scope} snippet /{name}?"),
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(".baton/commands/{name}.md"),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "the snippet file is deleted | y remove | esc cancel",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -46314,6 +46528,90 @@ exit 1
             "{notice}"
         );
         assert!(claude.join("deploy.md").exists());
+    }
+
+    #[test]
+    fn snippets_command_opens_a_picker_and_enter_inserts_the_name() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".baton/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("deploy.md"), "ship {{args}}\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.custom_commands = discover_custom_commands(&state.home, &state.thread.cwd);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/snippets");
+        assert!(matches!(state.overlay, Overlay::SnippetsPicker { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.input, "/deploy ");
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("snippet /deploy inserted"));
+    }
+
+    #[test]
+    fn snippets_picker_a_prefills_the_add_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/snippets");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        assert_eq!(state.input, "/snippets add ");
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn snippets_picker_removes_a_project_snippet_after_confirmation() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".baton/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploy.md");
+        std::fs::write(&path, "ship it\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.custom_commands = discover_custom_commands(&state.home, &state.thread.cwd);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/snippets");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('d')));
+        assert!(matches!(
+            state.overlay,
+            Overlay::SnippetRemoveConfirm { .. }
+        ));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        assert!(!path.exists());
+        assert!(state.custom_commands.is_empty());
+        assert!(matches!(state.overlay, Overlay::SnippetsPicker { .. }));
+        assert!(state.notice.as_deref().unwrap_or("").contains("removed"));
+    }
+
+    #[test]
+    fn snippets_picker_refuses_a_claude_only_snippet() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".claude/commands");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deploy.md");
+        std::fs::write(&path, "from claude\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.custom_commands = discover_custom_commands(&state.home, &state.thread.cwd);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/snippets");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('d')));
+        assert!(path.exists());
+        assert!(matches!(state.overlay, Overlay::SnippetsPicker { .. }));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("remove it from its source directory"));
     }
 
     #[test]

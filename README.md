@@ -436,6 +436,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/auth` | Pick a billing mode for any harness; `/auth codex` scopes it. Subscription saves the mode and starts that harness's own browser sign-in: `codex login`, `claude auth login --claudeai`, `cursor-agent login`, `grok login --oauth`, `opencode auth login` with its provider picker first, or Antigravity's ACP Google sign-in. API opens a source picker with `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`, then a guided form that writes the recipe. Queries stay available during work; writes wait until it ends |
 | `/profile` | Pick a named provider profile or return a harness to its default entry; `n` clones, `e` edits the key variable, inline key, endpoint, or billing mode, `r` renames, and `d` deletes a named profile in the scoped picker; the banner and `/status` name the active profile |
 | `/login` | Sign in to a harness with the same browser flows; pick one from the list or run `/login codex`. This writes no billing mode |
+| `/logout` | Sign out of a harness with its own logout command; pick one from the list or run `/logout codex`. Antigravity removes its isolated token files. This writes no billing mode |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the thread goal |
 | `/settings` | Change the global default session mode and terminal bell, and inspect harness settings |
@@ -877,6 +878,7 @@ baton new [title]                  # start a thread
 baton --mode single                # one harness
 baton -t <id>                      # open a thread
 baton login <provider>             # sign in to a provider
+baton logout <provider>            # sign out of a provider
 baton default <provider>           # set the default provider
 baton task <number>                # linked worktree for a GitHub issue
 baton threads [--json]

@@ -3120,6 +3120,12 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
+        cli::Commands::Logout { provider } => {
+            let provider = ProviderId::parse(&provider)
+                .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
+            run_provider_logout(&home, provider)?;
+            Ok(())
+        }
         cli::Commands::Secret { command } => match command {
             cli::SecretCommand::Check { json } => {
                 let rows = ProviderId::all()
@@ -4044,6 +4050,24 @@ fn run_provider_login(home: &Path, provider: ProviderId) -> Result<()> {
         child.env_remove(name);
     }
     let status = child
+        .status()
+        .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", command.join(" ")))?;
+    if !status.success() {
+        anyhow::bail!("{} failed with {status}", command.join(" "));
+    }
+    Ok(())
+}
+
+/// Runs the provider's own sign-out. Antigravity has no CLI command, so its
+/// isolated token files are removed directly.
+fn run_provider_logout(home: &Path, provider: ProviderId) -> Result<()> {
+    let Some(command) = cli::logout_command(provider) else {
+        println!("{}", baton::antigravity_profile::logout(home)?);
+        return Ok(());
+    };
+    println!("running: {}", command.join(" "));
+    let status = std::process::Command::new(command[0])
+        .args(&command[1..])
         .status()
         .map_err(|error| anyhow::anyhow!("cannot run {}: {error}", command.join(" ")))?;
     if !status.success() {

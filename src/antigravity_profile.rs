@@ -210,6 +210,52 @@ pub fn login_with_binary(home: &Path, binary: &Path) -> Result<String> {
     result
 }
 
+/// Removes the isolated Antigravity sign-in. Only the OAuth token files are
+/// removed; the profile directory and any linked MCP configuration stay. A
+/// symlink or directory at a token path is refused instead of followed.
+pub fn logout(home: &Path) -> Result<String> {
+    let profile = home.join("antigravity").join("gemini");
+    let paths = [
+        profile
+            .join("antigravity-acp")
+            .join("antigravity-oauth-token"),
+        profile
+            .join("usage-home")
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+    ];
+    let mut removed = false;
+    for path in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).context("read Antigravity sign-in token");
+            }
+        };
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "refusing to remove a symlinked Antigravity token at {}",
+                path.display()
+            );
+        }
+        if !meta.file_type().is_file() {
+            anyhow::bail!(
+                "refusing to remove a non-file Antigravity token at {}",
+                path.display()
+            );
+        }
+        fs::remove_file(&path).context("remove Antigravity sign-in token")?;
+        removed = true;
+    }
+    Ok(if removed {
+        "Antigravity signed out".to_string()
+    } else {
+        "no stored Antigravity sign-in".to_string()
+    })
+}
+
 fn wait_for_response(
     receiver: &std::sync::mpsc::Receiver<String>,
     id: i64,
@@ -354,6 +400,54 @@ mod tests {
             fs::canonicalize(fs::read_link(&target).unwrap()).unwrap(),
             fs::canonicalize(user).unwrap()
         );
+    }
+
+    #[test]
+    fn logout_removes_the_isolated_tokens() {
+        let home = tempdir().unwrap();
+        let profile = home.path().join("antigravity").join("gemini");
+        let acp = profile.join("antigravity-acp");
+        let usage = profile
+            .join("usage-home")
+            .join(".gemini")
+            .join("antigravity-cli");
+        fs::create_dir_all(&acp).unwrap();
+        fs::create_dir_all(&usage).unwrap();
+        fs::write(acp.join("antigravity-oauth-token"), "acp").unwrap();
+        fs::write(usage.join("antigravity-oauth-token"), "usage").unwrap();
+
+        let summary = logout(home.path()).unwrap();
+
+        assert_eq!(summary, "Antigravity signed out");
+        assert!(!acp.join("antigravity-oauth-token").exists());
+        assert!(!usage.join("antigravity-oauth-token").exists());
+        assert!(profile.exists());
+    }
+
+    #[test]
+    fn logout_is_idempotent_without_a_token() {
+        let home = tempdir().unwrap();
+
+        let summary = logout(home.path()).unwrap();
+
+        assert_eq!(summary, "no stored Antigravity sign-in");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn logout_refuses_a_symlinked_token() {
+        let home = tempdir().unwrap();
+        let profile = home.path().join("antigravity").join("gemini");
+        let acp = profile.join("antigravity-acp");
+        fs::create_dir_all(&acp).unwrap();
+        let target = home.path().join("outside-token");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, acp.join("antigravity-oauth-token")).unwrap();
+
+        let error = logout(home.path()).unwrap_err();
+
+        assert!(error.to_string().contains("symlinked"), "{error}");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
     }
 
     #[cfg(unix)]

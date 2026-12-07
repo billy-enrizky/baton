@@ -18,7 +18,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/auth` | Pick a billing mode; `/auth codex` scopes it to one harness. Subscription saves the mode and starts the harness browser sign-in; API opens the direct, Bedrock, Vercel, Azure, or third-party source, then a masked form |
 | `/profile` | Pick a named provider profile; `/profile codex` lists its profiles, `n` clones, `e` edits the key, endpoint, or billing mode, `r` renames, `d` deletes after confirmation, and `/profile codex default` clears the choice |
 | `/login` | Sign in to a harness with the same browser flows, or run `/login codex` |
-| `/logout` | Sign out of a harness with its own logout command, or run `/logout codex`. Antigravity removes the isolated token files |
+| `/logout` | Sign out of a harness with its own logout command, or run `/logout codex`. Antigravity removes the isolated token files. A successful sign-out clears every stored native session for that provider; other providers keep theirs |
 | `/orchestrate` | Switch modes, start a plan-only goal, or open recent runs; each worker checkout runs a trusted repository setup before its turn |
 | `/goal` | Set, pause, resume, or clear the thread goal |
 | `/settings` | Change the default session mode and the terminal bell, and inspect harness settings |

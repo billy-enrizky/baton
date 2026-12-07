@@ -3124,6 +3124,16 @@ fn main_result(started: Instant) -> Result<()> {
             let provider = ProviderId::parse(&provider)
                 .ok_or_else(|| anyhow::anyhow!("unknown provider {provider}, expected claude, codex, cursor, grok, opencode, or antigravity"))?;
             run_provider_logout(&home, provider)?;
+            match open_store(None)
+                .and_then(|store| store.clear_provider_sessions_for_provider(provider))
+            {
+                Ok(1) => println!("cleared 1 stored {} session", provider.as_str()),
+                Ok(cleared) => println!("cleared {cleared} stored {} sessions", provider.as_str()),
+                Err(error) => eprintln!(
+                    "warning: could not clear stored {} sessions: {error}",
+                    provider.as_str()
+                ),
+            }
             Ok(())
         }
         cli::Commands::Secret { command } => match command {

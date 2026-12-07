@@ -140,6 +140,134 @@ async fn claude_adapter_streams_deltas_before_turn_completion() {
     );
 }
 
+async fn fake_claude_result_error(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    result: Value,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    send(&mut write, result).await;
+}
+
+async fn start_claude_with_result(
+    result: Value,
+) -> (anyhow::Result<()>, Vec<baton::adapters::TurnEvent>) {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_result_error(
+                server_read,
+                server_write,
+                result.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            Some(baton::types::NativeSessionRef {
+                native_session_id: "s-old".into(),
+                rollout_path: None,
+            }),
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the error result returns instead of hanging");
+    (outcome, event_receiver.try_iter().collect())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_claude_conversation_is_a_typed_failure() {
+    let (outcome, events) = start_claude_with_result(json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "",
+        "errors": ["No conversation found with session ID: s-old"],
+        "session_id": "s-old"
+    }))
+    .await;
+
+    let error = outcome.expect_err("the turn fails");
+    let missing = error
+        .downcast_ref::<baton::adapters::ProviderSessionMissing>()
+        .expect("the failure is typed as a missing conversation");
+    assert_eq!(missing.provider.as_str(), "claude");
+    assert_eq!(missing.session, "s-old");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::TurnFailed { error }
+                if error.contains("lost its saved conversation")
+        )),
+        "the failure names the lost conversation: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, baton::adapters::TurnEvent::TurnCompleted { .. })),
+        "a missing conversation is not a completed turn: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_conversation_in_the_result_text_is_typed() {
+    let (outcome, _events) = start_claude_with_result(json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "No conversation found with session ID: s-old",
+        "session_id": "s-old"
+    }))
+    .await;
+
+    let error = outcome.expect_err("the turn fails");
+    assert!(
+        error
+            .downcast_ref::<baton::adapters::ProviderSessionMissing>()
+            .is_some(),
+        "the result text marks the missing conversation: {error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_claude_error_is_not_a_missing_conversation() {
+    let (outcome, _events) = start_claude_with_result(json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "rate limited",
+        "session_id": "s-old"
+    }))
+    .await;
+
+    let error = outcome.expect_err("the turn fails");
+    assert!(
+        error
+            .downcast_ref::<baton::adapters::ProviderSessionMissing>()
+            .is_none(),
+        "an unrelated error keeps its generic failure: {error}"
+    );
+}
 
 async fn fake_claude_tool_result(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);

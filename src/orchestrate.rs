@@ -45,6 +45,84 @@ use crate::worktree::{self, WorktreeInfo};
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const CANCELLED_ERROR: &str = "orchestration cancelled";
+
+/// Shared cancellation for one orchestration run. `cancel` holds the start
+/// lock while it sets the flag and stops every registered process group, so a
+/// child can never start after a cancel returns. A command holds the same lock
+/// from its pre-spawn check through its spawn and registration.
+pub struct OrchestrationCancel {
+    cancelled: AtomicBool,
+    start: std::sync::Mutex<()>,
+    children: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Default for OrchestrationCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrchestrationCancel {
+    pub fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            start: std::sync::Mutex::new(()),
+            children: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// The raw flag for a layer that only observes cancellation, such as a
+    /// setup command runner. It does not provide the start hand-over.
+    pub fn flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
+    pub fn cancel(&self) {
+        let _start = self
+            .start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.cancelled.store(true, Ordering::SeqCst);
+        let children = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for pgid in children {
+            let _ = crate::process::terminate_group(pgid);
+        }
+    }
+
+    fn begin_start(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        let guard = self
+            .start
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_cancelled() {
+            None
+        } else {
+            Some(guard)
+        }
+    }
+
+    fn register(&self, pgid: u32) {
+        self.children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(pgid);
+    }
+
+    fn unregister(&self, pgid: u32) {
+        self.children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|id| *id != pgid);
+    }
+}
 pub const MAX_TASKS: usize = 16;
 
 fn run_verdict_from_counts(
@@ -69,10 +147,8 @@ fn run_verdict_from_counts(
     }
 }
 
-fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel
-        .map(|cancel| cancel.load(Ordering::Relaxed))
-        .unwrap_or(false)
+fn is_cancelled(cancel: Option<&OrchestrationCancel>) -> bool {
+    cancel.is_some_and(OrchestrationCancel::is_cancelled)
 }
 
 struct CommandResult {
@@ -117,11 +193,15 @@ fn cancelled_before_start() -> CommandResult {
 /// cancelled result without starting the process.
 fn run_command_cancellable(
     mut command: Command,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
 ) -> std::io::Result<CommandResult> {
-    if is_cancelled(cancel) {
-        return Ok(cancelled_before_start());
-    }
+    let start_guard = match cancel {
+        Some(cancel) => match cancel.begin_start() {
+            Some(guard) => Some(guard),
+            None => return Ok(cancelled_before_start()),
+        },
+        None => None,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -132,6 +212,10 @@ fn run_command_cancellable(
         .stderr(Stdio::piped())
         .spawn()?;
     let pgid = child.id();
+    if let Some(cancel) = cancel {
+        cancel.register(pgid);
+    }
+    drop(start_guard);
     let stdout = child.stdout.take().map(|mut stream| {
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
@@ -168,6 +252,14 @@ fn run_command_cancellable(
         std::thread::sleep(Duration::from_millis(50));
     }
     let status = child.wait()?;
+    if is_cancelled(cancel) {
+        // A synchronous cancel can stop the group before the poll loop sees
+        // the flag; the child's exit is still a cancellation.
+        cancelled = true;
+    }
+    if let Some(cancel) = cancel {
+        cancel.unregister(pgid);
+    }
     let stdout = stdout
         .map(|handle| handle.join().unwrap_or_default())
         .unwrap_or_default();
@@ -187,12 +279,16 @@ fn run_command_cancellable(
 /// callback receives one turn event per line while the turn is still running.
 fn run_command_cancellable_streaming(
     mut command: Command,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     on_line: &(dyn Fn(&str) + Sync),
 ) -> std::io::Result<CommandResult> {
-    if is_cancelled(cancel) {
-        return Ok(cancelled_before_start());
-    }
+    let start_guard = match cancel {
+        Some(cancel) => match cancel.begin_start() {
+            Some(guard) => Some(guard),
+            None => return Ok(cancelled_before_start()),
+        },
+        None => None,
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -203,6 +299,10 @@ fn run_command_cancellable_streaming(
         .stderr(Stdio::piped())
         .spawn()?;
     let pgid = child.id();
+    if let Some(cancel) = cancel {
+        cancel.register(pgid);
+    }
+    drop(start_guard);
     let stdout_stream = child.stdout.take();
     let stderr_stream = child.stderr.take();
     std::thread::scope(|scope| {
@@ -258,6 +358,12 @@ fn run_command_cancellable_streaming(
             std::thread::sleep(Duration::from_millis(50));
         }
         let status = child.wait()?;
+        if is_cancelled(cancel) {
+            cancelled = true;
+        }
+        if let Some(cancel) = cancel {
+            cancel.unregister(pgid);
+        }
         let stdout = stdout
             .map(|handle| handle.join().unwrap_or_default())
             .unwrap_or_default();
@@ -1399,7 +1505,7 @@ fn run_coordinator(
     model: &str,
     effort: Option<&str>,
     permission_mode: PermissionMode,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
 ) -> Result<String> {
     #[cfg(test)]
     if let Some(runner) = planner_override() {
@@ -1586,7 +1692,7 @@ fn run_planner(
     model: &str,
     max_tasks: usize,
     permission_mode: PermissionMode,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     available: &[ProviderId],
     roles: &RoleRegistry,
     effort: Option<&str>,
@@ -1801,7 +1907,7 @@ impl AdmissionGate {
         }
     }
 
-    fn admit(&self, index: usize, cancel: Option<&AtomicBool>) -> Admission {
+    fn admit(&self, index: usize, cancel: Option<&OrchestrationCancel>) -> Admission {
         let mut states = self.states.lock().unwrap();
         loop {
             if is_cancelled(cancel) {
@@ -1932,7 +2038,7 @@ fn run_worker(
     host_id: Option<&str>,
     implementor_prompt: &str,
     progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     permission_mode: PermissionMode,
     worker_setup: Option<&WorkerSetup>,
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
@@ -2036,7 +2142,7 @@ fn run_worker_inner(
     host_id: Option<&str>,
     implementor_prompt: &str,
     progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     permission_mode: PermissionMode,
     worker_setup: Option<&WorkerSetup>,
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
@@ -2249,7 +2355,7 @@ fn run_worker_inner(
             &crate::shell::default_shell(),
             &worktree.path,
             &setup.project,
-            cancel,
+            cancel.map(OrchestrationCancel::flag),
             |_| {},
         );
         let failed = report.status == "failed";
@@ -2680,7 +2786,7 @@ fn review_task(
     binary: &Path,
     host_id: Option<&str>,
     permission_mode: PermissionMode,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
 ) -> ReviewOutcome {
     let Some(commit) = task.commit.as_deref() else {
         return ReviewOutcome {
@@ -3723,7 +3829,7 @@ pub fn plan(
     max_tasks: usize,
     plan_path: Option<&Path>,
     permission_mode: PermissionMode,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
 ) -> Result<Plan> {
     plan_with_context(
         goal,
@@ -3749,7 +3855,7 @@ pub fn plan_with_context(
     max_tasks: usize,
     plan_path: Option<&Path>,
     permission_mode: PermissionMode,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     conversation_context: Option<&str>,
 ) -> Result<Plan> {
     if max_tasks == 0 {
@@ -3860,7 +3966,7 @@ pub fn run_with_progress(
     store: &BatonStore,
     permission_mode: PermissionMode,
     progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
 ) -> Result<RunReport> {
     run_with_progress_and_context(
         goal,
@@ -3903,7 +4009,7 @@ pub fn run_with_progress_and_context(
     store: &BatonStore,
     permission_mode: PermissionMode,
     progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     conversation_context: Option<&str>,
     run_id: Option<&str>,
 ) -> Result<RunReport> {
@@ -3969,7 +4075,7 @@ fn run_with_worker_bin_and_progress(
     store: &BatonStore,
     worker_bin: Option<&Path>,
     progress: Option<&ProgressFn<'_>>,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&OrchestrationCancel>,
     permission_mode: PermissionMode,
     conversation_context: Option<&str>,
     run_id: Option<&str>,
@@ -5266,14 +5372,14 @@ printf worker > worker.txt"#,
                 sha256: "a".repeat(64),
             },
         };
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(OrchestrationCancel::new());
         let signal = cancel.clone();
         let watched = marker.clone();
         let watcher = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 if watched.exists() {
-                    signal.store(true, Ordering::Relaxed);
+                    signal.cancel();
                     return true;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -7230,7 +7336,7 @@ exit 1
         plan: &str,
         worker_body: &str,
         progress: Option<&ProgressFn<'_>>,
-        cancel: Option<std::sync::Arc<AtomicBool>>,
+        cancel: Option<std::sync::Arc<OrchestrationCancel>>,
     ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         run_fixture_with_control_and_agents(plan, worker_body, progress, cancel, None)
     }
@@ -7239,7 +7345,7 @@ exit 1
         plan: &str,
         worker_body: &str,
         progress: Option<&ProgressFn<'_>>,
-        cancel: Option<std::sync::Arc<AtomicBool>>,
+        cancel: Option<std::sync::Arc<OrchestrationCancel>>,
         agents: Option<&str>,
     ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         let repo = tempfile::tempdir().unwrap();
@@ -7280,7 +7386,7 @@ exit 1
                             if let Ok(tasks) = std::fs::read_dir(run.path()) {
                                 for task in tasks.flatten() {
                                     if task.path().join("worker.pid").is_file() {
-                                        cancel.store(true, Ordering::Relaxed);
+                                        cancel.cancel();
                                         return;
                                     }
                                 }
@@ -7289,7 +7395,7 @@ exit 1
                     }
                     std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                cancel.store(true, Ordering::Relaxed);
+                cancel.cancel();
             })
         });
         let report = run_with_worker_bin_and_progress(
@@ -7766,7 +7872,7 @@ printf 'worker\n' > worker.txt",
     #[test]
     fn cancellation_stops_the_worker_group_and_marks_the_run_cancelled() {
         let plan = r#"{"summary":"one worker","tasks":[{"title":"long task","provider":"codex","prompt":"wait"}]}"#;
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(OrchestrationCancel::new());
         let (_repo, _home, store, report) = run_fixture_with_control(
             plan,
             "echo $$ > worker.pid; sleep 30",
@@ -8733,12 +8839,75 @@ printf 'worker\n' > worker.txt",
 
     #[cfg(unix)]
     #[test]
+    fn a_cancel_under_the_start_lock_prevents_the_spawn() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("marker");
+        let cancel = std::sync::Arc::new(OrchestrationCancel::new());
+        let start = cancel.start.lock().unwrap();
+        let worker_cancel = cancel.clone();
+        let worker_marker = marker.clone();
+        let worker = std::thread::spawn(move || {
+            let mut command = Command::new("sh");
+            command.args(["-c", &format!("touch {}", worker_marker.display())]);
+            run_command_cancellable(command, Some(&worker_cancel)).unwrap()
+        });
+        // The worker is blocked acquiring the start lock. Mark the run
+        // cancelled before releasing it, so its check sees the flag.
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancelled.store(true, Ordering::SeqCst);
+        drop(start);
+
+        let result = worker.join().unwrap();
+
+        assert!(result.cancelled);
+        assert!(
+            !marker.exists(),
+            "a cancel under the start lock must prevent the spawn"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_after_start_kills_the_registered_group() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("marker");
+        let cancel = std::sync::Arc::new(OrchestrationCancel::new());
+        let worker_cancel = cancel.clone();
+        let worker_marker = marker.clone();
+        let worker = std::thread::spawn(move || {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                &format!("touch {}; sleep 30", worker_marker.display()),
+            ]);
+            run_command_cancellable(command, Some(&worker_cancel)).unwrap()
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "the worker started");
+
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let result = worker.join().unwrap();
+
+        assert!(result.cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the registered group was stopped promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_cancelled_command_never_spawns() {
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("marker");
         let mut command = Command::new("sh");
         command.args(["-c", &format!("touch {}", marker.display())]);
-        let cancel = AtomicBool::new(true);
+        let cancel = OrchestrationCancel::new();
+        cancel.cancel();
 
         let result = run_command_cancellable(command, Some(&cancel)).unwrap();
 
@@ -8757,7 +8926,8 @@ printf 'worker\n' > worker.txt",
         let marker = root.path().join("marker");
         let mut command = Command::new("sh");
         command.args(["-c", &format!("echo started; touch {}", marker.display())]);
-        let cancel = AtomicBool::new(true);
+        let cancel = OrchestrationCancel::new();
+        cancel.cancel();
         let lines = std::sync::Mutex::new(Vec::new());
         let record = |line: &str| lines.lock().unwrap().push(line.to_string());
 

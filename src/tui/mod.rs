@@ -1732,6 +1732,7 @@ enum PendingLogin {
 
 struct ShellEvent {
     request: u64,
+    thread_id: String,
     result: Result<crate::shell::ShellResult, String>,
 }
 
@@ -2020,6 +2021,8 @@ pub struct TuiState {
     shell_sender: std::sync::mpsc::Sender<ShellEvent>,
     shell_receiver: std::sync::mpsc::Receiver<ShellEvent>,
     shell_request: u64,
+    shell_thread_id: Option<String>,
+    shell_command: Option<String>,
     shell_running: bool,
     shell_output: Option<crate::shell::ShellResult>,
     setup_sender: std::sync::mpsc::Sender<SetupEvent>,
@@ -2273,6 +2276,8 @@ pub fn run_tui(
         shell_sender,
         shell_receiver,
         shell_request: 0,
+        shell_thread_id: None,
+        shell_command: None,
         shell_running: false,
         shell_output: None,
         setup_sender,
@@ -5741,6 +5746,10 @@ fn files_filter_indices(entries: &[String], query: &str, recent: &[String]) -> V
     crate::files::ranked_indices_with_recent(entries, query, recent)
 }
 
+fn shell_mode_input(input: &str) -> bool {
+    input.starts_with('!')
+}
+
 fn suggestions_for(state: &TuiState) -> Vec<CommandSuggestion> {
     let key = (
         state.input.clone(),
@@ -5778,7 +5787,7 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
 }
 
 fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
-    if state.input.starts_with('/') {
+    if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return Vec::new();
     }
     let Some((start, end, query)) = file_reference_token(&state.input, state.input_cursor) else {
@@ -5817,7 +5826,7 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
 }
 
 fn ensure_file_reference_index(state: &mut TuiState) {
-    if state.input.starts_with('/') {
+    if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return;
     }
     if file_reference_token(&state.input, state.input_cursor).is_none() {
@@ -15579,11 +15588,14 @@ fn run_shell_command(state: &mut TuiState, command: String) {
     }
     let request = state.shell_request.wrapping_add(1);
     state.shell_request = request;
+    state.shell_thread_id = Some(state.thread.id.clone());
+    state.shell_command = Some(command.clone());
     state.shell_running = true;
     state.shell_output = None;
     clear_diff_views(state);
-    state.notice = Some(format!("running !{command}"));
+    state.notice = Some("shell command running in this thread".into());
     let sender = state.shell_sender.clone();
+    let thread_id = state.thread.id.clone();
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
     let shell = state.shell_bin.clone();
     std::thread::spawn(move || {
@@ -15594,7 +15606,11 @@ fn run_shell_command(state: &mut TuiState, command: String) {
             std::time::Duration::from_secs(60),
         )
         .map_err(|error| format!("{error:#}"));
-        let _ = sender.send(ShellEvent { request, result });
+        let _ = sender.send(ShellEvent {
+            request,
+            thread_id,
+            result,
+        });
     });
 }
 
@@ -15603,6 +15619,13 @@ fn apply_shell_event(state: &mut TuiState, event: ShellEvent) {
         return;
     }
     state.shell_running = false;
+    state.shell_thread_id = None;
+    state.shell_command = None;
+    if event.thread_id != state.thread.id {
+        state.shell_output = None;
+        state.notice = Some("shell command finished in its original thread".into());
+        return;
+    }
     match event.result {
         Ok(result) => {
             let exit = match result.exit_code {
@@ -15610,9 +15633,7 @@ fn apply_shell_event(state: &mut TuiState, event: ShellEvent) {
                 None => "signal".to_string(),
             };
             state.notice = Some(format!(
-                "!{} | {}{}",
-                crate::sanitize::sanitize_terminal_text(&result.command),
-                exit,
+                "shell finished | {exit}{}",
                 if result.truncated { " | truncated" } else { "" }
             ));
             state.shell_output = Some(result);
@@ -16371,7 +16392,9 @@ fn handle_composer_key(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
-    ensure_file_reference_index(state);
+    if !shell_mode_input(&state.input) {
+        ensure_file_reference_index(state);
+    }
     if state.secondary_diff.is_some() && state.diff_pane_visible.get() {
         let max = state.secondary_diff_scroll_max.get();
         match key.code {
@@ -30095,29 +30118,6 @@ fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spinner_frame: usize) {
-    if let Some(shell) = &state.shell_output {
-        hide_transcript_view(state);
-        let command = crate::sanitize::sanitize_terminal_text(&shell.command);
-        let exit = match shell.exit_code {
-            Some(code) => format!("exit {code}"),
-            None => "signal".to_string(),
-        };
-        let mut lines = vec![Line::styled(
-            format!(
-                "shell | !{command} | {exit}{} | /clear to close",
-                if shell.truncated { " | truncated" } else { "" }
-            ),
-            Style::default().fg(COLORS.muted),
-        )];
-        for line in shell.output.lines().take(500) {
-            lines.push(Line::styled(
-                line.to_string(),
-                Style::default().fg(COLORS.text),
-            ));
-        }
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
-        return;
-    }
     if let Some(diff) = state
         .diff_output
         .as_ref()
@@ -30143,6 +30143,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         && !state.running
         && state.streaming_text.is_empty()
         && !state.orchestration_pending
+        && state.shell_output.is_none()
+        && !state.shell_running
         && area.height >= 12
     {
         hide_transcript_view(state);
@@ -30246,6 +30248,62 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             &state.streaming_text,
             width.saturating_sub(2),
         ));
+    }
+    if state.shell_running {
+        if let Some(command) = &state.shell_command {
+            let command = crate::sanitize::sanitize_terminal_text(command);
+            live.push(Line::from(vec![
+                Span::styled(spinner, Style::default().fg(COLORS.warning)),
+                Span::raw(" "),
+                Span::styled(
+                    "Shell mode",
+                    Style::default()
+                        .fg(COLORS.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" | !{command} running in this thread"),
+                    Style::default().fg(COLORS.muted),
+                ),
+            ]));
+        }
+    }
+    if let Some(shell) = &state.shell_output {
+        let command = crate::sanitize::sanitize_terminal_text(&shell.command);
+        let exit = match shell.exit_code {
+            Some(code) => format!("exit {code}"),
+            None => "signal".to_string(),
+        };
+        live.push(Line::from(vec![
+            Span::styled(
+                "shell",
+                Style::default()
+                    .fg(COLORS.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    " | !{command} | {exit}{}",
+                    if shell.truncated { " | truncated" } else { "" }
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ]));
+        if shell.output.trim().is_empty() {
+            live.push(Line::styled(
+                "  (no output)",
+                Style::default().fg(COLORS.muted),
+            ));
+        } else {
+            for line in shell.output.lines().take(500) {
+                let line = crate::sanitize::sanitize_terminal_text(line);
+                live.push(Line::styled(
+                    format!("  {line}"),
+                    Style::default().fg(COLORS.text),
+                ));
+            }
+        }
+        live.push(Line::raw(" "));
     }
     if state.orchestration_pending {
         live.push(Line::from(vec![
@@ -31369,6 +31427,13 @@ fn context_warning(state: &TuiState) -> Option<String> {
 
 fn composer_hint(state: &TuiState) -> Option<String> {
     let command = state.input.split_whitespace().next().unwrap_or_default();
+    if shell_mode_input(&state.input) {
+        return Some(if state.shell_running {
+            "Shell mode | a command is already running in this thread".to_string()
+        } else {
+            "Shell mode | enter runs in this thread | esc exits | shift+enter newline".to_string()
+        });
+    }
     if state.running {
         Some("enter steers the live turn | esc interrupts | shift+enter adds a newline".to_string())
     } else if state.orchestration_pending {
@@ -31420,6 +31485,7 @@ fn draw_composer(
     suggestions: &[CommandSuggestion],
 ) {
     let mut rows: Vec<Line> = Vec::new();
+    let shell_mode = shell_mode_input(&state.input);
     if !suggestions.is_empty() {
         let clamped = state.suggestion_index.min(suggestions.len() - 1);
         let visible_count = 6.min(suggestions.len());
@@ -31504,7 +31570,13 @@ fn draw_composer(
                 spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
             } else {
                 for absolute in start..end {
-                    let mut style = Style::default().fg(COLORS.text);
+                    let mut style = if shell_mode && absolute == 0 {
+                        Style::default()
+                            .fg(COLORS.warning)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(COLORS.text)
+                    };
                     if let Some((selection_start, selection_end)) = state.selection {
                         if selection_end > selection_start
                             && absolute >= selection_start
@@ -31560,29 +31632,56 @@ fn draw_composer(
     } else {
         "configured agent".to_string()
     };
-    rows.push(Line::from(vec![
-        Span::styled(
-            state.thread.provider_key.to_string(),
-            Style::default().fg(COLORS.secondary),
-        ),
-        Span::styled(
-            format!(
-                " | {effective_model} | {billing} | mode {}{}",
-                effective_permission_mode(state.permission_mode, provider_config.permission_mode),
-                state
-                    .thread
-                    .reasoning_effort
-                    .as_deref()
-                    .map(|effort| format!(" | effort {effort}"))
-                    .unwrap_or_default()
+    if shell_mode {
+        let thread_mode = match state.thread.session_mode {
+            SessionMode::Orchestrate => "orchestrate",
+            SessionMode::Single => "single",
+        };
+        rows.push(Line::from(vec![
+            Span::styled(
+                "Shell mode",
+                Style::default()
+                    .fg(COLORS.warning)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default().fg(COLORS.muted),
-        ),
-    ]));
+            Span::styled(
+                format!(
+                    " | {thread_mode} thread | {}/{}",
+                    state.thread.provider_key, effective_model
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ]));
+    } else {
+        rows.push(Line::from(vec![
+            Span::styled(
+                state.thread.provider_key.to_string(),
+                Style::default().fg(COLORS.secondary),
+            ),
+            Span::styled(
+                format!(
+                    " | {effective_model} | {billing} | mode {}{}",
+                    effective_permission_mode(
+                        state.permission_mode,
+                        provider_config.permission_mode
+                    ),
+                    state
+                        .thread
+                        .reasoning_effort
+                        .as_deref()
+                        .map(|effort| format!(" | effort {effort}"))
+                        .unwrap_or_default()
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ]));
+    }
     if let Some(hint) = composer_hint(state) {
         rows.push(Line::styled(hint, Style::default().fg(COLORS.accent)));
     }
-    let border_color = if state.running {
+    let border_color = if shell_mode {
+        COLORS.warning
+    } else if state.running {
         COLORS.border
     } else {
         COLORS.accent
@@ -33016,6 +33115,8 @@ mod tests {
             shell_sender,
             shell_receiver,
             shell_request: 0,
+            shell_thread_id: None,
+            shell_command: None,
             shell_running: false,
             shell_output: None,
             setup_sender,
@@ -35330,15 +35431,17 @@ mod tests {
     }
 
     #[test]
-    fn shell_notice_sanitizes_the_command() {
+    fn shell_notice_never_carries_control_sequences() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.shell_request = 7;
+        let thread_id = state.thread.id.clone();
         apply_shell_event(
             &mut state,
             ShellEvent {
                 request: 7,
+                thread_id,
                 result: Ok(crate::shell::ShellResult {
                     command: "echo \u{202e}evil".into(),
                     output: String::new(),
@@ -35352,7 +35455,7 @@ mod tests {
             !notice.contains('\u{202e}'),
             "the notice kept a bidi override: {notice}"
         );
-        assert!(notice.contains("evil"), "{notice}");
+        assert!(notice.contains("exit 0"), "{notice}");
     }
 
     #[test]
@@ -46252,7 +46355,11 @@ exit 1
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/tests");
         let notice = state.notice.clone().unwrap_or_default();
-        assert!(notice.contains("running !printf snippet-shell"), "{notice}");
+        assert!(
+            notice.contains("shell command running in this thread"),
+            "{notice}"
+        );
+        assert_eq!(state.shell_command.as_deref(), Some("printf snippet-shell"));
         assert!(state.shell_running);
         assert!(
             receiver.try_recv().is_err(),
@@ -56872,6 +56979,8 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.shell_bin = std::path::PathBuf::from("/bin/sh");
+        let thread_id = state.thread.id.clone();
+        let thread_count = store.lock().unwrap().list_threads(None).unwrap().len();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         dispatch_message(
             &mut state,
@@ -56881,12 +56990,19 @@ exit 1
             false,
         );
         assert!(state.shell_running);
+        assert_eq!(state.shell_thread_id.as_deref(), Some(thread_id.as_str()));
         let event = state
             .shell_receiver
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("shell event");
         apply_shell_event(&mut state, event);
         assert!(!state.shell_running);
+        assert_eq!(state.thread.id, thread_id, "the shell stays in its thread");
+        assert_eq!(
+            store.lock().unwrap().list_threads(None).unwrap().len(),
+            thread_count,
+            "the shell did not create a thread"
+        );
         let shell = state.shell_output.as_ref().expect("shell output");
         assert!(shell.output.contains("hello"), "{}", shell.output);
         assert_eq!(shell.exit_code, Some(0));
@@ -56894,6 +57010,62 @@ exit 1
         assert!(text.contains("shell | !printf hello"), "{text}");
         assert!(text.contains("hello"), "{text}");
         assert!(state.notice.as_deref().unwrap_or("").contains("exit 0"));
+    }
+
+    #[test]
+    fn shell_mode_names_the_current_thread_and_suppresses_completions() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.input = "!ls @src".to_string();
+        state.input_cursor = state.input.chars().count();
+        state.file_ref.entries = vec!["src/main.rs".to_string()];
+        assert!(suggestions_for(&state).is_empty());
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Shell mode"), "{text}");
+        assert!(text.contains("orchestrate thread"), "{text}");
+        assert!(text.contains("enter runs in this thread"), "{text}");
+    }
+
+    #[test]
+    fn leaving_shell_mode_clears_the_indicator() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_sender, _engine_receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "!ls".to_string();
+        state.input_cursor = 3;
+        handle_composer_key(&mut state, &store, &engine_sender, key(KeyCode::Esc));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(!text.contains("Shell mode"), "{text}");
+    }
+
+    #[test]
+    fn a_shell_result_is_ignored_after_switching_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.shell_request = 7;
+        apply_shell_event(
+            &mut state,
+            ShellEvent {
+                request: 7,
+                thread_id: "another-thread".to_string(),
+                result: Ok(crate::shell::ShellResult {
+                    command: "printf wrong-thread".into(),
+                    output: "wrong-thread".into(),
+                    exit_code: Some(0),
+                    truncated: false,
+                }),
+            },
+        );
+        assert!(state.shell_output.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("finished in its original thread"));
     }
 
     #[test]

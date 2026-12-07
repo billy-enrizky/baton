@@ -104,7 +104,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 
 ## Shell and palette
 
-- Start a line with `!` to run one shell command in the thread directory. Baton captures stdout and stderr, sanitizes the output, caps it, and shows the exit code. The command is not sent to the harness, and it has a 60-second limit.
+- Start the composer with `!` to enter Shell mode. The border and footer name the mode, completions stay off, and Esc exits. Enter runs one shell command in the current thread directory; the prompt, output, and exit code stay in that thread transcript. The command is not sent to the harness, no second thread is created, and it has a 60-second limit.
 - Ctrl+K opens the command palette. It filters actions, threads, and recent files. Enter runs the selected item.
 
 ## Next

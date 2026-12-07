@@ -119,7 +119,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex ICA turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |
 | Command palette | `scripts/palette_probe.py` | zero |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
-| One-shot shell command | `scripts/tui_probe.py --command '!printf shell-probe'` | zero |
+| One-shot shell command and Shell mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the thread count |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
 | Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |

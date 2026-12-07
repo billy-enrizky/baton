@@ -104,7 +104,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 
 ## Shell and palette
 
-- Start the composer with `!` to enter Shell mode. The border and footer name the mode, completions stay off, and Esc exits. Enter runs one shell command in the current thread directory; the prompt, output, and exit code stay in that thread transcript. The command is not sent to the harness, no second thread is created, and it has a 60-second limit.
+- Start the composer with `!` to enter Terminal mode. The logo is replaced by a terminal card, and the border and footer name the mode, thread, harness, and model. Completions stay off, and Esc returns to chat. Enter runs one command in the current thread directory. The command, output, and exit code are stored as adjacent rows in that same thread transcript, so they survive a tab switch and a restart. The command is not sent to the harness or added to the model context, no second thread is created, and it has a 60-second limit.
 - Ctrl+K opens the command palette. It filters actions, threads, and recent files. Enter runs the selected item.
 
 ## Next

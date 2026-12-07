@@ -1662,6 +1662,10 @@ impl BatonAdapter for AcpAdapter {
         };
         let mut final_text = String::new();
         let mut usage: Option<TurnUsage> = None;
+        // The ACP prompt reply and the idle state update both carry the stop
+        // reason. A `cancelled` reason is an interrupted turn, not a completed
+        // one, and must reach the UI as an interruption.
+        let mut stop_reason: Option<String> = None;
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -1689,6 +1693,9 @@ impl BatonAdapter for AcpAdapter {
                         "state_update" => {
                             let state = update.get("state").and_then(Value::as_str).unwrap_or("");
                             if state == "idle" || state == "requires_action" {
+                                if let Some(reason) = update.get("stopReason").and_then(Value::as_str) {
+                                    stop_reason = Some(reason.to_string());
+                                }
                                 if let Some(state_usage) = update.get("usage") {
                                     usage = Some(parse_usage(state_usage));
                                 }
@@ -1705,6 +1712,9 @@ impl BatonAdapter for AcpAdapter {
                 prompt_result = &mut prompt_receiver => {
                     match prompt_result {
                         Ok(Ok(result)) => {
+                            if let Some(reason) = result.get("stopReason").and_then(Value::as_str) {
+                                stop_reason = Some(reason.to_string());
+                            }
                             if let Some(result_usage) = result.get("usage") {
                                 if usage.is_none() {
                                     usage = Some(parse_usage(result_usage));
@@ -1731,6 +1741,9 @@ impl BatonAdapter for AcpAdapter {
                                     );
                                 }
                                 if variant == "state_update" {
+                                    if let Some(reason) = update.get("stopReason").and_then(Value::as_str) {
+                                        stop_reason = Some(reason.to_string());
+                                    }
                                     if let Some(state_usage) = update.get("usage") {
                                         usage = Some(parse_usage(state_usage));
                                     }
@@ -1758,6 +1771,12 @@ impl BatonAdapter for AcpAdapter {
 
         match result {
             Ok(()) => {
+                if stop_reason.as_deref() == Some("cancelled") {
+                    let _ = emit.send(TurnEvent::TurnInterrupted {
+                        reason: Some("turn cancelled".into()),
+                    });
+                    return Ok(());
+                }
                 if self.builtin == Some(ProviderId::Antigravity) {
                     if let Some(notice) = antigravity_failure_notice(&final_text) {
                         let error = anyhow::anyhow!(notice.to_string());

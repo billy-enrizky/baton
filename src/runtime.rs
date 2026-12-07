@@ -466,6 +466,10 @@ fn persist_subagent_records(
     Ok(())
 }
 
+/// Writes the turn's tool rows. The caller runs after `start_turn` returned, so
+/// a record without a result was cut off by the terminal event or the adapter
+/// error. Mark it stopped so a reloaded transcript never shows an active tool
+/// for a settled turn.
 fn persist_tool_records(
     store: &BatonStore,
     thread_id: &str,
@@ -474,12 +478,19 @@ fn persist_tool_records(
     records: &[ToolRecord],
 ) -> Result<()> {
     for record in records {
-        let marker = match record.ok {
-            Some(true) => "✓",
-            Some(false) => "✗",
-            None => "○",
+        let (marker, label) = match record.ok {
+            Some(true) => ("✓", record.label.clone()),
+            Some(false) => ("✗", record.label.clone()),
+            None => ("■", format!("{} (stopped)", record.label)),
         };
-        store.add_message(thread_id, turn, "tool", Some(provider.as_str()), None, &format!("{marker} {}", record.label))?;
+        store.add_message(
+            thread_id,
+            turn,
+            "tool",
+            Some(provider.as_str()),
+            None,
+            &format!("{marker} {label}"),
+        )?;
     }
     Ok(())
 }
@@ -1011,18 +1022,21 @@ pub async fn run_engine(
                 });
             }
             EngineCommand::Interrupt { thread_id } => {
+                // A configured agent stores its own key while `current_provider`
+                // keeps the built-in fallback. Interrupt must follow the key, or
+                // the agent that owns the turn never receives its cancel.
                 let provider = store
                     .lock()
                     .unwrap()
                     .get_thread(&thread_id)
                     .ok()
                     .flatten()
-                    .map(|thread| thread.current_provider);
+                    .map(|thread| thread.provider_key);
                 if let Some(provider) = provider {
                     let owner = provider_claims
                         .lock()
                         .unwrap()
-                        .get(&crate::types::ProviderKey::from(provider))
+                        .get(&provider)
                         .map(|claim| claim.thread_id.clone());
                     let cancel = turn_cancellations
                         .lock()
@@ -1035,7 +1049,7 @@ pub async fn run_engine(
                     if owner.as_deref() == Some(thread_id.as_str()) {
                         if let Some((_, handle)) =
                             interrupt_handles.iter().find(|(candidate, _)| {
-                                *candidate == crate::types::ProviderKey::from(provider)
+                                *candidate == provider
                             })
                         {
                             handle();
@@ -3927,7 +3941,7 @@ mod tests {
     }
 
     struct GateAdapter {
-        provider: ProviderId,
+        key: crate::types::ProviderKey,
         started: tokio::sync::mpsc::UnboundedSender<String>,
         release: Arc<tokio::sync::Notify>,
     }
@@ -3935,7 +3949,7 @@ mod tests {
     #[async_trait::async_trait]
     impl BatonAdapter for GateAdapter {
         fn id(&self) -> crate::types::ProviderKey {
-            self.provider.into()
+            self.key.clone()
         }
 
         fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {
@@ -3965,8 +3979,16 @@ mod tests {
     }
 
     fn gate_shared(provider: ProviderId, started: &tokio::sync::mpsc::UnboundedSender<String>, release: &Arc<tokio::sync::Notify>) -> SharedAdapter {
+        gate_shared_key(provider.into(), started, release)
+    }
+
+    fn gate_shared_key(
+        key: crate::types::ProviderKey,
+        started: &tokio::sync::mpsc::UnboundedSender<String>,
+        release: &Arc<tokio::sync::Notify>,
+    ) -> SharedAdapter {
         Arc::new(tokio::sync::Mutex::new(Box::new(GateAdapter {
-            provider,
+            key,
             started: started.clone(),
             release: release.clone(),
         }) as Box<dyn BatonAdapter>))
@@ -4159,6 +4181,90 @@ mod tests {
             !messages.iter().any(|message| message.text == "too late"),
             "a steer the harness did not take must not appear in history"
         );
+
+        release.notify_one();
+        wait_engine_event(&event_receiver, |event| {
+            matches!(event, EngineEvent::TurnFinished { thread_id, ok: true, .. } if thread_id == &thread.id)
+        })
+        .await;
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
+    }
+
+    #[tokio::test]
+    async fn interrupt_follows_a_configured_agent_key() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let key = crate::types::ProviderKey::parse("fake").unwrap();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "fake".into(),
+                cwd: "/tmp/fake".into(),
+                provider_key: Some(key.clone()),
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let (started_sender, mut started_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let adapters = vec![gate_shared_key(key.clone(), &started_sender, &release)];
+        let fake_interrupted = Arc::new(AtomicBool::new(false));
+        let claude_interrupted = Arc::new(AtomicBool::new(false));
+        let fake_flag = fake_interrupted.clone();
+        let claude_flag = claude_interrupted.clone();
+        let handles: Vec<(crate::types::ProviderKey, Arc<dyn Fn() + Send + Sync>)> = vec![
+            (
+                key.clone(),
+                Arc::new(move || fake_flag.store(true, Ordering::SeqCst)),
+            ),
+            (
+                crate::types::ProviderKey::from(ProviderId::Claude),
+                Arc::new(move || claude_flag.store(true, Ordering::SeqCst)),
+            ),
+        ];
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store.clone(),
+            std::path::PathBuf::from("/tmp"),
+            adapters,
+            handles,
+            Vec::new(),
+            command_receiver,
+            event_sender,
+            turn_sender,
+        ));
+        command_sender
+            .send(EngineCommand::Submit {
+                thread_id: thread.id.clone(),
+                text: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                skip_handoff: false,
+                expected_provider: None,
+                retry: false,
+                drain_queued: false,
+            })
+            .unwrap();
+        assert_eq!(next_started(&mut started_receiver).await, thread.id);
+
+        command_sender
+            .send(EngineCommand::Interrupt {
+                thread_id: thread.id.clone(),
+            })
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !fake_interrupted.load(Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the configured agent interrupt handle never ran"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!claude_interrupted.load(Ordering::SeqCst));
 
         release.notify_one();
         wait_engine_event(&event_receiver, |event| {
@@ -5745,5 +5851,44 @@ mod tests {
         assert_eq!(messages[0].text, "✗ shell cargo test");
         assert_eq!(messages[1].text, "✓ edit src/lib.rs");
         assert_eq!(messages[2].role, "assistant", "tool history lands before the reply");
+    }
+
+    #[test]
+    fn an_unfinished_tool_persists_as_a_stopped_row() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "t".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let records = vec![
+            ToolRecord {
+                id: None,
+                label: "bash sleep 99".into(),
+                ok: None,
+            },
+            ToolRecord {
+                id: None,
+                label: "edit src/lib.rs".into(),
+                ok: Some(true),
+            },
+        ];
+
+        persist_tool_records(
+            &store,
+            &thread.id,
+            1,
+            crate::types::ProviderKey::from(ProviderId::Codex),
+            &records,
+        )
+        .unwrap();
+
+        let messages = store.list_messages(&thread.id).unwrap();
+        assert_eq!(messages[0].text, "■ bash sleep 99 (stopped)");
+        assert_eq!(messages[1].text, "✓ edit src/lib.rs");
     }
 }

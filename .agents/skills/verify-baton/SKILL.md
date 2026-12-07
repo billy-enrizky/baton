@@ -118,6 +118,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small provider turn; `--provider`, `--model`, `--permission`, `--mode`, `--settle-ms`, and `--home-seed` scope the run; records the row, `Thinking`, first-text, and final-reply times |
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex ICA turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |
 | Command palette | `scripts/palette_probe.py` | zero |
+| Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
 | One-shot shell command and Shell mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the thread count |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |

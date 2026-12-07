@@ -56,6 +56,16 @@ uv run --no-project python scripts/rss_probe.py \
 
 `rss_probe.py` also runs a fake Codex turn that streams deltas, so a pass proves background turn events still reach the screen.
 
+## Same-harness submit after a lost session
+
+```sh
+uv run --no-project python scripts/submit_sync_probe.py \
+  --binary target/debug/baton \
+  --max-ms 1000
+```
+
+The probe uses a fake `git` that sleeps five seconds on `status`, so a synchronous preview build is visible. With two stored messages, no native session, and the same Codex harness, the installed 0.4.91 binary showed `handoff preview` at 5,251 ms. The fixed build showed `Thinking` at 132 ms. A harness switch still opens the preview because that is the only case that needs approval for cross-harness egress.
+
 ## Expected
 
 - The idle probe reports 0.00 percent p50 and maximum on this host. The pre-change binary reports a positive maximum and fails the 1.0 percent budget.

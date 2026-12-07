@@ -358,7 +358,7 @@ A hidden git ref that captures the working tree at a turn boundary. It powers `/
 
 ### 5.9 Native session and handoff
 
-Each harness keeps its own native session per Baton thread. Later turns send only the new message, which keeps provider prompt caches warm. The first turn on a harness with no session gets a handoff built from prior messages and the working tree, with a 24,000-character budget.
+Each harness keeps its own native session per Baton thread. Later turns send only the new message, which keeps provider prompt caches warm. The first turn on a harness with no session gets a handoff built from prior messages and the working tree, with a 24,000-character budget. A harness switch shows that handoff in a preview first. When the same harness lost its session, for example after a move or sign-out, the turn sends at once and Baton builds the same handoff without a preview.
 
 ## 6. The terminal interface
 

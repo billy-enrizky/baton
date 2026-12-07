@@ -1829,12 +1829,14 @@ fn worker_prompt(implementor_prompt: &str, task_prompt: &str) -> String {
 
 fn load_plan(path: &Path, max_tasks: usize) -> Result<Plan> {
     let file = std::fs::File::open(path)?;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     file.take((MAX_PLAN_BYTES + 1) as u64)
-        .read_to_string(&mut text)?;
-    if text.len() > MAX_PLAN_BYTES {
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_PLAN_BYTES {
         anyhow::bail!("orchestration plan exceeds {MAX_PLAN_BYTES} bytes");
     }
+    let text = crate::text_input::decode(&bytes)
+        .context("orchestration plan is not valid text")?;
     parse_plan(&text, max_tasks)
 }
 
@@ -8897,6 +8899,22 @@ printf 'worker\n' > worker.txt",
             started.elapsed() < Duration::from_secs(2),
             "the registered group was stopped promptly"
         );
+    }
+
+    #[test]
+    fn a_utf16_plan_file_loads() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("plan.json");
+        let body = r#"{"tasks":[{"title":"one","provider":"codex","prompt":"do"}]}"#;
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in body.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let plan = load_plan(&path, 4).unwrap();
+
+        assert_eq!(plan.tasks.len(), 1);
     }
 
     #[cfg(unix)]

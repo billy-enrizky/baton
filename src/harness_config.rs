@@ -18,14 +18,16 @@ fn read_json_if_exists(path: &Path) -> Option<Value> {
     if !path.is_file() {
         return None;
     }
-    std::fs::read_to_string(path).ok().and_then(|contents| serde_json::from_str(&contents).ok())
+    crate::text_input::read(path)
+        .ok()
+        .and_then(|contents| serde_json::from_str(&contents).ok())
 }
 
 fn read_toml_if_exists(path: &Path) -> Option<toml::Value> {
     if !path.is_file() {
         return None;
     }
-    std::fs::read_to_string(path)
+    crate::text_input::read(path)
         .ok()
         .and_then(|contents| toml::from_str::<toml::Table>(&contents).ok())
         .map(toml::Value::Table)
@@ -486,4 +488,25 @@ pub fn read_harness_config(
 
 pub fn default_config_dirs() -> (PathBuf, PathBuf) {
     (crate::paths::claude_global_settings_dir(), crate::paths::codex_global_home())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_utf16_settings_file_is_read() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let body = r#"{"model":"opus"}"#;
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in body.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let value = read_json_if_exists(&path).unwrap();
+
+        assert_eq!(value["model"], "opus");
+    }
 }

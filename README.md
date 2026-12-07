@@ -959,6 +959,7 @@ baton grant revoke <id> [--json]
 baton audit list [--limit N] [--json]
 baton checkpoints <thread-id>
 baton queue [-t id] [--clear] [--json]
+baton move <path> [-t id] [--json]
 baton auth [provider] [subscription|api]
 baton secret check [--json]
 baton policy check <file> [--json]
@@ -972,6 +973,8 @@ baton bench startup [--json] [--repeat N]
 baton completions <shell>
 baton update
 ```
+
+`baton move <path>` moves the thread selected by the global `-t/--thread` flag, or the newest thread in the current directory when the flag is absent. The path must be an existing directory; Baton canonicalizes it before storing. The command refuses a thread with open work, a missing thread, and a missing or non-directory path, and it clears every stored native provider session for the moved thread. `--json` emits schema version 1 with `thread_id`, `cwd`, and `cleared_sessions`.
 
 `baton import` scans the Claude Code and Codex transcript directories, the Cursor transcript and chat metadata directories, the Grok session store, and the OpenCode session database for sessions the store does not have yet and adds each one as a thread with its messages; `--dry-run` lists them without writing, and `--limit` selects the newest sessions still missing from the store after it removes the ones already present. Inside the TUI, `/sessions` scans the same stores from a picker, and Enter imports the chosen session as a new thread and opens it. `--cursor-home` and `--grok-home` apply to both paths.
 

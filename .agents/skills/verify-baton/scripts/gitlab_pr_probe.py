@@ -155,10 +155,12 @@ exit 1
         rendered = screen_text(transcript, args.width, args.height)
     finally:
         try:
-            os.write(master, b"\x1b")
-            time.sleep(0.2)
-            os.write(master, b"/quit\r")
-            time.sleep(0.3)
+            pump(master, 0.2, transcript)
+            for character in "/quit":
+                os.write(master, character.encode())
+                pump(master, 0.03, transcript)
+            os.write(master, b"\r")
+            pump(master, 0.5, transcript)
         except OSError:
             pass
         exit_code = reap(pid, 5)

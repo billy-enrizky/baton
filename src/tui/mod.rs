@@ -7970,10 +7970,11 @@ fn prepare_absolute_editor_open(
 }
 
 fn open_memory_picker(state: &mut TuiState, selected: usize) {
-    let listing = crate::memory_files::discover(
+    let mut listing = crate::memory_files::discover(
         std::path::Path::new(&state.thread.cwd),
         &state.memory_environment,
     );
+    crate::memory_files::apply_policy(&mut listing, state.policy.as_ref());
     let selected = selected.min(listing.row_count().saturating_sub(1));
     state.overlay = Overlay::MemoryPicker {
         selected,
@@ -8012,10 +8013,11 @@ fn apply_memory_action(
             let desired = !listing.auto_memory.user_enabled.unwrap_or(true);
             match crate::memory_files::toggle_auto_memory(&state.memory_environment, desired) {
                 Ok(path) => {
-                    let refreshed = crate::memory_files::discover(
+                    let mut refreshed = crate::memory_files::discover(
                         std::path::Path::new(&state.thread.cwd),
                         &state.memory_environment,
                     );
+                    crate::memory_files::apply_policy(&mut refreshed, state.policy.as_ref());
                     let effective = refreshed.auto_memory.enabled;
                     let mut notice = format!(
                         "auto-memory user setting {} | saved in {}",
@@ -54748,6 +54750,74 @@ exit 1
             Some(value) => std::env::set_var("EDITOR", value),
             None => std::env::remove_var("EDITOR"),
         }
+    }
+
+    #[test]
+    fn memory_picker_honors_a_locked_auto_memory_policy() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":false,"locked":true}},"limits":{}}"#,
+        )
+        .unwrap();
+        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        open_memory_picker(&mut state, 0);
+        let Overlay::MemoryPicker { listing, .. } = &state.overlay else {
+            panic!("memory picker did not open");
+        };
+        assert!(!listing.auto_memory.enabled);
+        assert!(!listing.auto_memory.can_toggle);
+        let row = listing
+            .rows()
+            .into_iter()
+            .find(|(_, row)| row.action == crate::memory_files::MemoryAction::ToggleAutoMemory)
+            .unwrap()
+            .1;
+        assert!(
+            row.detail.contains("locked by Example Corp"),
+            "{}",
+            row.detail
+        );
+
+        let index = listing
+            .rows()
+            .iter()
+            .position(|(_, row)| row.action == crate::memory_files::MemoryAction::ToggleAutoMemory)
+            .unwrap();
+        let listing = listing.clone();
+        apply_memory_action(&mut state, index, *listing);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("auto-memory is read-only"));
+    }
+
+    #[test]
+    fn memory_picker_applies_an_unlocked_policy_default() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let policy_path = home.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":false,"locked":false}},"limits":{}}"#,
+        )
+        .unwrap();
+        state.policy = Some(crate::policy::load_from(&policy_path).unwrap());
+        open_memory_picker(&mut state, 0);
+        let Overlay::MemoryPicker { listing, .. } = &state.overlay else {
+            panic!("memory picker did not open");
+        };
+        assert!(!listing.auto_memory.enabled);
+        assert!(listing.auto_memory.can_toggle);
+        assert!(listing
+            .auto_memory
+            .enabled_source
+            .contains("managed policy default"));
     }
 
     #[test]

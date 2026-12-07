@@ -19,10 +19,12 @@ const MAX_SUPPORT_URL_CHARS: usize = 2048;
 pub const SETTING_DEFAULT_MODE: &str = "defaultMode";
 pub const SETTING_NOTIFICATIONS_BELL: &str = "notificationsBell";
 pub const SETTING_SCHEDULE_MISSED_RUN: &str = "scheduleMissedRun";
-const MANAGED_SETTINGS: [&str; 3] = [
+pub const SETTING_AUTO_MEMORY: &str = "autoMemory";
+const MANAGED_SETTINGS: [&str; 4] = [
     SETTING_DEFAULT_MODE,
     SETTING_NOTIFICATIONS_BELL,
     SETTING_SCHEDULE_MISSED_RUN,
+    SETTING_AUTO_MEMORY,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -554,7 +556,7 @@ pub fn validate(policy: &Policy) -> Result<()> {
     for (key, setting) in &policy.settings {
         if !MANAGED_SETTINGS.contains(&key.as_str()) {
             bail!(
-                "policy setting {key:?} is unknown; use defaultMode, notificationsBell, or scheduleMissedRun"
+                "policy setting {key:?} is unknown; use defaultMode, notificationsBell, scheduleMissedRun, or autoMemory"
             );
         }
         match key.as_str() {
@@ -581,6 +583,12 @@ pub fn validate(policy: &Policy) -> Result<()> {
                 if !matches!(value, "coalesce" | "skip") {
                     bail!("policy setting {key:?} must be coalesce or skip");
                 }
+            }
+            SETTING_AUTO_MEMORY => {
+                setting
+                    .value
+                    .as_bool()
+                    .ok_or_else(|| anyhow::anyhow!("policy setting {key:?} must be a boolean"))?;
             }
             _ => unreachable!("known setting checked above"),
         }
@@ -938,6 +946,35 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("requires allowedProviders"));
+    }
+
+    #[test]
+    fn policy_loads_a_locked_auto_memory_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "policy.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":false,"locked":true}},"limits":{}}"#,
+        );
+        let loaded = load_from(&path).unwrap();
+        assert_eq!(loaded.locked_bool(SETTING_AUTO_MEMORY), Some(false));
+        assert!(loaded.setting_is_locked(SETTING_AUTO_MEMORY));
+        assert_eq!(
+            loaded.locked_setting_label(SETTING_AUTO_MEMORY, "auto memory"),
+            Some("Example Corp policy locks auto memory at false".to_string())
+        );
+    }
+
+    #[test]
+    fn policy_refuses_a_non_boolean_auto_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let path = write(
+            root.path(),
+            "policy.json",
+            r#"{"schemaVersion":1,"organization":"Example Corp","settings":{"autoMemory":{"value":"yes"}},"limits":{}}"#,
+        );
+        let error = load_from(&path).unwrap_err();
+        assert!(error.to_string().contains("must be a boolean"), "{error}");
     }
 
     #[test]

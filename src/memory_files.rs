@@ -160,7 +160,64 @@ struct SettingsScopes {
     has_error: bool,
 }
 
-pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
+/// Applies a managed auto-memory setting after discovery. A locked policy
+/// overrides the effective value and makes the toggle read-only; an unlocked
+/// policy supplies a default only when no user, project, local, or environment
+/// setting decided the value. Returns whether the policy changed the state.
+pub fn apply_policy_to_auto_memory(
+    state: &mut AutoMemoryState,
+    policy: Option<&crate::policy::LoadedPolicy>,
+) -> bool {
+    let Some(policy) = policy else {
+        return false;
+    };
+    let organization = policy.organization();
+    if let Some(locked) = policy.locked_bool(crate::policy::SETTING_AUTO_MEMORY) {
+        state.enabled = locked;
+        state.enabled_source = format!("managed policy ({organization})");
+        state.can_toggle = false;
+        state.read_only_reason = Some(format!("auto memory is locked by {organization}"));
+        true
+    } else if let Some(default) = policy.setting_bool(crate::policy::SETTING_AUTO_MEMORY) {
+        if state.enabled_source == "default" && state.can_toggle {
+            state.enabled = default;
+            state.enabled_source = format!("managed policy default ({organization})");
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+}
+
+pub fn apply_policy(listing: &mut MemoryListing, policy: Option<&crate::policy::LoadedPolicy>) {
+    if !apply_policy_to_auto_memory(&mut listing.auto_memory, policy) {
+        return;
+    }
+    let detail = auto_memory_detail(&listing.auto_memory);
+    for section in &mut listing.sections {
+        for row in &mut section.rows {
+            if row.action == MemoryAction::ToggleAutoMemory {
+                row.detail = detail.clone();
+            }
+        }
+    }
+}
+
+/// Reads only the settings that decide auto memory. The full picker also walks
+/// rules and nested instructions; a turn only needs this bounded precedence
+/// check before it decides whether to pass a policy override to the harness.
+pub fn auto_memory_state(cwd: &Path, env: &MemoryEnvironment) -> AutoMemoryState {
+    let mut warnings = Vec::new();
+    resolve_auto_memory_for_cwd(cwd, env, &mut warnings)
+}
+
+fn resolve_auto_memory_for_cwd(
+    cwd: &Path,
+    env: &MemoryEnvironment,
+    warnings: &mut Vec<String>,
+) -> AutoMemoryState {
     let root = working_root(cwd);
     let memory_root =
         crate::worktree::auto_memory_identity_root(cwd).unwrap_or_else(|| root.clone());
@@ -169,22 +226,20 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
     } else {
         memory_root.clone()
     };
-    let ancestors = ancestor_instruction_dirs(cwd);
-    let mut warnings = Vec::new();
     let (user, user_error) = read_settings(
         &env.config_dir.join("settings.json"),
         "user settings",
-        &mut warnings,
+        warnings,
     );
     let (project, project_error) = read_settings(
         &root.join(".claude").join("settings.json"),
         "project settings",
-        &mut warnings,
+        warnings,
     );
     let (local, local_error) = read_settings(
         &local_root.join(".claude").join("settings.local.json"),
         "local settings",
-        &mut warnings,
+        warnings,
     );
     let settings = SettingsScopes {
         user,
@@ -192,7 +247,14 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         local,
         has_error: user_error || project_error || local_error,
     };
-    let auto_memory = resolve_auto_memory(&memory_root, env, &settings, &mut warnings);
+    resolve_auto_memory(&memory_root, env, &settings, warnings)
+}
+
+pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
+    let root = working_root(cwd);
+    let ancestors = ancestor_instruction_dirs(cwd);
+    let mut warnings = Vec::new();
+    let auto_memory = resolve_auto_memory_for_cwd(cwd, env, &mut warnings);
 
     let mut claude_rows = Vec::new();
     claude_rows.push(memory_file_row(
@@ -1262,6 +1324,107 @@ mod tests {
 
     fn environment(root: &Path) -> MemoryEnvironment {
         MemoryEnvironment::for_test(root.join("claude"), root.join("codex"), root.to_path_buf())
+    }
+
+    fn auto_memory_policy(value: bool, locked: bool) -> crate::policy::LoadedPolicy {
+        crate::policy::LoadedPolicy {
+            source: std::path::PathBuf::from("test-policy.json"),
+            fingerprint: String::new(),
+            policy: crate::policy::Policy {
+                schema_version: 1,
+                organization: "Example Corp".to_string(),
+                support_url: None,
+                settings: std::collections::BTreeMap::from([(
+                    crate::policy::SETTING_AUTO_MEMORY.to_string(),
+                    crate::policy::ManagedSetting {
+                        value: crate::policy::SettingValue::Bool(value),
+                        locked,
+                    },
+                )]),
+                limits: Default::default(),
+            },
+            allowed_providers: None,
+            allow_configured_agents: false,
+        }
+    }
+
+    #[test]
+    fn a_locked_policy_forces_auto_memory_and_makes_the_toggle_read_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = environment(temp.path());
+        let mut listing = discover(temp.path(), &env);
+        apply_policy(&mut listing, Some(&auto_memory_policy(false, true)));
+
+        assert!(!listing.auto_memory.enabled);
+        assert!(!listing.auto_memory.can_toggle);
+        assert!(listing
+            .auto_memory
+            .enabled_source
+            .contains("managed policy"));
+        assert!(listing
+            .auto_memory
+            .read_only_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("locked by Example Corp"));
+        let row = listing
+            .rows()
+            .into_iter()
+            .find(|(_, row)| row.action == MemoryAction::ToggleAutoMemory)
+            .unwrap()
+            .1;
+        assert!(row.detail.contains("read-only"), "{}", row.detail);
+    }
+
+    #[test]
+    fn an_unlocked_policy_default_does_not_override_a_user_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = environment(temp.path());
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(
+            env.config_dir.join("settings.json"),
+            r#"{"autoMemoryEnabled":false}"#,
+        )
+        .unwrap();
+        let mut listing = discover(temp.path(), &env);
+        assert_eq!(listing.auto_memory.enabled_source, "user settings");
+        apply_policy(&mut listing, Some(&auto_memory_policy(true, false)));
+
+        assert!(!listing.auto_memory.enabled);
+        assert_eq!(listing.auto_memory.enabled_source, "user settings");
+        assert!(listing.auto_memory.can_toggle);
+    }
+
+    #[test]
+    fn an_unlocked_policy_default_applies_when_nothing_else_did() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = environment(temp.path());
+        let mut listing = discover(temp.path(), &env);
+        assert_eq!(listing.auto_memory.enabled_source, "default");
+        apply_policy(&mut listing, Some(&auto_memory_policy(false, false)));
+
+        assert!(!listing.auto_memory.enabled);
+        assert!(listing
+            .auto_memory
+            .enabled_source
+            .contains("managed policy default"));
+        assert!(listing.auto_memory.can_toggle);
+    }
+
+    #[test]
+    fn an_unlocked_policy_default_does_not_guess_over_malformed_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = environment(temp.path());
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(env.config_dir.join("settings.json"), "{").unwrap();
+        let mut listing = discover(temp.path(), &env);
+        assert_eq!(listing.auto_memory.enabled_source, "default");
+        assert!(!listing.auto_memory.can_toggle);
+
+        apply_policy(&mut listing, Some(&auto_memory_policy(false, false)));
+
+        assert_eq!(listing.auto_memory.enabled_source, "default");
+        assert!(!listing.auto_memory.can_toggle);
     }
 
     #[test]

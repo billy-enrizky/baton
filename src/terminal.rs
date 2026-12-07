@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Rows kept above the live screen so long output stays reachable.
 pub const TERMINAL_SCROLLBACK_LINES: usize = 2_000;
@@ -35,6 +35,10 @@ pub struct TerminalPane {
     scroll: usize,
     copy: Option<CopyCursor>,
     search: Option<SearchState>,
+    program: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
 }
 
 impl TerminalPane {
@@ -66,7 +70,29 @@ impl TerminalPane {
             scroll: 0,
             copy: None,
             search: None,
+            program: program.to_string(),
+            args: args.to_vec(),
+            cwd: cwd.to_path_buf(),
+            env: env.to_vec(),
         })
+    }
+
+    /// The directory this pane was started in.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// Starts the same command again in another directory. The caller keeps
+    /// this pane until the new one opens, so a failed restart loses nothing.
+    pub fn restart_at(&self, cwd: &Path) -> Result<Self> {
+        Self::open_with_env(
+            &self.program,
+            &self.args,
+            cwd,
+            &self.env,
+            self.cols,
+            self.rows,
+        )
     }
 
     /// Wakes a waiter when the pane's reader buffers output or the child closes.
@@ -613,6 +639,31 @@ mod tests {
         assert!(exit.success(), "{exit:?}");
         let text = rendered_text(&pane);
         assert!(text.contains("hello-pane"), "{text}");
+    }
+
+    #[test]
+    fn a_restarted_pane_keeps_its_command_and_changes_directory() {
+        let old = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        let old_path = old.path().canonicalize().unwrap();
+        let new_path = new.path().canonicalize().unwrap();
+        let (program, args) = sh("pwd; sleep 2");
+        let mut pane = TerminalPane::open(&program, &args, &old_path, 80, 10).unwrap();
+        pump_until(&mut pane, |pane| {
+            rendered_text(pane).contains(&old_path.to_string_lossy().to_string())
+        });
+        assert_eq!(pane.cwd(), old_path.as_path());
+
+        let mut restarted = pane.restart_at(&new_path).unwrap();
+        assert_eq!(restarted.cwd(), new_path.as_path());
+        pump_until(&mut restarted, |pane| {
+            rendered_text(pane).contains(&new_path.to_string_lossy().to_string())
+        });
+        let text = rendered_text(&restarted);
+        assert!(
+            text.contains(&new_path.to_string_lossy().to_string()),
+            "{text}"
+        );
     }
 
     #[test]

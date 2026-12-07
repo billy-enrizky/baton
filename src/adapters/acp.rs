@@ -1598,15 +1598,37 @@ impl BatonAdapter for AcpAdapter {
                     .request(&runtime, "session/resume", params.clone())
                     .await
                 {
-                    Ok(response) => response,
-                    Err(_) => self.request(&runtime, "session/load", params).await?,
+                    Ok(response) => Some(response),
+                    Err(_) => self.request(&runtime, "session/load", params).await.ok(),
                 };
-                remember_mode(
-                    &self.session_modes,
-                    &session.native_session_id,
-                    reported_mode_id(&resumed),
-                );
-                session.native_session_id
+                match resumed {
+                    Some(resumed) => {
+                        remember_mode(
+                            &self.session_modes,
+                            &session.native_session_id,
+                            reported_mode_id(&resumed),
+                        );
+                        session.native_session_id
+                    }
+                    None => {
+                        // The harness no longer holds this session. Start a new
+                        // one so the turn runs and the ProviderSession event
+                        // replaces the stored id.
+                        let params = json!({ "cwd": input.cwd.clone(), "mcpServers": [] });
+                        let created = self.request(&runtime, "session/new", params).await?;
+                        match created.get("sessionId").and_then(Value::as_str) {
+                            Some(session_id) => {
+                                remember_mode(
+                                    &self.session_modes,
+                                    session_id,
+                                    reported_mode_id(&created),
+                                );
+                                session_id.to_string()
+                            }
+                            None => anyhow::bail!("acp agent did not return a session id"),
+                        }
+                    }
+                }
             }
             None => {
                 let warm = runtime.warm_session.lock().await.take();

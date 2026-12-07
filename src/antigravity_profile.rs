@@ -455,8 +455,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let binary = dir.path().join("agy");
-        fs::write(&binary, script).unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let staging = dir.path().join("agy.staging");
+        fs::write(&staging, script).unwrap();
+        fs::set_permissions(&staging, fs::Permissions::from_mode(0o755)).unwrap();
+        // Rename so a concurrently forked child cannot inherit a write
+        // descriptor for the inode this test executes (ETXTBSY on Linux).
+        fs::rename(&staging, &binary).unwrap();
         (dir, binary)
     }
 

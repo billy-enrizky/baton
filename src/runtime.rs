@@ -1477,6 +1477,26 @@ fn role_prompt(home: &std::path::Path, role: &str) -> Result<String> {
     Ok(registry.get(id).prompt.clone())
 }
 
+/// A managed auto-memory setting is enforced for Claude turns Baton starts.
+/// The TUI shows the same precedence, so the row and the child environment do
+/// not disagree. Sessions started outside Baton are outside this control.
+fn auto_memory_policy_env(
+    policy: Option<&crate::policy::LoadedPolicy>,
+    cwd: &std::path::Path,
+    env: &crate::memory_files::MemoryEnvironment,
+) -> Option<(&'static str, &'static str)> {
+    let policy = policy?;
+    policy.setting_bool(crate::policy::SETTING_AUTO_MEMORY)?;
+    let mut state = crate::memory_files::auto_memory_state(cwd, env);
+    if !crate::memory_files::apply_policy_to_auto_memory(&mut state, Some(policy)) {
+        return None;
+    }
+    Some((
+        "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+        if state.enabled { "0" } else { "1" },
+    ))
+}
+
 async fn execute_turn(
     store: &SharedStore,
     home: &std::path::PathBuf,
@@ -1543,7 +1563,7 @@ async fn execute_turn(
     let adapter_index = adapter_index_for(&adapter_indices, &key)?;
 
     let config = resolve_config(home, std::path::Path::new(&cwd));
-    let (turn_profile, model, auth_env, agent_api_key) = match builtin {
+    let (turn_profile, model, mut auth_env, agent_api_key) = match builtin {
         Some(provider) => {
             let (stored_pin, session_profile) = {
                 let store = store.lock().unwrap();
@@ -1598,6 +1618,16 @@ async fn execute_turn(
             (None, model, Vec::new(), None)
         }
     };
+    if key.builtin() == Some(ProviderId::Claude) {
+        if let Some((name, value)) = auto_memory_policy_env(
+            managed_policy.as_ref(),
+            std::path::Path::new(&cwd),
+            &crate::memory_files::MemoryEnvironment::from_env(),
+        ) {
+            auth_env.retain(|(existing, _)| existing != name);
+            auth_env.push((name.to_string(), value.to_string()));
+        }
+    }
     let memories = store
         .lock()
         .unwrap()
@@ -6120,5 +6150,101 @@ mod tests {
         let messages = store.list_messages(&thread.id).unwrap();
         assert_eq!(messages[0].text, "■ bash sleep 99 (stopped)");
         assert_eq!(messages[1].text, "✓ edit src/lib.rs");
+    }
+
+    fn memory_policy(
+        root: &std::path::Path,
+        value: bool,
+        locked: bool,
+    ) -> crate::policy::LoadedPolicy {
+        let path = root.join(format!("memory-policy-{value}-{locked}.json"));
+        let policy = serde_json::json!({
+            "schemaVersion": 1,
+            "organization": "Example Corp",
+            "settings": {"autoMemory": {"value": value, "locked": locked}},
+            "limits": {}
+        });
+        std::fs::write(&path, policy.to_string()).unwrap();
+        crate::policy::load_from(&path).unwrap()
+    }
+
+    #[test]
+    fn a_locked_auto_memory_policy_controls_the_claude_turn_environment() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let env = crate::memory_files::MemoryEnvironment::for_test(
+            root.path().join("claude"),
+            root.path().join("codex"),
+            root.path().to_path_buf(),
+        );
+
+        assert_eq!(
+            auto_memory_policy_env(
+                Some(&memory_policy(root.path(), false, true)),
+                &project,
+                &env
+            ),
+            Some(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"))
+        );
+        assert_eq!(
+            auto_memory_policy_env(
+                Some(&memory_policy(root.path(), true, true)),
+                &project,
+                &env
+            ),
+            Some(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0"))
+        );
+    }
+
+    #[test]
+    fn an_unlocked_auto_memory_default_yields_to_a_user_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let claude = root.path().join("claude");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let env = crate::memory_files::MemoryEnvironment::for_test(
+            claude.clone(),
+            root.path().join("codex"),
+            root.path().to_path_buf(),
+        );
+        let policy = memory_policy(root.path(), false, false);
+
+        assert_eq!(
+            auto_memory_policy_env(Some(&policy), &project, &env),
+            Some(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"))
+        );
+
+        std::fs::write(
+            claude.join("settings.json"),
+            r#"{"autoMemoryEnabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(auto_memory_policy_env(Some(&policy), &project, &env), None);
+    }
+
+    #[test]
+    fn an_unlocked_auto_memory_default_does_not_guess_over_malformed_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let claude = root.path().join("claude");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("settings.json"), "{").unwrap();
+        let env = crate::memory_files::MemoryEnvironment::for_test(
+            claude,
+            root.path().join("codex"),
+            root.path().to_path_buf(),
+        );
+
+        assert_eq!(
+            auto_memory_policy_env(
+                Some(&memory_policy(root.path(), false, false)),
+                &project,
+                &env
+            ),
+            None
+        );
     }
 }

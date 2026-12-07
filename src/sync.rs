@@ -1300,6 +1300,42 @@ mod tests {
     }
 
     #[test]
+    fn skill_description_reads_a_next_line_scalar_but_not_a_sequence() {
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let scalar = claude.path().join("cli-flags");
+        std::fs::create_dir_all(&scalar).unwrap();
+        std::fs::write(
+            scalar.join("SKILL.md"),
+            "---\nname: cli-flags\ndescription:\n  --strict mode validates\n  schemas.\n---\nbody\n",
+        )
+        .unwrap();
+        let sequence = claude.path().join("listed");
+        std::fs::create_dir_all(&sequence).unwrap();
+        std::fs::write(
+            sequence.join("SKILL.md"),
+            "---\nname: listed\ndescription:\n  - item\n---\nbody\n",
+        )
+        .unwrap();
+
+        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skill = skills
+            .iter()
+            .find(|skill| skill.name == "cli-flags")
+            .unwrap();
+        assert_eq!(
+            skill.description.as_deref(),
+            Some("--strict mode validates schemas.")
+        );
+        assert!(skills
+            .iter()
+            .find(|skill| skill.name == "listed")
+            .unwrap()
+            .description
+            .is_none());
+    }
+
+    #[test]
     fn skill_description_reads_a_folded_or_literal_block() {
         let claude = tempfile::tempdir().unwrap();
         let codex = tempfile::tempdir().unwrap();

@@ -45,7 +45,7 @@ Checkpoints are refs under `refs/baton/checkpoints/` in your repository, not fil
 
 Each harness keeps its own native session for a Baton thread. Later turns send only the new message, which keeps the harness prompt cache warm.
 
-When you switch to a harness that has no native session for this thread, Baton builds a handoff from the prior messages and the working tree. The handoff has a 24,000-character budget. A preview shows the exact payload before it leaves the thread, and you can send it, skip the handoff, or cancel.
+When you switch to a harness that has no native session for this thread, Baton builds a handoff from the prior messages and the working tree. The handoff has a 24,000-character budget. A preview shows the exact payload before it leaves the thread, and you can send it, skip the handoff, or cancel. If the same harness lost its native session, for example after a move or sign-out, the next turn sends at once and Baton builds the same redacted handoff without a preview.
 
 `/fork --native` forks the harness's own session when the harness supports it. Codex and OpenCode support this.
 

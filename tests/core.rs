@@ -4596,6 +4596,60 @@ fn secret_check_reports_sources_without_printing_values() {
     assert_eq!(codex["key_variable"], "BATON_TEST_SECRET_CLI_KEY");
 }
 
+#[cfg(unix)]
+#[test]
+fn secret_check_reports_a_keychain_source_without_printing_the_value() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let claude = home.path().join("claude");
+    let codex = home.path().join("codex");
+    std::fs::create_dir_all(&claude).unwrap();
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        r#"{"codex":{"mode":"api","apiKeyKeychain":"cli-keychain-test","apiKeyEnv":"BATON_TEST_ABSENT_CLI_KEYCHAIN_KEY"}}"#,
+    )
+    .unwrap();
+    let security = home.path().join("security");
+    std::fs::write(
+        &security,
+        "#!/bin/sh\nif [ \"$1\" = \"find-generic-password\" ]; then printf '%s' 'keychain-secret-value'; exit 0; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&security, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["secret", "check", "--json"])
+        .env("BATON_HOME", home.path())
+        .env("CLAUDE_CONFIG_DIR", &claude)
+        .env("CODEX_HOME", &codex)
+        .env("BATON_KEYCHAIN_COMMAND", &security)
+        .env("BATON_KEYCHAIN_KIND", "security")
+        .env_remove("BATON_TEST_ABSENT_CLI_KEYCHAIN_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains("keychain-secret-value"),
+        "the report must never print the key: {stdout}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let codex = value["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["provider"] == "codex")
+        .expect("codex row");
+    assert_eq!(codex["key_source"], "keychain");
+    assert_eq!(codex["key_present"], true);
+}
+
 fn usage_row(
     thread_id: &str,
     turn: i64,

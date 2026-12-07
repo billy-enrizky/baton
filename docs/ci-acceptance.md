@@ -86,7 +86,7 @@ The first real code pull request after the shard change, run [47592630854](https
 - A larger GitHub-hosted runner. The standard `ubuntu-24.04` runner is the current floor; a larger runner would shorten the compile and queue path but adds a per-minute bill and is not enabled.
 - 1Password or another external secret provider for the secrets row. It needs an account and a service-account token.
 - Linear issue import. It needs a Linear API key and workspace access.
-- MCP OAuth discovery and keychain storage. It needs provider registration and a platform keychain.
+- MCP OAuth discovery and MCP token keychain storage. The API-key keychain backend now exists; OAuth still needs provider registration.
 - Real-provider turns for the remaining harness matrix. They spend model tokens; the current probes use scripted harnesses where possible.
 
 

@@ -22,6 +22,7 @@ pub mod handoff;
 pub mod harness_config;
 pub mod host;
 pub mod inbox;
+pub mod keychain;
 pub mod keymap;
 pub mod mcp;
 pub mod memory;

@@ -44,7 +44,7 @@ Choosing subscription saves the mode and starts the harness's own browser sign-i
 | OpenCode | `OPENCODE_API_KEY` |
 | Antigravity | `GEMINI_API_KEY` |
 
-Choosing API opens an interactive source picker with `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`. A source that the harness cannot use stays visible with the reason. The next screen collects the key, region, profile, or endpoint the recipe needs, and the key stays masked. Baton writes the mode only after the form completes.
+Choosing API opens an interactive source picker with `direct API key`, `Amazon Bedrock`, `Vercel AI Gateway`, `Azure OpenAI`, and `third-party endpoint`. A source that the harness cannot use stays visible with the reason. The next screen collects the key, region, profile, or endpoint the recipe needs, and the key stays masked. Baton saves the key in the OS keychain when one is available, such as macOS Keychain or Linux Secret Service, and writes only an account reference to the config file. If the keychain is unavailable, the key stays inline with a notice. Baton writes the mode only after the form completes.
 
 A missing key keeps the picker open with the exact variable name. `/auth` stays readable while a turn runs, and a mode change waits until the turn or orchestration ends.
 

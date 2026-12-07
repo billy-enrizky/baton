@@ -92,7 +92,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
-| Subscription sign-in from `/auth` | `scripts/auth_login_probe.py` | zero, uses a fake harness binary |
+| Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |
 | Remote exec over SSH | `scripts/ssh_exec_probe.py` | zero, starts a temporary local sshd and a fake remote Baton |
 | Remote worktree commands | `scripts/ssh_exec_probe.py` | zero, forwards list, create, and clean to the remote Baton |
 | Managed worktree report (`/worktrees`) | `scripts/worktrees_report_probe.py` | zero, seeds one managed folder and drives the real TUI |

@@ -178,8 +178,16 @@ fn owner_running(row: &ProviderProcessRow) -> bool {
 
 pub fn probe(row: &ProviderProcessRow) -> ProcessState {
     let alive = pid_alive(row.pid);
-    let command = command_line(row.pid);
-    let process_start = process_start(row.pid);
+    // One process-table sample keeps the command and start time from
+    // disagreeing if the process table is slow or the row is being observed
+    // while the child exits.
+    let identity = identity(row.pid);
+    let command = identity
+        .as_ref()
+        .and_then(|identity| identity.command.clone());
+    let process_start = identity
+        .as_ref()
+        .and_then(|identity| identity.start.clone());
     ProcessState {
         alive,
         owner_running: owner_running(row),
@@ -1080,15 +1088,16 @@ mod tests {
         // can miss it for a moment; the row is kept, not killed, so wait for
         // the stable observation instead of asserting on one query.
         let mut state = probe(&row);
-        for _ in 0..50 {
+        for _ in 0..100 {
             if state.command_matches {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(25));
             state = probe(&row);
         }
 
         assert!(state.alive);
+        assert!(state.process_start.is_some());
         assert!(state.command_matches);
         assert!(!state.start_matches, "a missing start is not an identity match");
         let _ = child.0.try_wait();

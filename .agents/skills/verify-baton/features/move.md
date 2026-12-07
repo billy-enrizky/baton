@@ -6,7 +6,7 @@
 - `/move` with no argument prints `use /move <path>`. Completion after `/move ` offers recent project roots.
 - A running turn or orchestration refuses the move and leaves the cwd unchanged.
 - The move never runs a git command, so a staged file in the old working tree stays staged.
-- No CLI move command exists; this is a TUI thread action.
+- `baton move <path>` moves the thread selected by global `-t/--thread`, or the newest thread in the current `-C` directory. It accepts the same path rules, refuses open work and invalid paths, clears sessions, and supports `--json` schema 1 with `thread_id`, `cwd`, and `cleared_sessions`.
 
 ## How to get to it (user POV)
 Open a thread, type `/move /path/to/project`, and press Enter. The banner and status show the new cwd; the notice reports how many stored sessions were cleared.
@@ -18,6 +18,8 @@ uv run --no-project python scripts/move_probe.py --binary target/debug/baton
 ```
 
 The probe seeds a stored thread with codex and claude sessions, stages a file in the old git repo, drives `/move` in the real TUI, and checks the stored cwd, zero sessions, and the staged file.
+
+For the CLI surface, run `cargo test --test move_cli`; it covers JSON, newest-thread fallback, open work, missing thread/path, non-directory, and human output.
 
 ## Gotchas
 - macOS canonicalizes `/var` to `/private/var`; compare canonical paths in tests and probes.

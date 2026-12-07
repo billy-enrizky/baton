@@ -299,6 +299,7 @@ baton grant revoke <id> [--json]
 baton audit list [--limit N] [--json]
 baton checkpoints <thread-id>
 baton queue [-t id] [--clear] [--json]
+baton move <path> [-t id] [--json]
 baton schedule add --thread <id> --cron "<minute hour day month weekday>" --prompt "..." [--json]
 baton schedule list [--json]
 baton schedule remove <id> [--json]
@@ -315,6 +316,8 @@ baton bench startup [--json] [--repeat N]
 baton completions <shell>
 baton update
 ```
+
+`baton move <path>` moves the thread selected by the global `-t/--thread` flag, or the newest thread in the current directory when the flag is absent. The path must be an existing directory; Baton canonicalizes it before storing. The command refuses a thread with open work, a missing thread, and a missing or non-directory path, and it clears every stored native provider session for the moved thread. `--json` emits schema version 1 with `thread_id`, `cwd`, and `cleared_sessions`.
 
 `baton registry` searches the public ACP Registry for an agent. It reads at most 1 MiB, requires HTTPS except for a localhost test URL, accepts at most 512 agents, and refuses a package that does not name an exact version. `npx` and `uvx` entries show the exact command Baton would run. `--json` reports `id`, `name`, `version`, `description`, `distribution`, `importable`, `problem`, `command`, `args`, and `env`.
 

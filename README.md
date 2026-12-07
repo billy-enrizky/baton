@@ -386,7 +386,7 @@ Most commands open a picker instead of requiring memorized syntax. Pickers show 
 
 ### 6.4 Transcript
 
-The transcript streams Markdown with tables, aligned columns, tinted diffs, and one row per tool call. Running tools show a status; completed and failed tools keep their result. A diff longer than twelve rows collapses to a preview with `… N more lines | ctrl+t expand`, and a multi-file change keeps every file's path and counts in that preview; Ctrl+T expands every long diff inline and changes the hint to `ctrl+t collapse`. Long diff rows wrap at the terminal width.
+The transcript streams Markdown with reflowed prose, labeled code blocks, tables, aligned columns, tinted diffs, and one row per tool call. Soft line breaks inside a paragraph are joined and wrapped to the terminal width; a fenced code block names its language and fills a tinted band. User prompts use a `›` gutter, an assistant identity row appears once per response, and a link whose label equals its destination is shown once. Running tools show a status; completed and failed tools keep their result. A diff longer than twelve rows collapses to a preview with `… N more lines | ctrl+t expand`, and a multi-file change keeps every file's path and counts in that preview; Ctrl+T expands every long diff inline and changes the hint to `ctrl+t collapse`. Long diff rows wrap at the terminal width.
 
 ### 6.5 Keyboard
 

@@ -11,8 +11,12 @@ infer a current number from a historical table.
   `needs.windows.result`. The formal admission model now includes `windows`
   and its six mutants still fail as expected; the required check is the
   enforcement for a failed job.
-- Windows now fails when apt cannot install `gcc-mingw-w64-x86-64`; the job
-  no longer reports a green run for a target it did not check.
+- The Windows cross-check no longer uses `apt`. It downloads a pinned Zig
+  0.13.0 toolchain, verifies its SHA-256, wraps `zig cc -target
+  x86_64-windows-gnu` as `x86_64-w64-mingw32-gcc`, sets the target-specific
+  `CC`, `AR`, and linker variables, and adds the Rust target. The step still
+  runs `cargo check --locked --target x86_64-pc-windows-gnu` under `budget.sh`
+  and still fails closed.
 - The 2026-11-24 p50/p95 table is historical. The post-change window is now
   measured below: 42 successful code PR runs after the integration split have a
   75.0-second p50 and an 82.9-second p95. The code p50 target under 60 seconds
@@ -50,6 +54,28 @@ A new matrix key is cold until main saves its cache, so the first main push paid
 Five warm pull requests measured the split: [47718503828](https://github.com/billy-enrizky/baton/actions/runs/47718503828), [47718791014](https://github.com/billy-enrizky/baton/actions/runs/47718791014), [47718977272](https://github.com/billy-enrizky/baton/actions/runs/47718977272), [47722752950](https://github.com/billy-enrizky/baton/actions/runs/47722752950), and [47726461807](https://github.com/billy-enrizky/baton/actions/runs/47726461807). They finished in 69, 75, 68, 74, and 78 seconds, a 74-second median against the 73-second pre-split median. Their longest integration shard was 44, 47, 52, 52, and 49 seconds, a 49-second median against the 51-second single job. The library shards were the longest job in three runs at 56 to 57 seconds.
 
 Decision: keep the split. The five-run integration median is 49 seconds, below the 51-second single-job baseline, so the integration targets have left the critical path. The whole-run median did not improve, 74 against 73, because the tail moved to the four library shards and the fixed job setup; the split is kept for the integration stage and as the base for the next lever, not for a whole-run win. The 65-second whole run and the one-minute median remain open. The remaining no-spend tail is the library shard compile, about 20 seconds per shard in front of a 5-second run, plus the fixed job setup. A larger runner stays the listed spend item, and a crate split that lets a shard compile less than the whole TUI is the structural alternative.
+
+## 2026-12-07 Zig-based Windows cross-check
+
+Main run [47891525716](https://github.com/billy-enrizky/baton/actions/runs/47891525716)
+failed the required Windows job on the v0.4.101 commit because two bounded
+`apt-get` attempts could not install `gcc-mingw-w64-x86-64`. A rerun of the same
+job passed, which proves the failure was the Ubuntu mirror path, not the code.
+The successful rerun spent 3 minutes 19 seconds in the compiler step and 9
+seconds in the cross-check, for a 3 minute 55 second job.
+
+The replacement removes `apt` entirely. It downloads Zig 0.13.0 from
+`ziglang.org`, checks the pinned SHA-256, creates a `x86_64-w64-mingw32-gcc`
+wrapper that strips the Rust triple that cc-rs adds, sets
+`CC_x86_64_pc_windows_gnu`, `AR_x86_64_pc_windows_gnu`, `RANLIB_x86_64_pc_windows_gnu`,
+and `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER`, then adds the Rust target.
+
+Dispatch run [47898513306](https://github.com/billy-enrizky/baton/actions/runs/47898513306)
+passed every job with the new step. The compiler step took 58 seconds and the
+cross-check 25 seconds, for a 1 minute 58 second job. That is 1 minute 57
+seconds faster than the apt rerun and removes the mirror failure mode. The
+dispatch is the whole-workflow proof because the Selection guard requires an
+explicit owner approval for a workflow change.
 
 ## 2026-12-07 post-change pull-request window
 

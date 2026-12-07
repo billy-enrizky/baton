@@ -62,7 +62,49 @@ fn parse_value(first: &str, following: &[&str]) -> Option<String> {
     if first.starts_with('>') || first.starts_with('|') {
         return block_value(following, first.starts_with('>'));
     }
-    let mut text = scalar_value(first)?;
+    if first.is_empty() {
+        return next_line_value(following);
+    }
+    Some(append_continuations(scalar_value(first)?, following))
+}
+
+/// A value that starts on the line after the key. A sequence or a mapping is
+/// not the scalar this key needs, so it yields no value instead of its text.
+fn next_line_value(following: &[&str]) -> Option<String> {
+    let start = following.iter().position(|line| !line.trim().is_empty())?;
+    let first = following[start];
+    if !first.starts_with(' ') && !first.starts_with('\t') {
+        return None;
+    }
+    let value = first.trim();
+    if value.starts_with('#') {
+        return None;
+    }
+    if value == "-" || value.starts_with("- ") || value.starts_with("-\t") {
+        return None;
+    }
+    if value.starts_with('>') || value.starts_with('|') {
+        return block_value(&following[start + 1..], value.starts_with('>'));
+    }
+    if is_mapping_line(value) {
+        return None;
+    }
+    Some(append_continuations(
+        scalar_value(value)?,
+        &following[start + 1..],
+    ))
+}
+
+fn is_mapping_line(value: &str) -> bool {
+    let Some((key, rest)) = value.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && !key.chars().any(char::is_whitespace)
+        && (rest.is_empty() || rest.starts_with(' '))
+}
+
+fn append_continuations(mut text: String, following: &[&str]) -> String {
     let mut continued = Vec::new();
     for line in following {
         if line.trim().is_empty() {
@@ -88,7 +130,7 @@ fn parse_value(first: &str, following: &[&str]) -> Option<String> {
         text.push(' ');
         text.push_str(&joined);
     }
-    Some(text)
+    text
 }
 
 fn block_value(following: &[&str], folded: bool) -> Option<String> {
@@ -225,6 +267,53 @@ mod tests {
         let plain = ["description: First line", "  second line", "name: next"];
         assert_eq!(
             value_from_lines(&plain, "description").as_deref(),
+            Some("First line second line")
+        );
+    }
+
+    #[test]
+    fn a_next_line_scalar_is_read() {
+        let lines = [
+            "name: cli-flags",
+            "description:",
+            "  --strict mode validates",
+            "  schemas.",
+            "body: ignored",
+        ];
+        assert_eq!(
+            value_from_lines(&lines, "description").as_deref(),
+            Some("--strict mode validates schemas.")
+        );
+        let quoted = ["description:", "  \"Ship #1\""];
+        assert_eq!(
+            value_from_lines(&quoted, "description").as_deref(),
+            Some("Ship #1")
+        );
+        let stopped = ["description:", "  only this", "name: next"];
+        assert_eq!(
+            value_from_lines(&stopped, "description").as_deref(),
+            Some("only this")
+        );
+    }
+
+    #[test]
+    fn a_next_line_sequence_mapping_or_comment_is_not_a_scalar() {
+        let cases = [
+            vec!["description:", "  - item"],
+            vec!["description:", "  -"],
+            vec!["description:", "  key: value"],
+            vec!["description:", "  # only a comment"],
+        ];
+        for lines in cases {
+            assert_eq!(value_from_lines(&lines, "description"), None, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_next_line_block_indicator_is_read() {
+        let folded = ["description:", "  >", "  First line", "  second line"];
+        assert_eq!(
+            value_from_lines(&folded, "description").as_deref(),
             Some("First line second line")
         );
     }

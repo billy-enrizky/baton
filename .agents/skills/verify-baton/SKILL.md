@@ -101,6 +101,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Remote TUI over SSH | `scripts/ssh_chat_probe.py` | zero, local sshd and the real TUI on both ends |
 | Configured agent add | `scripts/provider_add_probe.py` | zero, fake ACP server and two TUI starts |
 | Interactive API credential recipes | `scripts/auth_api_probe.py` | zero, drives the real picker and checks `config.json` |
+| Per-harness usage guidance in `/limits` | `scripts/limits_guidance_probe.py` | zero, fake Grok binary and an isolated home |
 | Managed policy locked settings | `scripts/policy_settings_probe.py` | zero, drives `/settings` and `/status` under a policy |
 | Managed policy provider allowlist | `scripts/policy_provider_probe.py` | zero, drives `/switch` and `/multi` under a policy |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |

@@ -123,11 +123,12 @@ An entry starts an ACP server under a name you choose. The name may not shadow a
 
 A key resolves in this order:
 
-1. `~/.baton/config.json`.
-2. The harness's own settings.
-3. The environment variable.
+1. The OS keychain, when the entry names an `apiKeyKeychain` account.
+2. The inline `apiKey` in `~/.baton/config.json`.
+3. The harness's own settings.
+4. The environment variable.
 
-`baton secret check` names the winning source and active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
+A key saved from `/auth` goes to the OS keychain when one is available and the provider entry keeps only an `apiKeyKeychain` account reference. If the keychain is unavailable, the key stays inline. `baton secret check` names the winning source, including `keychain`, and the active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
 
 ## Permission modes
 

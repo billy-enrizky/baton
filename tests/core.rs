@@ -2796,6 +2796,62 @@ fn store_provider_sessions_per_provider() {
 }
 
 #[test]
+fn store_clears_every_provider_session_for_one_provider() {
+    let store = BatonStore::memory().unwrap();
+    let new_thread = |title: &str| {
+        store
+            .create_thread(NewThread {
+                title: title.into(),
+                cwd: "/tmp/x".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap()
+    };
+    let first = new_thread("one");
+    let second = new_thread("two");
+    store
+        .upsert_provider_session(&first.id, ProviderId::Codex, "codex-1", None, None)
+        .unwrap();
+    store
+        .upsert_provider_session(&second.id, ProviderId::Codex, "codex-2", None, None)
+        .unwrap();
+    store
+        .upsert_provider_session(&first.id, ProviderId::Claude, "claude-1", None, None)
+        .unwrap();
+
+    assert_eq!(
+        store
+            .clear_provider_sessions_for_provider(ProviderId::Codex)
+            .unwrap(),
+        2,
+        "every row for the signed-out provider is gone"
+    );
+    assert!(store
+        .get_provider_session(&first.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
+    assert!(store
+        .get_provider_session(&second.id, ProviderId::Codex)
+        .unwrap()
+        .is_none());
+    assert!(
+        store
+            .get_provider_session(&first.id, ProviderId::Claude)
+            .unwrap()
+            .is_some(),
+        "other providers keep their sessions"
+    );
+    assert_eq!(
+        store
+            .clear_provider_sessions_for_provider(ProviderId::Codex)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
 fn role_pin_refuses_a_thread_with_turns_at_the_write() {
     let store = BatonStore::memory().unwrap();
     let thread = store

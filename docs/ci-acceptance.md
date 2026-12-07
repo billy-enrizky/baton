@@ -30,9 +30,11 @@ infer a current number from a historical table.
   Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
   `lib-1` through `lib-4`; it never runs. The cache paragraph below is
   historical.
-- Open gaps: the code p50 is 75.0 seconds against the 60-second target; the
-  crate-split implementation contract is the remaining no-spend lever. The
-  historical status/cache cleanup also remains.
+- Open gaps: the latest 21 successful code pull requests measure a 82.0-second
+  p50 and a 100.0-second p95. The 60-second p50 is still missed. The core-only
+  crate split was measured and rejected: it does not shorten the TUI harness
+  compile. A TUI-test split or a larger runner remains. The historical
+  status/cache cleanup also remains.
 
 ## 2026-12-06 Integration shard split
 
@@ -54,6 +56,34 @@ A new matrix key is cold until main saves its cache, so the first main push paid
 Five warm pull requests measured the split: [47718503828](https://github.com/billy-enrizky/baton/actions/runs/47718503828), [47718791014](https://github.com/billy-enrizky/baton/actions/runs/47718791014), [47718977272](https://github.com/billy-enrizky/baton/actions/runs/47718977272), [47722752950](https://github.com/billy-enrizky/baton/actions/runs/47722752950), and [47726461807](https://github.com/billy-enrizky/baton/actions/runs/47726461807). They finished in 69, 75, 68, 74, and 78 seconds, a 74-second median against the 73-second pre-split median. Their longest integration shard was 44, 47, 52, 52, and 49 seconds, a 49-second median against the 51-second single job. The library shards were the longest job in three runs at 56 to 57 seconds.
 
 Decision: keep the split. The five-run integration median is 49 seconds, below the 51-second single-job baseline, so the integration targets have left the critical path. The whole-run median did not improve, 74 against 73, because the tail moved to the four library shards and the fixed job setup; the split is kept for the integration stage and as the base for the next lever, not for a whole-run win. The 65-second whole run and the one-minute median remain open. The remaining no-spend tail is the library shard compile, about 20 seconds per shard in front of a 5-second run, plus the fixed job setup. A larger runner stays the listed spend item, and a crate split that lets a shard compile less than the whole TUI is the structural alternative.
+
+## 2026-12-07 Core-only crate split, rejected
+
+The prototype moved 66 non-TUI modules into a `baton-core` crate and kept
+`tui` and `terminal` in the root package. The root re-exported the core
+modules, so `crate::store` and the other paths stayed valid. A temporary
+workflow dispatch compiled and listed each harness on a standard
+`ubuntu-24.04` runner.
+
+| Probe | Cold compile | Warm compile | Warm list |
+|---|---:|---:|---:|
+| TUI harness (`-p baton --lib`) | 59.74s | 22.15s | 0.18s |
+| Core harness (`-p baton-core --lib`) | 47.72s | 22.04s | 0.18s |
+
+Runs: cold `47901168441`, warm `47901854274`.
+
+The current monolithic warm test compile is about 23 seconds. The split moves
+the core test module out of the TUI harness, but the TUI test module remains
+the bulk of the compile, so the TUI harness is still 22 seconds. A TUI job
+would spend about 26 seconds in setup, 22 compiling, 4 running, and 2 on
+inventory: about 54 seconds against the current 58 to 60. The whole-run p50
+would move from about 82 seconds to about 78, not under 60.
+
+Decision: reject the core-only split. The next no-spend candidate is a split
+that removes the TUI test module itself, but every test crate still compiles
+the TUI library as a serial dependency, so the win is unproven. A larger
+runner remains the measured lever and stays an explicit spend item. The
+prototype branch was deleted after the measurement.
 
 ## 2026-12-07 Zig-based Windows cross-check
 

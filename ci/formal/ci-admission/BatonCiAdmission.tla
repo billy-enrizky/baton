@@ -20,7 +20,8 @@ vars == <<event, selected, started, result, skipCause, verify, commandsMatch>>
 
 SelectedFor(e) ==
   [g \in Gates |->
-    CASE e = "unknown" -> ~UnknownSelectsNone
+    CASE g = "windows" -> e # "pull_request"
+      [] e = "unknown" -> ~UnknownSelectsNone
       [] e = "merge_group" -> ~MergeUsesSelection
       [] OTHER -> TRUE]
 

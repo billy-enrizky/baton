@@ -626,6 +626,14 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Move a thread to another working directory
+    Move {
+        /// Existing directory to move the thread to
+        path: String,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
     /// Check provider binaries, configs, database, and tracked processes
     Doctor {
         /// Emit a JSON object instead of lines

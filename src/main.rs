@@ -3829,6 +3829,78 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
+        cli::Commands::Move { path, json } => {
+            let requested = {
+                let requested = Path::new(&path);
+                if requested.is_absolute() {
+                    requested.to_path_buf()
+                } else {
+                    cwd.join(requested)
+                }
+            };
+            if !requested.exists() {
+                anyhow::bail!("move target does not exist: {}", requested.display());
+            }
+            if !requested.is_dir() {
+                anyhow::bail!("move target is not a directory: {}", requested.display());
+            }
+            let target = requested.canonicalize().map_err(|error| {
+                anyhow::anyhow!("cannot resolve {}: {error}", requested.display())
+            })?;
+            let store = open_store(None)?;
+            let thread = match cli.thread.as_deref() {
+                Some(thread_id) => resolve_thread(&store, thread_id)?,
+                None => store
+                    .list_threads_for_path(&cwd)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no thread in this directory yet; start one or pass --thread"
+                        )
+                    })?,
+            };
+            if let Some(work) = store.thread_open_work(&thread.id)? {
+                anyhow::bail!(
+                    "cannot move thread {}: {}",
+                    &thread.id[..8.min(thread.id.len())],
+                    store::SubmitRefused(work)
+                );
+            }
+            let current = Path::new(&thread.cwd)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(&thread.cwd));
+            if target == current {
+                anyhow::bail!("thread is already in {}", target.display());
+            }
+            let target = target.to_string_lossy().to_string();
+            let cleared = store.move_thread_cwd(&thread.id, &target)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": status::SCHEMA_VERSION,
+                        "thread_id": &thread.id,
+                        "cwd": &target,
+                        "cleared_sessions": cleared,
+                    }))?
+                );
+            } else {
+                println!(
+                    "thread: {} {}",
+                    &thread.id[..8.min(thread.id.len())],
+                    thread.title
+                );
+                println!("moved to {target}");
+                let sessions = if cleared == 1 {
+                    "provider session"
+                } else {
+                    "provider sessions"
+                };
+                println!("cleared {cleared} {sessions}");
+            }
+            Ok(())
+        }
         cli::Commands::Status { thread_id, json } => {
             let store = open_store(None)?;
             let thread = match thread_id.as_deref().or(cli.thread.as_deref()) {

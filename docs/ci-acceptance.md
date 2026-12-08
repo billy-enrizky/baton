@@ -1,8 +1,24 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-07. Sections dated before this status are historical.
+Status of record: 2026-12-08. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-08 PR 932, PR 933, and main 0.4.119 timing
+
+PR 932 completed `Verify` 73 seconds after its first check started. Its
+longest jobs were `Test (lib-3)` at 60 seconds, `Test (lib-1)` at 57 seconds,
+`Test (lib-4)` at 57 seconds, `Check` at 42 seconds, `Build` at 49 seconds, and
+the two integration shards at 34 and 37 seconds. Main run 48052029638 finished
+in 78 seconds. Release PR 933 finished in 85 seconds, with `Test (lib-2)` at 69
+seconds as the tail.
+
+Release run 48052446232 published five archives and `SHA256SUMS` in 8m33s. The
+macOS x86_64 job was the tail at 7m53s because of runner queue capacity, not a
+build regression.
+
+The one-minute p50 target is still open. No retry, skipped gate, or weakened
+check was added.
 
 ## 2026-12-08 PR 929 and main 0.4.118 timing
 

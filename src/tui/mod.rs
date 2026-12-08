@@ -159,7 +159,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "set model for this thread"),
     (
         "/image",
-        "attach a local image to the next Codex prompt: /image <path> | /image clear",
+        "attach a local image to the next Codex or Claude prompt: /image <path> | /image clear",
     ),
     (
         "/effort",
@@ -16435,7 +16435,7 @@ fn dispatch_message_with_drain(
     {
         if !image_attachments_allowed(state) {
             state.notice = Some(
-                "image attachments are supported on a Codex single-harness thread for now".into(),
+                "image attachments are supported on a Codex or Claude single-harness thread".into(),
             );
             return;
         }
@@ -18445,16 +18445,19 @@ fn start_draft_thread(
     remember_open_thread(state, &thread);
 }
 
-/// Image attachments are a Codex single-harness feature for now.
+/// Claude and Codex accept image bytes on their single-harness turn paths.
 fn image_attachments_allowed(state: &TuiState) -> bool {
     state.thread.session_mode == SessionMode::Single
-        && state.thread.current_provider == ProviderId::Codex
+        && matches!(
+            state.thread.current_provider,
+            ProviderId::Codex | ProviderId::Claude
+        )
 }
 
 fn open_image_picker(state: &mut TuiState) {
     if !image_attachments_allowed(state) {
         state.notice =
-            Some("image attachments are supported on a Codex single-harness thread for now".into());
+            Some("image attachments are supported on a Codex or Claude single-harness thread".into());
         return;
     }
     let root = std::path::Path::new(&state.thread.cwd);
@@ -19750,7 +19753,7 @@ fn handle_command(
             }
             if !image_attachments_allowed(state) {
                 state.notice = Some(
-                    "image attachments are supported on a Codex single-harness thread for now"
+                    "image attachments are supported on a Codex or Claude single-harness thread"
                         .into(),
                 );
                 return;
@@ -42777,11 +42780,35 @@ JSON
     }
 
     #[test]
-    fn image_command_refuses_a_non_codex_thread() {
+    fn image_command_stages_a_claude_attachment() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.current_provider = ProviderId::Claude;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image {}", image.display()),
+        );
+        assert_eq!(state.pending_images, vec![image]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("image attached"));
+    }
+
+    #[test]
+    fn image_command_refuses_an_unsupported_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Grok;
         state.thread.session_mode = SessionMode::Single;
         let image = home.path().join("shot.png");
         std::fs::write(&image, b"png").unwrap();
@@ -42797,7 +42824,7 @@ JSON
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("Codex single-harness"));
+            .contains("Codex or Claude single-harness"));
     }
 
     #[test]

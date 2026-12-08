@@ -236,6 +236,35 @@ impl ClaudeAdapter {
     }
 
     pub const CONVERSATION_NOT_FOUND: &'static str = "No conversation found with session ID:";
+    fn user_message(prompt: &str) -> Result<Value> {
+        let (text, images) = crate::attachments::split_image_markers(prompt);
+        let mut content = Vec::new();
+        if !text.is_empty() {
+            content.push(json!({ "type": "text", "text": text }));
+        }
+        for path in images {
+            let (media_type, data) = crate::attachments::read_image_base64(&path)?;
+            content.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": media_type,
+                    "data": data
+                }
+            }));
+        }
+        if content.is_empty() {
+            content.push(json!({ "type": "text", "text": "" }));
+        }
+        Ok(json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": content
+            }
+        }))
+    }
+
 
     pub fn command_args(input: &TurnStartInput, session: Option<&NativeSessionRef>) -> Vec<String> {
         let mut args = vec![
@@ -597,6 +626,7 @@ impl BatonAdapter for ClaudeAdapter {
     ) -> Result<()> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let user_message = Self::user_message(&input.prompt)?;
         let thread_id = input.thread_id.clone();
         let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
         let writer_handle = self.writer.clone();
@@ -609,13 +639,6 @@ impl BatonAdapter for ClaudeAdapter {
         });
         self.lifecycle.turn_running(&input.thread_id);
         let writer = writer_handle;
-        let user_message = json!({
-            "type": "user",
-            "message": {
-                "role": "user",
-                "content": [ { "type": "text", "text": input.prompt } ]
-            }
-        });
         if let Err(error) = write_value(&writer, &user_message).await {
             *self.active_turn.lock().await = None;
             let mut guard = self.writer.lock().await;
@@ -1080,6 +1103,33 @@ mod tests {
             context_window_from_model_usage(Some(&serde_json::json!({ "a": {} }))),
             None
         );
+    }
+
+    #[test]
+    fn image_markers_become_base64_image_blocks() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let prompt = format!(
+            "describe this\n{}",
+            crate::attachments::image_marker(&image)
+        );
+        let message = ClaudeAdapter::user_message(&prompt).unwrap();
+        let content = message["message"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "describe this");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "cG5n");
+        assert!(!message.to_string().contains("[image: "));
+
+        let image_only =
+            ClaudeAdapter::user_message(&crate::attachments::image_marker(&image)).unwrap();
+        let content = image_only["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "image");
+        assert!(ClaudeAdapter::user_message("[image: /missing.png]").is_err());
     }
 
     #[test]

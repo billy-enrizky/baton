@@ -122,7 +122,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |
 | GitLab merge request checks, review, and merge | `scripts/gitlab_lifecycle_probe.py` | zero, fake `glab`, real `/git checks`, `/git review approve`, and `/git merge squash` |
-| Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks the assistant body gutter, word-boundary wrapping, a whole long word, hanging list continuations, heading levels, checkboxes, link folding, and code language/body |
+| Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks the assistant body gutter, word-boundary wrapping, a whole long word, hanging list continuations, heading levels, checkboxes, table inline markup and full-width characters, link folding, and code language/body |
 | Narrow table records | `scripts/table_records_probe.py` | zero, fake Claude harness at 36 columns; checks a six-column table becomes labeled records, keeps every value, hides raw pipes and the grid separator, and leaves following prose intact |
 | Read-only file preview | `scripts/file_preview_probe.py` | zero, drives `/preview README.md`, PageDown, End, Esc, and `/files` Ctrl+P; checks the numbered snapshot, scrolling, the picker entry, and unchanged thread and message counts |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |

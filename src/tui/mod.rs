@@ -32312,6 +32312,74 @@ fn draw_secondary_diff(frame: &mut ratatui::Frame, state: &TuiState, area: Rect,
 /// The status bar costs one small resource read per interval, never per draw.
 const HOST_PRESSURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Replaces only a leading home directory. A plain `str::replace` would rewrite
+/// a path segment in the middle and would corrupt the text when `HOME` is empty.
+fn display_path(path: &str, home: &str) -> String {
+    if home.is_empty() {
+        return path.to_string();
+    }
+    if path == home {
+        return "~".to_string();
+    }
+    match path.strip_prefix(home) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+fn elide_end(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+fn elide_middle(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let keep = max - 1;
+    let head = keep / 2;
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - tail..].iter());
+    out
+}
+
+/// Keeps the last two path segments and elides the parent, so the project
+/// leaf always survives. A middle ellipsis on the whole string can cut the
+/// leaf and read as a different directory.
+fn compact_path(path: &str, max: usize) -> String {
+    if path.chars().count() <= max {
+        return path.to_string();
+    }
+    if max <= 1 {
+        return "…".to_string();
+    }
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let (Some(leaf), Some(parent)) = (parts.last(), parts.get(parts.len().saturating_sub(2)))
+    else {
+        return elide_middle(path, max);
+    };
+    let prefix = if path.starts_with('~') { "~" } else { "" };
+    let fixed = prefix.chars().count() + 3 + 1 + leaf.chars().count();
+    if fixed + 2 > max {
+        return elide_middle(&format!("{prefix}/…/{leaf}"), max);
+    }
+    let parent = elide_middle(parent, max - fixed);
+    format!("{prefix}/…/{parent}/{leaf}")
+}
+
 fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     let left = if state.esc_primed {
         Line::styled(
@@ -32320,7 +32388,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         )
     } else {
         let home = std::env::var("HOME").unwrap_or_default();
-        let location = state.thread.cwd.replace(&home, "~");
+        let location = display_path(&state.thread.cwd, &home);
         let location = match &state.branch_label {
             Some(branch) => format!("{location}:{branch}"),
             None => location,
@@ -32329,6 +32397,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             SessionMode::Orchestrate => ("orchestrate".to_string(), COLORS.secondary),
             SessionMode::Single => (state.thread.provider_key.to_string(), COLORS.muted),
         };
+        let mode_width = mode_label.chars().count();
         let mut spans = vec![Span::styled(
             mode_label,
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
@@ -32344,8 +32413,21 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
+        let left_width = (area.width as usize * 60 / 100).max(1);
+        let pressure_len = state
+            .host_pressure
+            .as_ref()
+            .map(|badge| badge.text.chars().count() + 3)
+            .unwrap_or(0);
+        let fixed = mode_width + pressure_len + 6;
+        let available = left_width.saturating_sub(fixed);
+        let path_cap = (available * 3 / 5).max(12);
+        let path_budget = path_cap.min(location.chars().count());
+        let title_budget = available.saturating_sub(path_budget + 3).max(8);
+        let location = compact_path(&location, path_budget);
+        let title = elide_end(&state.thread.title, title_budget);
         spans.push(Span::styled(
-            format!(" | {location} | {}", state.thread.title),
+            format!(" | {location} | {title}"),
             Style::default().fg(COLORS.muted),
         ));
         Line::from(spans)
@@ -32378,7 +32460,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
     let right = Line::from(vec![
         Span::styled(cache_badge, Style::default().fg(cache_color)),
         Span::styled(
-            format!(" | {} in", format_token_count(total_input)),
+            format!(" | {} input", format_token_count(total_input)),
             Style::default().fg(COLORS.muted),
         ),
     ]);
@@ -33089,6 +33171,33 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, state, 0)).unwrap();
         terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn display_path_only_shortens_a_home_prefix() {
+        assert_eq!(
+            display_path("/Users/billy/project", "/Users/billy"),
+            "~/project"
+        );
+        assert_eq!(display_path("/Users/billy", "/Users/billy"), "~");
+        assert_eq!(
+            display_path("/tmp/Users/billy/project", "/Users/billy"),
+            "/tmp/Users/billy/project"
+        );
+        assert_eq!(display_path("/tmp/project", ""), "/tmp/project");
+    }
+
+    #[test]
+    fn compact_path_keeps_the_leaf_and_fits_the_budget() {
+        let path = "/private/var/folders/abc/T/baton-typography-123/project";
+        let compact = compact_path(path, 30);
+        assert!(compact.chars().count() <= 30, "{compact}");
+        assert!(compact.contains('…'), "{compact}");
+        assert!(compact.ends_with("project"), "{compact}");
+        assert_eq!(compact_path("~/Documents/baton", 20), "~/Documents/baton");
+        let title = elide_end("a long thread title", 10);
+        assert_eq!(title.chars().count(), 10);
+        assert!(title.ends_with('…'), "{title}");
     }
 
     /// Applies setup events until Done. A poll timeout is not fatal: a loaded

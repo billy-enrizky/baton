@@ -42,6 +42,8 @@ __LONG_LIST__
 - [x] syntax highlighting
 - [src/main.rs](src/main.rs)
 
+**run `baton` now** and ***strong emphasis*** and [the `guide` page](https://baton.openbrowser.me)
+
 ```rust
 fn main() {
     let answer = 42; // proof
@@ -209,6 +211,14 @@ def main() -> int:
         )
         checks.append(("inline table link once", rendered.count("docs") == 1 and "](" not in rendered))
         checks.append(("file link once", rendered.count("src/main.rs") == 1 and "(src/main.rs)" not in rendered))
+        checks.append(("nested emphasis plain", "run baton now" in rendered and "strong emphasis" in rendered))
+        checks.append(("nested emphasis strips markers", "***" not in rendered and "`baton`" not in rendered))
+        checks.append(
+            (
+                "link label parses inline code",
+                "the guide page (https://baton.openbrowser.me)" in rendered,
+            )
+        )
         checks.append(
             (
                 "code language",

@@ -1772,7 +1772,10 @@ pub(crate) fn plan_pr_with_forge(
         ],
     )?;
     let head_subject = git_text(&root, &["log", "-1", "--format=%s", "HEAD"])?;
-    let (title, body, commits) = pull_request_text(&log, ahead, title, Some(&head_subject));
+    let (title, mut body, commits) = pull_request_text(&log, ahead, title, Some(&head_subject));
+    if let Some(number) = task_issue_number(&status.branch) {
+        body = append_closing_reference(body, number);
+    }
     Ok(PullRequestPlan {
         root,
         branch: status.branch,
@@ -1970,6 +1973,33 @@ pub(crate) fn existing_branch_request(
         }
         Forge::GitLab => glab_merge_request_exists(root, glab, branch).ok().flatten(),
     }
+}
+
+/// A `/task` worktree names its branch `issue-<number>`, so a pull request
+/// opened from it closes the issue that created it.
+fn task_issue_number(branch: &str) -> Option<u64> {
+    branch
+        .strip_prefix("issue-")?
+        .parse()
+        .ok()
+        .filter(|number| *number > 0)
+}
+
+fn append_closing_reference(mut body: String, number: u64) -> String {
+    let closing = format!("Closes #{number}");
+    if body.lines().any(|line| line.trim() == closing) {
+        return body;
+    }
+    let reserve = closing.chars().count() + 2;
+    let budget = MAX_PR_BODY_CHARS.saturating_sub(reserve);
+    if body.chars().count() > budget {
+        body = body.chars().take(budget).collect();
+    }
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    body.push_str(&closing);
+    body
 }
 
 fn pull_request_text(
@@ -3649,6 +3679,33 @@ exit 1"#
         let args = std::fs::read_to_string(repo.path().join("review-args.txt")).unwrap();
         assert!(args.contains("--request-changes"), "{args}");
         assert!(args.contains("Please add a test."), "{args}");
+    }
+
+    #[test]
+    fn only_a_task_branch_names_an_issue() {
+        assert_eq!(task_issue_number("issue-7"), Some(7));
+        assert_eq!(task_issue_number("issue-"), None);
+        assert_eq!(task_issue_number("issue-seven"), None);
+        assert_eq!(task_issue_number("feat/issue-7"), None);
+        assert_eq!(task_issue_number("issue-7-fix"), None);
+    }
+
+    #[test]
+    fn a_task_branch_adds_the_issue_closing_reference() {
+        let repo = pr_repo();
+        git(repo.path(), &["checkout", "-q", "-b", "issue-7"]);
+        let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/issue-7", &head],
+        );
+        let gh = pr_gh(repo.path());
+        let plan = plan_pr_with(repo.path(), None, &gh).unwrap();
+        assert_eq!(plan.branch, "issue-7");
+        assert_eq!(plan.body.matches("Closes #7").count(), 1, "{}", plan.body);
+        assert!(plan.body.ends_with("Closes #7"), "{}", plan.body);
+        let generated = plan_pr_with(repo.path(), Some("Custom title"), &gh).unwrap();
+        assert_eq!(generated.body.matches("Closes #7").count(), 1);
     }
 
     #[test]

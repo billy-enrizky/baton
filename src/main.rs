@@ -3161,6 +3161,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 "recipe": row.recipe.map(|source| source.as_str()),
                                 "recipe_ready": row.recipe_ready,
                                 "env_file_warning": row.env_file_warning,
+                                "command_warning": row.command_warning,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -3178,11 +3179,14 @@ fn main_result(started: Instant) -> Result<()> {
                             .as_deref()
                             .map(|name| format!(" | profile {name}"))
                             .unwrap_or_default();
-                        let warning = row
+                        let mut warning = row
                             .env_file_warning
                             .as_deref()
                             .map(|warning| format!("; env file ignored: {warning}"))
                             .unwrap_or_default();
+                        if let Some(command) = row.command_warning.as_deref() {
+                            warning.push_str(&format!("; key command failed: {command}"));
+                        }
                         if row.mode == config::AuthMode::Subscription {
                             let extra = if row.key_present {
                                 format!("; key also present from {}", row.key_source.as_str())

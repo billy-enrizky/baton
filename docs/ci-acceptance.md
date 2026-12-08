@@ -1,3 +1,37 @@
+## 2026-12-08 PR 938, PR 940, PR 941, and release 0.4.122 timing
+
+PR 938 completed in 83 seconds with `Test (lib-4)` at 61 seconds as the tail.
+PR 940 completed in 92 seconds with `Test (lib-2)` at 68 seconds. PR 941
+completed in 79 seconds with `Test (lib-4)` at 60 seconds. Release run
+48069251394 published five archives and `SHA256SUMS` in 9m49s; the macOS x86_64
+build was the tail at roughly 8 minutes because of runner queue capacity.
+
+The lib-4 job on PR 941 measured 3 seconds of job setup, 1 second of checkout,
+2 seconds of trusted-tools checkout, 4 seconds of toolchain cache restore, 1
+second of Rust setup, 6 seconds of Cargo cache restore, 37 seconds in the Test
+step, and 1 second after it. The Test step covers compiling the lib test
+harness, listing it, and running roughly 490 tests. Recorded per-shard test
+execution is about 14 seconds; the rest is code generation for the changed
+crate on a 4-vCPU runner. The workflow started its first job 2 seconds after
+creation, `Changes` finished at 8 seconds, jobs started at 10 to 11 seconds,
+the tail job ended at 71 seconds, and `Verify` ended at 77 seconds.
+
+Measured negative result: `RUST_TEST_THREADS=8` ran the 736-test TUI module in
+91.4 seconds against 99.6 seconds at 4 threads and 94.7 seconds at 16 threads
+on an 18-core host. The setting cannot ship through a pull request: CI013
+rejects any change to the test job command, and the trusted
+`check-ci.sh`, `budget.sh`, and shard tools are staged from the base ref, so a
+head-side script cannot set it either. Applying it needs a maintainer push
+with `--allow-change`. PR 942 is closed with that record.
+
+The one-minute p50 target remains open. With the current single-crate harness
+the floor on a standard runner is about 12 seconds before tests start, 17
+seconds of job overhead, about 23 seconds of changed-crate test codegen, about
+14 seconds of tests, and 4 to 6 seconds of `Verify`. The remaining options are
+a maintainer-approved CI command change, a crate split that reduces per-shard
+codegen, or a larger hosted runner, which stays a spend item and is not
+enabled. No retry, skipped gate, or weakened check was added.
+
 # Baton CI acceptance record
 
 Status of record: 2026-12-08. Sections dated before this status are historical.

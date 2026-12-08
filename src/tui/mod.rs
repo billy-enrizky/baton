@@ -1535,6 +1535,10 @@ enum Overlay {
         loading: bool,
         request: u64,
     },
+    ImagePicker {
+        selected: usize,
+        entries: Vec<std::path::PathBuf>,
+    },
     FilesPicker {
         selected: usize,
         query: String,
@@ -14257,6 +14261,60 @@ fn handle_key(
                 request,
             };
         }
+        Overlay::ImagePicker {
+            mut selected,
+            entries,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up if !entries.is_empty() => {
+                selected = (selected + entries.len() - 1) % entries.len();
+                state.overlay = Overlay::ImagePicker { selected, entries };
+            }
+            KeyCode::Down if !entries.is_empty() => {
+                selected = (selected + 1) % entries.len();
+                state.overlay = Overlay::ImagePicker { selected, entries };
+            }
+            KeyCode::Enter => {
+                let Some(path) = entries.get(selected).cloned() else {
+                    state.overlay = Overlay::ImagePicker { selected, entries };
+                    return;
+                };
+                if let Err(error) = crate::attachments::validate_image_path(&path) {
+                    state.notice = Some(format!("cannot attach image: {error}"));
+                    state.overlay = Overlay::ImagePicker { selected, entries };
+                    return;
+                }
+                if !state
+                    .pending_images
+                    .iter()
+                    .any(|existing| existing == &path)
+                {
+                    if state.pending_images.len() >= 4 {
+                        state.notice = Some("at most four images per prompt".into());
+                        state.overlay = Overlay::ImagePicker { selected, entries };
+                        return;
+                    }
+                    state.pending_images.push(path.clone());
+                }
+                state.notice = Some(format!(
+                    "image attached: {} ({} staged) | /image clear",
+                    path.display(),
+                    state.pending_images.len()
+                ));
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                state.pending_images.clear();
+                state.notice = Some("images cleared".into());
+                state.overlay = Overlay::ImagePicker { selected, entries };
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                state.set_input("/image ".into());
+                state.notice = Some("type an image path after /image".into());
+            }
+            _ => {
+                state.overlay = Overlay::ImagePicker { selected, entries };
+            }
+        },
         Overlay::FilesPicker {
             mut selected,
             mut query,
@@ -15942,12 +16000,9 @@ fn dispatch_message_with_drain(
         && !text.starts_with('/')
         && !text.starts_with('!')
     {
-        if state.thread.session_mode != SessionMode::Single
-            || state.thread.current_provider != ProviderId::Codex
-        {
+        if !image_attachments_allowed(state) {
             state.notice = Some(
-                "image attachments are supported on a Codex single-harness thread for now"
-                    .into(),
+                "image attachments are supported on a Codex single-harness thread for now".into(),
             );
             return;
         }
@@ -17957,6 +18012,43 @@ fn start_draft_thread(
     remember_open_thread(state, &thread);
 }
 
+/// Image attachments are a Codex single-harness feature for now.
+fn image_attachments_allowed(state: &TuiState) -> bool {
+    state.thread.session_mode == SessionMode::Single
+        && state.thread.current_provider == ProviderId::Codex
+}
+
+fn open_image_picker(state: &mut TuiState) {
+    if !image_attachments_allowed(state) {
+        state.notice =
+            Some("image attachments are supported on a Codex single-harness thread for now".into());
+        return;
+    }
+    let root = std::path::Path::new(&state.thread.cwd);
+    let mut entries = Vec::new();
+    if let Ok(read) = std::fs::read_dir(root) {
+        for entry in read.flatten() {
+            let path = entry.path();
+            if path.is_file() && crate::attachments::is_image_path(&path) {
+                entries.push(path);
+            }
+        }
+    }
+    entries.sort();
+    if entries.is_empty() {
+        state.notice = Some(format!(
+            "no images in {}; use /image <path>",
+            root.display()
+        ));
+        return;
+    }
+    state.overlay = Overlay::ImagePicker {
+        selected: 0,
+        entries,
+    };
+    state.notice = Some("images: enter attaches, e edits a path, c clears, esc closes".into());
+}
+
 fn handle_command(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -19197,7 +19289,7 @@ fn handle_command(
         }
         "/image" => {
             let Some(action) = args.first().map(String::as_str) else {
-                state.notice = Some("/image <path> | /image clear".into());
+                open_image_picker(state);
                 return;
             };
             if action == "clear" {
@@ -19209,9 +19301,7 @@ fn handle_command(
                 state.notice = Some("/image <path> | /image clear".into());
                 return;
             }
-            if state.thread.session_mode != SessionMode::Single
-                || state.thread.current_provider != ProviderId::Codex
-            {
+            if !image_attachments_allowed(state) {
                 state.notice = Some(
                     "image attachments are supported on a Codex single-harness thread for now"
                         .into(),
@@ -21831,6 +21921,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     filtered.len().min(8) + 5
                 }
             }
+            Overlay::ImagePicker { entries, .. } => entries.len().min(8) + 5,
             Overlay::FilesPicker {
                 filtered, loading, ..
             } => {
@@ -22325,6 +22416,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     spinner: spinner_frame,
                 },
             ),
+            Overlay::ImagePicker { selected, entries } => {
+                draw_image_picker(frame, chunks[2], state, *selected, entries)
+            }
             Overlay::FilesPicker {
                 selected,
                 query,
@@ -29158,6 +29252,61 @@ fn draw_issue_picker(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_image_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    selected: usize,
+    entries: &[std::path::PathBuf],
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.secondary))
+        .title(Line::styled(
+            " images | enter attach | e path | c clear | esc close ",
+            Style::default().fg(COLORS.muted),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+    let visible = 8usize;
+    let start = if entries.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible / 2)
+            .min(entries.len() - visible)
+    };
+    let width = inner.width as usize;
+    let mut lines = Vec::new();
+    for (index, path) in entries.iter().enumerate().skip(start).take(visible) {
+        let marker = if index == selected { "❯" } else { " " };
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("image");
+        let relative = path
+            .strip_prefix(std::path::Path::new(&state.thread.cwd))
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.text)
+        };
+        lines.push(Line::styled(
+            truncate_chars(&format!("{marker} {name}  {relative}"), width),
+            style,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerView<'_>) {
@@ -41644,6 +41793,73 @@ JSON
     }
 
     #[test]
+    fn bare_image_command_opens_the_project_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        std::fs::write(home.path().join("shot.png"), b"png").unwrap();
+        std::fs::write(home.path().join("notes.txt"), b"text").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/image");
+        let entries = match &state.overlay {
+            Overlay::ImagePicker { entries, .. } => entries.clone(),
+            _ => panic!("expected the image picker"),
+        };
+        assert_eq!(entries, vec![home.path().join("shot.png")]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("images: enter attaches"));
+    }
+
+    #[test]
+    fn image_picker_enter_stages_the_selection() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        state.overlay = Overlay::ImagePicker {
+            selected: 0,
+            entries: vec![image.clone()],
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.pending_images, vec![image]);
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn image_picker_e_returns_to_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ImagePicker {
+            selected: 0,
+            entries: vec![home.path().join("shot.png")],
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "/image ");
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
     fn image_command_stages_a_codex_attachment() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -41726,7 +41942,11 @@ JSON
         );
         handle_command(&mut state, &store, &engine_command_sender, "/image clear");
         assert!(state.pending_images.is_empty());
-        assert!(state.notice.as_deref().unwrap_or("").contains("images cleared"));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("images cleared"));
     }
 
     #[test]

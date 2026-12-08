@@ -137,9 +137,16 @@ def main() -> int:
     checks: list[tuple[str, bool]] = []
     try:
         assert wait_for_screen("Ask anything", args.timeout), "composer"
-        for character in "/image shot.png":
+        for character in "/image":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "image picker visible",
+                wait_for_screen("images | enter attach", args.timeout),
+            )
+        )
         os.write(master, b"\r")
         checks.append(("image staged", wait_for_screen("image attached", args.timeout)))
         for character in "describe this":

@@ -65,6 +65,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `<provider>.mode` | `subscription` or `api` |
 | `envFile` | A local `KEY=VALUE` file read after the environment variable; an absolute or `~/` path, a regular file, owner-only permissions, and no interpolation |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
+| `<provider>.apiKeyCommand` | An argv command that prints the API key; spawned directly, five-second timeout, 64 KiB output cap, one non-empty line, stderr discarded, result reused for 30 seconds |
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |
 | `profiles.<provider>.<name>` | A named alternate auth entry for that harness |
 | `activeProfiles.<provider>` | The named profile that harness uses; omit it for the provider entry |
@@ -129,8 +130,11 @@ A key resolves in this order:
 3. The harness's own settings.
 4. The environment variable.
 5. The `envFile` named in `~/.baton/config.json`, when the variable above is absent.
+6. The provider's `apiKeyCommand` argv, run only when a turn needs the key or `baton secret check` asks.
 
 The env file holds `KEY=VALUE` lines. Blank lines and `#` comments are ignored, a matching pair of quotes is removed, and the last duplicate wins. There is no interpolation or shell evaluation. The path must be absolute or start with `~/`; the file must be a regular file rather than a symlink, at most 64 KiB, and readable only by its owner. `baton secret check` names `env-file` as the winning source and reports an unusable file without printing a value.
+
+A key command is spawned directly, never through a shell, with at most 32 arguments of 512 bytes each. Its stdout is capped at 64 KiB, stderr is discarded, and it must print one non-empty line within five seconds. The child inherits the environment and receives `BATON_PROVIDER` and `BATON_KEY_NAME`. A successful value is reused for 30 seconds so a warm-up, a model listing, and the turn share one call; a failed command is retried. `baton secret check` names `command` and reports an exit code, a timeout, empty output, or a multi-line output without printing a value. For 1Password, use `["op", "read", "op://Vault/Item/credential"]`.
 
 A key saved from `/auth` goes to the OS keychain when one is available and the provider entry keeps only an `apiKeyKeychain` account reference. If the keychain is unavailable, the key stays inline. `baton secret check` names the winning source, including `keychain`, and the active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
 

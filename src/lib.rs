@@ -48,6 +48,7 @@ pub mod runtime;
 pub mod sanitize;
 pub mod scanner;
 pub mod schedule;
+pub mod secret_command;
 pub mod serve;
 pub mod shell;
 pub mod side_chat;

@@ -2,7 +2,7 @@
 
 ## Sub-features
 - A composer line that starts with `!` enters Terminal mode and runs one command in the current thread working directory. The line is not sent to the harness or the model context and does not create a thread.
-- Terminal mode replaces the welcome logo with a terminal card. The composer border is titled `Terminal mode`, and the next line names the thread, harness, and model. The `!` glyph and footer keep the mode visible while typing. File mentions and slash completion stay off so shell syntax remains literal; Esc leaves the mode.
+- Terminal mode replaces the whole welcome banner and logo with one centered terminal card. The composer border is titled `Terminal mode`, and the card names the thread, harness, and model. The `!` glyph and footer keep the mode visible while typing. File mentions and slash completion stay off so shell syntax remains literal; Esc leaves the mode. The command always runs in the thread that is already open, including the orchestrator thread.
 - stdout and stderr are captured together, sanitized for terminal control sequences, and capped at 64 KB. The result is marked truncated when the cap is reached.
 - The command runs on a background thread with a 60-second timeout. The TUI stays responsive and shows the running command in the same thread transcript.
 - The transcript keeps a `• Terminal | <mode> thread` header, the command after a `$` prompt, the output behind a `│` gutter, and a colored `✓` or `✗` exit status. The command and result are two adjacent persisted rows with turn 0, so they survive a tab switch and a restart without entering provider context. `/clear` dismisses transient panels and leaves the stored block in place.
@@ -20,13 +20,14 @@ Type `!printf 'hello\n'` and press Enter.
 - `shell::tests::control_sequences_are_sanitized`
 - `tui::tests::shell_command_runs_in_the_background_and_renders`
 - `tui::tests::shell_mode_names_the_current_thread_and_suppresses_completions`
+- `tui::tests::shell_command_stays_in_the_orchestrator_thread`
 - `tui::tests::leaving_shell_mode_clears_the_indicator`
 - `store::tests::terminal_result_rows_are_adjacent_and_stay_out_of_turn_context`
 - `tui::tests::a_shell_result_stays_in_its_original_thread`
 - `tui::tests::a_duplicate_shell_completion_is_ignored`
 - `tui::tests::shell_command_needs_a_command`
 - `tui::tests::a_shell_snippet_runs_the_shell_path`
-- PTY: `.agents/skills/verify-baton/scripts/shell_mode_probe.py --binary target/debug/baton`. It checks the Terminal mode card before Enter, the thread name, the terminal header, the `$` shell prompt, `│ SHELL_MODE_OK` output, `✓ exit 0`, two stored terminal rows, and that the store still has the same thread count.
+- PTY: `.agents/skills/verify-baton/scripts/shell_mode_probe.py --binary target/debug/baton`. It checks the clean Terminal mode card with no duplicate banner, the orchestrator thread name, the `• Terminal | orchestrate thread` block, the `$` shell prompt, `│ SHELL_MODE_OK` output, `✓ exit 0`, two stored terminal rows, and that the store still has the same thread count.
 
 ### Formal
 ```sh

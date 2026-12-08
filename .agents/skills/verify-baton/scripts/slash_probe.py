@@ -1171,7 +1171,7 @@ def main() -> int:
         os.write(master, b"\r")
         pump(master, 1.0, transcript)
         git_checks = screen_text(transcript, args.width, args.height)
-        if "Git checks | #42" not in git_checks:
+        if "Pull request checks | #42" not in git_checks:
             missing.append("git checks screen")
         for value in ["Add checks", "Test | SUCCESS", "Lint | PENDING"]:
             if value not in git_checks:
@@ -1183,7 +1183,7 @@ def main() -> int:
         os.write(master, b"/git checks\r")
         if not wait_for_screen(
             master,
-            "Git checks | #42",
+            "Pull request checks | #42",
             10.0,
             transcript,
             args.width,

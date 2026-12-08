@@ -8,7 +8,7 @@
 - Task list items render as `☑` or `☐`. Nested bullet levels use a smaller marker.
 - A Markdown link keeps its label and destination unless both strings are equal, in which case it is shown once.
 - A user prompt renders with an accent `›` gutter and no filled background block. Continuation rows use a two-space gutter.
-- An assistant identity row (`• provider | model`) appears once per response. It repeats only after a user prompt or when the identity changes.
+- An assistant identity row (`• provider | model`) appears once per response, and the response body is inset two columns. The row repeats only after a user prompt or when the identity changes.
 - The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
 - Tables keep their columns and alignment. Headings lose their `#` markers and use `▌`, `▎`, `▸`, or `›` by level.
 
@@ -32,7 +32,8 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::tests::a_persisted_final_reply_is_not_rendered_twice`
 - `tui::tests::a_persisted_reply_is_not_rendered_twice_after_a_trailing_diff_row`
 - `tui::tests::assistant_messages_render_basic_markdown`
-- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
+- `tui::tests::assistant_body_uses_a_two_column_gutter`
+- PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
 
 ### Formal
 ```sh

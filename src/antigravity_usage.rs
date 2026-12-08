@@ -313,18 +313,25 @@ mod tests {
         )
         .unwrap();
         let script = root.path().join("agy");
-        fs::write(&script, format!("#!/bin/sh\ncat <<'JSON'\n{USAGE}\nJSON\n")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write beside the target and rename, so exec never races an open
+        // writer and fails with ETXTBSY under a loaded runner.
+        let staged = root.path().join("agy.new");
+        fs::write(&staged, format!("#!/bin/sh\ncat <<'JSON'\n{USAGE}\nJSON\n")).unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&staged, &script).unwrap();
         let probe = AntigravityUsageProbe::new(script.clone(), profile.clone());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let info = rt.block_on(probe.read(&[])).unwrap().unwrap();
         assert_eq!(info.windows.len(), 3);
 
+        let staged = root.path().join("agy.new");
         fs::write(
-            &script,
+            &staged,
             "#!/bin/sh\necho 'Error: unexpected argument \"usage\".' >&2\nexit 2\n",
         )
         .unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&staged, &script).unwrap();
         let error = rt.block_on(probe.read(&[])).unwrap_err().to_string();
         assert!(error.contains("1.5.22"), "{error}");
     }

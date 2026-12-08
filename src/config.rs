@@ -86,6 +86,16 @@ pub struct ProviderAuthFile {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub api_env: BTreeMap<String, String>,
+    /// A direct argv command that prints the API key on stdout. It runs only
+    /// when no earlier key source is present and only when a turn needs the
+    /// key or `baton secret check` asks for it.
+    #[serde(
+        default,
+        rename = "apiKeyCommand",
+        alias = "api_key_command",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub api_key_command: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -920,6 +930,9 @@ pub struct EffectiveProviderConfig {
     /// Source variable name for the key, which may be a provider-neutral name
     /// such as `CODEX_ICA_API_KEY`.
     pub api_key_env_name: String,
+    /// The configured lazy key command, carried so a turn can run it only
+    /// when it needs the key.
+    pub api_key_command: Vec<String>,
     pub api_base_url: Option<String>,
     /// The recipe the source picker stored, when one was chosen.
     pub api_source: Option<ApiSource>,
@@ -963,6 +976,8 @@ pub enum ApiKeySource {
     Environment,
     /// A key read from the configured `envFile`.
     EnvFile,
+    /// A key printed by the configured `apiKeyCommand`.
+    Command,
     /// A key supplied by the saved API recipe's `apiEnv` map.
     Recipe,
     Missing,
@@ -976,6 +991,7 @@ impl ApiKeySource {
             ApiKeySource::HarnessConfig => "harness-config",
             ApiKeySource::Environment => "environment",
             ApiKeySource::EnvFile => "env-file",
+            ApiKeySource::Command => "command",
             ApiKeySource::Recipe => "recipe",
             ApiKeySource::Missing => "missing",
         }
@@ -1001,6 +1017,9 @@ pub struct ProviderSecret {
     /// A configured env file that exists but cannot be used. The reason never
     /// contains a value.
     pub env_file_warning: Option<String>,
+    /// A configured key command that failed, timed out, or printed an unusable
+    /// value. The reason never contains a value.
+    pub command_warning: Option<String>,
 }
 
 pub fn default_models() -> BTreeMap<String, String> {
@@ -1121,6 +1140,10 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
         let Some(provider) = ProviderId::parse(name) else {
             continue;
         };
+        if !auth.api_key_command.is_empty() {
+            crate::secret_command::validate(&auth.api_key_command)
+                .with_context(|| format!("{} apiKeyCommand", provider))?;
+        }
         if auth.api_base_url.is_some() && !crate::models::capabilities(provider).custom_base_url {
             match provider {
                 ProviderId::Cursor => anyhow::bail!(
@@ -1137,6 +1160,12 @@ pub fn validate_provider_overrides(home: &Path) -> Result<()> {
         let Some(provider) = ProviderId::parse(name) else {
             continue;
         };
+        for (profile, auth) in profiles {
+            if !auth.api_key_command.is_empty() {
+                crate::secret_command::validate(&auth.api_key_command)
+                    .with_context(|| format!("{} profile {profile} apiKeyCommand", provider))?;
+            }
+        }
         if crate::models::capabilities(provider).custom_base_url {
             continue;
         }
@@ -1312,11 +1341,25 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
         resolve_provider_config_with_source(provider, home, cwd, None, None, None);
     let env_key_present = api_env_key_present(provider, &config.api_env);
     let env_endpoint_present = api_endpoint_present(&config);
-    let key_present = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
-    let key_source = if config.mode == AuthMode::Api && env_key_present {
-        ApiKeySource::Recipe
+    let eager_key = config.api_key.is_some() || (config.mode == AuthMode::Api && env_key_present);
+    let (key_source, key_present, command_warning) = if eager_key {
+        let source = if config.mode == AuthMode::Api && env_key_present {
+            ApiKeySource::Recipe
+        } else {
+            key_source
+        };
+        (source, true, None)
+    } else if config.mode == AuthMode::Api && !config.api_key_command.is_empty() {
+        match crate::secret_command::run_cached(
+            &config.api_key_command,
+            provider.as_str(),
+            &config.api_key_env_name,
+        ) {
+            Ok(_) => (ApiKeySource::Command, true, None),
+            Err(error) => (ApiKeySource::Missing, false, Some(format!("{error:#}"))),
+        }
     } else {
-        key_source
+        (key_source, false, None)
     };
     let recipe_ready = api_recipe_ready(&config);
     let env_file_warning = load_config_file(home)
@@ -1337,6 +1380,7 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
         recipe: config.api_source,
         recipe_ready,
         env_file_warning,
+        command_warning,
     }
 }
 
@@ -1468,6 +1512,10 @@ fn resolve_provider_config_with_source_and_profile(
         mode,
         api_key,
         api_key_env_name: env_key_name,
+        api_key_command: file_provider
+            .as_ref()
+            .map(|auth| auth.api_key_command.clone())
+            .unwrap_or_default(),
         api_base_url: file_provider
             .as_ref()
             .and_then(|auth| auth.api_base_url.clone())
@@ -1594,6 +1642,17 @@ pub fn provider_auth_env(auth: &EffectiveProviderConfig) -> Vec<(String, String)
             std::env::var(&auth.api_key_env_name)
                 .ok()
                 .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| {
+            if auth.api_key_command.is_empty() {
+                return None;
+            }
+            crate::secret_command::run_cached(
+                &auth.api_key_command,
+                auth.provider.as_str(),
+                &auth.api_key_env_name,
+            )
+            .ok()
         });
     let mut env = Vec::new();
     if let Some(key) = key {
@@ -1792,6 +1851,9 @@ pub fn describe_auth(auth: &EffectiveProviderConfig) -> String {
                     format!("api ({}, endpoint missing)", source.label())
                 }
                 (true, false, None) => format!("api ({})", auth.api_key_env_name),
+                (false, _, _) if !auth.api_key_command.is_empty() => {
+                    format!("api (command {})", auth.api_key_env_name)
+                }
                 (false, _, _) => format!("api (MISSING {})", auth.api_key_env_name),
             }
         }
@@ -2189,6 +2251,94 @@ mod tests {
         assert_eq!(file.env_file.as_deref(), Some("/tmp/baton-test-env"));
         assert!(!file.providers.contains_key("envFile"));
         assert!(file.providers.contains_key("codex"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_command_supplies_the_api_key_lazily() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"codex":{"mode":"api","apiKeyEnv":"BATON_TEST_COMMAND_KEY","apiKeyCommand":["sh","-c","printf command-secret-value"]}}"#,
+        )
+        .unwrap();
+        std::env::remove_var("BATON_TEST_COMMAND_KEY");
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Command);
+        assert!(secret.key_present);
+        assert!(secret.command_warning.is_none());
+        assert!(!format!("{secret:?}").contains("command-secret-value"));
+        let auth = resolve_provider_config_pinned(
+            ProviderId::Codex,
+            home.path(),
+            home.path(),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(describe_auth(&auth).contains("command"));
+        let env = provider_auth_env(&auth);
+        assert!(env.contains(&(
+            crate::models::native_api_key_env(ProviderId::Codex).to_string(),
+            "command-secret-value".to_string()
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_key_command_reports_without_the_output() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"grok":{"mode":"api","apiKeyEnv":"BATON_TEST_COMMAND_BAD_KEY","apiKeyCommand":["sh","-c","printf command-secret-value; exit 7"]}}"#,
+        )
+        .unwrap();
+        std::env::remove_var("BATON_TEST_COMMAND_BAD_KEY");
+        let secret = provider_secret(ProviderId::Grok, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Missing);
+        assert!(!secret.key_present);
+        let warning = secret.command_warning.unwrap_or_default();
+        assert!(warning.contains("exited 7"), "{warning}");
+        assert!(!warning.contains("command-secret-value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_environment_key_skips_the_key_command() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("command-ran");
+        std::fs::write(
+            config_path(home.path()),
+            format!(
+                r#"{{"cursor":{{"mode":"api","apiKeyEnv":"BATON_TEST_COMMAND_SKIP_KEY","apiKeyCommand":["sh","-c","printf x >> {}; printf command-secret"]}}}}"#,
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("BATON_TEST_COMMAND_SKIP_KEY", "environment-value");
+        let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Environment);
+        assert!(
+            !log.exists(),
+            "the command must not run when the environment has the key"
+        );
+        std::env::remove_var("BATON_TEST_COMMAND_SKIP_KEY");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_key_command_is_refused_before_a_turn() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"codex":{"mode":"api","apiKeyCommand":[""]}}"#,
+        )
+        .unwrap();
+        let error = validate_provider_overrides(home.path()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("apiKeyCommand"), "{text}");
+        assert!(text.contains("empty program"), "{text}");
     }
 
     #[test]
@@ -2727,6 +2877,7 @@ mod tests {
             mode: AuthMode::Api,
             api_key: Some("sk-debug-secret-123456".to_string()),
             api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: None,
             api_env: Default::default(),
@@ -2772,6 +2923,7 @@ mod tests {
             mode: AuthMode::Api,
             api_key: Some("inline-key".to_string()),
             api_key_env_name: "OPENAI_API_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::ThirdParty),
             api_env,
@@ -2807,6 +2959,7 @@ mod tests {
             mode: AuthMode::Subscription,
             api_key: None,
             api_key_env_name: "ANTHROPIC_API_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::Bedrock),
             api_env,
@@ -2827,6 +2980,7 @@ mod tests {
             mode: AuthMode::Api,
             api_key: None,
             api_key_env_name: "ANTHROPIC_API_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::Bedrock),
             api_env,
@@ -2919,6 +3073,7 @@ mod tests {
             mode: AuthMode::Api,
             api_key: None,
             api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::ThirdParty),
             api_env,
@@ -2939,6 +3094,7 @@ mod tests {
             mode: AuthMode::Api,
             api_key: None,
             api_key_env_name: "BATON_TEST_ABSENT_OPENAI_KEY".to_string(),
+            api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::Vercel),
             api_env,

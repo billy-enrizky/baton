@@ -350,6 +350,7 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
         mode: AuthMode::Api,
         api_key: Some("ica-key".into()),
         api_key_env_name: "CODEX_ICA_API_KEY".into(),
+        api_key_command: Vec::new(),
         api_base_url: Some("https://api.servicesessentials.ibm.com".into()),
         api_source: None,
         api_env: Default::default(),

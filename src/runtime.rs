@@ -2336,6 +2336,7 @@ mod tests {
                 multi_select: false,
                 secret: false,
             }],
+            source: None,
             respond,
         };
         redact_turn_event(&mut event, &[]);
@@ -2369,6 +2370,7 @@ mod tests {
                 multi_select: false,
                 secret: false,
             }],
+            source: None,
             respond,
         };
         redact_turn_event(&mut event, &secrets);

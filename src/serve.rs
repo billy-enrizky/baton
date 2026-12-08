@@ -750,6 +750,7 @@ fn start_engine(
                 crate::adapters::TurnEvent::QuestionRequest {
                     id,
                     questions,
+                    source: _,
                     respond,
                 } => {
                     if questions.is_empty() {
@@ -4472,6 +4473,7 @@ mod tests {
                 multi_select: false,
                 secret: false,
             }],
+            source: None,
             respond,
         };
         crate::runtime::redact_turn_event(&mut event, &secrets);

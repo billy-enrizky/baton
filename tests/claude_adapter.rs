@@ -814,6 +814,7 @@ async fn run_claude_question(
                 if let baton::adapters::TurnEvent::QuestionRequest {
                     id,
                     questions,
+                    source: _,
                     respond,
                 } = event
                 {

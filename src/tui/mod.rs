@@ -41,6 +41,7 @@ pub mod viewport;
 
 mod capability;
 mod diff_render;
+mod file_preview;
 mod markdown;
 
 use viewport::wrapped_rows;
@@ -240,6 +241,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     (
         "/files",
         "pick a project file and insert its path, optionally with :line",
+    ),
+    (
+        "/preview",
+        "preview a project file without leaving the TUI: /preview <path>",
     ),
     ("/grep", "search project contents and insert path:line"),
     ("/usage", "token usage and cache hit rate; pick a scope and grouping"),
@@ -611,6 +616,12 @@ struct ReviewState {
 struct ReviewSearch {
     query: String,
     matches: Vec<usize>,
+}
+
+struct FilePreviewState {
+    preview: file_preview::Preview,
+    lines: Vec<Line<'static>>,
+    scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1902,6 +1913,9 @@ pub struct TuiState {
     /// key, so the composer is visible but unfocused.
     secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
     terminal_focus: bool,
+    /// A read-only file snapshot that owns the screen until Esc.
+    file_preview: Option<FilePreviewState>,
+    file_preview_scroll_max: std::cell::Cell<usize>,
     /// The secondary terminal's drawn size, so the event loop can forward a
     /// resize without recomputing the layout.
     terminal_area: std::cell::Cell<(u16, u16)>,
@@ -2185,6 +2199,8 @@ pub fn run_tui(
         secondary_tab: None,
         secondary_terminal: None,
         terminal_focus: false,
+        file_preview: None,
+        file_preview_scroll_max: std::cell::Cell::new(0),
         terminal_area: std::cell::Cell::new((0, 0)),
         secondary_pane_fits: std::cell::Cell::new(false),
         context_windows: std::collections::HashMap::new(),
@@ -2850,6 +2866,16 @@ fn resume_tui<W: std::io::Write>(
 /// scrolling does not shift an existing selection.
 fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if let Some(mut preview) = state.file_preview.take() {
+        let max = state.file_preview_scroll_max.get();
+        match mouse.kind {
+            MouseEventKind::ScrollUp => preview.scroll = preview.scroll.saturating_sub(3),
+            MouseEventKind::ScrollDown => preview.scroll = (preview.scroll + 3).min(max),
+            _ => {}
+        }
+        state.file_preview = Some(preview);
+        return;
+    }
     if let Overlay::Terminal { pane } = &mut state.overlay {
         match mouse.kind {
             MouseEventKind::ScrollUp => pane.scroll_up(3),
@@ -5674,6 +5700,8 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
 }
 
 fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread: ThreadRow) {
+    state.file_preview = None;
+    state.file_preview_scroll_max.set(0);
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
@@ -5774,6 +5802,99 @@ fn files_filter_indices(entries: &[String], query: &str, recent: &[String]) -> V
         return (0..entries.len()).collect();
     }
     crate::files::ranked_indices_with_recent(entries, query, recent)
+}
+
+/// Opens a bounded, read-only snapshot of a project file. The preview owns the
+/// screen until Esc; opening the snapshot does not change the thread or store.
+fn open_file_preview(state: &mut TuiState, raw: &str) -> bool {
+    match file_preview::load(
+        std::path::Path::new(&state.thread.cwd),
+        raw,
+        file_preview::MAX_PREVIEW_BYTES,
+        file_preview::MAX_PREVIEW_LINES,
+    ) {
+        Ok(preview) => {
+            let scroll = preview
+                .line
+                .map(|line| line.saturating_sub(1) as usize)
+                .unwrap_or(0);
+            let lines = preview.numbered_lines();
+            state.file_preview = Some(FilePreviewState {
+                preview,
+                lines,
+                scroll,
+            });
+            state.file_preview_scroll_max.set(0);
+            state.overlay = Overlay::None;
+            state.notice = None;
+            true
+        }
+        Err(error) => {
+            state.notice = Some(
+                crate::sanitize::sanitize_terminal_text(&format!("preview: {error}")).into_owned(),
+            );
+            false
+        }
+    }
+}
+
+fn open_files_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, args: &[String]) {
+    let mut include_ignored = false;
+    let mut terms = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--ignored" => include_ignored = true,
+            flag if flag.starts_with("--") => {
+                state.overlay = Overlay::None;
+                let flag = crate::sanitize::sanitize_terminal_text(flag);
+                state.notice = Some(format!(
+                    "files: unknown flag {flag} | /files [--ignored] [query] [:<line>]"
+                ));
+                return;
+            }
+            _ => terms.push(arg.clone()),
+        }
+    }
+    let (base_query, line) = split_line_target(&terms.join(" "));
+    let request = state.files_picker_request + 1;
+    state.files_picker_request = request;
+    state.files_picker_include_ignored = include_ignored;
+    let project = crate::files::recent_project_key(&state.thread.cwd);
+    let recent = store
+        .lock()
+        .unwrap()
+        .list_recent_files(&project, crate::store::RECENT_FILE_LIMIT)
+        .unwrap_or_default();
+    state.overlay = Overlay::FilesPicker {
+        selected: 0,
+        query: String::new(),
+        entries: Vec::new(),
+        filtered: Vec::new(),
+        base_query: base_query.clone(),
+        line,
+        command_line: line,
+        recent: recent.clone(),
+        truncated: false,
+        loading: true,
+        request,
+    };
+    let cwd = state.thread.cwd.clone();
+    let sender = state.files_picker_sender.clone();
+    std::thread::spawn(move || {
+        let options = crate::files::FileOptions {
+            query: (!base_query.is_empty()).then_some(base_query.as_str()),
+            limit: FILES_PICKER_LIMIT,
+            include_ignored,
+            recent: &recent,
+        };
+        let result = crate::files::list_files(std::path::Path::new(&cwd), options)
+            .map_err(|error| error.to_string());
+        let _ = sender.send(FilesPickerEvent::Loaded {
+            request,
+            base_query,
+            result,
+        });
+    });
 }
 
 fn shell_mode_input(input: &str) -> bool {
@@ -6169,6 +6290,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/task", _) => Some("task [issue number]"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
+        ("/preview", _) => Some("preview <path>"),
         ("/grep", _) => Some("grep [--case|--case-sensitive] [--word] [--regex] <query>"),
         ("/pin", "move") => Some("pin move <id> up or down"),
         ("/pane", _) => Some("pane [open <tab>|close|focus|wider|narrower|reset]"),
@@ -8714,6 +8836,8 @@ fn resolve_thread_reference(store: &Arc<Mutex<BatonStore>>, reference: &str) -> 
 }
 
 fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
+    state.file_preview = None;
+    state.file_preview_scroll_max.set(0);
     let previous = state.thread.id.clone();
     let previous_cwd = state.thread.cwd.clone();
     let found = {
@@ -9180,6 +9304,7 @@ fn handle_key(
                     state.notice = Some(notice.into());
                     return;
                 }
+                state.file_preview = None;
                 switch_open_tab(state, store, digit as usize - 1);
                 return;
             }
@@ -9272,6 +9397,48 @@ fn handle_key(
         if let QuestionKey::Answer(answer) = outcome {
             finish_question_answers(state, store, answer);
         }
+        return;
+    }
+
+    if let Some(mut preview) = state.file_preview.take() {
+        let max = state.file_preview_scroll_max.get();
+        match key.code {
+            KeyCode::Esc => {
+                state.notice = Some("file preview closed".into());
+                return;
+            }
+            KeyCode::Up => preview.scroll = preview.scroll.saturating_sub(1),
+            KeyCode::Down => preview.scroll = (preview.scroll + 1).min(max),
+            KeyCode::PageUp => preview.scroll = preview.scroll.saturating_sub(15),
+            KeyCode::PageDown => preview.scroll = (preview.scroll + 15).min(max),
+            KeyCode::Home => preview.scroll = 0,
+            KeyCode::End => preview.scroll = max,
+            KeyCode::Char('o') | KeyCode::Char('O')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let line = preview
+                    .preview
+                    .line
+                    .or(Some(preview.scroll.saturating_add(1) as u64));
+                if launch_picker_editor(state, store, "preview", &preview.preview.display, line) {
+                    return;
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let target = format!("{}:{}", preview.preview.display, preview.scroll + 1);
+                if open_file_preview(state, &target) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        state.file_preview = Some(preview);
         return;
     }
 
@@ -14355,6 +14522,30 @@ fn handle_key(
                         .cloned()
                     {
                         if launch_picker_editor(state, store, "files", &path, line) {
+                            return;
+                        }
+                    } else {
+                        state.notice = Some("files: no matches".into());
+                    }
+                }
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    if loading {
+                        state.notice =
+                            Some("files: wait for the scan to finish, then ctrl+p".into());
+                    } else if let Some(path) = filtered
+                        .get(selected)
+                        .and_then(|index| entries.get(*index))
+                        .cloned()
+                    {
+                        let raw = match line {
+                            Some(line) => format!("{path}:{line}"),
+                            None => path.clone(),
+                        };
+                        let project = crate::files::recent_project_key(&state.thread.cwd);
+                        let _ = store.lock().unwrap().record_recent_file(&project, &path);
+                        if open_file_preview(state, &raw) {
                             return;
                         }
                     } else {
@@ -20521,62 +20712,16 @@ fn handle_command(
             }
         }
         "/files" => {
-            let mut include_ignored = false;
-            let mut terms = Vec::new();
-            for arg in &args {
-                match arg.as_str() {
-                    "--ignored" => include_ignored = true,
-                    flag if flag.starts_with("--") => {
-                        state.overlay = Overlay::None;
-                        let flag = crate::sanitize::sanitize_terminal_text(flag);
-                        state.notice = Some(format!(
-                            "files: unknown flag {flag} | /files [--ignored] [query] [:<line>]"
-                        ));
-                        return;
-                    }
-                    _ => terms.push(arg.clone()),
-                }
+            open_files_picker(state, store, &args);
+        }
+        "/preview" => {
+            if args.is_empty() {
+                open_files_picker(state, store, &[]);
+                state.notice = Some("select a file, then press ctrl+p to preview".into());
+            } else {
+                let raw = args.join(" ");
+                open_file_preview(state, &raw);
             }
-            let (base_query, line) = split_line_target(&terms.join(" "));
-            let request = state.files_picker_request + 1;
-            state.files_picker_request = request;
-            state.files_picker_include_ignored = include_ignored;
-            let project = crate::files::recent_project_key(&state.thread.cwd);
-            let recent = store
-                .lock()
-                .unwrap()
-                .list_recent_files(&project, crate::store::RECENT_FILE_LIMIT)
-                .unwrap_or_default();
-            state.overlay = Overlay::FilesPicker {
-                selected: 0,
-                query: String::new(),
-                entries: Vec::new(),
-                filtered: Vec::new(),
-                base_query: base_query.clone(),
-                line,
-                command_line: line,
-                recent: recent.clone(),
-                truncated: false,
-                loading: true,
-                request,
-            };
-            let cwd = state.thread.cwd.clone();
-            let sender = state.files_picker_sender.clone();
-            std::thread::spawn(move || {
-                let options = crate::files::FileOptions {
-                    query: (!base_query.is_empty()).then_some(base_query.as_str()),
-                    limit: FILES_PICKER_LIMIT,
-                    include_ignored,
-                    recent: &recent,
-                };
-                let result = crate::files::list_files(std::path::Path::new(&cwd), options)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send(FilesPickerEvent::Loaded {
-                    request,
-                    base_query,
-                    result,
-                });
-            });
         }
         "/grep" => {
             let mut case_sensitive = false;
@@ -21786,6 +21931,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
     }
     if let Overlay::Terminal { pane } = &state.overlay {
         draw_terminal(frame, area, pane, state.notice.as_deref());
+        return;
+    }
+    if state.file_preview.is_some() {
+        hide_transcript_view(state);
+        draw_file_preview(frame, area, state);
+        draw_floating_request(frame, area, state);
         return;
     }
     if let Some(multi) = &state.multi {
@@ -29431,9 +29582,9 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         filtered.len().to_string()
     };
     let action = if filter.is_empty() {
-        "enter insert | ctrl+o open | esc close"
+        "enter insert | ctrl+p preview | ctrl+o open | esc close"
     } else {
-        "enter insert | ctrl+o open | esc clear | esc again close"
+        "enter insert | ctrl+p preview | ctrl+o open | esc clear | esc again close"
     };
     let line_label = line
         .map(|line| format!(" | line {line}"))
@@ -30921,6 +31072,71 @@ fn draw_terminal_mode_welcome(frame: &mut ratatui::Frame, area: Rect, state: &Tu
         ),
         card,
     );
+}
+
+fn draw_file_preview(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let Some(preview) = &state.file_preview else {
+        return;
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.accent))
+        .title(Line::styled(
+            " file preview ",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let width = inner.width as usize;
+    let content_height = inner.height.saturating_sub(1) as usize;
+    let max_scroll = preview.lines.len().saturating_sub(content_height);
+    state.file_preview_scroll_max.set(max_scroll);
+    let scroll = preview.scroll.min(max_scroll);
+    let first = scroll.saturating_add(1);
+    let last = scroll
+        .saturating_add(content_height)
+        .min(preview.lines.len());
+    let truncated = if preview.preview.truncated {
+        " | truncated; o opens the full file"
+    } else {
+        ""
+    };
+    let range = if preview.lines.is_empty() {
+        "empty file".to_string()
+    } else if preview.preview.truncated {
+        format!("showing {first}-{last} lines")
+    } else {
+        format!("{first}-{last}/{} lines", preview.preview.total_lines)
+    };
+    let header = format!(
+        "{} | {range} | ↑↓ scroll | o editor | r reload | esc close{}",
+        preview.preview.display, truncated
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(
+            truncate_chars(&header, width),
+            Style::default().fg(COLORS.muted),
+        )),
+        Rect { height: 1, ..inner },
+    );
+    let content = Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    let lines: Vec<Line<'static>> = preview
+        .lines
+        .iter()
+        .skip(scroll)
+        .take(content_height)
+        .cloned()
+        .collect();
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), content);
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spinner_frame: usize) {
@@ -34004,6 +34220,8 @@ mod tests {
             secondary_tab: None,
             secondary_terminal: None,
             terminal_focus: false,
+            file_preview: None,
+            file_preview_scroll_max: std::cell::Cell::new(0),
             terminal_area: std::cell::Cell::new((0, 0)),
             secondary_pane_fits: std::cell::Cell::new(true),
             context_windows: std::collections::HashMap::new(),
@@ -50713,6 +50931,166 @@ exit 1
     }
 
     #[test]
+    fn preview_command_opens_a_read_only_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[("src/parser.rs", "one\ntwo\nthree\n")]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/preview src/parser.rs:2",
+        );
+        let preview = state.file_preview.as_ref().expect("file preview");
+        assert_eq!(preview.preview.display, "src/parser.rs");
+        assert_eq!(preview.preview.line, Some(2));
+        assert!(matches!(state.overlay, Overlay::None));
+        let text = buffer_lines(&render_state(&state, 100, 24)).join("\n");
+        assert!(text.contains("src/parser.rs"), "{text}");
+        assert!(text.contains("    2 │ two"), "{text}");
+        assert!(text.contains("o editor"), "{text}");
+    }
+
+    #[test]
+    fn bare_preview_opens_the_file_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/preview");
+        assert!(matches!(
+            state.overlay,
+            Overlay::FilesPicker { loading: true, .. }
+        ));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("press ctrl+p to preview"));
+    }
+
+    #[test]
+    fn files_picker_ctrl_p_opens_the_selected_preview() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[("src/parser.rs", "one\ntwo\n")]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: String::new(),
+            entries: vec!["src/parser.rs".into()],
+            filtered: vec![0],
+            base_query: String::new(),
+            line: Some(2),
+            command_line: Some(2),
+            recent: Vec::new(),
+            truncated: false,
+            loading: false,
+            request: 0,
+        };
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        );
+        let preview = state.file_preview.as_ref().expect("file preview");
+        assert_eq!(preview.preview.display, "src/parser.rs");
+        assert_eq!(preview.preview.line, Some(2));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn file_preview_scrolls_and_closes() {
+        let home = tempfile::tempdir().unwrap();
+        let lines = (1..=40)
+            .map(|line| format!("line {line}\n"))
+            .collect::<String>();
+        let project = files_project(&[("long.txt", &lines)]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/preview long.txt",
+        );
+        let _ = render_state(&state, 80, 16);
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        );
+        assert!(
+            state.file_preview.as_ref().unwrap().scroll > 0,
+            "page down must move the preview"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
+        );
+        assert_eq!(
+            state.file_preview.as_ref().unwrap().scroll,
+            state.file_preview_scroll_max.get()
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert!(state.file_preview.is_none());
+    }
+
+    #[test]
+    fn file_preview_closes_when_the_thread_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[("src/parser.rs", "one\ntwo\n")]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".to_string(),
+                cwd: project.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/preview src/parser.rs",
+        );
+        assert!(state.file_preview.is_some());
+        load_thread_state(&mut state, &store, other);
+        assert!(
+            state.file_preview.is_none(),
+            "a thread switch closes the preview"
+        );
+    }
+
+    #[test]
     fn files_picker_parses_a_line_target_typed_in_the_filter() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -50980,7 +51358,7 @@ exit 1
         assert_eq!(text.matches('❯').count(), 1, "{text}");
         assert!(text.contains("❯ src/file9.rs"), "{text}");
         assert!(
-            text.contains("files | 10 | enter insert | ctrl+o open | esc close"),
+            text.contains("files | 10 | enter insert | ctrl+p preview | ctrl+o open | esc close"),
             "{text}"
         );
     }

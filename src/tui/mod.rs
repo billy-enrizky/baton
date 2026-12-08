@@ -1564,6 +1564,11 @@ enum Overlay {
         max_tasks: usize,
         plan_file: Option<String>,
     },
+    /// An unrecognized slash command may belong to the active harness. Keep
+    /// the raw text so Enter can send it unchanged and Esc can restore it.
+    HarnessCommandConfirm {
+        text: String,
+    },
     OrchestrationPreview {
         preview: Box<OrchestrationPreview>,
     },
@@ -14553,6 +14558,22 @@ fn handle_key(
                 };
             }
         },
+        Overlay::HarnessCommandConfirm { text } => match key.code {
+            KeyCode::Enter => {
+                let command = text.split_whitespace().next().unwrap_or("/").to_string();
+                state.notice = Some(format!("sent {command} to the active harness"));
+                submit(state, store, engine_command_sender, text);
+            }
+            KeyCode::Esc | KeyCode::Char('e') | KeyCode::Char('E') => {
+                state.set_input(text);
+                state.notice = Some(
+                    "command returned to the composer; edit it or prefix ! for a shell".into(),
+                );
+            }
+            _ => {
+                state.overlay = Overlay::HarnessCommandConfirm { text };
+            }
+        },
         Overlay::None => {
             handle_composer_key(state, store, engine_command_sender, key);
         }
@@ -20663,7 +20684,12 @@ fn handle_command(
                     submit(state, store, engine_command_sender, expanded);
                 }
             } else {
-                state.notice = Some(format!("unknown command {other}. Try /help."));
+                state.overlay = Overlay::HarnessCommandConfirm {
+                    text: raw.to_string(),
+                };
+                state.notice = Some(format!(
+                    "unknown Baton command {other}; enter sends it to the harness, esc edits"
+                ));
             }
         }
     }
@@ -21744,6 +21770,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::CheckpointPicker { checkpoints, .. } => checkpoints.len().min(8) + 4,
             Overlay::DirtyConfirm { .. } => 5,
+            Overlay::HarnessCommandConfirm { .. } => 5,
             Overlay::AgentsPicker { entries, .. } => entries.len().min(10) + 4,
             Overlay::CommandList { expanded, .. } => {
                 state
@@ -22264,6 +22291,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 checkpoints,
             } => draw_checkpoint_picker(frame, chunks[2], checkpoints, *selected),
             Overlay::DirtyConfirm { .. } => draw_dirty_confirm(frame, chunks[2]),
+            Overlay::HarnessCommandConfirm { text } => {
+                draw_harness_command_confirm(frame, chunks[2], state, text)
+            }
             Overlay::CommandList {
                 selected,
                 expanded,
@@ -31748,6 +31778,40 @@ fn draw_dirty_confirm(frame: &mut ratatui::Frame, area: Rect) {
         ),
         Line::styled(
             "enter: orchestrate with snapshot | s: run single harness | esc: cancel and edit",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_harness_command_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    text: &str,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.warning));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let command = text.split_whitespace().next().unwrap_or("/");
+    let lines = vec![
+        Line::styled(
+            format!("unknown Baton command {command}"),
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(
+                "it may be a built-in command for {}",
+                state.thread.provider_key
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "enter: send it to the harness | e or esc: edit",
             Style::default().fg(COLORS.muted),
         ),
     ];
@@ -41421,6 +41485,89 @@ JSON
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn unknown_slash_command_offers_the_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("/harness-only finish the task".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        let offered = matches!(
+            state.overlay,
+            Overlay::HarnessCommandConfirm { ref text } if text == "/harness-only finish the task"
+        );
+        assert!(offered, "unknown command must open a harness confirmation");
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "the prompt must wait for confirmation"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("enter sends it to the harness"));
+    }
+
+    #[test]
+    fn confirming_an_unknown_slash_sends_the_raw_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        state.overlay = Overlay::HarnessCommandConfirm {
+            text: "/harness-only finish the task".into(),
+        };
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match engine_command_receiver
+            .try_recv()
+            .expect("confirmed harness command submits")
+        {
+            EngineCommand::Submit { text, .. } => {
+                assert_eq!(text, "/harness-only finish the task")
+            }
+            _ => panic!("expected submit"),
+        }
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn escaping_an_unknown_slash_restores_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::HarnessCommandConfirm {
+            text: "/harness-only finish the task".into(),
+        };
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        assert_eq!(state.input, "/harness-only finish the task");
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(engine_command_receiver.try_recv().is_err());
     }
 
     #[test]

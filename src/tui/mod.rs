@@ -11,7 +11,7 @@ use ratatui::Terminal;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::adapters::{standard_approval_choices, AdapterLifecycle, BackgroundTask, TurnEvent};
 use crate::checkpoints::{
@@ -30093,8 +30093,31 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     let line_label = line
         .map(|line| format!(" | line {line}"))
         .unwrap_or_default();
-    let heading = format!("{scope}{filter_label}{line_label} | {count} | {action}");
-    let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    let inner = block.inner(area);
+    let show_preview = preview.is_some() && inner.width >= 80;
+    let list_width = if show_preview {
+        (inner.width * 54 / 100)
+            .max(40)
+            .min(inner.width.saturating_sub(30))
+    } else {
+        inner.width
+    };
+    let heading = format!("{scope}{filter_label}{line_label} | {count}");
+    let heading_with_action = format!("{heading} | {action}");
+    let heading_style = Style::default().fg(COLORS.muted);
+    // The split picker gives the list half the width, so the action keys move
+    // to their own row instead of being clipped at the preview divider.
+    let mut lines: Vec<Line> = if heading_with_action.width() <= list_width as usize {
+        vec![Line::styled(heading_with_action, heading_style)]
+    } else {
+        vec![
+            Line::styled(heading, heading_style),
+            Line::styled(action, heading_style),
+        ]
+    };
     if include_ignored {
         lines.push(Line::styled(warning, Style::default().fg(COLORS.warning)));
     }
@@ -30141,16 +30164,8 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         "type to narrow | backspace edits | esc clear | esc again close".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLORS.border));
-    let inner = block.inner(area);
     frame.render_widget(block, area);
-    let show_preview = preview.is_some() && inner.width >= 80;
     let (list_area, preview_area) = if show_preview {
-        let list_width = (inner.width * 54 / 100)
-            .max(40)
-            .min(inner.width.saturating_sub(30));
         (
             Rect {
                 width: list_width,
@@ -50699,6 +50714,18 @@ exit 1
         assert!(wide.contains(first_marker), "{wide}");
         assert!(wide.contains(" lines"), "{wide}");
         assert!(!wide.contains(second_marker), "{wide}");
+        assert!(
+            wide.lines().any(
+                |line| line.contains("enter insert | ctrl+p preview | ctrl+o open | esc close")
+            ),
+            "the split picker keeps every action on its own row: {wide}"
+        );
+        assert!(
+            wide.lines()
+                .find(|line| line.contains("files |"))
+                .is_some_and(|line| !line.contains("enter insert")),
+            "the heading does not clip the actions at the preview divider: {wide}"
+        );
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Down));
         let wide = buffer_lines(&render_state(&state, 120, 30)).join("\n");

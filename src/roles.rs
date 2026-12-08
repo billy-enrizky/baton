@@ -188,6 +188,46 @@ pub fn prompt_path(home: &Path, id: RoleId) -> PathBuf {
     home.join("roles").join(format!("{}.md", id.as_str()))
 }
 
+/// Writes the selected role prompt to its user file when the file is absent.
+/// An existing file is kept, so a second edit never overwrites the first. A
+/// symlink or non-file at the path is refused, and the file is owner-only.
+pub fn ensure_prompt_file(path: &Path, prompt: &str) -> Result<()> {
+    ensure_private_file(path, prompt.as_bytes())
+}
+
+/// Writes a minimal hooks file when `roles.json` is absent. An existing file
+/// is kept unchanged. A symlink or non-file at the path is refused.
+pub fn ensure_config_file(path: &Path) -> Result<()> {
+    ensure_private_file(path, b"{\n  \"hooks\": {}\n}\n")
+}
+
+fn ensure_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                anyhow::bail!("{} is not a regular file", path.display());
+            }
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()))
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    std::fs::write(path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cannot restrict {}", path.display()))?;
+    }
+    Ok(())
+}
+
 fn read_config(home: &Path) -> Result<RolesFile> {
     let path = config_path(home);
     if !regular_file_or_absent(&path)? {
@@ -449,6 +489,51 @@ mod tests {
             .unwrap();
         assert_eq!(reviewer.prompt, "custom review");
         assert_eq!(reviewer.prompt_source, RoleSource::User);
+    }
+
+    #[test]
+    fn a_missing_role_prompt_is_materialized_once() {
+        let home = tempfile::tempdir().unwrap();
+        let path = prompt_path(home.path(), RoleId::Orchestrator);
+        ensure_prompt_file(&path, "first prompt\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first prompt\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::write(&path, "custom prompt\n").unwrap();
+        ensure_prompt_file(&path, "second prompt\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "custom prompt\n");
+    }
+
+    #[test]
+    fn a_symlinked_role_prompt_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let target = home.path().join("target.md");
+        std::fs::write(&target, "target\n").unwrap();
+        let path = prompt_path(home.path(), RoleId::Planner);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let error = ensure_prompt_file(&path, "new\n").unwrap_err();
+        assert!(error.to_string().contains("not a regular file"), "{error}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "target\n");
+    }
+
+    #[test]
+    fn a_missing_roles_config_is_materialized_with_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let path = config_path(home.path());
+        ensure_config_file(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"hooks\""), "{text}");
+        load(home.path()).unwrap();
+        std::fs::write(&path, r#"{"hooks":{}}"#).unwrap();
+        ensure_config_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"hooks":{}}"#);
     }
 
     #[test]

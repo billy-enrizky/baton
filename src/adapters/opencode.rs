@@ -1019,6 +1019,7 @@ impl BatonAdapter for OpenCodeAdapter {
                         let _ = emit.send(TurnEvent::QuestionRequest {
                             id: format!("opencode:{form_id}"),
                             questions,
+                            source: None,
                             respond,
                         });
                         tokio::spawn(async move {

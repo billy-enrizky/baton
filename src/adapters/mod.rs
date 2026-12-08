@@ -277,6 +277,9 @@ pub enum TurnEvent {
     QuestionRequest {
         id: String,
         questions: Vec<QuestionPrompt>,
+        /// The native child thread that asked, when it differs from the
+        /// thread that started the turn.
+        source: Option<String>,
         respond: oneshot::Sender<Vec<QuestionAnswer>>,
     },
     PlanUpdated {

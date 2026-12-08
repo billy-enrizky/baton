@@ -51,6 +51,7 @@ def record(value):
 
 
 question_sent = False
+question_thread = os.environ.get("BATON_QUESTION_THREAD", "native-question")
 for line in sys.stdin:
     try:
         frame = json.loads(line)
@@ -79,7 +80,7 @@ for line in sys.stdin:
                 "id": 91,
                 "method": "item/tool/requestUserInput",
                 "params": {
-                    "threadId": "native-question",
+                    "threadId": question_thread,
                     "turnId": "turn-question",
                     "itemId": "call-question",
                     "questions": [
@@ -168,6 +169,11 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=25.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
+    parser.add_argument(
+        "--child-source",
+        action="store_true",
+        help="label the question as coming from a native child thread",
+    )
     args = parser.parse_args()
 
     binary = Path(args.binary).resolve()
@@ -199,6 +205,8 @@ def main() -> int:
     env = os.environ.copy()
     env["BATON_HOME"] = str(home)
     env["BATON_QUESTION_STATE"] = str(state_path)
+    if args.child_source:
+        env["BATON_QUESTION_THREAD"] = "child-question"
     env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
     env["TERM"] = "xterm-256color"
 
@@ -275,6 +283,10 @@ def main() -> int:
             for label in ["Use the key [redacted]", "UI flexibility"]
             if label not in before_text
         ]
+        if args.child_source and "from subagent child-question" not in before_text:
+            missing.append("the child question source")
+        if not args.child_source and "from subagent" in before_text:
+            missing.append("an unexpected child question source")
         if SECRET in before_text:
             missing.append("the raw key leaked to the question screen")
         passed = (

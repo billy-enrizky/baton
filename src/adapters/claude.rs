@@ -218,6 +218,7 @@ async fn question_control_response(
         let _ = emit.send(TurnEvent::QuestionRequest {
             id: format!("claude:{request_id}"),
             questions,
+            source: None,
             respond,
         });
         let answers = receiver.await.unwrap_or_default();

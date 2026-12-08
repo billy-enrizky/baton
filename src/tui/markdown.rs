@@ -99,7 +99,7 @@ fn split_words(spans: Vec<Span<'static>>) -> Vec<Word> {
 
 /// Takes a prefix whose display width is at most `max_width`. A wide glyph is
 /// never split across two rows.
-fn take_prefix_by_width(
+pub(super) fn take_prefix_by_width(
     spans: &[Span<'static>],
     max_width: usize,
 ) -> (Vec<Span<'static>>, Vec<Span<'static>>, usize) {

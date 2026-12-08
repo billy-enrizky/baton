@@ -201,7 +201,7 @@ fn words_to_line(words: Vec<Word>, indent: usize, prefix: Vec<Span<'static>>) ->
 /// Wraps prose at whitespace boundaries and carries `subsequent_indent`
 /// columns on every row after the first. A token wider than the row breaks
 /// only when it cannot fit anywhere else.
-fn wrap_spans_with_indent(
+pub(super) fn wrap_spans_with_indent(
     spans: Vec<Span<'static>>,
     width: usize,
     subsequent_indent: usize,

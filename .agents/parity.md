@@ -92,7 +92,7 @@ dispositions:
 | Codex `66206`, `66197`: route replies to individual prompts and keep them tied to the originating request | Covered by request-id-keyed approvals and questions on the shared stack; add a regression test if a child prompt path appears. |
 | Codex `66223`: emit subagent spawn events in `codex exec --json` | Candidate: verify the `baton exec --stream-json` relay with a child spawn fixture. |
 | Codex `66229`: condense command session snapshots into one line | Covered by one-line tool rows. |
-| Codex `66122`, `66189`, `66203`: paste and render transcript images | Partially adopted: `/image <path>` or the bare `/image` picker stages local images on a Codex thread, the transcript shows `image: <name>`, and the adapter sends `localImage` blocks. Clipboard image paste, inline image preview, and non-Codex images remain open. |
+| Codex `66122`, `66189`, `66203`: paste and render transcript images | Partially adopted: `/image <path>` or the bare `/image` picker stages local images on a Codex thread, the transcript shows `image: <name>`, and the adapter sends `localImage` blocks. Clipboard image paste, inline image preview, and OpenCode images remain open. |
 | Codex `66238`: shorten Vim mode indicators | Not applicable: Baton has no Vim mode. |
 | Codex `66239`: keep TUI callbacks and pending input with their originating views | Recorded for the multi-tab review. |
 

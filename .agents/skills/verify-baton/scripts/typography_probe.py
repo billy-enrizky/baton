@@ -161,6 +161,12 @@ def main() -> int:
         checks.append(("assistant label", rendered.count("• claude | claude-test") == 1))
         checks.append(
             (
+                "assistant body gutter",
+                any(line.startswith("  This paragraph was wrapped early") for line in rendered.splitlines()),
+            )
+        )
+        checks.append(
+            (
                 "paragraph reflow once",
                 rendered.count("This paragraph was wrapped early by the fake harness.") == 1,
             )

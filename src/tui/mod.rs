@@ -15851,6 +15851,12 @@ fn shell_status(result: &crate::shell::ShellResult) -> String {
 fn terminal_command_lines(thread_mode: &str, command: &str, width: usize) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(vec![
         Span::styled(
+            "• ",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
             "Terminal",
             Style::default()
                 .fg(COLORS.warning)
@@ -15861,21 +15867,41 @@ fn terminal_command_lines(thread_mode: &str, command: &str, width: usize) -> Vec
             Style::default().fg(COLORS.muted),
         ),
     ])];
+    lines.extend(terminal_command_body_lines(command, width));
+    lines
+}
+
+fn terminal_command_body_lines(command: &str, width: usize) -> Vec<Line<'static>> {
     let command = crate::sanitize::sanitize_terminal_text(command);
-    for (index, line) in command.lines().enumerate() {
-        let prefix = if index == 0 { "  ! " } else { "    " };
-        for row in wrap_transcript_text(&format!("{prefix}{line}"), width) {
-            lines.push(Line::styled(row, Style::default().fg(COLORS.warning)));
+    let mut lines = Vec::new();
+    for (line_index, line) in command.lines().enumerate() {
+        for (row_index, row) in wrap_transcript_text(line, width.saturating_sub(4).max(1))
+            .into_iter()
+            .enumerate()
+        {
+            if line_index == 0 && row_index == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  $ ",
+                        Style::default()
+                            .fg(COLORS.warning)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(row, Style::default().fg(COLORS.warning)),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("    ", Style::default().fg(COLORS.border)),
+                    Span::styled(row, Style::default().fg(COLORS.warning)),
+                ]));
+            }
         }
     }
     lines
 }
 
 fn terminal_output_lines(status: &str, output: &str, width: usize) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::styled(
-        format!("  {}", crate::sanitize::sanitize_terminal_text(status)),
-        Style::default().fg(COLORS.muted),
-    )];
+    let mut lines = Vec::new();
     let output = crate::sanitize::sanitize_terminal_text(output);
     let output = output.trim_end_matches('\n');
     if output.trim().is_empty() {
@@ -15885,7 +15911,7 @@ fn terminal_output_lines(status: &str, output: &str, width: usize) -> Vec<Line<'
         ));
     } else {
         for source in output.split('\n') {
-            for row in wrap_transcript_text(source, width.saturating_sub(4)) {
+            for row in wrap_transcript_text(source, width.saturating_sub(4).max(1)) {
                 lines.push(Line::from(vec![
                     Span::styled("  │ ", Style::default().fg(COLORS.border)),
                     Span::styled(row, Style::default().fg(COLORS.text)),
@@ -15893,6 +15919,27 @@ fn terminal_output_lines(status: &str, output: &str, width: usize) -> Vec<Line<'
             }
         }
     }
+    let (marker, color) = if status.starts_with("exit 0") {
+        ("✓", COLORS.success)
+    } else if status.starts_with("exit ") || status == "failed" {
+        ("✗", COLORS.error)
+    } else {
+        ("■", COLORS.warning)
+    };
+    let mut spans = vec![Span::styled(
+        format!("  {marker} "),
+        Style::default().fg(color).add_modifier(Modifier::BOLD),
+    )];
+    if let Some((head, tail)) = status.split_once(" | ") {
+        spans.push(Span::styled(head.to_string(), Style::default().fg(color)));
+        spans.push(Span::styled(
+            format!(" | {tail}"),
+            Style::default().fg(COLORS.warning),
+        ));
+    } else {
+        spans.push(Span::styled(status.to_string(), Style::default().fg(color)));
+    }
+    lines.push(Line::from(spans));
     lines.push(Line::raw(" "));
     lines
 }
@@ -15907,6 +15954,14 @@ fn terminal_block_lines(
     let mut lines = terminal_command_lines(thread_mode, command, width);
     lines.extend(terminal_output_lines(status, output, width));
     lines
+}
+
+/// Assistant Markdown sits two columns inside the transcript. The identity
+/// bullet and the shell header own the left edge, so their bodies read as one
+/// group without a filled block.
+fn indent_assistant_line(mut line: Line<'static>) -> Line<'static> {
+    line.spans.insert(0, Span::raw("  "));
+    line
 }
 
 fn apply_shell_event(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, event: ShellEvent) {
@@ -30764,22 +30819,30 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             ..area
         };
         if shell_mode_input(&state.input) && remaining.height >= 4 {
+            let provider_config = thread_provider_config(state, state.thread.current_provider);
+            let model = state
+                .thread
+                .current_model
+                .clone()
+                .unwrap_or_else(|| provider_config.model.clone());
             let lines = vec![
                 Line::styled(
-                    "Terminal",
+                    "Terminal mode",
                     Style::default()
                         .fg(COLORS.warning)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Line::styled(
                     format!(
-                        "{} thread | one command in this working directory",
-                        state.thread.session_mode.as_str()
+                        "{} thread | {}/{}",
+                        state.thread.session_mode.as_str(),
+                        state.thread.provider_key,
+                        model
                     ),
                     Style::default().fg(COLORS.muted),
                 ),
                 Line::styled(
-                    "output stays in this thread | esc returns to chat",
+                    "one command here | output stays in this thread | esc returns to chat",
                     Style::default().fg(COLORS.muted),
                 ),
             ];
@@ -30894,14 +30957,14 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         });
     }
     if !state.streaming_text.is_empty() && !streaming_is_persisted {
-        live.extend(markdown::render(
-            &state.streaming_text,
-            width.saturating_sub(2),
-        ));
+        live.extend(
+            markdown::render(&state.streaming_text, width.saturating_sub(4).max(1))
+                .into_iter()
+                .map(indent_assistant_line),
+        );
     }
     if state.shell_running {
         if let Some(command) = &state.shell_command {
-            let command = crate::sanitize::sanitize_terminal_text(command);
             live.push(Line::from(vec![
                 Span::styled(spinner, Style::default().fg(COLORS.warning)),
                 Span::raw(" "),
@@ -30912,13 +30975,11 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!(
-                        " | {} thread | !{command} running",
-                        state.thread.session_mode.as_str()
-                    ),
+                    format!(" | {} thread", state.thread.session_mode.as_str()),
                     Style::default().fg(COLORS.muted),
                 ),
             ]));
+            live.extend(terminal_command_body_lines(command, width));
         }
     }
     if let Some(shell) = &state.shell_output {
@@ -32094,10 +32155,9 @@ fn composer_hint(state: &TuiState) -> Option<String> {
     let command = state.input.split_whitespace().next().unwrap_or_default();
     if shell_mode_input(&state.input) {
         return Some(if state.shell_running {
-            "Terminal mode | a command is already running in this thread".to_string()
+            "a command is already running in this thread".to_string()
         } else {
-            "Terminal mode | enter runs in this thread | esc exits | shift+enter newline"
-                .to_string()
+            "enter runs one command in this thread | esc exits | shift+enter newline".to_string()
         });
     }
     if state.running {
@@ -32301,18 +32361,11 @@ fn draw_composer(
     if shell_mode {
         rows.push(Line::from(vec![
             Span::styled(
-                "Terminal",
-                Style::default()
-                    .fg(COLORS.warning)
-                    .add_modifier(Modifier::BOLD),
+                format!("{} thread", state.thread.session_mode.as_str()),
+                Style::default().fg(COLORS.muted),
             ),
             Span::styled(
-                format!(
-                    " | {} thread | {}/{}",
-                    state.thread.session_mode.as_str(),
-                    state.thread.provider_key,
-                    effective_model
-                ),
+                format!(" | {}/{}", state.thread.provider_key, effective_model),
                 Style::default().fg(COLORS.muted),
             ),
         ]));
@@ -32353,6 +32406,16 @@ fn draw_composer(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
+    let block = if shell_mode {
+        block.title(Line::styled(
+            " Terminal mode ",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else {
+        block
+    };
     let composer_area = Rect {
         height: (rows.len() as u16 + 2).min(area.height),
         ..area
@@ -33073,8 +33136,8 @@ impl TuiState {
                 let rendered = self
                     .markdown_cache
                     .borrow_mut()
-                    .render(&sanitized, width.saturating_sub(2));
-                all_lines.extend(rendered.iter().cloned());
+                    .render(&sanitized, width.saturating_sub(4).max(1));
+                all_lines.extend(rendered.iter().cloned().map(indent_assistant_line));
             }
             all_lines.push(Line::from(vec![Span::raw(" ")]));
         }
@@ -39218,6 +39281,34 @@ mod tests {
         assert!(
             (0..buffer.area.width).any(|x| buffer.get(x, code_row as u16).bg == COLORS.code_bg),
             "code row carries a tinted background"
+        );
+    }
+
+    #[test]
+    fn assistant_body_uses_a_two_column_gutter() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            turn: 1,
+            role: "assistant".into(),
+            provider: Some("codex".into()),
+            model: Some("m".into()),
+            text: "hello from the harness".into(),
+            created_at: String::new(),
+        }];
+        let lines = buffer_lines(&render_state(&state, 100, 30));
+        assert!(
+            lines.iter().any(|line| line.starts_with("• codex | m")),
+            "the identity row owns the left edge: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  hello from the harness")),
+            "the assistant body sits two columns inside the row: {lines:?}"
         );
     }
 
@@ -58391,12 +58482,26 @@ exit 1
         assert_eq!(rows[1].role, "shell-output");
         assert!(rows[1].text.starts_with("exit 0\n"), "{}", rows[1].text);
         assert!(state.shell_output.is_none());
-        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        let buffer = render_state(&state, 120, 30);
+        let lines = buffer_lines(&buffer);
+        let text = lines.join("\n");
         assert!(text.contains("Terminal"), "{text}");
-        assert!(text.contains("! printf hello"), "{text}");
-        assert!(text.contains("exit 0"), "{text}");
+        assert!(text.contains("$ printf hello"), "{text}");
+        assert!(text.contains("✓ exit 0"), "{text}");
         assert!(text.contains("│ hello"), "{text}");
         assert!(text.contains("hello"), "{text}");
+        let status_row = lines
+            .iter()
+            .position(|line| line.contains("✓ exit 0"))
+            .expect("successful terminal status");
+        let marker = (0..buffer.area.width)
+            .find(|&x| buffer.get(x, status_row as u16).symbol() == "✓")
+            .expect("success marker");
+        assert_eq!(
+            buffer.get(marker, status_row as u16).fg,
+            COLORS.success,
+            "a clean terminal exit renders green"
+        );
         assert!(state
             .notice
             .as_deref()
@@ -58407,7 +58512,7 @@ exit 1
         state.history.clear();
         load_thread_state(&mut state, &store, thread);
         let reopened = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(reopened.contains("! printf hello"), "{reopened}");
+        assert!(reopened.contains("$ printf hello"), "{reopened}");
         assert!(reopened.contains("│ hello"), "{reopened}");
     }
 
@@ -58425,9 +58530,12 @@ exit 1
         assert!(text.contains("Terminal"), "{text}");
         assert!(text.contains("Terminal mode"), "{text}");
         assert!(text.contains("orchestrate thread"), "{text}");
-        assert!(text.contains("enter runs in this thread"), "{text}");
         assert!(
-            text.contains("one command in this working directory"),
+            text.contains("enter runs one command in this thread"),
+            "{text}"
+        );
+        assert!(
+            text.contains("one command here | output stays in this thread"),
             "{text}"
         );
         assert!(

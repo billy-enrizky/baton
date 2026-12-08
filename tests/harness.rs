@@ -272,6 +272,7 @@ fn resolve_config_precedence() {
             schedule: Default::default(),
             mcp: Default::default(),
             env_file: None,
+            linear: Default::default(),
             keymap: Default::default(),
             profiles: Default::default(),
             active_profiles: Default::default(),

@@ -122,9 +122,9 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |
 | GitLab merge request checks, review, and merge | `scripts/gitlab_lifecycle_probe.py` | zero, fake `glab`, real `/git checks`, `/git review approve`, and `/git merge squash` |
-| Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks heading levels, checkboxes, link folding, and code language/body |
+| Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks the assistant body gutter, heading levels, checkboxes, link folding, and code language/body |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
-| One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the persisted rows and thread count |
+| One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the titled composer, `$` prompt, output gutter, exit status, persisted rows, and thread count |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
 | Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |

@@ -1,3 +1,13 @@
+## 2026-12-08 PR 944, PR 946, and PR 947 timing
+
+PR 944 (heading inline Markdown) completed with lib shards at 64 to 65
+seconds. PR 946 (turn duration footer) ran lib-4 at 65 seconds and lib-1..3 at
+51 to 56 seconds. PR 947 (release 0.4.124) ran lib-2 at 76 seconds, which is
+runner variance rather than a code change: the same commit class ran at 51 to
+56 seconds in the previous run. Release 0.4.123 finished its Intel macOS build
+after roughly 15 minutes in runner capacity, and 0.4.124 followed in about 9
+minutes.
+
 ## 2026-12-08 PR 938, PR 940, PR 941, and release 0.4.122 timing
 
 PR 938 completed in 83 seconds with `Test (lib-4)` at 61 seconds as the tail.

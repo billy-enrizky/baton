@@ -124,13 +124,12 @@ pub(crate) fn list_open_issues_with(cwd: &Path, limit: usize, gh: &Path) -> Resu
 }
 
 pub fn create_worktree(home: &Path, plan: &TaskPlan) -> Result<WorktreeInfo> {
+    create_branch_worktree(home, &plan.root, &format!("issue-{}", plan.issue.number))
+}
+
+pub fn create_branch_worktree(home: &Path, root: &Path, branch: &str) -> Result<WorktreeInfo> {
     let run_id = uuid::Uuid::new_v4().to_string();
-    crate::worktree::create(
-        home,
-        &plan.root,
-        &run_id,
-        &format!("issue-{}", plan.issue.number),
-    )
+    crate::worktree::create(home, root, &run_id, branch)
 }
 
 pub(crate) fn repo_identity(cwd: &Path, gh: &Path) -> Result<(PathBuf, String)> {

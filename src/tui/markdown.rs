@@ -1082,6 +1082,57 @@ fn table_row(
     lines
 }
 
+/// A table that cannot keep a readable grid becomes one labeled record per
+/// body row. The fallback keeps every value visible and lets each field wrap
+/// under its own label instead of exposing the source pipes.
+fn render_table_records(
+    header: &[String],
+    rows: &[Vec<String>],
+    width: usize,
+) -> Vec<Line<'static>> {
+    if header.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut first_record = true;
+    for row in rows {
+        let mut fields = Vec::new();
+        for index in 0..header.len() {
+            let value = row.get(index).map(String::as_str).unwrap_or("").trim();
+            if value.is_empty() {
+                continue;
+            }
+            let label = header
+                .get(index)
+                .map(|label| label.trim().trim_end_matches(':'))
+                .filter(|label| !label.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Column {}", index + 1));
+            let hanging = label.width() + 2;
+            let mut spans = vec![
+                Span::styled(
+                    label,
+                    Style::default()
+                        .fg(COLORS.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(": ", Style::default().fg(COLORS.border)),
+            ];
+            spans.extend(inline_spans(value, Style::default().fg(COLORS.text)));
+            fields.extend(wrap_spans_with_indent(spans, width, hanging));
+        }
+        if fields.is_empty() {
+            continue;
+        }
+        if !first_record {
+            lines.push(Line::default());
+        }
+        lines.extend(fields);
+        first_record = false;
+    }
+    lines
+}
+
 fn render_table(
     header: &[String],
     aligns: &[ColumnAlign],
@@ -1206,6 +1257,11 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                     }
                     if let Some(table) = render_table(&header, &aligns, &rows, width) {
                         lines.extend(table);
+                        index = cursor;
+                        continue;
+                    }
+                    if !rows.is_empty() {
+                        lines.extend(render_table_records(&header, &rows, width));
                         index = cursor;
                         continue;
                     }
@@ -1460,6 +1516,38 @@ mod tests {
                 .sum::<usize>()
                 <= 24
         }));
+    }
+
+    #[test]
+    fn impossible_tables_fall_back_to_labeled_records() {
+        let lines = render(
+            "| Owner | State | Branch | Commit | Checks | Note |\n| --- | --- | --- | --- | --- | --- |\n| alice | ready | main | abc1234 | green | ship it |\n\nafter",
+            24,
+        );
+        let rendered = text(&lines);
+        assert!(!rendered.contains("| ---"), "{rendered}");
+        assert!(!rendered.contains('┼'), "{rendered}");
+        for field in [
+            "Owner: alice",
+            "State: ready",
+            "Branch: main",
+            "Commit: abc1234",
+            "Checks: green",
+            "Note: ship it",
+        ] {
+            assert!(rendered.contains(field), "missing {field}: {rendered}");
+        }
+        assert_eq!(rendered.matches("after").count(), 1, "{rendered}");
+        assert!(
+            lines.iter().all(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.width())
+                    .sum::<usize>()
+                    <= 24
+            }),
+            "every record row stays inside the width: {rendered}"
+        );
     }
 
     #[test]

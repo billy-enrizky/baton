@@ -4,6 +4,26 @@ Status of record: 2026-12-08. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-08 PR 935, PR 936, and release 0.4.120 timing
+
+PR 935 completed `Verify` 82 seconds after the run started. Its longest jobs
+were `Test (lib-4)` at 64 seconds, `Test (lib-2)` at 63 seconds, `Check` at 52
+seconds, `Build` at 42 seconds, and the integration shards at 39 and 40
+seconds. Release PR 936 took 80 seconds, with `Test (lib-2)` at 62 seconds as
+the tail. Release run 48058490880 published five archives and `SHA256SUMS` in
+8m29s.
+
+The 64-second library job spent about 27 seconds before the Test step, about 31
+seconds in the Test step, and about 6 seconds after it. The Test step ran 489
+tests in 5.95 seconds; the rest is compiling and listing the harness. The Cargo
+cache restore alone took about 9 seconds. The fixed run-to-job queue was about
+6 seconds and Verify took 4 to 6 seconds.
+
+The one-minute target is still open. The next no-spend candidates are a smaller
+test cache or sharing one compile across library shards. A larger runner
+remains a spend item and is not enabled. No retry, skipped gate, or weakened
+check was added.
+
 ## 2026-12-08 PR 932, PR 933, and main 0.4.119 timing
 
 PR 932 completed `Verify` 73 seconds after its first check started. Its

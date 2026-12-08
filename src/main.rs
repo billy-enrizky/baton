@@ -3160,6 +3160,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 "base_url_present": row.base_url_present,
                                 "recipe": row.recipe.map(|source| source.as_str()),
                                 "recipe_ready": row.recipe_ready,
+                                "env_file_warning": row.env_file_warning,
                             })
                         })
                         .collect::<Vec<_>>();
@@ -3177,6 +3178,11 @@ fn main_result(started: Instant) -> Result<()> {
                             .as_deref()
                             .map(|name| format!(" | profile {name}"))
                             .unwrap_or_default();
+                        let warning = row
+                            .env_file_warning
+                            .as_deref()
+                            .map(|warning| format!("; env file ignored: {warning}"))
+                            .unwrap_or_default();
                         if row.mode == config::AuthMode::Subscription {
                             let extra = if row.key_present {
                                 format!("; key also present from {}", row.key_source.as_str())
@@ -3184,7 +3190,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 String::new()
                             };
                             println!(
-                                "{:<12} subscription | harness login{extra}{profile}",
+                                "{:<12} subscription | harness login{extra}{profile}{warning}",
                                 row.provider.as_str(),
                             );
                         } else {
@@ -3199,7 +3205,7 @@ fn main_result(started: Instant) -> Result<()> {
                                 "key missing".to_string()
                             };
                             println!(
-                                "{:<12} api | {:<14} | {} | {readiness}{profile}",
+                                "{:<12} api | {:<14} | {} | {readiness}{profile}{warning}",
                                 row.provider.as_str(),
                                 row.key_source.as_str(),
                                 row.key_variable,

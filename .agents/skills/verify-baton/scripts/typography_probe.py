@@ -32,6 +32,11 @@ by the fake harness.
 
 __LONG_PARAGRAPH__
 
+| Name | Value |
+| --- | --- |
+| **alpha** | `1` |
+| 浙江 | [docs](docs) |
+
 - **fast** response
 __LONG_LIST__
 - [x] syntax highlighting
@@ -52,26 +57,7 @@ if "--version" in sys.argv:
     print("claude 0.0.0")
     sys.exit(0)
 
-reply = """# Formatting
-
-## Result
-
-This paragraph was wrapped early
-by the fake harness.
-
-__LONG_PARAGRAPH__
-
-- **fast** response
-__LONG_LIST__
-- [x] syntax highlighting
-- [src/main.rs](src/main.rs)
-
-```rust
-fn main() {
-    let answer = 42; // proof
-}
-```
-"""
+reply = """__REPLY__"""
 
 for _line in sys.stdin:
     print(json.dumps({
@@ -126,7 +112,8 @@ def main() -> int:
         path.mkdir()
     fake = bin_dir / "claude"
     fake_script = (
-        FAKE_CLAUDE.replace("__LONG_PARAGRAPH__", LONG_PARAGRAPH)
+        FAKE_CLAUDE.replace("__REPLY__", REPLY)
+        .replace("__LONG_PARAGRAPH__", LONG_PARAGRAPH)
         .replace("__LONG_LIST__", LONG_LIST)
     )
     fake.write_text(fake_script)
@@ -210,6 +197,17 @@ def main() -> int:
             )
         )
         checks.append(("task checkbox", "☑ syntax highlighting" in rendered))
+        checks.append(("inline table header", "Name" in rendered and "Value" in rendered))
+        checks.append(("inline table grid", "┼" in rendered))
+        checks.append(("inline table bold", "alpha" in rendered and "**" not in rendered))
+        checks.append(("inline table code", "1" in rendered and "`" not in rendered))
+        checks.append(
+            (
+                "inline table unicode",
+                any("浙" in line and "江" in line for line in rendered.splitlines()),
+            )
+        )
+        checks.append(("inline table link once", rendered.count("docs") == 1 and "](" not in rendered))
         checks.append(("file link once", rendered.count("src/main.rs") == 1 and "(src/main.rs)" not in rendered))
         checks.append(
             (

@@ -794,6 +794,7 @@ async fn opencode_adapter_answers_a_v2_form_through_the_reply_route() {
                 if let baton::adapters::TurnEvent::QuestionRequest {
                     id,
                     questions,
+                    source: _,
                     respond,
                 } = event
                 {

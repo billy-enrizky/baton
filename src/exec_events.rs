@@ -497,6 +497,7 @@ mod tests {
                     multi_select: false,
                     secret: false,
                 }],
+                source: None,
                 respond,
             },
         );

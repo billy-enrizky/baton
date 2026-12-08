@@ -673,6 +673,7 @@ async fn handle_question_request<F>(
             let _ = emit.send(TurnEvent::QuestionRequest {
                 id: request_id,
                 questions: questions.clone(),
+                source: None,
                 respond,
             });
         }

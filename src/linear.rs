@@ -9,6 +9,7 @@ pub const DEFAULT_ENDPOINT: &str = "https://api.linear.app/graphql";
 pub const DEFAULT_KEY_ENV: &str = "LINEAR_API_KEY";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const QUERY: &str = "query Issue($id: String!) { issue(id: $id) { identifier title description url state { name type } } }";
+const QUERY_ISSUES: &str = "query Issues { viewer { assignedIssues(first: 25, orderBy: updatedAt, filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }) { nodes { identifier title description url state { name type } } } } }";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinearIssue {
@@ -44,17 +45,31 @@ impl LinearIssue {
 
 pub fn fetch_issue(home: &Path, identifier: &str) -> Result<LinearIssue> {
     validate_identifier(identifier)?;
-    let config = crate::config::load_config_file_strict(home)?
-        .map(|file| file.linear)
-        .unwrap_or_default();
-    let key = resolve_key(home, &config)?;
-    let endpoint = validate_endpoint(config.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT))?;
+    let (endpoint, key) = request_config(home)?;
     let identifier = identifier.to_string();
     // A blocking request runs on its own thread so it never nests a runtime
     // inside the TUI's async runtime.
     std::thread::spawn(move || fetch_with(&endpoint, &key, &identifier))
         .join()
         .map_err(|_| anyhow::anyhow!("Linear request thread panicked"))?
+}
+
+/// The issues assigned to the key's viewer, newest update first. Settled
+/// issues are dropped before the picker sees them.
+pub fn fetch_issues(home: &Path) -> Result<Vec<LinearIssue>> {
+    let (endpoint, key) = request_config(home)?;
+    std::thread::spawn(move || fetch_issues_with(&endpoint, &key))
+        .join()
+        .map_err(|_| anyhow::anyhow!("Linear request thread panicked"))?
+}
+
+fn request_config(home: &Path) -> Result<(String, String)> {
+    let config = crate::config::load_config_file_strict(home)?
+        .map(|file| file.linear)
+        .unwrap_or_default();
+    let key = resolve_key(home, &config)?;
+    let endpoint = validate_endpoint(config.endpoint.as_deref().unwrap_or(DEFAULT_ENDPOINT))?;
+    Ok((endpoint, key))
 }
 
 fn resolve_key(home: &Path, config: &crate::config::LinearConfig) -> Result<String> {
@@ -107,6 +122,28 @@ pub fn validate_identifier(value: &str) -> Result<()> {
 }
 
 fn fetch_with(endpoint: &str, key: &str, identifier: &str) -> Result<LinearIssue> {
+    let data = post_graphql(endpoint, key, QUERY, &json!({ "id": identifier }))?;
+    let issue = data
+        .get("issue")
+        .filter(|issue| !issue.is_null())
+        .with_context(|| format!("Linear issue {identifier} was not found"))?;
+    Ok(issue_from_value(issue))
+}
+
+fn fetch_issues_with(endpoint: &str, key: &str) -> Result<Vec<LinearIssue>> {
+    let data = post_graphql(endpoint, key, QUERY_ISSUES, &json!({}))?;
+    let nodes = data
+        .pointer("/viewer/assignedIssues/nodes")
+        .and_then(Value::as_array)
+        .context("Linear returned no assigned issue list")?;
+    Ok(nodes
+        .iter()
+        .map(issue_from_value)
+        .filter(|issue| !issue.identifier.is_empty() && !issue.is_settled())
+        .collect())
+}
+
+fn post_graphql(endpoint: &str, key: &str, query: &str, variables: &Value) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -115,7 +152,7 @@ fn fetch_with(endpoint: &str, key: &str, identifier: &str) -> Result<LinearIssue
     let response = client
         .post(endpoint)
         .header("Authorization", key)
-        .json(&json!({ "query": QUERY, "variables": { "id": identifier } }))
+        .json(&json!({ "query": query, "variables": variables }))
         .send()
         .context("cannot reach Linear")?;
     let status = response.status();
@@ -141,11 +178,13 @@ fn fetch_with(endpoint: &str, key: &str, identifier: &str) -> Result<LinearIssue
     {
         bail!("Linear error: {message}");
     }
-    let issue = value
+    value
         .get("data")
-        .and_then(|data| data.get("issue"))
-        .filter(|issue| !issue.is_null())
-        .with_context(|| format!("Linear issue {identifier} was not found"))?;
+        .cloned()
+        .context("Linear returned no data")
+}
+
+fn issue_from_value(issue: &Value) -> LinearIssue {
     let text = |name: &str| {
         issue
             .get(name)
@@ -154,7 +193,7 @@ fn fetch_with(endpoint: &str, key: &str, identifier: &str) -> Result<LinearIssue
             .to_string()
     };
     let state = issue.get("state").cloned().unwrap_or(Value::Null);
-    Ok(LinearIssue {
+    LinearIssue {
         identifier: text("identifier"),
         title: text("title"),
         description: text("description"),
@@ -169,7 +208,7 @@ fn fetch_with(endpoint: &str, key: &str, identifier: &str) -> Result<LinearIssue
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +292,41 @@ mod tests {
             .to_ascii_lowercase()
             .contains("authorization: test-key"));
         assert!(request.contains("ENG-123"));
+    }
+
+    #[test]
+    fn fetch_list_reads_open_assigned_issues_and_drops_settled_ones() {
+        let (endpoint, server) = mock_server(
+            "200 OK",
+            r#"{"data":{"viewer":{"assignedIssues":{"nodes":[
+                {"identifier":"ENG-123","title":"Fix parser","description":"Body","url":"https://linear.app/x/ENG-123","state":{"name":"In Progress","type":"started"}},
+                {"identifier":"ENG-124","title":"Already done","description":"","url":"https://linear.app/x/ENG-124","state":{"name":"Done","type":"completed"}},
+                {"identifier":"ENG-125","title":"Write tests","description":"","url":"https://linear.app/x/ENG-125","state":{"name":"Todo","type":"unstarted"}}
+            ]}}}}"#,
+        );
+        let issues = fetch_issues_with(&endpoint, "list-key").unwrap();
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| issue.identifier.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ENG-123", "ENG-125"]
+        );
+        let request = server.join().unwrap();
+        assert!(request.contains("assignedIssues"));
+        assert!(request
+            .to_ascii_lowercase()
+            .contains("authorization: list-key"));
+    }
+
+    #[test]
+    fn fetch_list_reports_a_missing_viewer() {
+        let (endpoint, server) = mock_server("200 OK", r#"{"data":{"viewer":null}}"#);
+        let error = fetch_issues_with(&endpoint, "test-key")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no assigned issue list"), "{error}");
+        server.join().unwrap();
     }
 
     #[test]

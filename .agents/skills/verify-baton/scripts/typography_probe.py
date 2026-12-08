@@ -181,6 +181,10 @@ def main() -> int:
             )
         )
         checks.append(("code body once", rendered.count("let answer = 42; // proof") == 1))
+        status = rendered.splitlines()[-1] if rendered.splitlines() else ""
+        checks.append(("status keeps the project leaf", "project" in status))
+        checks.append(("status names the thread", "show the formatting" in status))
+        checks.append(("status labels the input count", " input" in status))
     finally:
         try:
             os.write(master, b"\x03")

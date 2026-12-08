@@ -834,6 +834,10 @@ pub struct BatonConfigFile {
     pub schedule: ScheduleConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    /// A local `KEY=VALUE` file read after the environment variable. The path
+    /// must be absolute or start with `~/`, and the file must be owner-only.
+    #[serde(default, rename = "envFile", skip_serializing_if = "Option::is_none")]
+    pub env_file: Option<String>,
     /// Global key overrides, `action -> ctrl+<letter>`. Unknown actions are
     /// ignored; an invalid spec falls back to the defaults in `keymap.rs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -948,8 +952,8 @@ pub struct EffectiveConfig {
 }
 
 /// Which source supplied the API key that the resolver chose. The resolver
-/// checks the Baton config file first, then the harness's own config, then the
-/// environment.
+/// checks the keychain, the Baton config file, the harness's own config, the
+/// environment, and finally the configured `envFile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiKeySource {
     ConfigFile,
@@ -957,6 +961,8 @@ pub enum ApiKeySource {
     Keychain,
     HarnessConfig,
     Environment,
+    /// A key read from the configured `envFile`.
+    EnvFile,
     /// A key supplied by the saved API recipe's `apiEnv` map.
     Recipe,
     Missing,
@@ -969,6 +975,7 @@ impl ApiKeySource {
             ApiKeySource::Keychain => "keychain",
             ApiKeySource::HarnessConfig => "harness-config",
             ApiKeySource::Environment => "environment",
+            ApiKeySource::EnvFile => "env-file",
             ApiKeySource::Recipe => "recipe",
             ApiKeySource::Missing => "missing",
         }
@@ -991,6 +998,9 @@ pub struct ProviderSecret {
     pub recipe: Option<ApiSource>,
     /// True when the recipe or a literal key can start an API turn.
     pub recipe_ready: bool,
+    /// A configured env file that exists but cannot be used. The reason never
+    /// contains a value.
+    pub env_file_warning: Option<String>,
 }
 
 pub fn default_models() -> BTreeMap<String, String> {
@@ -1309,6 +1319,13 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
         key_source
     };
     let recipe_ready = api_recipe_ready(&config);
+    let env_file_warning = load_config_file(home)
+        .and_then(|file| file.env_file)
+        .and_then(|path| {
+            crate::env_file::resolve(home, &path, &config.api_key_env_name)
+                .err()
+                .map(|error| format!("{error:#}"))
+        });
     ProviderSecret {
         provider,
         profile: config.profile.clone(),
@@ -1319,6 +1336,7 @@ pub fn provider_secret(provider: ProviderId, home: &Path, cwd: &Path) -> Provide
         base_url_present: config.api_base_url.is_some() || env_endpoint_present,
         recipe: config.api_source,
         recipe_ready,
+        env_file_warning,
     }
 }
 
@@ -1414,6 +1432,14 @@ fn resolve_provider_config_with_source_and_profile(
     let env_key = std::env::var(&env_key_name)
         .ok()
         .filter(|key| !key.trim().is_empty());
+    let env_file_key = file
+        .as_ref()
+        .and_then(|file| file.env_file.as_deref())
+        .and_then(|path| {
+            crate::env_file::resolve(home, path, &env_key_name)
+                .ok()
+                .flatten()
+        });
     let (api_key, key_source) = if keychain_key.is_some() {
         (keychain_key, ApiKeySource::Keychain)
     } else if file_key.is_some() {
@@ -1422,6 +1448,8 @@ fn resolve_provider_config_with_source_and_profile(
         (harness_key, ApiKeySource::HarnessConfig)
     } else if env_key.is_some() {
         (env_key, ApiKeySource::Environment)
+    } else if env_file_key.is_some() {
+        (env_file_key, ApiKeySource::EnvFile)
     } else {
         (None, ApiKeySource::Missing)
     };
@@ -2081,6 +2109,86 @@ mod tests {
         let secret = provider_secret(ProviderId::Cursor, home.path(), home.path());
         assert_eq!(secret.key_source, ApiKeySource::Missing);
         assert!(!secret.key_present);
+    }
+
+    #[test]
+    fn an_env_file_supplies_a_key_after_the_environment() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("env");
+        std::fs::write(&env_path, "BATON_TEST_ENV_FILE_KEY=file-secret-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(
+            config_path(home.path()),
+            format!(
+                r#"{{"envFile":"{}","codex":{{"mode":"api","apiKeyEnv":"BATON_TEST_ENV_FILE_KEY"}}}}"#,
+                env_path.display()
+            ),
+        )
+        .unwrap();
+        std::env::remove_var("BATON_TEST_ENV_FILE_KEY");
+
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::EnvFile);
+        assert!(secret.key_present);
+        assert!(secret.env_file_warning.is_none());
+        assert!(!format!("{secret:?}").contains("file-secret-value"));
+
+        std::env::set_var("BATON_TEST_ENV_FILE_KEY", "environment-secret-value");
+        let secret = provider_secret(ProviderId::Codex, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Environment);
+        assert!(!format!("{secret:?}").contains("environment-secret-value"));
+        std::env::remove_var("BATON_TEST_ENV_FILE_KEY");
+    }
+
+    #[test]
+    fn an_unusable_env_file_is_reported_without_a_value() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let env_path = dir.path().join("env");
+        std::fs::write(&env_path, "BATON_TEST_ENV_FILE_BAD_KEY=file-secret-value\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::write(
+            config_path(home.path()),
+            format!(
+                r#"{{"envFile":"{}","grok":{{"mode":"api","apiKeyEnv":"BATON_TEST_ENV_FILE_BAD_KEY"}}}}"#,
+                env_path.display()
+            ),
+        )
+        .unwrap();
+        std::env::remove_var("BATON_TEST_ENV_FILE_BAD_KEY");
+
+        let secret = provider_secret(ProviderId::Grok, home.path(), home.path());
+        assert_eq!(secret.key_source, ApiKeySource::Missing);
+        assert!(!secret.key_present);
+        let warning = secret.env_file_warning.unwrap_or_default();
+        #[cfg(unix)]
+        assert!(warning.contains("readable by other users"), "{warning}");
+        #[cfg(not(unix))]
+        assert!(warning.is_empty(), "{warning}");
+        assert!(!warning.contains("file-secret-value"));
+    }
+
+    #[test]
+    fn env_file_is_a_top_level_key_not_a_provider_entry() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            config_path(home.path()),
+            r#"{"envFile":"/tmp/baton-test-env","codex":{"mode":"api"}}"#,
+        )
+        .unwrap();
+        let file = load_config_file_strict(home.path()).unwrap().unwrap();
+        assert_eq!(file.env_file.as_deref(), Some("/tmp/baton-test-env"));
+        assert!(!file.providers.contains_key("envFile"));
+        assert!(file.providers.contains_key("codex"));
     }
 
     #[test]
@@ -2887,6 +2995,7 @@ mod tests {
                 max_starts_per_day: Some(50),
                 extra: BTreeMap::new(),
             },
+            env_file: Some("/tmp/baton-test-env".into()),
             keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
             profiles: BTreeMap::from([(
                 "codex".to_string(),

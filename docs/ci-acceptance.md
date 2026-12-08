@@ -30,11 +30,47 @@ infer a current number from a historical table.
   Test rustup save is gated on `matrix.shard == 'lib'`, which never matches
   `lib-1` through `lib-4`; it never runs. The cache paragraph below is
   historical.
-- Open gaps: the latest 21 successful code pull requests measure a 82.0-second
-  p50 and a 100.0-second p95. The 60-second p50 is still missed. The core-only
+- Open gaps: the latest 28 successful code pull requests measure a 79.5-second
+  p50 and a 98.9-second p95. The 60-second p50 is still missed. The core-only
   crate split was measured and rejected: it does not shorten the TUI harness
   compile. A TUI-test split or a larger runner remains. The historical
-  status/cache cleanup also remains.
+  status/cache cleanup also remains. The one-minute section below records the
+  measured floor and the free ARM64 governance blocker.
+
+## 2026-12-07 One-minute floor after the GitLab ship change
+
+Population: the 28 most recent successful pull-request runs returned by the
+Actions API, created before 2026-12-08T00:00:00Z. Metric: run creation to the
+last job completion. Branch names starting with `docs/` are the docs
+population; every other branch is code. The 30-second minimum is a probe-only
+branch classified as code, not a product change.
+
+| Population | Runs | p50 | p95 | Min | Max |
+|---|---:|---:|---:|---:|---:|
+| Code | 28 | 79.5s | 98.9s | 30.0s | 111.0s |
+
+The three code pull requests after the GitLab ship change finished in 69, 73,
+and 73 seconds. The critical shard in run 47948408677 was `Test (lib-2)` at 55
+seconds: about 27 seconds of job setup and cache restore, 22 seconds to compile
+the TUI test harness, 4 seconds to run its tests, and 2 seconds of inventory.
+`Verify` took 4 seconds and the jobs started about 8 seconds after the run was
+created. The 60-second target needs roughly 20 seconds off this path.
+
+Free ARM64 standard hosted runners are available for public repositories
+([GitHub changelog, 2025-08-07](https://github.blog/changelog/2025-08-07-arm64-hosted-runners-for-public-repositories-are-now-generally-available/)),
+and the release workflow already builds `aarch64-unknown-linux-gnu` on
+`ubuntu-24.04-arm`. The CI workflow cannot adopt that label through a normal
+pull request: `ci/check-ci.sh` CI013 freezes `runs-on` in every existing job,
+and the Selection guard runs that script from the trusted base. A trusted-base
+governance change must land first. It was not attempted here.
+
+Spend list, for explicit approval and not enabled:
+
+- A larger hosted runner for `Test` and `Check`. The measured no-spend floor
+  is about 49 to 55 seconds per shard plus 11 to 12 seconds of run and Verify
+  overhead, so a faster runner is the only measured way to clear 60 seconds.
+
+No retries, skipped gates, or budget changes were added.
 
 ## 2026-12-06 Integration shard split
 

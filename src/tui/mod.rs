@@ -58495,10 +58495,17 @@ exit 1
             .position(|line| line.contains("✓ exit 0"))
             .expect("successful terminal status");
         let marker = (0..buffer.area.width)
-            .find(|&x| buffer.get(x, status_row as u16).symbol() == "✓")
+            .find(|&x| {
+                buffer
+                    .cell((x, status_row as u16))
+                    .is_some_and(|cell| cell.symbol() == "✓")
+            })
             .expect("success marker");
         assert_eq!(
-            buffer.get(marker, status_row as u16).fg,
+            buffer
+                .cell((marker, status_row as u16))
+                .expect("success marker cell")
+                .fg,
             COLORS.success,
             "a clean terminal exit renders green"
         );

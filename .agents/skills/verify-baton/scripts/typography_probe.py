@@ -56,6 +56,7 @@ fn main() {
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
 import json
 import sys
+import time
 
 if "--version" in sys.argv:
     print("claude 0.0.0")
@@ -64,6 +65,7 @@ if "--version" in sys.argv:
 reply = """__REPLY__"""
 
 for _line in sys.stdin:
+    time.sleep(1.2)
     print(json.dumps({
         "type": "stream_event",
         "session_id": "typography-claude",
@@ -262,6 +264,7 @@ def main() -> int:
             connection.close()
     except sqlite3.Error:
         assistant_messages = None
+    checks.append(("turn duration footer", "worked for 1s" in rendered))
     checks.append(("one stored assistant message", assistant_messages == 1))
     summary = {
         "checks": {name: ok for name, ok in checks},

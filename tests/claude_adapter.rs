@@ -722,8 +722,26 @@ async fn fake_claude_question(
     send(
         &mut write,
         json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_parent",
+                        "name": "Task",
+                        "input": { "subagent_type": "Explore", "description": "Look around" }
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
             "type": "control_request",
             "request_id": "req-7",
+            "parent_tool_use_id": "toolu_parent",
             "request": {
                 "subtype": "can_use_tool",
                 "tool_name": "AskUserQuestion",
@@ -772,7 +790,7 @@ async fn fake_claude_question(
 
 async fn run_claude_question(
     answers: Option<Vec<baton::types::QuestionAnswer>>,
-) -> (Vec<baton::adapters::TurnEvent>, Value) {
+) -> (Vec<baton::adapters::TurnEvent>, Option<String>, Value) {
     let (captured, mut captured_receiver) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
         move |_input: &baton::adapters::TurnStartInput,
@@ -814,11 +832,11 @@ async fn run_claude_question(
                 if let baton::adapters::TurnEvent::QuestionRequest {
                     id,
                     questions,
-                    source: _,
+                    source,
                     respond,
                 } = event
                 {
-                    return (id, questions, respond);
+                    return (id, questions, source, respond);
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -836,7 +854,13 @@ async fn run_claude_question(
         "Claude draws only the labels it offered, so the overlay must not accept other text"
     );
     assert_eq!(request.1[1].options.len(), 2);
-    let _ = request.2.send(answers.unwrap_or_default());
+    assert_eq!(
+        request.2.as_deref(),
+        Some("Explore"),
+        "a subagent question names its Task child"
+    );
+    let source = request.2;
+    let _ = request.3.send(answers.unwrap_or_default());
 
     tokio::time::timeout(Duration::from_secs(10), turn)
         .await
@@ -847,12 +871,18 @@ async fn run_claude_question(
         .expect("the adapter wrote a control response")
         .expect("control response value");
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
-    (events, answer)
+    (events, source, answer)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_subagent_question_names_its_task() {
+    let (_events, source, _answer) = run_claude_question(Some(Vec::new())).await;
+    assert_eq!(source.as_deref(), Some("Explore"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_adapter_answers_ask_user_question_with_joined_labels() {
-    let (_events, answer) = run_claude_question(Some(vec![
+    let (_events, _source, answer) = run_claude_question(Some(vec![
         baton::types::QuestionAnswer {
             id: "Which approach?".into(),
             answers: vec!["Simple".into(), "Safe".into()],
@@ -882,7 +912,7 @@ async fn claude_adapter_answers_ask_user_question_with_joined_labels() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_adapter_denies_an_answered_with_nothing_question() {
-    let (_events, answer) = run_claude_question(None).await;
+    let (_events, _source, answer) = run_claude_question(None).await;
 
     let result = &answer["response"]["response"];
     assert_eq!(
@@ -895,7 +925,7 @@ async fn claude_adapter_denies_an_answered_with_nothing_question() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_question_answers_ignore_ids_the_questions_never_offered() {
-    let (_events, answer) = run_claude_question(Some(vec![
+    let (_events, _source, answer) = run_claude_question(Some(vec![
         baton::types::QuestionAnswer {
             id: "Which approach?".into(),
             answers: vec!["Simple".into()],

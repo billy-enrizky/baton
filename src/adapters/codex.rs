@@ -275,6 +275,13 @@ async fn handle_user_input_request(runtime: &Arc<CodexRuntime>, id: Value, param
         "codex:{}",
         params.get("itemId").and_then(Value::as_str).unwrap_or("")
     );
+    let source = {
+        let active = runtime.active_turn.lock().await;
+        question_source(
+            params,
+            active.as_ref().map(|turn| turn.native_thread_id.as_str()),
+        )
+    };
     let (respond, receiver) = oneshot::channel::<Vec<QuestionAnswer>>();
     {
         let emit = runtime.current_emit.lock().await;
@@ -282,6 +289,7 @@ async fn handle_user_input_request(runtime: &Arc<CodexRuntime>, id: Value, param
             let _ = emit.send(TurnEvent::QuestionRequest {
                 id: request_id,
                 questions: questions.clone(),
+                source,
                 respond,
             });
         }
@@ -298,6 +306,17 @@ async fn send_server_result(runtime: &Arc<CodexRuntime>, id: Value, result: Valu
     if let Ok(serialized) = serde_json::to_string(&response) {
         let mut writer = runtime.writer.lock().await;
         let _ = writer.write_line(&serialized).await;
+    }
+}
+
+/// A question from a native child thread names that child; a question from
+/// the turn's own thread has no source.
+fn question_source(params: &Value, active_thread: Option<&str>) -> Option<String> {
+    let asked = params.get("threadId").and_then(Value::as_str)?;
+    if active_thread == Some(asked) {
+        None
+    } else {
+        Some(asked.to_string())
     }
 }
 
@@ -1437,6 +1456,21 @@ mod tests {
         }];
         let response = question_response(&questions, &answers);
         assert_eq!(response["answers"]["pick"]["answers"][0], "Strict");
+    }
+
+    #[test]
+    fn question_source_names_a_child_thread() {
+        let params = json!({ "threadId": "child-thread" });
+        assert_eq!(
+            question_source(&params, Some("main-thread")),
+            Some("child-thread".to_string())
+        );
+        assert_eq!(question_source(&params, Some("child-thread")), None);
+        assert_eq!(
+            question_source(&params, None),
+            Some("child-thread".to_string())
+        );
+        assert_eq!(question_source(&json!({}), Some("main-thread")), None);
     }
 
     #[test]

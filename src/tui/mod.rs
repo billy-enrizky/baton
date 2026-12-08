@@ -672,6 +672,8 @@ struct ApprovalState {
 struct QuestionState {
     thread_id: String,
     id: String,
+    /// A native child thread that asked, when it differs from the turn thread.
+    source: Option<String>,
     questions: Vec<QuestionPrompt>,
     index: usize,
     selected: usize,
@@ -5383,6 +5385,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         TurnEvent::QuestionRequest {
             id,
             questions,
+            source,
             respond,
         } => {
             if questions.is_empty() {
@@ -5391,6 +5394,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                 state.questions.push(QuestionState {
                     thread_id,
                     id,
+                    source,
                     questions,
                     index: 0,
                     selected: 0,
@@ -31243,12 +31247,18 @@ fn draw_question(
             &question.thread_id[..question.thread_id.len().min(8)]
         )
     };
+    let source = question
+        .source
+        .as_deref()
+        .map(|id| format!(" | from subagent {}", &id[..id.len().min(16)]))
+        .unwrap_or_default();
     let header = format!(
-        "question {}/{} | {}{}",
+        "question {}/{} | {}{}{}",
         question.index + 1,
         question.questions.len(),
         prompt.header,
-        target
+        target,
+        source
     );
     let mut lines = vec![Line::styled(
         truncate_chars(&header, width),
@@ -36575,6 +36585,7 @@ mod tests {
         state.questions.push(QuestionState {
             thread_id: active.clone(),
             id: "question-active".into(),
+            source: None,
             questions: vec![prompt()],
             index: 0,
             selected: 0,
@@ -36586,6 +36597,7 @@ mod tests {
         state.questions.push(QuestionState {
             thread_id: other.clone(),
             id: "question-other".into(),
+            source: None,
             questions: vec![prompt()],
             index: 0,
             selected: 0,
@@ -36629,6 +36641,7 @@ mod tests {
         state.questions.push(QuestionState {
             thread_id: thread_id.clone(),
             id: "question".into(),
+            source: None,
             questions: vec![QuestionPrompt {
                 id: "pick".into(),
                 header: "Question".into(),
@@ -36974,6 +36987,7 @@ mod tests {
             thread_id,
             TurnEvent::QuestionRequest {
                 id: "question-request".into(),
+                source: None,
                 questions: vec![
                     QuestionPrompt {
                         id: "first".into(),
@@ -37073,11 +37087,49 @@ mod tests {
     }
 
     #[test]
+    fn a_child_question_names_its_subagent() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (respond, _receiver) = tokio::sync::oneshot::channel();
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "child-question".into(),
+            source: Some("child-thread-123".into()),
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Child".into(),
+                question: "Pick one".into(),
+                options: vec![QuestionOption {
+                    id: String::new(),
+                    label: "One".into(),
+                    description: String::new(),
+                }],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond,
+        });
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            text.contains("from subagent child-thread"),
+            "child question must name its source: {text}"
+        );
+    }
+
+    #[test]
     fn question_payload_records_labels_and_never_custom_text() {
         let (respond, _receiver) = tokio::sync::oneshot::channel();
         let question = QuestionState {
             thread_id: "thread".into(),
             id: "request".into(),
+            source: None,
             questions: vec![QuestionPrompt {
                 id: "db".into(),
                 header: "Database".into(),
@@ -37150,6 +37202,7 @@ mod tests {
                     multi_select: false,
                     secret: true,
                 }],
+                source: None,
                 respond: sender,
             },
         );
@@ -37213,6 +37266,7 @@ mod tests {
             TurnEvent::QuestionRequest {
                 id: "question-request".into(),
                 questions: vec![prompt],
+                source: None,
                 respond: sender,
             },
         );
@@ -37257,6 +37311,7 @@ mod tests {
                     multi_select: false,
                     secret: false,
                 }],
+                source: None,
                 respond: sender,
             },
         );
@@ -37335,6 +37390,7 @@ mod tests {
                     multi_select: true,
                     secret: false,
                 }],
+                source: None,
                 respond: sender,
             },
         );
@@ -37434,6 +37490,7 @@ mod tests {
                     multi_select: false,
                     secret: false,
                 }],
+                source: None,
                 respond: sender,
             },
         );
@@ -37467,6 +37524,7 @@ mod tests {
                     multi_select: false,
                     secret: true,
                 }],
+                source: None,
                 respond: sender,
             },
         );
@@ -37527,6 +37585,7 @@ mod tests {
                     multi_select: false,
                     secret: false,
                 }],
+                source: None,
                 respond: sender,
             },
         );

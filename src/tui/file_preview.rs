@@ -20,6 +20,7 @@ pub struct Preview {
     pub total_lines: usize,
     pub truncated: bool,
     pub line: Option<u64>,
+    pub language: Option<&'static str>,
 }
 
 impl Preview {
@@ -45,10 +46,9 @@ impl Preview {
                 } else {
                     Style::default().fg(super::COLORS.border)
                 };
-                Line::from(vec![
-                    Span::styled(format!("{number:>5} │ "), gutter),
-                    Span::styled(text.clone(), Style::default().fg(super::COLORS.text)),
-                ])
+                let mut spans = vec![Span::styled(format!("{number:>5} │ "), gutter)];
+                spans.extend(super::markdown::highlight_preview_line(text, self.language));
+                Line::from(spans)
             })
             .collect()
     }
@@ -114,12 +114,14 @@ pub fn load(root: &Path, raw: &str, max_bytes: u64, max_lines: usize) -> Result<
         let max = total_lines.max(1) as u64;
         line.clamp(1, max)
     });
+    let language = super::markdown::preview_language(&display);
     Ok(Preview {
         display,
         lines,
         total_lines,
         truncated: byte_truncated || line_truncated,
         line,
+        language,
     })
 }
 
@@ -208,6 +210,39 @@ mod tests {
         let preview = load(root.path(), "unicode.txt", 2, 10).unwrap();
         assert!(preview.truncated);
         assert_eq!(preview.lines, vec!["a"]);
+    }
+
+    #[test]
+    fn rust_preview_colors_tokens_without_a_code_background() {
+        let root = project();
+        std::fs::write(
+            root.path().join("main.rs"),
+            "fn main() { let n = 42; } // note\n",
+        )
+        .unwrap();
+        let preview = load(root.path(), "main.rs", 1024, 10).unwrap();
+        assert_eq!(preview.language, Some("rust"));
+        let line = &preview.numbered_lines()[0];
+        let spans = &line.spans[1..];
+        assert!(spans
+            .iter()
+            .any(|span| span.style.fg == Some(super::super::COLORS.secondary)));
+        assert!(spans
+            .iter()
+            .any(|span| span.style.fg == Some(super::super::COLORS.warning)));
+        assert!(spans.iter().all(|span| span.style.bg.is_none()));
+    }
+
+    #[test]
+    fn plain_text_preview_stays_plain() {
+        let root = project();
+        std::fs::write(root.path().join("notes.txt"), "let n = 42; // note\n").unwrap();
+        let preview = load(root.path(), "notes.txt", 1024, 10).unwrap();
+        assert_eq!(preview.language, None);
+        let line = &preview.numbered_lines()[0];
+        assert!(line.spans[1..]
+            .iter()
+            .all(|span| span.style.fg == Some(super::super::COLORS.text)));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use super::COLORS;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use std::path::Path;
 use std::rc::Rc;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -809,6 +810,43 @@ fn highlight_code_line(line: &str, language: CodeLanguage) -> Vec<Span<'static>>
     flush_code_text(&mut spans, &mut plain);
     if spans.is_empty() {
         spans.push(Span::styled(String::new(), code_style()));
+    }
+    spans
+}
+
+/// Maps a project-relative file name to a highlighter language. The preview
+/// uses this so a snapshot of code reads like the code transcript.
+pub(crate) fn preview_language(path: &str) -> Option<&'static str> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" => Some("rust"),
+        "js" | "jsx" => Some("javascript"),
+        "ts" | "tsx" => Some("typescript"),
+        "py" => Some("python"),
+        "sh" | "bash" | "zsh" => Some("shell"),
+        "json" | "jsonc" => Some("json"),
+        "toml" => Some("toml"),
+        "yaml" | "yml" => Some("yaml"),
+        "diff" | "patch" => Some("diff"),
+        _ => None,
+    }
+}
+
+/// Highlights one preview line without the code-block background. The gutter
+/// supplies the left edge; the preview should not paint a full-width band.
+pub(crate) fn highlight_preview_line(line: &str, language: Option<&str>) -> Vec<Span<'static>> {
+    let Some(language) = language else {
+        return vec![Span::styled(
+            line.to_string(),
+            Style::default().fg(COLORS.text),
+        )];
+    };
+    let mut spans = highlight_code_line(line, code_language(Some(language)));
+    for span in &mut spans {
+        span.style.bg = None;
     }
     spans
 }

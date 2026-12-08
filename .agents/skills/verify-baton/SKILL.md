@@ -127,6 +127,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
 | One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the clean terminal card with no duplicate banner, the orchestrator-thread block, `terminal` status badge, `$` prompt, output gutter, exit status, persisted rows, and thread count |
 | Structured tool rows | `scripts/tool_row_probe.py` | zero, fake Claude harness; checks the shell launcher is hidden, the action and detail share one row, the assistant identity sits between the tool row and the reply, and the stored message keeps the raw label |
+| Background commands and Input | `scripts/background_task_probe.py` | zero, fake Claude harness; sends a background roster and a wait marked `needsUserAction`, checks the command and Input rows, status badge, and composer notice, then checks the roster clears when the turn ends |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
 | Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |

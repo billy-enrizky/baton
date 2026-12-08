@@ -123,6 +123,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |
 | GitLab merge request checks, review, and merge | `scripts/gitlab_lifecycle_probe.py` | zero, fake `glab`, real `/git checks`, `/git review approve`, and `/git merge squash` |
 | Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks the assistant body gutter, word-boundary wrapping, a whole long word, hanging list continuations, heading levels, checkboxes, link folding, and code language/body |
+| Read-only file preview | `scripts/file_preview_probe.py` | zero, drives `/preview README.md`, PageDown, End, Esc, and `/files` Ctrl+P; checks the numbered snapshot, scrolling, the picker entry, and unchanged thread and message counts |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
 | One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the clean terminal card with no duplicate banner, the orchestrator-thread block, `$` prompt, output gutter, exit status, persisted rows, and thread count |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |

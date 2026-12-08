@@ -49,10 +49,10 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `8961b8b6543befa90b78ef50ced77787cb0acc92` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `3683a28d3249631600bbd2cf42c575e483b0e94f` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `ba6b1388d76499e7b6e45fd86ac5e6904bdc27a9` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `b3ac6e5ca1e3f4ed29e12ac3d58881e59c1e347a` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `962ed9cbca0d204e6fd1123a06c2143b020d05a3` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `4641ed842fd6c412662346f57e5a8ed5d4b43e3e` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `47a3465a581e8d3f1c86628a6ba6d478d2a92e29` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `0051498c5bae2401925478e1f0cb02ff6a5b27bc` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-05. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 
@@ -69,6 +69,36 @@ The 2026-12-03 refresh moved T3 from `7e2b094` to `85b15b9`, Orca from `08d2062`
 The 2026-12-04 refresh moved T3 from `85b15b9` to `74eaca7`, Orca from `fe0c891` to `de19736`, and Codex from `b44f6e7` to `8e5955e`: 76 T3 commits, 162 Orca commits, and 44 Codex commits. Most new work is web, mobile, browser, and release cleanup. The terminal-relevant additions are T3 ACP duplicate choice labels, ACP short-answer visibility, ACP session path whitespace, ACP mode literal handling, Claude org skills, and scheduled-run history scanning; Orca Antigravity concurrent token logins, account usage attribution, Antigravity MCP array schema normalization, queued Send all, the waiting spinner, account reorder, and ACP launch environment preservation; Codex TUI PR permission, early exec authentication, MCP request hooks, agent message phases, skill list refresh, and clearer file preview messages. The duplicate-label ACP fix is adopted in this slice; the rest are recorded for row review. Every cited upstream path still resolves at the new pins.
 The 2026-12-05 refresh moved T3 from `74eaca7` to `19b56b9`, Orca from `de19736` to `5af4928`, and Codex from `8e5955e` to `a4f5ee3`: 503 T3 commits, 563 Orca commits, and 86 Codex commits. Every cited upstream path resolves at the new pins; T3 deleted `apps/server/src/binCli.test.ts` in its low-value-test cleanup, and the stdin/stdout row now cites `apps/server/src/cli/consoleStdin.test.ts`. The terminal-relevant additions are in the disposition table, including two adopted fixes: Orca SSH keepalive and Orca inline YAML comments in skill frontmatter.
 The 2026-12-06 refresh moved T3 from `19b56b9` to `8623a6c9c`, Orca from `5af4928` to `2e1a1f538`, and Codex from `a4f5ee3` to `4a7cc49a23`: 107 T3 commits, 214 Orca commits, and 10 Codex commits. The adopted delta is Orca's Antigravity network notice. The remaining terminal candidates are recorded in the disposition table without a capability claim: T3 streaming and cache encoding overhead, T3 OpenCode cold-start limit timeout, T3 Claude background waits after a session id change, Orca async question cards under steering, Orca checkpoint LFS metadata, Orca session scanner memory, Orca terminal output after a socket drop, and Codex model access and agent concurrency in role instructions.
+
+The 2026-12-08 refresh moved T3 from `8623a6c9c` to `962ed9cbc4`, Orca from
+`2e1a1f538` to `4641ed8429`, and Codex from `4a7cc49a23` to `47a3465a58`:
+388 T3 commits, 580 Orca commits, and 59 Codex commits. Most of the window is
+web, mobile, browser, bots, WSL, release, and docs work. The terminal-relevant
+dispositions:
+
+| Upstream change | Disposition |
+|---|---|
+| T3 `8623a6c9c`..`962ed9cbc4`: Codex keeps `/goal` and built-in commands while unchecked or after a failed check | Adopted in v0.4.108: an unknown slash command opens a confirmation that sends the raw text to the active harness. |
+| T3 `50788`: live thought previews keep `snake_case` literal | Covered by the Markdown literal guards and `arithmetic_asterisks_and_snake_case_stay_literal`. |
+| T3 `50782`: untitled subagent labels no longer end in half a flag or joined emoji | Covered by label sanitization in `/agents`; verify with a fresh child label fixture when the next subagent slice lands. |
+| T3 `50903`: Claude `CronCreate` and `/loop` keep an idle thread's process alive | Covered by the engine pool, which keeps one engine per project until shutdown. |
+| T3 `50992`: ACP Registry branch naming no longer times out while the agent starts | Not applicable: Baton installs registry binaries and writes agent config, not git branches. |
+| T3 `50749`: a fresh-session schedule follow-up continues the latest run | Recorded for the schedule review; no capability claim. |
+| Orca `58809`: render Antigravity `update_steps` and ACP plan updates as task lists | Candidate: Baton's plan view does not map `update_steps`. |
+| Orca `58787`: `send --interrupt` for Antigravity terminal workers | Covered in form by steering and `OrchestrationCancel`; no separate command. |
+| Orca `59839`: never switch to a signed-out Claude or Codex account | Candidate: `/profile` does not preflight the sign-in state. |
+| Orca `59821`: release settled failed workers that own no terminal resource | Covered by the failed worker status and cancellation path. |
+| Orca `54423`: fail a worker when its turn ends on an unrecoverable provider error | Covered: a nonzero exit or a phase other than `completed` marks the worker failed. |
+| Codex `66206`, `66197`: route replies to individual prompts and keep them tied to the originating request | Covered by request-id-keyed approvals and questions on the shared stack; add a regression test if a child prompt path appears. |
+| Codex `66223`: emit subagent spawn events in `codex exec --json` | Candidate: verify the `baton exec --stream-json` relay with a child spawn fixture. |
+| Codex `66229`: condense command session snapshots into one line | Covered by one-line tool rows. |
+| Codex `66122`, `66189`, `66203`: paste and render transcript images | Not implemented: Baton has no image attachments; recorded in Rich context references and attachments. |
+| Codex `66238`: shorten Vim mode indicators | Not applicable: Baton has no Vim mode. |
+| Codex `66239`: keep TUI callbacks and pending input with their originating views | Recorded for the multi-tab review. |
+
+Every cited path still resolves at the new pins. The next parity slice ranked
+by user job is child question labeling in `/agents`; the next CI slice remains
+the larger x86 runner spend item recorded in `docs/ci-acceptance.md`.
 
 The 2026-12-06 late refresh moved T3 from `8623a6c9c` to `8961b8b65`, Orca from `2e1a1f538` to `3683a28d3`, and Codex from `4a7cc49a23` to `ba6b1388d7`: 152 T3 commits, 134 Orca commits, and 5 Codex commits. The adopted delta is T3 `40c1c3c85`: an ACP turn that its agent cancels is now reported as interrupted, and the tools it left open become stopped rows instead of active rows that never finish. The remaining terminal candidates are recorded in the disposition table without a capability claim: T3 Claude follow-ups during compaction, a thread move keeping the staged index, and a workflow run cancelled during its start; Orca's session handle chain, UTF-16 CLI readers, and worker inherited mode; and Codex patch-preview rendering, image-preview cell size, and on-demand subagent model lookup. Orca `65c57745c` and `70eef9cb4` were reverted by `9041e50bc`, so the shared-server keep is not a reference.
 

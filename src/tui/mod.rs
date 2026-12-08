@@ -779,6 +779,10 @@ enum IssuePickerEvent {
         request: u64,
         result: Result<crate::tasks::IssueList, String>,
     },
+    LinearLoaded {
+        request: u64,
+        result: Result<Vec<crate::linear::LinearIssue>, String>,
+    },
 }
 
 enum RemoteEvent {
@@ -1577,6 +1581,12 @@ enum Overlay {
         loading: bool,
         error: Option<String>,
     },
+    LinearIssuePicker {
+        selected: usize,
+        issues: Vec<crate::linear::LinearIssue>,
+        loading: bool,
+        error: Option<String>,
+    },
     CheckpointPicker {
         selected: usize,
         checkpoints: Vec<(i64, String)>,
@@ -2053,6 +2063,7 @@ pub struct TuiState {
     issue_picker_sender: std::sync::mpsc::Sender<IssuePickerEvent>,
     issue_picker_receiver: std::sync::mpsc::Receiver<IssuePickerEvent>,
     issue_request: u64,
+    linear_issue_request: u64,
     remote_sender: std::sync::mpsc::Sender<RemoteEvent>,
     remote_receiver: std::sync::mpsc::Receiver<RemoteEvent>,
     remote_request: u64,
@@ -2314,6 +2325,7 @@ pub fn run_tui(
         issue_picker_sender,
         issue_picker_receiver,
         issue_request: 0,
+        linear_issue_request: 0,
         remote_sender,
         remote_receiver,
         remote_request: 0,
@@ -6377,8 +6389,8 @@ fn command_usage(input: &str) -> Option<&'static str> {
             Some("worktree [title] | worktree <title> --repo <path> [--branch <name>]")
         }
         ("/worktrees", _) => Some("worktrees (no arguments; opens the managed-worktree report)"),
-        ("/task", "linear") => Some("task linear <identifier>"),
-        ("/task", _) => Some("task [issue number] | task linear <identifier>"),
+        ("/task", "linear") => Some("task linear [identifier] | enter picks assigned issues"),
+        ("/task", _) => Some("task [issue number] | task linear [identifier]"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
         ("/preview", _) => Some("preview <path>"),
@@ -14821,6 +14833,38 @@ fn handle_key(
                 };
             }
         }
+        Overlay::LinearIssuePicker {
+            mut selected,
+            issues,
+            loading,
+            error,
+        } => {
+            let mut keep = true;
+            match key.code {
+                KeyCode::Esc => keep = false,
+                KeyCode::Up if !issues.is_empty() => {
+                    selected = (selected + issues.len() - 1) % issues.len();
+                }
+                KeyCode::Down if !issues.is_empty() => {
+                    selected = (selected + 1) % issues.len();
+                }
+                KeyCode::Enter if !loading && error.is_none() && !issues.is_empty() => {
+                    keep = false;
+                    if let Some(issue) = issues.get(selected).cloned() {
+                        begin_linear_task(state, store, issue);
+                    }
+                }
+                _ => {}
+            }
+            if keep {
+                state.overlay = Overlay::LinearIssuePicker {
+                    selected,
+                    issues,
+                    loading,
+                    error,
+                };
+            }
+        }
         Overlay::CheckpointPicker {
             selected,
             checkpoints,
@@ -15289,45 +15333,97 @@ fn open_issue_picker(state: &mut TuiState) {
 }
 
 fn apply_issue_picker_event(state: &mut TuiState, event: IssuePickerEvent) {
-    let IssuePickerEvent::Loaded { request, result } = event;
-    if request != state.issue_request {
-        return;
-    }
-    let selected = match &state.overlay {
-        Overlay::IssuePicker { selected, .. } => *selected,
-        _ => return,
-    };
-    state.overlay = match result {
-        Ok(list) => {
-            let issues = list.issues;
-            state.known_issues = issues
-                .iter()
-                .map(|issue| (issue.number, issue.title.clone()))
-                .collect();
-            if issues.is_empty() {
-                state.overlay = Overlay::None;
-                state.notice = Some(format!(
-                    "no open issues in {}; use /task <issue-number>",
-                    list.repo
-                ));
+    match event {
+        IssuePickerEvent::Loaded { request, result } => {
+            if request != state.issue_request {
                 return;
             }
-            Overlay::IssuePicker {
-                selected: selected.min(issues.len().saturating_sub(1)),
-                issues,
-                root: Some(list.root),
-                repo: list.repo,
-                loading: false,
-                error: None,
+            let selected = match &state.overlay {
+                Overlay::IssuePicker { selected, .. } => *selected,
+                _ => return,
+            };
+            state.overlay = match result {
+                Ok(list) => {
+                    let issues = list.issues;
+                    state.known_issues = issues
+                        .iter()
+                        .map(|issue| (issue.number, issue.title.clone()))
+                        .collect();
+                    if issues.is_empty() {
+                        state.overlay = Overlay::None;
+                        state.notice = Some(format!(
+                            "no open issues in {}; use /task <issue-number>",
+                            list.repo
+                        ));
+                        return;
+                    }
+                    Overlay::IssuePicker {
+                        selected: selected.min(issues.len().saturating_sub(1)),
+                        issues,
+                        root: Some(list.root),
+                        repo: list.repo,
+                        loading: false,
+                        error: None,
+                    }
+                }
+                Err(error) => {
+                    let error = crate::sanitize::sanitize_terminal_text(&error).into_owned();
+                    state.overlay = Overlay::None;
+                    state.notice = Some(format!("task: {error}; use /task <issue-number>"));
+                    return;
+                }
+            };
+        }
+        IssuePickerEvent::LinearLoaded { request, result } => {
+            if request != state.linear_issue_request {
+                return;
             }
+            let selected = match &state.overlay {
+                Overlay::LinearIssuePicker { selected, .. } => *selected,
+                _ => return,
+            };
+            state.overlay = match result {
+                Ok(issues) if issues.is_empty() => {
+                    state.notice = Some(
+                        "no open Linear issues assigned to you; use /task linear <ENG-123>".into(),
+                    );
+                    Overlay::None
+                }
+                Ok(issues) => Overlay::LinearIssuePicker {
+                    selected: selected.min(issues.len().saturating_sub(1)),
+                    issues,
+                    loading: false,
+                    error: None,
+                },
+                Err(error) => {
+                    let error = crate::sanitize::sanitize_terminal_text(&error).into_owned();
+                    state.notice = Some(format!("task: {error}; use /task linear <ENG-123>"));
+                    Overlay::None
+                }
+            };
         }
-        Err(error) => {
-            let error = crate::sanitize::sanitize_terminal_text(&error).into_owned();
-            state.overlay = Overlay::None;
-            state.notice = Some(format!("task: {error}; use /task <issue-number>"));
-            return;
-        }
+    }
+}
+
+fn open_linear_issue_picker(state: &mut TuiState) {
+    if state.running {
+        state.notice = Some("wait for the current turn to finish before starting a task".into());
+        return;
+    }
+    state.linear_issue_request += 1;
+    let request = state.linear_issue_request;
+    state.overlay = Overlay::LinearIssuePicker {
+        selected: 0,
+        issues: Vec::new(),
+        loading: true,
+        error: None,
     };
+    let home = state.home.clone();
+    let sender = state.issue_picker_sender.clone();
+    std::thread::spawn(move || {
+        let result = crate::linear::fetch_issues(&home).map_err(|error| error.to_string());
+        let _ = sender.send(IssuePickerEvent::LinearLoaded { request, result });
+    });
 }
 
 fn remote_label(grant: &str) -> String {
@@ -15959,25 +16055,25 @@ fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, ident
         state.notice = Some(format!("task: {error}"));
         return;
     }
-    let cwd = state.thread.cwd.clone();
-    let root = match crate::worktree::repo_root(std::path::Path::new(&cwd)) {
-        Ok(root) => root,
+    match crate::linear::fetch_issue(&state.home, identifier) {
+        Ok(issue) => begin_linear_task(state, store, issue),
         Err(error) => {
             state.notice = Some(
                 crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
             );
-            return;
         }
-    };
-    let issue = match crate::linear::fetch_issue(&state.home, identifier) {
-        Ok(issue) => issue,
-        Err(error) => {
-            state.notice = Some(
-                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
-            );
-            return;
-        }
-    };
+    }
+}
+
+fn begin_linear_task(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    issue: crate::linear::LinearIssue,
+) {
+    if state.running {
+        state.notice = Some("wait for the current turn to finish before starting a task".into());
+        return;
+    }
     if issue.is_settled() {
         state.notice = Some(format!(
             "Linear issue {} is {}; only open issues become tasks",
@@ -15990,6 +16086,16 @@ fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, ident
         ));
         return;
     }
+    let cwd = state.thread.cwd.clone();
+    let root = match crate::worktree::repo_root(std::path::Path::new(&cwd)) {
+        Ok(root) => root,
+        Err(error) => {
+            state.notice = Some(
+                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+            );
+            return;
+        }
+    };
     begin_task(
         state,
         store,
@@ -20563,7 +20669,7 @@ fn handle_command(
             None => open_issue_picker(state),
             Some("linear") => match args.get(1) {
                 Some(identifier) => start_linear_task(state, store, identifier),
-                None => state.notice = Some("usage: /task linear <ENG-123>".into()),
+                None => open_linear_issue_picker(state),
             },
             Some(argument) => match argument.parse::<u64>() {
                 Ok(number) => start_issue_task(state, store, number),
@@ -22595,6 +22701,15 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     issues.len().min(10) + 5
                 }
             }
+            Overlay::LinearIssuePicker {
+                issues, loading, ..
+            } => {
+                if *loading {
+                    7
+                } else {
+                    issues.len().min(10) + 5
+                }
+            }
             Overlay::CheckpointPicker { checkpoints, .. } => checkpoints.len().min(8) + 4,
             Overlay::DirtyConfirm { .. } => 5,
             Overlay::HarnessCommandConfirm { .. } => 5,
@@ -23120,6 +23235,19 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *selected,
                 issues,
                 repo,
+                *loading,
+                error.as_deref(),
+            ),
+            Overlay::LinearIssuePicker {
+                selected,
+                issues,
+                loading,
+                error,
+            } => draw_linear_issue_picker(
+                frame,
+                chunks[2],
+                *selected,
+                issues,
                 *loading,
                 error.as_deref(),
             ),
@@ -29926,6 +30054,79 @@ fn draw_issue_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_linear_issue_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    selected: usize,
+    issues: &[crate::linear::LinearIssue],
+    loading: bool,
+    error: Option<&str>,
+) {
+    let visible = issues.len().min(10);
+    let selected = selected.min(issues.len().saturating_sub(1));
+    let start = if issues.len() <= visible {
+        0
+    } else {
+        selected
+            .saturating_sub(visible / 2)
+            .min(issues.len() - visible)
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "linear issues | {} assigned | ↑↓ select | enter start | esc close",
+            issues.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    if loading {
+        lines.push(Line::styled(
+            "loading assigned issues…",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error).into_owned(),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    if !loading && error.is_none() && issues.is_empty() {
+        lines.push(Line::styled(
+            "no open assigned issues",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    for (index, issue) in issues.iter().enumerate().skip(start).take(visible) {
+        let cursor = if index == selected { "❯" } else { " " };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let title = crate::sanitize::sanitize_terminal_text(&issue.title);
+        let state = if issue.state_name.is_empty() {
+            issue.state_type.as_str()
+        } else {
+            issue.state_name.as_str()
+        };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {:<10} {} [{}]",
+                crate::sanitize::sanitize_terminal_text(&issue.identifier),
+                title,
+                crate::sanitize::sanitize_terminal_text(state)
+            ),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_image_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -34953,6 +35154,7 @@ mod tests {
             issue_picker_sender,
             issue_picker_receiver,
             issue_request: 0,
+            linear_issue_request: 0,
             remote_sender,
             remote_receiver,
             remote_request: 0,
@@ -59258,7 +59460,124 @@ exit 1
         assert!(composer_hint(&state)
             .as_deref()
             .unwrap_or("")
-            .contains("task linear <identifier>"));
+            .contains("task linear [identifier]"));
+    }
+
+    fn linear_issue(identifier: &str, title: &str) -> crate::linear::LinearIssue {
+        crate::linear::LinearIssue {
+            identifier: identifier.to_string(),
+            title: title.to_string(),
+            description: String::new(),
+            url: format!("https://linear.app/x/{identifier}"),
+            state_name: "Todo".to_string(),
+            state_type: "unstarted".to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linear_issue_picker_enter_starts_the_selected_task() {
+        let (repo, _gh) = task_repo();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = repo.path().to_string_lossy().to_string();
+        state.overlay = Overlay::LinearIssuePicker {
+            selected: 0,
+            issues: vec![linear_issue("ENG-124", "Write tests")],
+            loading: false,
+            error: None,
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.thread.title, "ENG-124 Write tests");
+        assert!(state.input.contains("Work on ENG-124: Write tests"));
+        assert!(
+            state.thread.cwd.contains("linear-eng-124"),
+            "the thread lives in the Linear worktree: {}",
+            state.thread.cwd
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("task ENG-124 ready"));
+    }
+
+    #[test]
+    fn linear_issue_picker_lists_the_identifier_title_and_state() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::LinearIssuePicker {
+            selected: 0,
+            issues: vec![
+                linear_issue("ENG-123", "Fix parser"),
+                linear_issue("ENG-124", "Write tests"),
+            ],
+            loading: false,
+            error: None,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("linear issues | 2 assigned"), "{text}");
+        assert!(text.contains("❯ ENG-123"), "{text}");
+        assert!(text.contains("Fix parser"), "{text}");
+        assert!(text.contains("[Todo]"), "{text}");
+        assert!(
+            text.contains("↑↓ select | enter start | esc close"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn linear_issue_picker_error_returns_to_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.linear_issue_request = 3;
+        state.overlay = Overlay::LinearIssuePicker {
+            selected: 0,
+            issues: Vec::new(),
+            loading: true,
+            error: None,
+        };
+        apply_issue_picker_event(
+            &mut state,
+            IssuePickerEvent::LinearLoaded {
+                request: 3,
+                result: Err("Linear rejected the API key (401)".to_string()),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("Linear rejected the API key"), "{notice}");
+        assert!(notice.contains("/task linear <ENG-123>"), "{notice}");
+    }
+
+    #[test]
+    fn a_stale_linear_issue_response_is_ignored() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.linear_issue_request = 4;
+        state.overlay = Overlay::LinearIssuePicker {
+            selected: 0,
+            issues: Vec::new(),
+            loading: true,
+            error: None,
+        };
+        apply_issue_picker_event(
+            &mut state,
+            IssuePickerEvent::LinearLoaded {
+                request: 3,
+                result: Ok(vec![linear_issue("ENG-999", "Stale")]),
+            },
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::LinearIssuePicker { loading: true, .. }
+        ));
     }
 
     #[cfg(unix)]

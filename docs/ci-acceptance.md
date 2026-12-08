@@ -4,6 +4,31 @@ Status of record: 2026-12-07. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-08 installed 0.4.116 performance
+
+The Homebrew release binary at SHA-256 `c5efe3c6...` was measured on Darwin
+arm64 with the real TUI through a PTY. Each timing row is the minimum of three
+80-sample runs, the same comparison the probes enforce.
+
+| Probe | Measurement | Budget |
+|---|---|---|
+| Typing | 11.86 ms p50, 13.35 ms p95 | 50 ms p95 |
+| Slash picker | 4.23 ms p50, 5.08 ms p95 | 50 ms p95 |
+| Idle CPU, empty composer | 0.00% p50 and 0.00% maximum over five 2-second windows | under 1.0% |
+| RSS | 6.84 MB idle, 7.11 MB load peak, 7.44 MB provider peak | under 200 MB idle |
+
+Commands:
+
+```sh
+uv run python scripts/typing_probe.py --binary <baton> --runs 80 --repeat 3 --json
+uv run python scripts/typing_probe.py --binary <baton> --runs 80 --repeat 3 --slash --json
+uv run python scripts/idle_cpu_probe.py --binary <baton> --json
+uv run python scripts/rss_probe.py --binary <baton> --json
+```
+
+These are release-binary numbers. The nightly Performance workflow remains the
+enforcement path; the pull-request CI still does not run these probes.
+
 ## 2026-12-07 status of record
 
 - Branch protection requires `Verify` and `Windows cross-check`. A failed

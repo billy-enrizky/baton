@@ -616,6 +616,10 @@ jobs:
             fi
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
               --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+            # The library tests spend most of their time waiting on child
+            # processes and short sleeps; two threads per core measured eight
+            # percent faster than one in the TUI module.
+            export RUST_TEST_THREADS=8
             harness_args=(--)
             while IFS= read -r name; do
               harness_args+=(--skip "$name")

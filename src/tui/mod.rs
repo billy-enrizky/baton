@@ -2040,6 +2040,9 @@ pub struct TuiState {
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
     files_picker_include_ignored: bool,
+    /// The selected file's preview, reloaded only when the selection or line
+    /// target changes.
+    files_picker_preview: std::cell::RefCell<Option<std::rc::Rc<FilesPickerPreview>>>,
     registry_picker_sender: std::sync::mpsc::Sender<RegistryPickerEvent>,
     registry_picker_receiver: std::sync::mpsc::Receiver<RegistryPickerEvent>,
     registry_request: u64,
@@ -2300,6 +2303,7 @@ pub fn run_tui(
         files_picker_receiver,
         files_picker_request: 0,
         files_picker_include_ignored: false,
+        files_picker_preview: std::cell::RefCell::new(None),
         registry_picker_sender,
         registry_picker_receiver,
         registry_request: 0,
@@ -22394,7 +22398,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 if *loading {
                     6 + usize::from(state.files_picker_include_ignored)
                 } else {
-                    filtered.len().min(8) + 5 + usize::from(state.files_picker_include_ignored)
+                    filtered.len().min(10) + 9 + usize::from(state.files_picker_include_ignored)
                 }
             }
             Overlay::IssuePicker {
@@ -22895,22 +22899,29 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 truncated,
                 loading,
                 ..
-            } => draw_files_picker(
-                frame,
-                chunks[2],
-                FilesPickerView {
-                    entries,
-                    filtered,
-                    selected: *selected,
-                    query,
-                    base_query,
-                    line: *line,
-                    include_ignored: state.files_picker_include_ignored,
-                    truncated: *truncated,
-                    loading: *loading,
-                    spinner: spinner_frame,
-                },
-            ),
+            } => {
+                let preview = filtered
+                    .get(*selected)
+                    .and_then(|index| entries.get(*index))
+                    .and_then(|path| files_picker_preview(state, path, *line));
+                draw_files_picker(
+                    frame,
+                    chunks[2],
+                    FilesPickerView {
+                        entries,
+                        filtered,
+                        selected: *selected,
+                        query,
+                        base_query,
+                        line: *line,
+                        include_ignored: state.files_picker_include_ignored,
+                        truncated: *truncated,
+                        loading: *loading,
+                        spinner: spinner_frame,
+                        preview: preview.as_deref(),
+                    },
+                )
+            }
             Overlay::IssuePicker {
                 selected,
                 issues,
@@ -29179,6 +29190,15 @@ fn draw_grep_picker(frame: &mut ratatui::Frame, area: Rect, view: GrepPickerView
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+struct FilesPickerPreview {
+    key: String,
+    path: String,
+    total_lines: usize,
+    truncated: bool,
+    target_line: Option<u64>,
+    lines: std::rc::Rc<Vec<Line<'static>>>,
+}
+
 struct FilesPickerView<'a> {
     entries: &'a [String],
     filtered: &'a [usize],
@@ -29190,6 +29210,7 @@ struct FilesPickerView<'a> {
     truncated: bool,
     loading: bool,
     spinner: usize,
+    preview: Option<&'a FilesPickerPreview>,
 }
 
 fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
@@ -29775,6 +29796,43 @@ fn draw_image_picker(
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
+fn files_picker_preview(
+    state: &TuiState,
+    path: &str,
+    line: Option<u64>,
+) -> Option<std::rc::Rc<FilesPickerPreview>> {
+    let key = format!("{path}\u{1f}{line:?}");
+    {
+        let cache = state.files_picker_preview.borrow();
+        if let Some(cached) = cache.as_ref() {
+            if cached.key == key {
+                return Some(cached.clone());
+            }
+        }
+    }
+    let raw = match line {
+        Some(line) => format!("{path}:{line}"),
+        None => path.to_string(),
+    };
+    let preview = file_preview::load(
+        std::path::Path::new(&state.thread.cwd),
+        &raw,
+        file_preview::MAX_PREVIEW_BYTES,
+        file_preview::MAX_PREVIEW_LINES,
+    )
+    .ok()?;
+    let entry = std::rc::Rc::new(FilesPickerPreview {
+        key,
+        path: path.to_string(),
+        total_lines: preview.total_lines,
+        truncated: preview.truncated,
+        target_line: preview.line,
+        lines: std::rc::Rc::new(preview.numbered_lines()),
+    });
+    *state.files_picker_preview.borrow_mut() = Some(entry.clone());
+    Some(entry)
+}
+
 fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerView<'_>) {
     let FilesPickerView {
         entries,
@@ -29787,6 +29845,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         truncated,
         loading,
         spinner,
+        preview,
     } = view;
     let base_query = crate::sanitize::sanitize_terminal_text(base_query);
     let base_query = base_query.as_ref();
@@ -29900,7 +29959,56 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
-    frame.render_widget(Paragraph::new(lines).block(block), area);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let show_preview = preview.is_some() && inner.width >= 80;
+    let (list_area, preview_area) = if show_preview {
+        let list_width = (inner.width * 54 / 100)
+            .max(40)
+            .min(inner.width.saturating_sub(30));
+        (
+            Rect {
+                width: list_width,
+                ..inner
+            },
+            Rect {
+                x: inner.x + list_width,
+                width: inner.width - list_width,
+                ..inner
+            },
+        )
+    } else {
+        (inner, inner)
+    };
+    frame.render_widget(Paragraph::new(lines), list_area);
+    if let (true, Some(preview)) = (show_preview, preview) {
+        let header = format!(
+            "{} | {} lines{}",
+            preview.path,
+            preview.total_lines,
+            if preview.truncated {
+                " | truncated"
+            } else {
+                ""
+            }
+        );
+        let body_height = preview_area.height.saturating_sub(2) as usize;
+        let start = match preview.target_line {
+            Some(line) => (line as usize)
+                .saturating_sub(body_height / 2)
+                .min(preview.lines.len().saturating_sub(body_height)),
+            None => 0,
+        };
+        let mut preview_lines = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+        preview_lines.extend(preview.lines.iter().skip(start).take(body_height).cloned());
+        let preview_block = Block::default()
+            .borders(Borders::LEFT)
+            .border_style(Style::default().fg(COLORS.border));
+        frame.render_widget(
+            Paragraph::new(preview_lines).block(preview_block),
+            preview_area,
+        );
+    }
 }
 
 fn file_row(cursor: &str, path: &str, filter: &str, style: Style) -> Line<'static> {
@@ -34635,6 +34743,7 @@ mod tests {
             files_picker_receiver,
             files_picker_request: 0,
             files_picker_include_ignored: false,
+            files_picker_preview: std::cell::RefCell::new(None),
             registry_picker_sender,
             registry_picker_receiver,
             registry_request: 0,
@@ -50344,6 +50453,51 @@ exit 1
                 .collect(),
         };
         check(&mut state, "retry", "turn 2");
+    }
+
+    #[test]
+    fn files_picker_previews_the_selected_file() {
+        let home = tempfile::tempdir().unwrap();
+        let project = files_project(&[
+            ("alpha.txt", "ALPHA_PREVIEW\n"),
+            ("beta.txt", "BETA_PREVIEW\n"),
+        ]);
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/preview");
+        finish_files_picker_load(&mut state);
+        let first_path = {
+            let Overlay::FilesPicker {
+                entries,
+                filtered,
+                selected,
+                ..
+            } = &state.overlay
+            else {
+                panic!("expected the files picker");
+            };
+            entries[filtered[*selected]].clone()
+        };
+        let (first_marker, second_marker) = if first_path.ends_with("alpha.txt") {
+            ("ALPHA_PREVIEW", "BETA_PREVIEW")
+        } else {
+            ("BETA_PREVIEW", "ALPHA_PREVIEW")
+        };
+        let wide = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(wide.contains(first_marker), "{wide}");
+        assert!(wide.contains(" lines"), "{wide}");
+        assert!(!wide.contains(second_marker), "{wide}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        let wide = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(wide.contains(second_marker), "{wide}");
+        assert!(!wide.contains(first_marker), "{wide}");
+
+        let narrow = buffer_lines(&render_state(&state, 70, 24)).join("\n");
+        assert!(!narrow.contains(second_marker), "{narrow}");
     }
 
     fn files_project(files: &[(&str, &str)]) -> tempfile::TempDir {

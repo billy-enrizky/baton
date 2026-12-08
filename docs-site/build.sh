@@ -6,8 +6,10 @@ set -eu
 root=$(cd -- "$(dirname -- "$0")" && pwd)
 cd "$root"
 
-npx -y mint@latest validate
-npx -y mint@latest export --base-path /docs --output "$root/docs-export.zip"
+# Pin until mint@latest stops resolving to an unpublished @mintlify/cli.
+mint_version=4.3.145
+npx -y "mint@$mint_version" validate
+npx -y "mint@$mint_version" export --base-path /docs --output "$root/docs-export.zip"
 
 work=$(mktemp -d)
 unzip -q "$root/docs-export.zip" -d "$work"

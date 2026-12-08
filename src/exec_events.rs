@@ -124,6 +124,19 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "detail": detail,
             "exit_code": exit_code,
         }),
+        TurnEvent::BackgroundTasks { tasks } => json!({
+            "type": "background_tasks",
+            "tasks": tasks
+                .iter()
+                .map(|task| json!({
+                    "id": task.id,
+                    "kind": task.kind.as_str(),
+                    "description": task.description,
+                    "awaited": task.awaited,
+                    "needs_user_action": task.needs_user_action,
+                }))
+                .collect::<Vec<_>>(),
+        }),
         TurnEvent::ApprovalRequest {
             id,
             kind,
@@ -427,6 +440,28 @@ mod tests {
         assert_eq!(usage["usage"]["input_tokens"], 3);
         assert_eq!(usage["usage"]["cache_creation_tokens"], 4);
         assert_eq!(usage["usage"]["cost_usd"], 0.25);
+    }
+
+    #[test]
+    fn background_tasks_keep_their_roster() {
+        let value = turn_event_json(
+            "thread-1",
+            &TurnEvent::BackgroundTasks {
+                tasks: vec![crate::adapters::BackgroundTask {
+                    id: "bg-1".into(),
+                    kind: crate::adapters::BackgroundTaskKind::Command,
+                    description: Some("Sign in".into()),
+                    awaited: true,
+                    needs_user_action: true,
+                }],
+            },
+        );
+        assert_eq!(value["type"], "background_tasks");
+        assert_eq!(value["tasks"][0]["id"], "bg-1");
+        assert_eq!(value["tasks"][0]["kind"], "command");
+        assert_eq!(value["tasks"][0]["description"], "Sign in");
+        assert_eq!(value["tasks"][0]["awaited"], true);
+        assert_eq!(value["tasks"][0]["needs_user_action"], true);
     }
 
     #[test]

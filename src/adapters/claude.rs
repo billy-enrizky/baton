@@ -1,17 +1,62 @@
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
-use crate::adapters::{child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter, LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput};
+use crate::adapters::{child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BackgroundTask, BackgroundTaskKind, BatonAdapter, LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput};
 use crate::process::{self, ProcessRecorder};
 use crate::types::{ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer, QuestionOption, QuestionPrompt, TurnUsage};
 
 pub type ClaudeSpawner = Arc<dyn Fn(&TurnStartInput, Option<&NativeSessionRef>) -> Result<TransportHalves> + Send + Sync>;
 
 type SharedWriter = Arc<AsyncMutex<Option<Box<dyn LineWriter>>>>;
+
+#[derive(Debug, Default)]
+struct ClaudeBackgroundState {
+    roster: HashMap<String, (BackgroundTaskKind, Option<String>)>,
+    awaited: HashSet<String>,
+    user_action: HashSet<String>,
+}
+
+impl ClaudeBackgroundState {
+    fn snapshot(&self) -> Vec<BackgroundTask> {
+        let mut tasks = self
+            .roster
+            .iter()
+            .map(|(id, (kind, description))| BackgroundTask {
+                id: id.clone(),
+                kind: *kind,
+                description: description.clone(),
+                awaited: self.awaited.contains(id),
+                needs_user_action: self.user_action.contains(id),
+            })
+            .collect::<Vec<_>>();
+        tasks.sort_by(|left, right| left.id.cmp(&right.id));
+        tasks
+    }
+
+    fn retain_ids(&mut self, ids: &HashSet<String>) {
+        self.roster.retain(|id, _| ids.contains(id));
+        self.awaited.retain(|id| ids.contains(id));
+        self.user_action.retain(|id| ids.contains(id));
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let removed = self.roster.remove(id).is_some();
+        self.awaited.remove(id);
+        self.user_action.remove(id);
+        removed
+    }
+}
+
+fn is_background_wait_tool(tool: &str) -> bool {
+    tool == "t3_background_wait"
+        || tool.ends_with("__t3_background_wait")
+        || tool == "baton_background_wait"
+        || tool.ends_with("__baton_background_wait")
+}
 
 pub struct ClaudeAdapter {
     interrupt: Arc<Mutex<Option<tokio::sync::watch::Sender<bool>>>>,
@@ -21,6 +66,7 @@ pub struct ClaudeAdapter {
     active_turn: Arc<AsyncMutex<Option<ActiveTurn>>>,
     spawner: ClaudeSpawner,
     lifecycle: AdapterLifecycle,
+    background: HashMap<String, ClaudeBackgroundState>,
 }
 
 async fn write_value(writer: &SharedWriter, value: &Value) -> Result<()> {
@@ -39,7 +85,146 @@ impl ClaudeAdapter {
             active_turn: Arc::new(AsyncMutex::new(None)),
             spawner,
             lifecycle: AdapterLifecycle::new(),
+            background: HashMap::new(),
         }
+    }
+
+    fn background_snapshot(&self, thread_id: &str) -> Vec<BackgroundTask> {
+        self.background
+            .get(thread_id)
+            .map(ClaudeBackgroundState::snapshot)
+            .unwrap_or_default()
+    }
+
+    fn emit_background_tasks(&self, thread_id: &str, emit: &TurnEventSender) {
+        let _ = emit.send(TurnEvent::BackgroundTasks {
+            tasks: self.background_snapshot(thread_id),
+        });
+    }
+
+    fn apply_background_frame(&mut self, thread_id: &str, message: &Value) -> bool {
+        let subtype = message.get("subtype").and_then(Value::as_str).unwrap_or("");
+        let state = self.background.entry(thread_id.to_string()).or_default();
+        let before = state.snapshot();
+        match subtype {
+            "background_tasks_changed" => {
+                let Some(entries) = message.get("tasks").and_then(Value::as_array) else {
+                    return false;
+                };
+                let mut listed = HashSet::new();
+                let mut roster = HashMap::new();
+                for entry in entries {
+                    let Some(id) = entry.get("task_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if id.is_empty()
+                        || entry.get("task_type").and_then(Value::as_str) != Some("local_bash")
+                    {
+                        continue;
+                    }
+                    let description = entry
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
+                    listed.insert(id.to_string());
+                    roster.insert(id.to_string(), (BackgroundTaskKind::Command, description));
+                }
+                state.retain_ids(&listed);
+                for (id, task) in roster {
+                    state.roster.insert(id, task);
+                }
+            }
+            "task_started" => {
+                if message.get("task_type").and_then(Value::as_str) != Some("local_bash")
+                    || message.get("is_backgrounded").and_then(Value::as_bool) == Some(false)
+                {
+                    return false;
+                }
+                let Some(id) = message.get("task_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if id.is_empty() {
+                    return false;
+                }
+                let description = message
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                state
+                    .roster
+                    .insert(id.to_string(), (BackgroundTaskKind::Command, description));
+            }
+            "task_notification" => {
+                let Some(id) = message.get("task_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if !state.remove(id) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        state.snapshot() != before
+    }
+
+    fn apply_background_wait(&mut self, thread_id: &str, tool: &str, input: &Value) -> bool {
+        if !is_background_wait_tool(tool) {
+            return false;
+        }
+        let ids = input
+            .get("taskIds")
+            .or_else(|| input.get("task_ids"))
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| {
+                input
+                    .get("taskId")
+                    .or_else(|| input.get("task_id"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| vec![value.to_string()])
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return false;
+        }
+        let awaited = input
+            .get("awaited")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let needs_user_action = input
+            .get("needsUserAction")
+            .or_else(|| input.get("needs_user_action"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = self.background.entry(thread_id.to_string()).or_default();
+        let before = state.snapshot();
+        for id in ids {
+            if !state.roster.contains_key(&id) {
+                continue;
+            }
+            if awaited {
+                state.awaited.insert(id.clone());
+                if needs_user_action {
+                    state.user_action.insert(id);
+                } else {
+                    state.user_action.remove(&id);
+                }
+            } else {
+                state.awaited.remove(&id);
+                state.user_action.remove(&id);
+            }
+        }
+        state.snapshot() != before
     }
 
     pub fn real_spawner() -> ClaudeSpawner {
@@ -412,6 +597,7 @@ impl BatonAdapter for ClaudeAdapter {
     ) -> Result<()> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let thread_id = input.thread_id.clone();
         let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
         let writer_handle = self.writer.clone();
         *writer_handle.lock().await = Some(writer);
@@ -481,6 +667,9 @@ impl BatonAdapter for ClaudeAdapter {
                 Err(_) => continue,
             };
             let message_type = message.get("type").and_then(Value::as_str).unwrap_or("");
+            if message_type == "system" && self.apply_background_frame(&thread_id, &message) {
+                self.emit_background_tasks(&thread_id, &emit);
+            }
             // Claude reports its session id on every stream-json frame. Persist
             // it as soon as it appears so a failed turn still has a resumable
             // native session.
@@ -529,6 +718,11 @@ impl BatonAdapter for ClaudeAdapter {
                                         .unwrap_or("tool")
                                         .to_string();
                                     let detail = block.get("input").and_then(tool_input_summary);
+                                    if let Some(input) = block.get("input") {
+                                        if self.apply_background_wait(&thread_id, &tool, input) {
+                                            self.emit_background_tasks(&thread_id, &emit);
+                                        }
+                                    }
                                     let subagent_detail = block
                                         .get("input")
                                         .and_then(|input| input.get("description"))
@@ -748,6 +942,10 @@ impl BatonAdapter for ClaudeAdapter {
                 let _ = writer.shutdown().await;
             }
         }
+        // Background commands belong to this process. Once it exits no task
+        // can still be running, so the roster cannot outlive the turn.
+        self.background.remove(&thread_id);
+        let _ = emit.send(TurnEvent::BackgroundTasks { tasks: Vec::new() });
 
         match result {
             Ok(()) => {
@@ -787,6 +985,40 @@ impl BatonAdapter for ClaudeAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_task_started_and_notification_are_ordered() {
+        let spawner: ClaudeSpawner = Arc::new(|_, _| Err(anyhow::anyhow!("unused")));
+        let mut adapter = ClaudeAdapter::new(spawner);
+        let started = json!({
+            "type": "system",
+            "subtype": "task_started",
+            "task_id": "bg-1",
+            "task_type": "local_bash",
+            "description": "Compile the project",
+            "is_backgrounded": true
+        });
+        assert!(adapter.apply_background_frame("thread", &started));
+        assert_eq!(
+            adapter
+                .background_snapshot("thread")
+                .iter()
+                .map(|task| (task.id.as_str(), task.description.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("bg-1", Some("Compile the project"))]
+        );
+        let notified = json!({
+            "type": "system",
+            "subtype": "task_notification",
+            "task_id": "bg-1"
+        });
+        assert!(adapter.apply_background_frame("thread", &notified));
+        assert!(adapter.background_snapshot("thread").is_empty());
+        assert!(
+            !adapter.apply_background_frame("thread", &notified),
+            "a late notification is ignored"
+        );
+    }
+
     #[test]
     fn subagent_source_prefers_the_task_name() {
         assert_eq!(subagent_source(None, None), None);

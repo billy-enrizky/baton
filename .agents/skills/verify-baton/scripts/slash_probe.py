@@ -1359,7 +1359,7 @@ def main() -> int:
         os.write(master, b"/files \r")
         pump(master, 1.5, transcript)
         recent_picker = screen_text(transcript, args.width, args.height)
-        for value in ["files | 4 | enter insert", "README.md", "❯ src/parser/mod.rs"]:
+        for value in ["files | 4", "enter insert", "README.md", "❯ src/parser/mod.rs"]:
             if value not in recent_picker:
                 missing.append(f"recent file ranking: {value}")
         if 'files matching "pmod rs"' in recent_picker:

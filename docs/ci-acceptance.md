@@ -33,9 +33,10 @@ infer a current number from a historical table.
 - Open gaps: the latest 28 successful code pull requests measure a 79.5-second
   p50 and a 98.9-second p95. The 60-second p50 is still missed. The core-only
   crate split was measured and rejected: it does not shorten the TUI harness
-  compile. A TUI-test split or a larger runner remains. The historical
-  status/cache cleanup also remains. The one-minute section below records the
-  measured floor and the free ARM64 governance blocker.
+  compile. The free ARM64 runner was measured and rejected: its warm library
+  test step is 43 seconds against 22 seconds on x86, so it makes the tail
+  worse even though Check and Build are faster. A larger x86 runner remains
+  the only measured lever. The historical status/cache cleanup also remains.
 
 ## 2026-12-07 One-minute floor after the GitLab ship change
 
@@ -59,10 +60,29 @@ created. The 60-second target needs roughly 20 seconds off this path.
 Free ARM64 standard hosted runners are available for public repositories
 ([GitHub changelog, 2025-08-07](https://github.blog/changelog/2025-08-07-arm64-hosted-runners-for-public-repositories-are-now-generally-available/)),
 and the release workflow already builds `aarch64-unknown-linux-gnu` on
-`ubuntu-24.04-arm`. The CI workflow cannot adopt that label through a normal
-pull request: `ci/check-ci.sh` CI013 freezes `runs-on` in every existing job,
-and the Selection guard runs that script from the trusted base. A trusted-base
-governance change must land first. It was not attempted here.
+`ubuntu-24.04-arm`. A probe measured whether ARM would shorten the CI tail.
+During the probe only, `ci/check-ci.sh` admitted the runner change under
+`--allow-change` and the branch saved its cargo cache. The probe branch was
+deleted; nothing was merged.
+
+| Step | x86 warm reference | ARM cold, 47958098310 | ARM warm, 47958676732 |
+|---|---:|---:|---:|
+| Check | 32 to 40s | 46s | 12s |
+| Build | 30 to 44s | 69s | 26s |
+| Test (lib-1), Test step | about 22s | 59s | 43s |
+| Test (lib-1), whole job | 47 to 55s | 153s | 93s |
+
+The ARM test step is about twice the x86 warm compile and run, so ARM makes
+the critical tail worse even though Check and Build are faster. The ARM
+rustup cache also missed on both runs because the save step's
+`matrix.shard == 'lib'` condition never matches `lib-1`; fixing that condition
+would remove about 7 seconds, leaving the test step near 36 seconds, still
+above the 22-second x86 step. The probe is a negative result. The probe
+branches `ci/arm-runner-probe` and `ci/runner-probe` were deleted.
+
+A normal pull request still cannot switch the runner: CI013 freezes `runs-on`
+in every existing job, and the Selection guard runs that script from the
+trusted base. That governance change is not needed for the negative result.
 
 Spend list, for explicit approval and not enabled:
 

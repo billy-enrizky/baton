@@ -382,6 +382,8 @@ Some providers also ask a question before continuing. The same overlay lists the
 
 Most commands open a picker instead of requiring memorized syntax. Pickers show their keys, the current selection, and the relevant detail. Remote actions open a preview first and recheck the live state before they run. When the terminal bell is enabled in settings, Baton rings once when a turn finishes, an approval arrives, or a provider asks a question. A two-second limiter mutes repeats.
 
+`/preview` opens a full-screen read-only snapshot of a project file with a numbered gutter, a target-line marker, and a range header. Arrow, PageUp, PageDown, Home, and End scroll; `o` opens the file in your editor, `r` reloads at the current line, and Esc closes. Bare `/preview` opens the file picker, and Ctrl+P in `/files` previews the selected row. The snapshot is capped at 2 MiB and 5,000 lines; a path outside the project root, binary content, or a missing file is refused. It does not add a message, change the thread, or open a second thread.
+
 `/plan` opens a scrollable overlay of the last plan the current harness reported, with `✓`, `▸`, and `○` markers. A markdown plan renders its markdown, and a file plan shows its URI. Long steps, markdown, and explanations wrap instead of being cut off, and the header names the turn that reported the plan when the harness supplies one. The overlay never edits the plan. The last plan for each thread and harness is saved with the thread, so `/plan` still works after a restart; new work, `/multi`, orchestration, and a rewind clear it. An orchestration worker's plan is stored on that worker's thread once the worker settles. In plan mode (`/mode plan`) Enter accepts the plan, switches the thread to the default permission mode, and sends nothing. Esc closes the view and pre-fills an empty composer with `revise the plan: `. `r` rejects the plan and pre-fills `reject this plan and propose a different approach: ` while leaving the thread in plan mode. Outside plan mode Enter and `r` say the view is read-only. Up and Down, PageUp and PageDown, Home, and End scroll; `q` always closes.
 
 ### 6.4 Transcript
@@ -461,14 +463,15 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/move` | Move the current thread to an existing directory; clears every stored native session for that thread, restarts an open terminal in the new directory, and leaves the git index untouched |
 | `/btw` | Open a side chat from this thread; the source thread is unchanged |
 | `/merge-back` | Append the side chat's new messages to its source as a redacted delta |
-| `/files` | Pick a project file, insert its path or `path:line`, or open it in your editor |
+| `/files` | Pick a project file, insert its path or `path:line`, open it in your editor, or press Ctrl+P to preview it |
+| `/preview` | Open a read-only project file snapshot with line numbers and scrolling; `/preview <path>[:line]` opens it directly, bare `/preview` opens the file picker, and Esc closes |
 | `/grep` | Search project contents, insert `path:line`, or open the match |
 | `/find` | Search the conversation |
 | `/activity`, `/commands`, `/agents` | Inspect turns, tool calls, and subagent calls |
 | `/usage`, `/context`, `/status`, `/turns`, `/limits` | Inspect usage with a scope and grouping picker, plus context (including percent of the model-reported window, or an explicit unknown), status with effective and selected permissions, the provider default, host memory and disk availability, load per CPU, and the cached plan and window percentages, turn history, and live or stored rate-limit windows with the snapshot's age, where a harness without data says why; the composer warns at 80 percent with `/compact`, the window plus the latest usage persist with their model across restarts, with Claude reporting a window from its result frame, Codex reporting `modelContextWindow` in its token-usage event, and ACP harnesses reporting used tokens and size from `usage_update` |
 | `/memory` | Open Claude and Codex instruction files, project memory, any parent `CLAUDE.md` or `AGENTS.md` between the repository root and the working directory, and Codex fallback filenames from `config.toml` at the working directory and its parents |
 
-`/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`.
+`/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`. `/preview` resolves the path inside the project root, refuses a path outside it, decodes UTF-8 or UTF-16, refuses binary content, expands tabs, and strips terminal controls. It is a read-only snapshot capped at 2 MiB and 5,000 lines, so it never edits the file or changes the thread. `o` opens the real file in your editor, `r` reloads at the current line, and a thread switch closes the preview.
 
 ### 7.4 Review and recovery
 

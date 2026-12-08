@@ -11,6 +11,7 @@ A terminal user has to recall a path or shell-expand one to reference a project 
 - Carry a selected line target from `/files` or `/grep` into the composer as `path:line`, and map the same target to editor-specific argv for Ctrl+O and `baton open`.
 - Launch the selected `/files` target or `/grep` match in `VISUAL` or `EDITOR` without leaving the TUI workflow.
 - Keep discovery, containment, recency, and editor launch local and dependency-light.
+- Read a project file in a bounded, read-only snapshot without leaving the TUI or opening a second thread.
 
 ## Non-goals
 
@@ -56,6 +57,19 @@ A terminal user has to recall a path or shell-expand one to reference a project 
 - A load that finishes after the picker closes or is replaced is ignored.
 - An initial load with no files closes the picker and reports `files: no files here | caches and build output are pruned`, or `files: no matches for "<query>"` when a query was supplied, with an optional ` (line N)` suffix from the line target. The prefix is `files --ignored:`, and the no-query body says `cache directories are still pruned` in ignored mode. A discovery error closes it with `files: <error>`. A live filter that leaves no rows keeps the picker open with `no files match`, or `no matches in the loaded inventory` when the inventory was truncated. A truncated-inventory hint names `/files --ignored <query>` for a rerun when ignored mode was used.
 - Enter while the scan is loading has no row to act on and does nothing. The loading panel shows only the Esc affordance.
+
+### `/preview` snapshot
+
+- `/preview <path>[:line]` opens a full-screen read-only snapshot of a project file. Bare `/preview` opens the same file picker as `/files`, and Ctrl+P in `/files` previews the selected row. A trailing `:<line>` marks the requested line in the numbered gutter.
+- The path resolves inside the thread's project root through the shared file-containment rule. A missing file, a directory, a path outside the root, binary content with a NUL byte, or an unsupported decode is refused with a sanitized notice and leaves the current view in place.
+- The snapshot reads at most 2 MiB and 5,000 lines. UTF-8, UTF-8 with a BOM, and UTF-16LE or UTF-16BE with a BOM decode through the shared text reader. A byte cap that lands inside a multibyte sequence drops at most four trailing bytes before giving up. Tabs expand to four spaces and terminal controls are stripped.
+- The header names the relative path, the current visible range, and the scroll keys; it adds `truncated; o opens the full file` when the byte or line cap was reached. The numbered gutter marks the requested line with the accent color.
+- Up and Down scroll one line, PageUp and PageDown scroll fifteen, Home jumps to the start, End jumps to the maximum, and the mouse wheel scrolls three. The maximum is set from the last drawn content height, so the first key before a draw cannot scroll past the content.
+- `o` opens the real file at the current line through the shared editor launcher. `r` reloads the same path at the current scroll line; a failed reload keeps the existing snapshot and reports the error. Esc closes the preview. A thread switch, including `load_thread_state` and `open_thread_by_id`, clears it.
+- A preview never writes a message, starts a turn, or creates a thread. The `/files` Ctrl+P path records the recent file, but a direct `/preview` does not.
+- Tests: the eight `tui::file_preview::tests` cases cover relative paths, a target line, outside-root refusal, binary refusal, byte and line truncation, UTF-16, a multibyte cut, and an empty file. `tui::tests::preview_command_opens_a_read_only_snapshot`, `bare_preview_opens_the_file_picker`, `files_picker_ctrl_p_opens_the_selected_preview`, `file_preview_scrolls_and_closes`, and `file_preview_closes_when_the_thread_changes` cover the TUI path.
+- PTY: `.agents/skills/verify-baton/scripts/file_preview_probe.py` drives `/preview README.md`, PageDown, End, Esc, and `/files` Ctrl+P in the real TUI. It checks the header, path, line numbers, scrolling to line 16 and line 80, the return to chat, the picker entry, and unchanged thread and message counts.
+- Formal: `local_docs/verification/file-preview-state-machine` checks `ClosedHasNoContent`, `ScrollWithinContent`, `ReloadKeepsPath`, `NoSwitchLeak`, and `NoReopenAfterClose`, with `IgnoreScrollClamp`, `ReloadOtherPath`, `KeepPreviewOnSwitch`, and `ReopenAfterClose` mutants.
 
 ### Ctrl+O editor launch
 

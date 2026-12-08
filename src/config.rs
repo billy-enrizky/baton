@@ -3183,7 +3183,10 @@ mod tests {
                 extra: BTreeMap::new(),
             },
             env_file: Some("/tmp/baton-test-env".into()),
-            linear: Default::default(),
+            linear: LinearConfig {
+                api_key_env: Some("LINEAR_API_KEY".into()),
+                ..Default::default()
+            },
             keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
             profiles: BTreeMap::from([(
                 "codex".to_string(),

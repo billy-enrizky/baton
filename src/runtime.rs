@@ -560,6 +560,11 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
             scrub(name, secrets);
             scrub_option(detail, secrets)
         }
+        TurnEvent::BackgroundTasks { tasks } => {
+            for task in tasks {
+                scrub_option(&mut task.description, secrets);
+            }
+        }
         TurnEvent::TurnCompleted { final_text, .. } => scrub(final_text, secrets),
         TurnEvent::TurnInterrupted { reason } => scrub_option(reason, secrets),
         TurnEvent::TurnFailed { error } => scrub(error, secrets),
@@ -2291,6 +2296,15 @@ mod tests {
                     ..Default::default()
                 }],
                 explanation: Some("sk-live-abcdef123456".into()),
+            },
+            TurnEvent::BackgroundTasks {
+                tasks: vec![crate::adapters::BackgroundTask {
+                    id: "bg-1".into(),
+                    kind: crate::adapters::BackgroundTaskKind::Command,
+                    description: Some("sign in with sk-live-abcdef123456".into()),
+                    awaited: true,
+                    needs_user_action: true,
+                }],
             },
             TurnEvent::TurnCompleted {
                 final_text: "the key is sk-live-abcdef123456".into(),

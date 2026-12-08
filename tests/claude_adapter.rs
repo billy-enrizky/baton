@@ -140,6 +140,149 @@ async fn claude_adapter_streams_deltas_before_turn_completion() {
     );
 }
 
+async fn fake_claude_background_stream(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "session_id": "claude-background",
+            "tasks": [
+                { "task_id": "alpha", "task_type": "local_bash", "description": "Sign in at the provider" },
+                { "task_id": "beta", "task_type": "local_bash", "description": "Run the dev server" },
+                { "task_id": "explore", "task_type": "local_agent", "description": "Read the repository" }
+            ]
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "assistant",
+            "session_id": "claude-background",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "wait-1",
+                    "name": "mcp__t3-code__t3_background_wait",
+                    "input": {
+                        "taskIds": ["alpha"],
+                        "awaited": true,
+                        "needsUserAction": true
+                    }
+                }]
+            }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "system",
+            "subtype": "background_tasks_changed",
+            "session_id": "claude-background",
+            "tasks": [
+                { "task_id": "alpha", "task_type": "local_bash", "description": "Sign in at the provider" }
+            ]
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "waiting",
+            "session_id": "claude-background",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_adapter_tracks_background_tasks_and_user_action_marks() {
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_background_stream(server_read, server_write));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "start the work".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes")
+    .expect("turn succeeds");
+
+    let rosters: Vec<Vec<baton::adapters::BackgroundTask>> = event_receiver
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::BackgroundTasks { tasks } => Some(tasks),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rosters.len(), 4, "{rosters:?}");
+    assert_eq!(
+        rosters[0]
+            .iter()
+            .map(|task| {
+                (
+                    task.id.as_str(),
+                    task.description.as_deref(),
+                    task.needs_user_action,
+                )
+            })
+            .collect::<Vec<_>>(),
+        vec![
+            ("alpha", Some("Sign in at the provider"), false),
+            ("beta", Some("Run the dev server"), false),
+        ]
+    );
+    assert_eq!(
+        rosters[1]
+            .iter()
+            .map(|task| (task.id.as_str(), task.awaited, task.needs_user_action))
+            .collect::<Vec<_>>(),
+        vec![("alpha", true, true), ("beta", false, false)]
+    );
+    assert_eq!(
+        rosters[2]
+            .iter()
+            .map(|task| (task.id.as_str(), task.awaited, task.needs_user_action))
+            .collect::<Vec<_>>(),
+        vec![("alpha", true, true)],
+        "a replacing roster keeps the wait mark and drops the settled task"
+    );
+    assert!(rosters[3].is_empty(), "the process exit clears the roster");
+}
+
 async fn fake_claude_result_error(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,

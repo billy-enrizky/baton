@@ -254,6 +254,33 @@ pub struct ModelListInput {
     pub auth_env: Vec<(String, String)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundTaskKind {
+    Command,
+    Monitor,
+}
+
+impl BackgroundTaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::Monitor => "monitor",
+        }
+    }
+}
+
+/// A command or monitor the harness is running outside the visible tool row.
+/// `needs_user_action` is set only when the harness asks Baton to surface the
+/// wait, such as a sign-in that only the person can finish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: BackgroundTaskKind,
+    pub description: Option<String>,
+    pub awaited: bool,
+    pub needs_user_action: bool,
+}
+
 #[derive(Debug)]
 pub enum TurnEvent {
     ProviderTurnId { id: String },
@@ -267,6 +294,9 @@ pub enum TurnEvent {
     AssistantText { text: String },
     ToolStarted { id: Option<String>, tool: String, detail: Option<String> },
     ToolCompleted { id: Option<String>, tool: String, detail: Option<String>, exit_code: Option<i64> },
+    /// The current background command and monitor roster for a turn. The
+    /// adapter sends a replacement level on every roster change.
+    BackgroundTasks { tasks: Vec<BackgroundTask> },
     ApprovalRequest {
         id: String,
         kind: String,

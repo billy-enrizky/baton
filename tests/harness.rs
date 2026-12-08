@@ -271,6 +271,7 @@ fn resolve_config_precedence() {
             terminal: Default::default(),
             schedule: Default::default(),
             mcp: Default::default(),
+            env_file: None,
             keymap: Default::default(),
             profiles: Default::default(),
             active_profiles: Default::default(),

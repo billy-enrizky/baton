@@ -63,6 +63,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
 | `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins. A malformed entry is ignored without rejecting the rest of the file |
 | `<provider>.mode` | `subscription` or `api` |
+| `envFile` | A local `KEY=VALUE` file read after the environment variable; an absolute or `~/` path, a regular file, owner-only permissions, and no interpolation |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
 | `<provider>.apiBaseUrl` | Endpoint for Grok or Antigravity |
 | `profiles.<provider>.<name>` | A named alternate auth entry for that harness |
@@ -127,6 +128,9 @@ A key resolves in this order:
 2. The inline `apiKey` in `~/.baton/config.json`.
 3. The harness's own settings.
 4. The environment variable.
+5. The `envFile` named in `~/.baton/config.json`, when the variable above is absent.
+
+The env file holds `KEY=VALUE` lines. Blank lines and `#` comments are ignored, a matching pair of quotes is removed, and the last duplicate wins. There is no interpolation or shell evaluation. The path must be absolute or start with `~/`; the file must be a regular file rather than a symlink, at most 64 KiB, and readable only by its owner. `baton secret check` names `env-file` as the winning source and reports an unusable file without printing a value.
 
 A key saved from `/auth` goes to the OS keychain when one is available and the provider entry keeps only an `apiKeyKeychain` account reference. If the keychain is unavailable, the key stays inline. `baton secret check` names the winning source, including `keychain`, and the active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
 

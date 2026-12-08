@@ -13,6 +13,7 @@ pub mod clipboard;
 pub mod config;
 pub mod doctor;
 pub mod egress;
+pub mod env_file;
 pub mod exec_events;
 pub mod files;
 pub mod frontmatter;

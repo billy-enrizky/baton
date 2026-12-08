@@ -159,7 +159,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "set model for this thread"),
     (
         "/image",
-        "attach a local image to the next Codex or Claude prompt: /image <path> | /image clear",
+        "attach a local image to the next prompt on Codex, Claude, or an ACP harness: /image <path> | /image clear",
     ),
     (
         "/effort",
@@ -16583,7 +16583,7 @@ fn dispatch_message_with_drain(
     {
         if !image_attachments_allowed(state) {
             state.notice = Some(
-                "image attachments are supported on a Codex or Claude single-harness thread".into(),
+                IMAGE_ATTACHMENT_SUPPORT.into(),
             );
             return;
         }
@@ -18594,18 +18594,23 @@ fn start_draft_thread(
 }
 
 /// Claude and Codex accept image bytes on their single-harness turn paths.
+const IMAGE_ATTACHMENT_SUPPORT: &str = "image attachments are supported on a Codex, Claude, Grok, Cursor, Antigravity, or configured ACP single-harness thread";
+
 fn image_attachments_allowed(state: &TuiState) -> bool {
     state.thread.session_mode == SessionMode::Single
-        && matches!(
+        && (matches!(
             state.thread.current_provider,
-            ProviderId::Codex | ProviderId::Claude
-        )
+            ProviderId::Codex
+                | ProviderId::Claude
+                | ProviderId::Grok
+                | ProviderId::Cursor
+                | ProviderId::Antigravity
+        ) || state.thread.provider_key.builtin().is_none())
 }
 
 fn open_image_picker(state: &mut TuiState) {
     if !image_attachments_allowed(state) {
-        state.notice =
-            Some("image attachments are supported on a Codex or Claude single-harness thread".into());
+        state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
         return;
     }
     let root = std::path::Path::new(&state.thread.cwd);
@@ -19900,10 +19905,7 @@ fn handle_command(
                 return;
             }
             if !image_attachments_allowed(state) {
-                state.notice = Some(
-                    "image attachments are supported on a Codex or Claude single-harness thread"
-                        .into(),
-                );
+                state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
                 return;
             }
             let path = resolve_move_path(&state.thread.cwd, action);
@@ -43135,11 +43137,35 @@ JSON
     }
 
     #[test]
-    fn image_command_refuses_an_unsupported_thread() {
+    fn image_command_stages_an_acp_attachment() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.current_provider = ProviderId::Grok;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image {}", image.display()),
+        );
+        assert_eq!(state.pending_images, vec![image]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("image attached"));
+    }
+
+    #[test]
+    fn image_command_refuses_an_unsupported_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
         state.thread.session_mode = SessionMode::Single;
         let image = home.path().join("shot.png");
         std::fs::write(&image, b"png").unwrap();
@@ -43155,7 +43181,7 @@ JSON
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("Codex or Claude single-harness"));
+            .contains("configured ACP single-harness"));
     }
 
     #[test]

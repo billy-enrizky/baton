@@ -1,0 +1,148 @@
+//! Image attachments that travel with a prompt as absolute local paths.
+//!
+//! The composer cannot pass a second field through every provider boundary, so
+//! it appends one marker line per image. The Codex adapter removes the markers
+//! and sends `localImage` items; other providers refuse the marker before a
+//! turn starts.
+
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+
+pub const MARKER_PREFIX: &str = "[image: ";
+pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+        })
+}
+
+pub fn validate_image_path(path: &Path) -> Result<()> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("cannot read image {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("image path is not a file: {}", path.display());
+    }
+    if !is_image_path(path) {
+        bail!(
+            "unsupported image type for {}; use png, jpg, jpeg, gif, or webp",
+            path.display()
+        );
+    }
+    if metadata.len() == 0 {
+        bail!("image is empty: {}", path.display());
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        bail!(
+            "image is larger than 20 MiB: {} ({} bytes)",
+            path.display(),
+            metadata.len()
+        );
+    }
+    Ok(())
+}
+
+pub fn image_marker(path: &Path) -> String {
+    format!("{MARKER_PREFIX}{}]", path.display())
+}
+
+/// The compact transcript label for one marker line, or `None` for ordinary
+/// text. The full path stays in the stored prompt for the adapter.
+pub fn marker_file_name(line: &str) -> Option<String> {
+    let rest = line.strip_prefix(MARKER_PREFIX)?;
+    let path = rest.strip_suffix(']')?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    Some(
+        Path::new(path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path)
+            .to_string(),
+    )
+}
+
+/// Splits one prompt into text without marker lines and the image paths in
+/// marker order. A marker is a full line; ordinary prose that mentions
+/// `[image: ...]` inline stays literal.
+pub fn split_image_markers(prompt: &str) -> (String, Vec<PathBuf>) {
+    let mut lines = Vec::new();
+    let mut images = Vec::new();
+    for line in prompt.lines() {
+        if let Some(rest) = line.strip_prefix(MARKER_PREFIX) {
+            if let Some(path) = rest.strip_suffix(']') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    images.push(PathBuf::from(path));
+                    continue;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    (lines.join("\n").trim_end().to_string(), images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn markers_round_trip_and_stay_out_of_the_text() {
+        let prompt = format!(
+            "look at this\n{}\nand this\n{}\n",
+            image_marker(Path::new("/tmp/one.png")),
+            image_marker(Path::new("/tmp/two.jpg"))
+        );
+        let (text, images) = split_image_markers(&prompt);
+        assert_eq!(text, "look at this\nand this");
+        assert_eq!(
+            images,
+            vec![PathBuf::from("/tmp/one.png"), PathBuf::from("/tmp/two.jpg")]
+        );
+    }
+
+    #[test]
+    fn marker_labels_keep_only_the_file_name() {
+        assert_eq!(
+            marker_file_name("[image: /tmp/one/shot.png]"),
+            Some("shot.png".to_string())
+        );
+        assert_eq!(marker_file_name("inline [image: /tmp/shot.png]"), None);
+        assert_eq!(marker_file_name("[image: ]"), None);
+    }
+
+    #[test]
+    fn inline_marker_text_stays_literal() {
+        let prompt = "the log says [image: /tmp/x.png] inline";
+        let (text, images) = split_image_markers(prompt);
+        assert_eq!(text, prompt);
+        assert!(images.is_empty());
+    }
+
+    #[test]
+    fn image_validation_refuses_a_missing_non_image_and_empty_file() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(validate_image_path(&root.path().join("missing.png")).is_err());
+
+        let text = root.path().join("note.txt");
+        std::fs::write(&text, "not an image").unwrap();
+        assert!(validate_image_path(&text).is_err());
+
+        let empty = root.path().join("empty.png");
+        std::fs::File::create(&empty).unwrap();
+        assert!(validate_image_path(&empty).is_err());
+
+        let image = root.path().join("ok.webp");
+        let mut file = std::fs::File::create(&image).unwrap();
+        file.write_all(b"RIFF").unwrap();
+        assert!(validate_image_path(&image).is_ok());
+    }
+}

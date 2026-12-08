@@ -1292,22 +1292,17 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 _ => ("› ", COLORS.muted, COLORS.text),
             };
             let prefix_width = prefix.width();
-            lines.extend(wrap_spans_with_indent(
-                vec![
-                    Span::styled(
-                        prefix,
-                        Style::default()
-                            .fg(prefix_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        content.to_string(),
-                        Style::default().fg(text_color).add_modifier(Modifier::BOLD),
-                    ),
-                ],
-                width,
-                prefix_width,
+            let mut spans = vec![Span::styled(
+                prefix,
+                Style::default()
+                    .fg(prefix_color)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            spans.extend(inline_spans(
+                content,
+                Style::default().fg(text_color).add_modifier(Modifier::BOLD),
             ));
+            lines.extend(wrap_spans_with_indent(spans, width, prefix_width));
             index += 1;
             continue;
         }
@@ -1729,6 +1724,29 @@ mod tests {
         assert!(rendered.contains("▸ Three"), "{rendered}");
         assert!(rendered.contains("› Four"), "{rendered}");
         assert!(!rendered.contains('#'), "{rendered}");
+    }
+
+    #[test]
+    fn headings_parse_inline_markup() {
+        let lines = render("## Use `baton` and **codex** now", 80);
+        let rendered = text(&lines);
+        assert!(rendered.contains("▎ Use baton and codex now"), "{rendered}");
+        assert!(!rendered.contains('`'), "{rendered}");
+        assert!(!rendered.contains("**"), "{rendered}");
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let code = spans
+            .iter()
+            .find(|span| span.content == "baton")
+            .expect("inline code span");
+        assert_eq!(code.style.bg, Some(COLORS.code_bg));
+        let bold = spans
+            .iter()
+            .find(|span| span.content == "codex")
+            .expect("bold span");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]

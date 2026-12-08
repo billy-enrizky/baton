@@ -4,6 +4,20 @@ Status of record: 2026-12-07. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-08 PR 929 and main 0.4.118 timing
+
+PR 929 completed `Verify` 75 seconds after its first check started. Its
+longest jobs were `Test (lib-2)` at 61 seconds, `Test (lib-1)` at 60 seconds,
+`Check` at 55 seconds, `Build` at 51 seconds, and both integration shards at
+55 and 52 seconds. Main run 48045615831 completed `Verify` in 80 seconds, with
+`Test (lib-3)` at 64 seconds and `Windows cross-check` at 70 seconds. The
+one-minute p50 target is still open; no retry, skipped gate, or weakened check
+was added.
+
+Release PR 930 finished its checks in 69 seconds. Release run 48046253634
+published five archives and `SHA256SUMS` in 9m19s. The macOS x86_64 job was the
+tail at 8m31s because of runner queue capacity, not a build regression.
+
 ## 2026-12-08 installed 0.4.116 performance
 
 The Homebrew release binary at SHA-256 `c5efe3c6...` was measured on Darwin

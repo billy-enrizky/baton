@@ -13,7 +13,7 @@ A role is a named harness, model, reasoning effort, and markdown prompt. Baton h
 | Implementor | Works in one worktree, runs checks, and reports what changed | Codex, `gpt-6.2-sol` |
 | Reviewer | Tries to falsify the completion claim and returns a verdict | Codex, `gpt-6.2-astra` |
 
-`/roles` shows the resolved rows for this machine, including any override you added. `baton roles --json` returns the same registry as JSON.
+`/roles` shows the resolved rows for this machine, including any override you added. `baton roles --json` returns the same registry as JSON. Press `e` to edit or create the selected role's markdown prompt, and `h` to edit or create `roles.json` for overrides and hooks. A missing prompt is created from the current default, and an existing file is never overwritten.
 
 To use one role in a normal conversation, start a thread and run `/role <name>` before its first turn. Baton switches that thread to single mode and to the role's harness, model, and effort, and starts every turn with the role prompt. `/role off` clears the pin. A pinned role does not start an orchestration run. If the role config cannot load, a pinned turn fails instead of running without the role.
 

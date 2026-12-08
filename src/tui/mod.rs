@@ -16147,6 +16147,121 @@ fn terminal_block_lines(
     lines
 }
 
+/// A tool row keeps the marker at the left edge, names the action, and dims
+/// the detail so a long command never competes with the assistant prose.
+fn tool_row_lines(
+    marker: &str,
+    label: &str,
+    status: ToolStatus,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let (marker_color, name_color) = match status {
+        ToolStatus::Running => (COLORS.accent, COLORS.accent),
+        ToolStatus::Done => (COLORS.success, COLORS.text),
+        ToolStatus::Failed => (COLORS.error, COLORS.error),
+        ToolStatus::Stopped => (COLORS.muted, COLORS.muted),
+    };
+    let (tool, detail) = label.split_once(' ').unwrap_or((label, ""));
+    let mut spans = vec![
+        Span::styled(
+            marker.to_string(),
+            Style::default()
+                .fg(marker_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+    ];
+    if tool.eq_ignore_ascii_case("plan") {
+        spans.push(Span::styled(
+            label.to_string(),
+            Style::default().fg(name_color).add_modifier(Modifier::BOLD),
+        ));
+        return markdown::wrap_spans_with_indent(spans, width.max(1), 2);
+    }
+    let detail = if tool == "shell" {
+        shell_detail_text(detail)
+    } else {
+        detail
+    };
+    spans.push(Span::styled(
+        tool.to_string(),
+        Style::default().fg(name_color).add_modifier(Modifier::BOLD),
+    ));
+    if !detail.trim().is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(
+            detail.to_string(),
+            Style::default().fg(COLORS.muted),
+        ));
+        if status == ToolStatus::Stopped && !detail.ends_with("(stopped)") {
+            spans.push(Span::styled(
+                " (stopped)",
+                Style::default().fg(COLORS.muted),
+            ));
+        }
+    }
+    markdown::wrap_spans_with_indent(spans, width.max(1), 2)
+}
+
+/// Harness shell tools wrap the real command in a shell launcher. Show the
+/// command the model asked to run, not the launcher that carries it.
+fn shell_detail_text(detail: &str) -> &str {
+    const PREFIXES: [&str; 7] = [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -lc ",
+        "zsh -lc ",
+        "bash -lc ",
+        "sh -lc ",
+        "cmd.exe /c ",
+    ];
+    let detail = PREFIXES
+        .iter()
+        .find_map(|prefix| detail.strip_prefix(prefix))
+        .unwrap_or(detail);
+    let bytes = detail.as_bytes();
+    if bytes.len() >= 2 && matches!(bytes[0], b'\'' | b'"') && bytes[bytes.len() - 1] == bytes[0] {
+        &detail[1..detail.len() - 1]
+    } else {
+        detail
+    }
+}
+
+/// A persisted tool row owns its marker. Split it once so live and stored rows
+/// share the same typography without changing the stored message format.
+fn stored_tool_parts(text: &str) -> (&str, &str, ToolStatus) {
+    if let Some(label) = text.strip_prefix("✓ ") {
+        ("✓", label, ToolStatus::Done)
+    } else if let Some(label) = text.strip_prefix("✗ ") {
+        ("✗", label, ToolStatus::Failed)
+    } else if let Some(label) = text.strip_prefix("■ ") {
+        ("■", label, ToolStatus::Stopped)
+    } else {
+        ("•", text, ToolStatus::Stopped)
+    }
+}
+
+fn assistant_label(provider: Option<&str>, model: Option<&str>) -> Option<String> {
+    match (provider, model) {
+        (Some(provider), Some(model)) => Some(format!("{provider} | {model}")),
+        (Some(provider), None) => Some(provider.to_string()),
+        (None, Some(model)) => Some(model.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn assistant_identity_line(label: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            "• ",
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(label.to_string(), Style::default().fg(COLORS.muted)),
+    ])
+}
+
 /// Assistant Markdown sits two columns inside the transcript. The identity
 /// bullet and the shell header own the left edge, so their bodies read as one
 /// group without a filled block.
@@ -31259,27 +31374,30 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         }
     }
     for tool_line in &state.tool_lines {
-        live.push(match tool_line.status {
-            ToolStatus::Running => Line::from(vec![
-                Span::styled(spinner, Style::default().fg(COLORS.accent)),
-                Span::raw(" "),
-                Span::styled(tool_line.label.clone(), Style::default().fg(COLORS.accent)),
-            ]),
-            ToolStatus::Done => Line::styled(
-                format!("✓ {}", tool_line.label),
-                Style::default().fg(COLORS.success),
-            ),
-            ToolStatus::Failed => Line::styled(
-                format!("✗ {}", tool_line.label),
-                Style::default().fg(COLORS.error),
-            ),
-            ToolStatus::Stopped => Line::styled(
-                format!("■ {} (stopped)", tool_line.label),
-                Style::default().fg(COLORS.muted),
-            ),
-        });
+        let marker = match tool_line.status {
+            ToolStatus::Running => spinner,
+            ToolStatus::Done => "✓",
+            ToolStatus::Failed => "✗",
+            ToolStatus::Stopped => "■",
+        };
+        live.extend(tool_row_lines(
+            marker,
+            &tool_line.label,
+            tool_line.status,
+            width,
+        ));
     }
     if !state.streaming_text.is_empty() && !streaming_is_persisted {
+        let model =
+            state.thread.current_model.clone().unwrap_or_else(|| {
+                thread_provider_config(state, state.thread.current_provider).model
+            });
+        if let Some(label) = assistant_label(
+            Some(state.thread.provider_key.as_str()),
+            Some(model.as_str()),
+        ) {
+            live.push(assistant_identity_line(&label));
+        }
         live.extend(
             markdown::render(&state.streaming_text, width.saturating_sub(4).max(1))
                 .into_iter()
@@ -32855,16 +32973,8 @@ fn draw_secondary_pane(
     for message in state.secondary_history.iter().skip(skip) {
         match message.role.as_str() {
             "tool" => {
-                let style = if message.text.starts_with("✗") {
-                    COLORS.error
-                } else if message.text.starts_with("✓") {
-                    COLORS.success
-                } else {
-                    COLORS.muted
-                };
-                for line in wrap(&message.text) {
-                    lines.push(Line::styled(line, Style::default().fg(style)));
-                }
+                let (marker, label, status) = stored_tool_parts(&message.text);
+                lines.extend(tool_row_lines(marker, label, status, width));
             }
             "orchestration" => {
                 for line in wrap(&message.text) {
@@ -32928,25 +33038,18 @@ fn draw_secondary_pane(
             }
         }
         for tool_line in &run.tool_lines {
-            let line = match tool_line.status {
-                ToolStatus::Running => Line::styled(
-                    format!("{spinner} {}", tool_line.label),
-                    Style::default().fg(COLORS.accent),
-                ),
-                ToolStatus::Done => Line::styled(
-                    format!("✓ {}", tool_line.label),
-                    Style::default().fg(COLORS.success),
-                ),
-                ToolStatus::Failed => Line::styled(
-                    format!("✗ {}", tool_line.label),
-                    Style::default().fg(COLORS.error),
-                ),
-                ToolStatus::Stopped => Line::styled(
-                    format!("■ {} (stopped)", tool_line.label),
-                    Style::default().fg(COLORS.muted),
-                ),
+            let marker = match tool_line.status {
+                ToolStatus::Running => spinner,
+                ToolStatus::Done => "✓",
+                ToolStatus::Failed => "✗",
+                ToolStatus::Stopped => "■",
             };
-            lines.push(line);
+            lines.extend(tool_row_lines(
+                marker,
+                &tool_line.label,
+                tool_line.status,
+                width,
+            ));
         }
         if !run.streaming_text.is_empty() {
             lines.extend(markdown::render(
@@ -33079,9 +33182,13 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             Some(branch) => format!("{location}:{branch}"),
             None => location,
         };
-        let (mode_label, mode_color) = match state.thread.session_mode {
-            SessionMode::Orchestrate => ("orchestrate".to_string(), COLORS.secondary),
-            SessionMode::Single => (state.thread.provider_key.to_string(), COLORS.muted),
+        let (mode_label, mode_color) = if shell_mode_input(&state.input) || state.shell_running {
+            ("terminal".to_string(), COLORS.warning)
+        } else {
+            match state.thread.session_mode {
+                SessionMode::Orchestrate => ("orchestrate".to_string(), COLORS.secondary),
+                SessionMode::Single => (state.thread.provider_key.to_string(), COLORS.muted),
+            }
         };
         let mode_width = mode_label.chars().count();
         let mut spans = vec![Span::styled(
@@ -33330,16 +33437,8 @@ impl TuiState {
         for message in &self.history {
             message_lines.push((message.id, all_lines.len()));
             if message.role == "tool" {
-                let style = if message.text.starts_with("✗") {
-                    COLORS.error
-                } else if message.text.starts_with("✓") {
-                    COLORS.success
-                } else {
-                    COLORS.muted
-                };
-                for line in wrap(&message.text) {
-                    all_lines.push(Line::styled(line, Style::default().fg(style)));
-                }
+                let (marker, label, status) = stored_tool_parts(&message.text);
+                all_lines.extend(tool_row_lines(marker, label, status, width));
                 continue;
             }
             if message.role == "orchestration" {
@@ -33435,23 +33534,10 @@ impl TuiState {
                     all_lines.push(Line::from(spans));
                 }
             } else {
-                let label = match (message.provider.as_deref(), message.model.as_deref()) {
-                    (Some(provider), Some(model)) => Some(format!("{provider} | {model}")),
-                    (Some(provider), None) => Some(provider.to_string()),
-                    (None, Some(model)) => Some(model.to_string()),
-                    (None, None) => None,
-                };
+                let label = assistant_label(message.provider.as_deref(), message.model.as_deref());
                 if let Some(label) = label {
                     if last_assistant_label.as_deref() != Some(label.as_str()) {
-                        all_lines.push(Line::from(vec![
-                            Span::styled(
-                                "• ",
-                                Style::default()
-                                    .fg(COLORS.accent)
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::styled(label.clone(), Style::default().fg(COLORS.muted)),
-                        ]));
+                        all_lines.push(assistant_identity_line(&label));
                     }
                     last_assistant_label = Some(label);
                 }
@@ -39747,6 +39833,21 @@ mod tests {
     }
 
     #[test]
+    fn live_streaming_text_shows_the_assistant_identity_once() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        state.thread.current_model = Some("test-model".into());
+        state.running = true;
+        state.streaming_text = "partial answer".into();
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert_eq!(text.matches("• codex | test-model").count(), 1, "{text}");
+        assert!(text.contains("partial answer"), "{text}");
+    }
+
+    #[test]
     fn live_tool_detail_updates_the_existing_call_id_row() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -39769,6 +39870,108 @@ mod tests {
         );
         assert_eq!(state.tool_lines.len(), 1);
         assert_eq!(state.tool_lines[0].label, "read /work");
+    }
+
+    #[test]
+    fn tool_rows_name_the_action_and_dim_the_detail() {
+        let lines = tool_row_lines(
+            "✓",
+            "shell /bin/zsh -lc 'cargo test --all'",
+            ToolStatus::Done,
+            80,
+        );
+        let rendered = lines
+            .iter()
+            .map(line_plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(rendered, "✓ shell  cargo test --all");
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+        assert_eq!(span("shell").style.fg, Some(COLORS.text));
+        assert!(span("shell").style.add_modifier.contains(Modifier::BOLD));
+        for word in ["cargo", "test", "--all"] {
+            assert_eq!(span(word).style.fg, Some(COLORS.muted), "{word}");
+        }
+        assert!(!rendered.contains("/bin/zsh"), "{rendered}");
+    }
+
+    #[test]
+    fn long_tool_details_wrap_with_a_hanging_indent() {
+        let lines = tool_row_lines(
+            "✓",
+            "shell printf alpha beta gamma delta epsilon zeta eta theta iota",
+            ToolStatus::Done,
+            30,
+        );
+        assert!(lines.len() > 1, "{lines:?}");
+        for line in &lines {
+            let width = line
+                .spans
+                .iter()
+                .map(|span| span.content.chars().count())
+                .sum::<usize>();
+            assert!(width <= 30, "{width}: {line:?}");
+        }
+        let second = line_plain_text(&lines[1]);
+        assert!(second.starts_with("  "), "{second:?}");
+    }
+
+    #[test]
+    fn stored_tool_rows_use_the_live_layout() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.history = vec![MessageRow {
+            id: 1,
+            thread_id,
+            turn: 1,
+            role: "tool".into(),
+            provider: Some("codex".into()),
+            model: None,
+            text: "✓ shell /bin/bash -lc 'npm test'".into(),
+            created_at: String::new(),
+        }];
+        let rendered = buffer_lines(&render_state(&state, 80, 20)).join("\n");
+        assert!(rendered.contains("✓ shell  npm test"), "{rendered}");
+        assert!(!rendered.contains("/bin/bash"), "{rendered}");
+    }
+
+    #[test]
+    fn the_status_bar_names_terminal_mode_while_composing_or_running() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("!printf ready".into());
+        let composing = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            composing
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("terminal")),
+            "{composing}"
+        );
+
+        state.set_input(String::new());
+        state.shell_running = true;
+        let running = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            running
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("terminal")),
+            "{running}"
+        );
     }
 
     #[test]
@@ -39834,11 +40037,11 @@ mod tests {
             .expect("user message");
         let ok_row = lines
             .iter()
-            .position(|line| line.contains("✓ shell cargo test"))
+            .position(|line| line.contains("✓ shell  cargo test"))
             .expect("succeeded tool");
         let fail_row = lines
             .iter()
-            .position(|line| line.contains("✗ shell npm build"))
+            .position(|line| line.contains("✗ shell  npm build"))
             .expect("failed tool");
         let reply_row = lines
             .iter()
@@ -64456,7 +64659,7 @@ exit 1
 
         assert!(matches!(state.tool_lines[0].status, ToolStatus::Stopped));
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(text.contains("bash sleep 99 (stopped)"), "{text}");
+        assert!(text.contains("■ bash  sleep 99 (stopped)"), "{text}");
         assert!(!state.needs_animation(), "a stopped tool must not animate");
     }
 

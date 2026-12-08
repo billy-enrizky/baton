@@ -111,6 +111,12 @@ def main() -> int:
         typed = screen_text(transcript, args.width, args.height)
         (evidence / "typed-screen.txt").write_text(typed)
         checks.append(("thread named", "orchestrate thread" in typed or "single thread" in typed))
+        checks.append(
+            (
+                "status names terminal mode",
+                any(line.startswith("terminal") for line in typed.splitlines()),
+            )
+        )
         checks.append(("duplicate banner absent", "one thread | every harness" not in typed))
         os.write(master, b"\r")
         checks.append(("terminal header", wait_for_screen(master, "Terminal", args.timeout, transcript, args.width, args.height)))

@@ -125,7 +125,8 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Transcript typography | `scripts/typography_probe.py` | zero, fake Claude harness; checks the assistant body gutter, word-boundary wrapping, a whole long word, hanging list continuations, heading levels, checkboxes, link folding, and code language/body |
 | Read-only file preview | `scripts/file_preview_probe.py` | zero, drives `/preview README.md`, PageDown, End, Esc, and `/files` Ctrl+P; checks the numbered snapshot, scrolling, the picker entry, and unchanged thread and message counts |
 | Usage scope and grouping picker | `scripts/slash_sweep.py` | zero |
-| One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the clean terminal card with no duplicate banner, the orchestrator-thread block, `$` prompt, output gutter, exit status, persisted rows, and thread count |
+| One-shot terminal command and Terminal mode | `scripts/shell_mode_probe.py` | zero, drives the real TUI and checks the clean terminal card with no duplicate banner, the orchestrator-thread block, `terminal` status badge, `$` prompt, output gutter, exit status, persisted rows, and thread count |
+| Structured tool rows | `scripts/tool_row_probe.py` | zero, fake Claude harness; checks the shell launcher is hidden, the action and detail share one row, the assistant identity sits between the tool row and the reply, and the stored message keeps the raw label |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
 | Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |

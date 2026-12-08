@@ -123,6 +123,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |
 | GitLab merge request checks, review, and merge | `scripts/gitlab_lifecycle_probe.py` | zero, fake `glab`, real `/git checks`, `/git review approve`, and `/git merge squash` |
+| Tab command | `scripts/tab_command_probe.py` | zero, real TUI; proves `/tab` offers close and both moves, `/new` opens a second tab, move reorders the strip, close keeps the thread and switches panes, and closing the last tab starts a new thread |
 | Roles editor | `scripts/roles_picker_probe.py` | zero, real TUI; opens `/roles`, proves `e` creates the selected prompt, `h` creates owner-only `roles.json`, both notices appear, and the picker names the actions |
 | Env-file secrets | `scripts/env_file_secret_probe.py` | zero, real `baton secret check --json`; proves the private-file source, environment precedence, shared-file refusal, symlink refusal, silent missing file, relative-path refusal, and that no value reaches the output |
 | Key command secrets | `scripts/secret_command_probe.py` | zero, real `baton secret check --json`; proves a successful command, exit-code, empty and multi-line refusal, timeout bound, environment and env-file precedence with the command skipped, and that no value reaches the output |

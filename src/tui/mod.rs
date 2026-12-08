@@ -33553,6 +33553,20 @@ impl TuiState {
 
     /// Builds the banner plus every stored message at one width. The cache in
     /// `draw_transcript` owns the result between frames.
+    fn turn_elapsed_label(seconds: i64) -> String {
+        if seconds < 60 {
+            format!("{seconds}s")
+        } else if seconds < 3_600 {
+            format!("{}m {}s", seconds / 60, seconds % 60)
+        } else {
+            format!("{}h {}m", seconds / 3_600, (seconds % 3_600) / 60)
+        }
+    }
+
+    fn message_instant(value: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(value).ok()
+    }
+
     fn transcript_static_lines(
         &self,
         banner: &[Line<'static>],
@@ -33562,6 +33576,12 @@ impl TuiState {
         let mut all_lines: Vec<Line<'static>> = banner.to_vec();
         let mut message_lines: Vec<(i64, usize)> = Vec::new();
         let mut last_assistant_label: Option<String> = None;
+        let mut last_assistant_by_turn = std::collections::HashMap::new();
+        for message in &self.history {
+            if message.role == "assistant" {
+                last_assistant_by_turn.insert(message.turn, message.id);
+            }
+        }
         let expand_label = self
             .keymap
             .binding("expand_diffs")
@@ -33680,6 +33700,23 @@ impl TuiState {
                     .borrow_mut()
                     .render(&sanitized, width.saturating_sub(4).max(1));
                 all_lines.extend(rendered.iter().cloned().map(indent_assistant_line));
+                if last_assistant_by_turn.get(&message.turn) == Some(&message.id) {
+                    let started = self
+                        .history
+                        .iter()
+                        .find(|row| row.turn == message.turn && row.role == "user")
+                        .and_then(|row| Self::message_instant(&row.created_at));
+                    let ended = Self::message_instant(&message.created_at);
+                    if let (Some(started), Some(ended)) = (started, ended) {
+                        let seconds = (ended - started).num_seconds();
+                        if seconds >= 1 {
+                            all_lines.push(Line::styled(
+                                format!("  worked for {}", Self::turn_elapsed_label(seconds)),
+                                Style::default().fg(COLORS.muted),
+                            ));
+                        }
+                    }
+                }
             }
             all_lines.push(Line::from(vec![Span::raw(" ")]));
         }
@@ -39887,6 +39924,38 @@ mod tests {
             !(0..buffer.area.width).any(|x| buffer[(x, row as u16)].bg == COLORS.user_bg),
             "the user prompt must not be a filled block"
         );
+    }
+
+    #[test]
+    fn an_assistant_turn_shows_how_long_it_worked() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let row = |id, turn, role: &str, text: &str, created_at: &str| MessageRow {
+            id,
+            thread_id: thread_id.clone(),
+            turn,
+            role: role.into(),
+            provider: (role == "assistant").then(|| "claude".to_string()),
+            model: (role == "assistant").then(|| "claude-test".to_string()),
+            text: text.into(),
+            created_at: created_at.into(),
+        };
+        state.history = vec![
+            row(1, 1, "user", "hello", "2026-12-08T10:00:00.000Z"),
+            row(2, 1, "assistant", "hi", "2026-12-08T10:01:05.000Z"),
+            row(3, 2, "user", "again", "2026-12-08T10:02:00.000Z"),
+            row(4, 2, "assistant", "ok", "2026-12-08T10:02:42.000Z"),
+        ];
+        let rendered = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert_eq!(
+            rendered.matches("worked for 1m 5s").count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(rendered.matches("worked for 42s").count(), 1, "{rendered}");
+        assert!(!rendered.contains("worked for 0s"), "{rendered}");
     }
 
     #[test]

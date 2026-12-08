@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
-use crate::adapters::{standard_approval_choices, AdapterLifecycle, TurnEvent};
+use crate::adapters::{standard_approval_choices, AdapterLifecycle, BackgroundTask, TurnEvent};
 use crate::checkpoints::{
     diff_checkpoint_against_worktree, restore_thread_checkpoint, RestoreConsent,
 };
@@ -1868,6 +1868,7 @@ struct ThreadRunState {
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
+    background_tasks: Vec<BackgroundTask>,
 }
 
 pub struct TuiState {
@@ -1960,6 +1961,7 @@ pub struct TuiState {
     streaming_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
+    background_tasks: Vec<BackgroundTask>,
     overlay: Overlay,
     approvals: Vec<ApprovalState>,
     questions: Vec<QuestionState>,
@@ -2231,6 +2233,7 @@ pub fn run_tui(
         streaming_text: String::new(),
         tool_lines: Vec::new(),
         live_subagents: Vec::new(),
+        background_tasks: Vec::new(),
         overlay: Overlay::None,
         approvals: Vec::new(),
         questions: Vec::new(),
@@ -5117,6 +5120,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             detail,
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::BackgroundTasks { tasks } => state.background_tasks = tasks,
         TurnEvent::SubagentStarted { id, name, detail } => {
             track_subagent_started(&mut state.live_subagents, id, name, detail)
         }
@@ -5162,6 +5166,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             }
             stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
+            state.background_tasks.clear();
         }
     }
 }
@@ -5298,6 +5303,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             detail,
             exit_code,
         } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
+        TurnEvent::BackgroundTasks { tasks } => run.background_tasks = tasks,
         TurnEvent::SubagentStarted { id, name, detail } => {
             track_subagent_started(&mut run.live_subagents, id, name, detail)
         }
@@ -5317,6 +5323,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             run.provider_finished = true;
             stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
+            run.background_tasks.clear();
         }
         _ => {}
     }
@@ -16241,6 +16248,71 @@ fn stored_tool_parts(text: &str) -> (&str, &str, ToolStatus) {
     }
 }
 
+fn background_needs_input(tasks: &[BackgroundTask]) -> bool {
+    tasks.iter().any(|task| task.needs_user_action)
+}
+
+fn background_label(tasks: &[BackgroundTask]) -> Option<String> {
+    if tasks.is_empty() {
+        return None;
+    }
+    if background_needs_input(tasks) {
+        Some("Input".to_string())
+    } else if tasks.len() == 1 {
+        Some("1 background".to_string())
+    } else {
+        Some(format!("{} background", tasks.len()))
+    }
+}
+
+fn background_task_rows(tasks: &[BackgroundTask], width: usize) -> Vec<Line<'static>> {
+    const MAX_ROWS: usize = 3;
+    let mut lines = Vec::new();
+    for task in tasks.iter().take(MAX_ROWS) {
+        let needs_input = task.needs_user_action;
+        let (marker, color) = if needs_input {
+            ("?", COLORS.warning)
+        } else {
+            ("◌", COLORS.secondary)
+        };
+        let label = if needs_input {
+            "input needed".to_string()
+        } else {
+            task.kind.as_str().to_string()
+        };
+        let mut spans = vec![
+            Span::styled(
+                marker.to_string(),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                label,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if let Some(description) = task
+            .description
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(
+                crate::sanitize::sanitize_terminal_text(description).into_owned(),
+                Style::default().fg(COLORS.muted),
+            ));
+        }
+        lines.extend(markdown::wrap_spans_with_indent(spans, width.max(1), 2));
+    }
+    if tasks.len() > MAX_ROWS {
+        lines.push(Line::styled(
+            format!("  … {} more background tasks", tasks.len() - MAX_ROWS),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    lines
+}
+
 fn assistant_label(provider: Option<&str>, model: Option<&str>) -> Option<String> {
     match (provider, model) {
         (Some(provider), Some(model)) => Some(format!("{provider} | {model}")),
@@ -18862,6 +18934,20 @@ fn handle_command(
                     text.push_str(&format!("\ngoal: {goal}{suffix}"));
                 }
                 None => text.push_str("\ngoal: none"),
+            }
+            match background_label(&state.background_tasks) {
+                Some(label) => text.push_str(&format!("\nbackground: {label}")),
+                None => text.push_str("\nbackground: none"),
+            }
+            for task in state
+                .background_tasks
+                .iter()
+                .filter(|task| task.needs_user_action)
+                .take(3)
+            {
+                let detail = task.description.as_deref().unwrap_or(&task.id);
+                let detail = crate::sanitize::sanitize_terminal_text(detail);
+                text.push_str(&format!("\n  needs input: {detail}"));
             }
             let open_turn = latest
                 .as_ref()
@@ -31278,6 +31364,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     let empty_state = state.history.is_empty()
         && !state.running
         && state.streaming_text.is_empty()
+        && state.background_tasks.is_empty()
         && !state.orchestration_pending
         && state.shell_output.is_none()
         && !state.shell_running;
@@ -31386,6 +31473,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             tool_line.status,
             width,
         ));
+    }
+    if !state.background_tasks.is_empty() {
+        live.extend(background_task_rows(&state.background_tasks, width));
     }
     if !state.streaming_text.is_empty() && !streaming_is_persisted {
         let model =
@@ -32601,8 +32691,15 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             "enter runs one command in this thread | esc exits | shift+enter newline".to_string()
         });
     }
-    if state.running {
+    if background_needs_input(&state.background_tasks) {
+        Some("a background task needs you | /status for details".to_string())
+    } else if state.running {
         Some("enter steers the live turn | esc interrupts | shift+enter adds a newline".to_string())
+    } else if !state.background_tasks.is_empty() {
+        Some(format!(
+            "{} background task(s) running | /status for details",
+            state.background_tasks.len()
+        ))
     } else if state.orchestration_pending {
         Some("orchestration running | enter queues your message for after the run".to_string())
     } else if !state.queued_messages.is_empty() {
@@ -32881,7 +32978,24 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 .get(tab.id())
                 .is_some_and(|run| run.running)
         };
-        let marker = if running { " *" } else { "" };
+        let tasks: &[BackgroundTask] = if tab.id() == state.thread.id {
+            &state.background_tasks
+        } else {
+            state
+                .background_runs
+                .get(tab.id())
+                .map(|run| run.background_tasks.as_slice())
+                .unwrap_or(&[])
+        };
+        let marker = if running {
+            " *"
+        } else if background_needs_input(tasks) {
+            " ?"
+        } else if !tasks.is_empty() {
+            " bg"
+        } else {
+            ""
+        };
         let label = format!(" {}:{}{} ", index + 1, truncate_chars(&title, 18), marker);
         let length = label.chars().count();
         if !spans.is_empty() && used + length + 1 > width {
@@ -33195,6 +33309,18 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             mode_label,
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         )];
+        let background = background_label(&state.background_tasks);
+        if let Some(label) = &background {
+            let color = if background_needs_input(&state.background_tasks) {
+                COLORS.warning
+            } else {
+                COLORS.secondary
+            };
+            spans.push(Span::styled(
+                format!(" | {label}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+        }
         if let Some(badge) = &state.host_pressure {
             let color = match badge.level {
                 crate::resources::Level::Severe => COLORS.error,
@@ -33212,7 +33338,11 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             .as_ref()
             .map(|badge| badge.text.chars().count() + 3)
             .unwrap_or(0);
-        let fixed = mode_width + pressure_len + 6;
+        let background_len = background
+            .as_ref()
+            .map(|label| label.chars().count() + 3)
+            .unwrap_or(0);
+        let fixed = mode_width + pressure_len + background_len + 6;
         let available = left_width.saturating_sub(fixed);
         let path_cap = (available * 3 / 5).max(12);
         let path_budget = path_cap.min(location.chars().count());
@@ -33798,6 +33928,7 @@ impl TuiState {
             streaming_text: std::mem::take(&mut self.streaming_text),
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
+            background_tasks: std::mem::take(&mut self.background_tasks),
         };
         if run.running
             || run.provider_finished
@@ -33806,6 +33937,7 @@ impl TuiState {
             || !run.streaming_text.is_empty()
             || !run.tool_lines.is_empty()
             || !run.live_subagents.is_empty()
+            || !run.background_tasks.is_empty()
         {
             self.background_runs.insert(self.thread.id.clone(), run);
         } else {
@@ -33828,6 +33960,7 @@ impl TuiState {
                 self.streaming_text = run.streaming_text;
                 self.tool_lines = run.tool_lines;
                 self.live_subagents = run.live_subagents;
+                self.background_tasks = run.background_tasks;
             }
             None => {
                 self.running = false;
@@ -33837,6 +33970,7 @@ impl TuiState {
                 self.streaming_text.clear();
                 self.tool_lines.clear();
                 self.live_subagents.clear();
+                self.background_tasks.clear();
             }
         }
     }
@@ -34338,6 +34472,7 @@ mod tests {
             streaming_text: String::new(),
             tool_lines: Vec::new(),
             live_subagents: Vec::new(),
+            background_tasks: Vec::new(),
             overlay: Overlay::None,
             approvals: Vec::new(),
             questions: Vec::new(),
@@ -39552,6 +39687,7 @@ mod tests {
                 streaming_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
+                background_tasks: Vec::new(),
             },
         );
         assert!(state.needs_animation());
@@ -39845,6 +39981,127 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert_eq!(text.matches("• codex | test-model").count(), 1, "{text}");
         assert!(text.contains("partial answer"), "{text}");
+    }
+
+    fn background_task(id: &str, description: &str, needs_user_action: bool) -> BackgroundTask {
+        BackgroundTask {
+            id: id.into(),
+            kind: crate::adapters::BackgroundTaskKind::Command,
+            description: Some(description.into()),
+            awaited: needs_user_action,
+            needs_user_action,
+        }
+    }
+
+    #[test]
+    fn background_tasks_show_input_and_clear_on_the_empty_roster() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        apply_turn_event(
+            &mut state,
+            TurnEvent::BackgroundTasks {
+                tasks: vec![
+                    background_task("sign-in", "Sign in at the provider", true),
+                    background_task("dev-server", "Run the dev server", false),
+                ],
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("? input needed  Sign in at the provider"),
+            "{text}"
+        );
+        assert!(text.contains("◌ command  Run the dev server"), "{text}");
+        assert!(text.contains("Input"), "{text}");
+
+        apply_turn_event(&mut state, TurnEvent::BackgroundTasks { tasks: Vec::new() });
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(!text.contains("input needed"), "{text}");
+        assert!(state.background_tasks.is_empty());
+    }
+
+    #[test]
+    fn background_input_marks_the_tab_when_tabs_are_visible() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut second = state.thread.clone();
+        second.id = "second-tab".into();
+        second.title = "second".into();
+        state.open_tabs.push(OpenThreadTab { thread: second });
+        state.background_tasks = vec![background_task("bg-1", "Sign in", true)];
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("1:test ?"), "{text}");
+    }
+
+    #[test]
+    fn background_tasks_survive_completion_and_clear_with_a_failed_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::BackgroundTasks {
+                tasks: vec![background_task("bg-1", "Wait for a sign-in", true)],
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "still waiting".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert_eq!(
+            state.background_tasks.len(),
+            1,
+            "a completed turn keeps a live background task"
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnFailed {
+                error: "process exited".into(),
+            },
+        );
+        assert!(
+            state.background_tasks.is_empty(),
+            "a failed turn clears tasks whose process is gone"
+        );
+    }
+
+    #[test]
+    fn background_task_state_survives_a_tab_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.background_tasks = vec![background_task("bg-1", "Wait for a sign-in", true)];
+        let thread_id = state.thread.id.clone();
+        state.save_run_state();
+        assert_eq!(state.background_runs[&thread_id].background_tasks.len(), 1);
+        state.restore_run_state();
+        assert_eq!(state.background_tasks.len(), 1);
+        assert_eq!(state.background_tasks[0].id, "bg-1");
+    }
+
+    #[test]
+    fn status_names_background_input_and_its_description() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.background_tasks = vec![background_task("bg-1", "Sign in at the provider", true)];
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/status");
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("background: Input"), "{notice}");
+        assert!(
+            notice.contains("needs input: Sign in at the provider"),
+            "{notice}"
+        );
     }
 
     #[test]
@@ -61372,6 +61629,7 @@ exit 1
                 streaming_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
+                background_tasks: Vec::new(),
             },
         );
         apply_turn_event_for_thread(

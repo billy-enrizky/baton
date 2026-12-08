@@ -37,6 +37,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/projects` | List registered and recent projects across the local store, grouped by repository root; shows trust and setup-command state, `t` opens a confirmation listing the exact commands before trusting, `u` untrusts, `s` runs a trusted config after its own confirmation and shows a live report, Enter opens the latest thread, and a project with no thread yet reports how to start one |
 | `/snooze` | Hide this thread from `/inbox`: `/snooze [1h, 4h, tomorrow, week, forever, off]` |
 | `/schedule` | Open the schedule view: `p` pauses or resumes, `d` removes after a second press, Enter opens the thread; `/schedule add [thread]` starts a thread, cron, and prompt form and resolves a full id or unique prefix up front (a blank thread uses the current one), and `/schedule pause <id>` and the other verbs also work |
+| `/tab` | Close the active tab without archiving its thread, or move it one place left or right; a running turn, a starting orchestration, queued messages, or a background turn refuses the close, and closing the last tab starts a new thread |
 | `/archive`, `/unarchive` | Hide a thread from the default lists and `/inbox`, or restore it |
 | `/inbox` | List every thread that needs attention |
 | `/new`, `/fork` | Start a thread, or branch this conversation |

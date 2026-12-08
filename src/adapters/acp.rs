@@ -1576,6 +1576,7 @@ impl BatonAdapter for AcpAdapter {
         session: Option<NativeSessionRef>,
         emit: TurnEventSender,
     ) -> Result<()> {
+        let prompt_content = prompt_content(&input.prompt)?;
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
         if input.effort.is_some() {
@@ -1668,7 +1669,7 @@ impl BatonAdapter for AcpAdapter {
 
         let prompt_params = json!({
             "sessionId": session_id,
-            "prompt": [ { "type": "text", "text": input.prompt } ]
+            "prompt": prompt_content
         });
         let prompt_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, mut prompt_receiver) = oneshot::channel();
@@ -1836,17 +1837,74 @@ impl BatonAdapter for AcpAdapter {
     }
 }
 
+/// Builds the ACP prompt content blocks. Image markers are removed from the
+/// text and each local image becomes a base64 `image` block, so an invalid
+/// image fails before the runtime starts.
+fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
+    let (text, images) = crate::attachments::split_image_markers(prompt);
+    let mut blocks = Vec::new();
+    if !text.trim().is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    for image in images {
+        let (media_type, data) = crate::attachments::read_image_base64(&image)?;
+        blocks.push(json!({
+            "type": "image",
+            "data": data,
+            "mimeType": media_type,
+        }));
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": prompt }));
+    }
+    Ok(blocks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
         antigravity_question_response, approval_decision_or_cancel, handle_session_update,
-        permission_choices, pick_permission_option, question_answers_or_cancel,
+        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
         read_acp_client_text_file, xai_question_prompts, xai_question_response, AcpAdapter,
         HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::types::{ApprovalDecision, QuestionAnswer, QuestionOption, QuestionPrompt};
     use serde_json::json;
+
+    #[test]
+    fn prompt_content_keeps_text_and_base64_images() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let content = prompt_content(&format!(
+            "describe this\n{}",
+            crate::attachments::image_marker(&image)
+        ))
+        .unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "describe this");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert_eq!(content[1]["data"], "cG5n");
+        assert!(!content
+            .iter()
+            .any(|block| block.to_string().contains("[image: ")));
+
+        let image_only = prompt_content(&crate::attachments::image_marker(&image)).unwrap();
+        assert_eq!(image_only.len(), 1);
+        assert_eq!(image_only[0]["type"], "image");
+        assert!(prompt_content("[image: /missing.png]").is_err());
+    }
+
+    #[test]
+    fn prompt_content_keeps_plain_text_unchanged() {
+        assert_eq!(
+            prompt_content("hello").unwrap(),
+            vec![json!({ "type": "text", "text": "hello" })]
+        );
+    }
 
     #[tokio::test]
     async fn a_changed_auth_signature_restarts_the_acp_runtime() {

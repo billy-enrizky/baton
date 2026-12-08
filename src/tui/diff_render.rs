@@ -358,6 +358,7 @@ fn push_hunk_rows(
     let gutter_style = Style::default().add_modifier(Modifier::DIM);
     let gutter_width = line_number_width(file.max_line_number).max(1);
     let available = width.saturating_sub(gutter_width + 2).max(1);
+    let language = super::markdown::preview_language(&file.path);
     let mut used = 0usize;
     for (hunk_index, hunk) in file.hunks.iter().enumerate() {
         if hunk_index > 0 {
@@ -388,15 +389,17 @@ fn push_hunk_rows(
             );
             let content_style = Style::default().fg(content_fg);
             let text = crate::sanitize::sanitize_terminal_text(&row.text);
-            let chars: Vec<char> = text.chars().collect();
-            let wrapped = chars.len().div_ceil(available).max(1);
-            if budget.is_some_and(|budget| used + wrapped > budget) {
+            let content = match language {
+                Some(language) => super::markdown::highlight_preview_line(&text, Some(language)),
+                None => vec![Span::styled(text.into_owned(), content_style)],
+            };
+            let rows = wrap_content_spans(content, available);
+            if budget.is_some_and(|budget| used + rows.len() > budget) {
                 return used;
             }
-            let mut offset = 0;
-            while offset < chars.len() {
-                let chunk: String = chars.iter().skip(offset).take(available).collect();
-                let mut spans = if offset == 0 {
+            let wrapped = rows.len();
+            for (row_index, row_spans) in rows.into_iter().enumerate() {
+                let mut spans = if row_index == 0 {
                     vec![
                         number_prefix.clone(),
                         Span::styled(sign.to_string(), content_style),
@@ -407,18 +410,53 @@ fn push_hunk_rows(
                         gutter_style,
                     )]
                 };
-                spans.push(Span::styled(chunk, content_style));
+                spans.extend(row_spans);
                 let mut line = Line::from(spans);
                 if let Some(bg) = line_bg {
                     line = line.style(Style::default().bg(bg));
                 }
                 out.push(line);
-                offset += available;
             }
             used += wrapped;
         }
     }
     used
+}
+
+/// Splits highlighted content into rows of at most `width` display columns.
+/// Every glyph stays whole, and a glyph wider than the row still makes
+/// progress so wrapping cannot stall.
+fn wrap_content_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    if spans.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut rows = Vec::new();
+    let mut remaining = spans;
+    while !remaining.is_empty() {
+        let (prefix, suffix, used) = super::markdown::take_prefix_by_width(&remaining, width);
+        if used > 0 {
+            rows.push(prefix);
+            remaining = suffix;
+            continue;
+        }
+        let mut first = true;
+        let mut head = Vec::new();
+        let mut tail = Vec::new();
+        for span in remaining {
+            for character in span.content.chars() {
+                if first {
+                    head.push(Span::styled(character.to_string(), span.style));
+                    first = false;
+                } else {
+                    tail.push(Span::styled(character.to_string(), span.style));
+                }
+            }
+        }
+        rows.push(head);
+        remaining = tail;
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -490,6 +528,54 @@ mod tests {
         let removed = &lines[2];
         assert_eq!(removed.style.bg, Some(COLORS.diff_del_bg));
         assert_eq!(removed.spans[1].style.fg, Some(COLORS.error));
+    }
+
+    #[test]
+    fn code_files_keep_syntax_colors_inside_tinted_rows() {
+        let diff = "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n-let old = 1;\n+let answer = \"yes\"; // note\n";
+        let lines = render_diff_lines(diff, 80);
+        let added = lines
+            .iter()
+            .find(|line| line_text(line).starts_with("1 +"))
+            .expect("added row");
+        assert_eq!(line_text(added), "1 +let answer = \"yes\"; // note");
+        assert_eq!(
+            added.style.bg,
+            Some(COLORS.diff_add_bg),
+            "the row keeps its change tint"
+        );
+        assert_eq!(added.spans[1].content, "+");
+        assert_eq!(added.spans[1].style.fg, Some(COLORS.success));
+        let keyword = added
+            .spans
+            .iter()
+            .find(|span| span.content == "let")
+            .expect("keyword span");
+        assert_eq!(keyword.style.fg, Some(COLORS.secondary));
+        assert!(keyword.style.add_modifier.contains(Modifier::BOLD));
+        let string = added
+            .spans
+            .iter()
+            .find(|span| span.content == "\"yes\"")
+            .expect("string span");
+        assert_eq!(string.style.fg, Some(COLORS.success));
+        let comment = added
+            .spans
+            .iter()
+            .find(|span| span.content == "// note")
+            .expect("comment span");
+        assert_eq!(comment.style.fg, Some(COLORS.muted));
+        assert!(
+            added.spans.iter().all(|span| span.style.bg.is_none()),
+            "token backgrounds would hide the row tint"
+        );
+    }
+
+    #[test]
+    fn blank_diff_rows_still_render_their_sign() {
+        let diff = "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,2 @@\n context\n+\n";
+        let text: Vec<String> = render_diff_lines(diff, 80).iter().map(line_text).collect();
+        assert!(text.iter().any(|line| line == "2 +"), "{text:?}");
     }
 
     #[test]

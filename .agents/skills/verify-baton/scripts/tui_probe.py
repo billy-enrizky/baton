@@ -72,12 +72,17 @@ class Screen:
         self.width = width
         self.height = height
         self.grid = [[" "] * width for _ in range(height)]
+        self.fg_grid: list[list[tuple[int, ...] | None]] = [
+            [None] * width for _ in range(height)
+        ]
+        self.current_fg: tuple[int, ...] | None = None
         self.row = 0
         self.col = 0
         self.pending = ""
 
     def clear(self) -> None:
         self.grid = [[" "] * self.width for _ in range(self.height)]
+        self.fg_grid = [[None] * self.width for _ in range(self.height)]
         self.row = 0
         self.col = 0
         self.pending = ""
@@ -85,6 +90,8 @@ class Screen:
     def scroll(self) -> None:
         self.grid.pop(0)
         self.grid.append([" "] * self.width)
+        self.fg_grid.pop(0)
+        self.fg_grid.append([None] * self.width)
         self.row = self.height - 1
 
     def put(self, char: str) -> None:
@@ -110,9 +117,35 @@ class Screen:
             if self.row >= self.height:
                 self.scroll()
         self.grid[self.row][self.col] = char
+        self.fg_grid[self.row][self.col] = self.current_fg
         self.col += 1
 
+    def sgr(self, params: str) -> None:
+        parts = params.split(";") if params else ["0"]
+        index = 0
+        while index < len(parts):
+            part = parts[index] or "0"
+            code = int(part) if part.isdigit() else 0
+            if code == 0 or code == 39:
+                self.current_fg = None
+            elif code == 38 and index + 1 < len(parts):
+                mode = parts[index + 1]
+                if mode == "5" and index + 2 < len(parts):
+                    self.current_fg = ("idx", int(parts[index + 2]))
+                    index += 2
+                elif mode == "2" and index + 4 < len(parts):
+                    self.current_fg = (
+                        int(parts[index + 2]),
+                        int(parts[index + 3]),
+                        int(parts[index + 4]),
+                    )
+                    index += 4
+            index += 1
+
     def csi(self, params: str, final: str) -> None:
+        if final == "m":
+            self.sgr(params)
+            return
         values = [int(part) if part.isdigit() else 0 for part in params.replace("?", "").replace(">", "").split(";") if part != ""]
         first = values[0] if values else 0
         if final in ("H", "f"):
@@ -185,6 +218,12 @@ class Screen:
 
     def lines(self) -> list[str]:
         return ["".join(row).rstrip() for row in self.grid]
+
+    def cell_fg(self, x: int, y: int) -> tuple[int, ...] | None:
+        """The last SGR foreground written to one cell, if the probe saw one."""
+        if 0 <= x < self.width and 0 <= y < self.height:
+            return self.fg_grid[y][x]
+        return None
 
 
 def set_size(fd: int, width: int, height: int) -> None:

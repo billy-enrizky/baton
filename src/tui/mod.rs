@@ -182,6 +182,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/role", "pin this empty thread to one role's prompt and model"),
     ("/new", "start a new thread"),
+    ("/tab", "manage tabs: close or move left/right"),
     ("/move", "move this thread to a directory: /move <path>"),
     ("/rename", "rename the current thread"),
     ("/fork", "branch this conversation into a new thread"),
@@ -5504,6 +5505,83 @@ fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
     }
 }
 
+fn close_active_tab(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) {
+    let thread_id = state.thread.id.clone();
+    let Some(index) = state.open_tabs.iter().position(|tab| tab.id() == thread_id) else {
+        state.notice = Some("the active thread has no tab".into());
+        return;
+    };
+    if state.running || state.submit_pending {
+        state.notice = Some(
+            "wait for the current turn to finish, or interrupt it, before closing the tab".into(),
+        );
+        return;
+    }
+    if state.orchestration_pending {
+        state.notice = Some("an orchestration is starting in this tab; wait for it".into());
+        return;
+    }
+    if state
+        .background_runs
+        .get(&thread_id)
+        .is_some_and(|run| run.running)
+    {
+        state.notice = Some("a background turn is running in this tab; wait for it".into());
+        return;
+    }
+    if !state.queued_messages.is_empty() {
+        state.notice =
+            Some("this tab has queued messages; send or clear them before closing".into());
+        return;
+    }
+    let title = state
+        .open_tabs
+        .get(index)
+        .map(|tab| tab.title().to_string())
+        .unwrap_or_default();
+    state.stash_composer();
+    state.open_tabs.remove(index);
+    if state.secondary_tab.as_deref() == Some(thread_id.as_str()) {
+        state.secondary_tab = None;
+        state.secondary_history.clear();
+    }
+    if state.open_tabs.is_empty() {
+        handle_command(state, store, engine_command_sender, "/new");
+        state.notice = Some(format!("closed {title} | started a new thread"));
+        return;
+    }
+    let target = index.min(state.open_tabs.len() - 1);
+    switch_open_tab(state, store, target);
+    state.notice = Some(format!("closed {title} | the thread is still in /threads"));
+}
+
+fn move_active_tab(state: &mut TuiState, offset: i32) {
+    let thread_id = state.thread.id.clone();
+    let Some(index) = state.open_tabs.iter().position(|tab| tab.id() == thread_id) else {
+        state.notice = Some("the active thread has no tab".into());
+        return;
+    };
+    let target = if offset < 0 {
+        if index == 0 {
+            state.notice = Some("this tab is already first".into());
+            return;
+        }
+        index - 1
+    } else {
+        if index + 1 >= state.open_tabs.len() {
+            state.notice = Some("this tab is already last".into());
+            return;
+        }
+        index + 1
+    };
+    state.open_tabs.swap(index, target);
+    state.notice = Some(format!("moved the tab to position {}", target + 1));
+}
+
 fn set_secondary_pane(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
     if thread_id == state.thread.id {
         state.notice = Some("that tab is already the active pane".into());
@@ -6290,6 +6368,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/login", _) => Some("login [<provider>]"),
         ("/logout", _) => Some("logout [<provider>]"),
         ("/new", _) => Some("new [title]"),
+        ("/tab", _) => Some("tab close|move left|right"),
         ("/move", _) => Some("move <path>"),
         ("/fork", _) => Some("fork [--turn N] [title]"),
         ("/btw", _) => Some("btw [prompt]"),
@@ -6915,6 +6994,15 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         format!("enable or disable MCP server {name}"),
                     );
                 }
+            }
+        }
+        "/tab" => {
+            for (action, description) in [
+                ("close", "close the active tab without archiving its thread"),
+                ("move left", "move the active tab one place left"),
+                ("move right", "move the active tab one place right"),
+            ] {
+                push_suggestion(&mut suggestions, command, action, description);
             }
         }
         "/fork" => {
@@ -20064,6 +20152,15 @@ fn handle_command(
                 None => state.notice = Some(format!("usage: /{}", logout_usage())),
             },
             _ => state.notice = Some(format!("usage: /{}", logout_usage())),
+        },
+        "/tab" => match args.first().map(String::as_str) {
+            Some("close") => close_active_tab(state, store, engine_command_sender),
+            Some("move") => match args.get(1).map(String::as_str) {
+                Some("left") => move_active_tab(state, -1),
+                Some("right") => move_active_tab(state, 1),
+                _ => state.notice = Some("usage: /tab move left|right".into()),
+            },
+            _ => state.notice = Some("usage: /tab close|move left|right".into()),
         },
         "/new" => {
             let title = if args.is_empty() {
@@ -63098,6 +63195,142 @@ exit 1
         assert_eq!(
             store.lock().unwrap().list_queued_messages(&first).unwrap(),
             vec!["pending submit".to_string()]
+        );
+    }
+
+    #[test]
+    fn tab_close_keeps_the_thread_and_switches() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        open_thread_by_id(&mut state, &store, &second);
+        state.set_input("draft two".into());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/tab close");
+
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.open_tabs.len(), 1);
+        assert!(store.lock().unwrap().get_thread(&second).unwrap().is_some());
+        assert_eq!(
+            state.thread_drafts.get(&second).map(String::as_str),
+            Some("draft two")
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("still in /threads"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn tab_close_refuses_running_and_queued_work() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        open_thread_by_id(&mut state, &store, &second);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.running = true;
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.open_tabs.len(), 2);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("wait for the current turn"));
+
+        state.running = false;
+        state.queued_messages.push("later".into());
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.open_tabs.len(), 2);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("queued messages"));
+    }
+
+    #[test]
+    fn tab_close_on_the_last_tab_starts_a_new_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let old = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/tab close");
+
+        assert_ne!(state.thread.id, old);
+        assert_eq!(state.open_tabs.len(), 1);
+        assert!(store.lock().unwrap().get_thread(&old).unwrap().is_some());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("started a new thread"));
+    }
+
+    #[test]
+    fn tab_move_reorders_and_reports_the_edges() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/tab move left");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("already first"));
+
+        handle_command(&mut state, &store, &sender, "/tab move right");
+        assert_eq!(state.open_tabs[0].id(), second);
+        assert_eq!(state.thread.id, first);
+        assert!(state.notice.as_deref().unwrap_or("").contains("position 2"));
+
+        handle_command(&mut state, &store, &sender, "/tab move right");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("already last"));
+
+        handle_command(&mut state, &store, &sender, "/tab move left");
+        assert_eq!(state.open_tabs[0].id(), first);
+    }
+
+    #[test]
+    fn tab_command_offers_every_action() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/tab ".to_string();
+        let actions = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actions,
+            vec![
+                "/tab close".to_string(),
+                "/tab move left".to_string(),
+                "/tab move right".to_string()
+            ]
+        );
+        state.input = "/tab move ".to_string();
+        let moves = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            moves,
+            vec!["/tab move left".to_string(), "/tab move right".to_string()]
         );
     }
 

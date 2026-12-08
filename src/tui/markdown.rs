@@ -8,6 +8,7 @@ use super::COLORS;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::rc::Rc;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 fn code_style() -> Style {
     Style::default().fg(COLORS.text).bg(COLORS.code_bg)
@@ -31,9 +32,274 @@ fn flush_text(spans: &mut Vec<Span<'static>>, text: &mut String, style: &mut Opt
     *style = None;
 }
 
-/// Splits styled spans into rows no wider than `width` characters. Each row is
-/// an exact terminal line, which keeps transcript scrolling deterministic.
+/// One run of styled text that shares a whitespace boundary. Adjacent spans
+/// with different styles stay in the same word so a bold word is never split
+/// from its plain suffix.
+struct Word {
+    spans: Vec<Span<'static>>,
+    is_space: bool,
+    width: usize,
+}
+
+impl Word {
+    fn new(is_space: bool) -> Self {
+        Self {
+            spans: Vec::new(),
+            is_space,
+            width: 0,
+        }
+    }
+
+    fn push(&mut self, character: char, style: Style) {
+        self.width += UnicodeWidthChar::width(character).unwrap_or(0);
+        if let Some(last) = self.spans.last_mut() {
+            if last.style == style {
+                last.content.to_mut().push(character);
+                return;
+            }
+        }
+        self.spans.push(Span::styled(character.to_string(), style));
+    }
+
+    fn from_spans(spans: Vec<Span<'static>>, is_space: bool) -> Self {
+        let width = spans.iter().map(|span| span.content.width()).sum::<usize>();
+        Self {
+            spans,
+            is_space,
+            width,
+        }
+    }
+}
+
+/// Splits styled spans at whitespace boundaries. A word may contain several
+/// spans when its inline style changes, such as `**bold**suffix`.
+fn split_words(spans: Vec<Span<'static>>) -> Vec<Word> {
+    let mut words = Vec::new();
+    let mut current: Option<Word> = None;
+    for span in spans {
+        let style = span.style;
+        for character in span.content.chars() {
+            let is_space = character.is_whitespace();
+            if current
+                .as_ref()
+                .is_some_and(|word| word.is_space != is_space)
+            {
+                words.push(current.take().expect("a current word"));
+            }
+            let word = current.get_or_insert_with(|| Word::new(is_space));
+            word.push(character, style);
+        }
+    }
+    if let Some(word) = current {
+        words.push(word);
+    }
+    words
+}
+
+/// Takes a prefix whose display width is at most `max_width`. A wide glyph is
+/// never split across two rows.
+fn take_prefix_by_width(
+    spans: &[Span<'static>],
+    max_width: usize,
+) -> (Vec<Span<'static>>, Vec<Span<'static>>, usize) {
+    let mut prefix = Vec::new();
+    let mut suffix = Vec::new();
+    let mut used = 0usize;
+    let mut taking = true;
+    for span in spans {
+        let mut taken = String::new();
+        let mut rest = String::new();
+        for character in span.content.chars() {
+            let width = UnicodeWidthChar::width(character).unwrap_or(0);
+            if taking && used + width <= max_width {
+                taken.push(character);
+                used += width;
+            } else {
+                taking = false;
+                rest.push(character);
+            }
+        }
+        if !taken.is_empty() {
+            prefix.push(Span::styled(taken, span.style));
+        }
+        if !rest.is_empty() {
+            suffix.push(Span::styled(rest, span.style));
+        }
+    }
+    (prefix, suffix, used)
+}
+
+/// Splits one over-wide word into a prefix that fits and the remainder.
+fn split_word(word: Word, max_width: usize) -> (Word, Option<Word>) {
+    if word.width <= max_width {
+        return (word, None);
+    }
+    let (prefix, suffix, used) = take_prefix_by_width(&word.spans, max_width.max(1));
+    if used == 0 {
+        // A glyph wider than the row still has to make progress.
+        let mut prefix = Vec::new();
+        let mut suffix = Vec::new();
+        let mut first = true;
+        for span in word.spans {
+            for character in span.content.chars() {
+                if first {
+                    prefix.push(Span::styled(character.to_string(), span.style));
+                    first = false;
+                } else {
+                    suffix.push(Span::styled(character.to_string(), span.style));
+                }
+            }
+        }
+        return (
+            Word::from_spans(prefix, false),
+            (!suffix.is_empty()).then(|| Word::from_spans(suffix, false)),
+        );
+    }
+    (
+        Word::from_spans(prefix, false),
+        (!suffix.is_empty()).then(|| Word::from_spans(suffix, false)),
+    )
+}
+
+fn split_leading_whitespace(spans: Vec<Span<'static>>) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
+    let mut leading = Vec::new();
+    let mut body = Vec::new();
+    let mut taking = true;
+    for span in spans {
+        let mut lead = String::new();
+        let mut rest = String::new();
+        for character in span.content.chars() {
+            if taking && character.is_whitespace() {
+                lead.push(character);
+            } else {
+                taking = false;
+                rest.push(character);
+            }
+        }
+        if !lead.is_empty() {
+            leading.push(Span::styled(lead, span.style));
+        }
+        if !rest.is_empty() {
+            body.push(Span::styled(rest, span.style));
+        }
+    }
+    (leading, body)
+}
+
+fn words_to_line(words: Vec<Word>, indent: usize, prefix: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = prefix;
+    if indent > 0 {
+        spans.push(Span::raw(" ".repeat(indent)));
+    }
+    for word in words {
+        spans.extend(word.spans);
+    }
+    Line::from(spans)
+}
+
+/// Wraps prose at whitespace boundaries and carries `subsequent_indent`
+/// columns on every row after the first. A token wider than the row breaks
+/// only when it cannot fit anywhere else.
+fn wrap_spans_with_indent(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    subsequent_indent: usize,
+) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let indent = subsequent_indent.min(width.saturating_sub(1));
+    let (leading, body) = split_leading_whitespace(spans);
+    let leading_raw_width = leading
+        .iter()
+        .map(|span| span.content.width())
+        .sum::<usize>();
+    let leading_width = leading_raw_width.min(width.saturating_sub(1));
+    let leading = if leading_raw_width > leading_width {
+        take_prefix_by_width(&leading, leading_width).0
+    } else {
+        leading
+    };
+    let first_limit = width.saturating_sub(leading_width).max(1);
+    let mut rows: Vec<Vec<Word>> = Vec::new();
+    let mut current: Vec<Word> = Vec::new();
+    let mut current_width = 0usize;
+    let mut pending_space: Option<Word> = None;
+
+    for word in split_words(body) {
+        if word.is_space {
+            if !current.is_empty() {
+                pending_space = Some(word);
+            }
+            continue;
+        }
+        let space_width = pending_space.as_ref().map_or(0, |space| space.width);
+        let mut row_limit = if rows.is_empty() {
+            first_limit
+        } else {
+            width.saturating_sub(indent)
+        };
+        if !current.is_empty() && current_width + space_width + word.width > row_limit {
+            rows.push(std::mem::take(&mut current));
+            current_width = 0;
+            pending_space = None;
+            row_limit = if rows.is_empty() {
+                first_limit
+            } else {
+                width.saturating_sub(indent)
+            };
+        }
+        if current.is_empty() {
+            let mut remaining = Some(word);
+            while let Some(word) = remaining.take() {
+                if word.width <= row_limit {
+                    current_width = word.width;
+                    current.push(word);
+                    continue;
+                }
+                let (prefix, suffix) = split_word(word, row_limit);
+                current.push(prefix);
+                rows.push(std::mem::take(&mut current));
+                current_width = 0;
+                remaining = suffix;
+            }
+            continue;
+        }
+        if let Some(space) = pending_space.take() {
+            current_width += space.width;
+            current.push(space);
+        }
+        current_width += word.width;
+        current.push(word);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        return vec![Line::default()];
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, words)| {
+            words_to_line(
+                words,
+                if index == 0 { 0 } else { indent },
+                if index == 0 {
+                    leading.clone()
+                } else {
+                    Vec::new()
+                },
+            )
+        })
+        .collect()
+}
+
+/// Wraps prose at whitespace boundaries without a hanging indent.
 fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
+    wrap_spans_with_indent(spans, width, 0)
+}
+
+/// Splits styled spans into rows no wider than `width` cells. This is the
+/// code path: it keeps leading indentation and breaks at the exact boundary.
+fn wrap_code_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();
@@ -44,7 +310,8 @@ fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
     for span in spans {
         let style = span.style;
         for character in span.content.chars() {
-            if used >= width {
+            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+            if used + character_width > width && used > 0 {
                 flush_text(&mut current, &mut current_text, &mut current_style);
                 lines.push(Line::from(std::mem::take(&mut current)));
                 used = 0;
@@ -54,7 +321,12 @@ fn wrap_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Line<'static>> {
                 current_style = Some(style);
             }
             current_text.push(character);
-            used += 1;
+            used += character_width;
+            if used >= width {
+                flush_text(&mut current, &mut current_text, &mut current_style);
+                lines.push(Line::from(std::mem::take(&mut current)));
+                used = 0;
+            }
         }
     }
     flush_text(&mut current, &mut current_text, &mut current_style);
@@ -555,7 +827,7 @@ fn code_header_line(language: Option<&str>, width: usize) -> Line<'static> {
             .unwrap_or(label.len())];
     }
     let badge = format!("{label} ");
-    let used = 2 + badge.chars().count();
+    let used = 2 + badge.width();
     let mut spans = vec![
         Span::styled("  ", code_style()),
         Span::styled(
@@ -577,7 +849,7 @@ fn code_header_line(language: Option<&str>, width: usize) -> Line<'static> {
 
 fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line<'static>> {
     let expanded = line.replace('\t', "    ");
-    let wrapped = wrap_spans(
+    let wrapped = wrap_code_spans(
         highlight_code_line(&expanded, language),
         width.saturating_sub(2).max(1),
     );
@@ -587,7 +859,7 @@ fn code_body_lines(line: &str, language: CodeLanguage, width: usize) -> Vec<Line
             let mut used = 2usize;
             let mut spans = vec![Span::styled("  ", code_style())];
             for span in line.spans {
-                used += span.content.chars().count();
+                used += span.content.width();
                 spans.push(span);
             }
             if used < width {
@@ -917,7 +1189,8 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 3 => ("▸ ", COLORS.accent, COLORS.text),
                 _ => ("› ", COLORS.muted, COLORS.text),
             };
-            lines.extend(wrap_spans(
+            let prefix_width = prefix.width();
+            lines.extend(wrap_spans_with_indent(
                 vec![
                     Span::styled(
                         prefix,
@@ -931,6 +1204,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                     ),
                 ],
                 width,
+                prefix_width,
             ));
             index += 1;
             continue;
@@ -938,7 +1212,7 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         if let Some(content) = trimmed.strip_prefix("> ") {
             let mut spans = vec![Span::styled("│ ", Style::default().fg(COLORS.border))];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.muted)));
-            lines.extend(wrap_spans(spans, width));
+            lines.extend(wrap_spans_with_indent(spans, width, 2));
             index += 1;
             continue;
         }
@@ -949,9 +1223,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
                 ListKind::Todo(false) => Style::default().fg(COLORS.muted),
                 ListKind::Todo(true) => Style::default().fg(COLORS.success),
             };
+            let prefix_width = prefix.width();
             let mut spans = vec![Span::styled(prefix, prefix_style)];
             spans.extend(inline_spans(content, Style::default().fg(COLORS.text)));
-            lines.extend(wrap_spans(spans, width));
+            lines.extend(wrap_spans_with_indent(spans, width, prefix_width));
             index += 1;
             continue;
         }
@@ -1016,7 +1291,6 @@ impl MarkdownCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unicode_width::UnicodeWidthStr;
 
     fn text(lines: &[Line<'static>]) -> String {
         lines
@@ -1060,7 +1334,46 @@ mod tests {
                 .sum::<usize>()
                 <= 8
         }));
-        assert_eq!(text(&lines).replace('\n', ""), "alpha beta gamma delta");
+        assert_eq!(
+            text(&lines).split_whitespace().collect::<Vec<_>>(),
+            vec!["alpha", "beta", "gamma", "delta"]
+        );
+    }
+
+    #[test]
+    fn paragraphs_break_between_words_not_inside_them() {
+        let lines = render("alpha beta gamma delta", 12);
+        assert_eq!(text(&lines), "alpha beta\ngamma delta");
+    }
+
+    #[test]
+    fn list_continuations_use_a_hanging_indent() {
+        let lines = render("- alpha beta gamma delta", 14);
+        let rendered = text(&lines);
+        let rows = rendered.lines().collect::<Vec<_>>();
+        assert_eq!(rows[0], "• alpha beta", "{rendered}");
+        assert_eq!(rows[1], "  gamma delta", "{rendered}");
+    }
+
+    #[test]
+    fn blockquote_continuations_use_a_hanging_indent() {
+        let lines = render("> alpha beta gamma delta", 14);
+        let rendered = text(&lines);
+        let rows = rendered.lines().collect::<Vec<_>>();
+        assert_eq!(rows[0], "│ alpha beta", "{rendered}");
+        assert_eq!(rows[1], "  gamma delta", "{rendered}");
+    }
+
+    #[test]
+    fn wide_glyphs_are_counted_by_display_width() {
+        let lines = render("浙江大学 浙江大学", 8);
+        assert!(lines.iter().all(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.width())
+                .sum::<usize>()
+                <= 8
+        }));
     }
 
     #[test]

@@ -984,71 +984,50 @@ fn column_align(cell: &str) -> ColumnAlign {
     }
 }
 
-fn cell_lines(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let push_word = |word: &str, lines: &mut Vec<String>, current: &mut String| {
-        let word_len = word.chars().count();
-        if current.is_empty() {
-            if word_len <= width {
-                current.push_str(word);
-            } else {
-                let mut chunk = String::new();
-                for character in word.chars() {
-                    if chunk.chars().count() == width {
-                        lines.push(std::mem::take(&mut chunk));
-                    }
-                    chunk.push(character);
-                }
-                *current = chunk;
-            }
-            return;
-        }
-        if current.chars().count() + 1 + word_len <= width {
-            current.push(' ');
-            current.push_str(word);
-            return;
-        }
-        lines.push(std::mem::take(current));
-        if word_len <= width {
-            current.push_str(word);
-        } else {
-            let mut chunk = String::new();
-            for character in word.chars() {
-                if chunk.chars().count() == width {
-                    lines.push(std::mem::take(&mut chunk));
-                }
-                chunk.push(character);
-            }
-            *current = chunk;
-        }
-    };
-    for word in text.split_whitespace() {
-        push_word(word, &mut lines, &mut current);
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-    lines
+fn cell_width(text: &str) -> usize {
+    inline_spans(text, Style::default())
+        .iter()
+        .map(|span| span.content.width())
+        .sum()
 }
 
-fn pad_cell(text: &str, width: usize, align: ColumnAlign) -> String {
-    let length = text.chars().count();
-    if length >= width {
-        return text.to_string();
+/// Wraps one table cell into styled rows. Inline markers are removed before
+/// the cell is measured, so a code span or a link cannot collapse a column or
+/// spill the table past its width.
+fn cell_lines(text: &str, width: usize, base: Style) -> Vec<Vec<Span<'static>>> {
+    wrap_spans_with_indent(inline_spans(text, base), width.max(1), 0)
+        .into_iter()
+        .map(|line| line.spans)
+        .collect()
+}
+
+fn pad_cell(
+    spans: Vec<Span<'static>>,
+    width: usize,
+    align: ColumnAlign,
+    base: Style,
+) -> Vec<Span<'static>> {
+    let used = spans.iter().map(|span| span.content.width()).sum::<usize>();
+    if used >= width {
+        return spans;
     }
-    let padding = width - length;
+    let padding = width - used;
+    let spaces = || Span::styled(" ".repeat(padding), base);
     match align {
-        ColumnAlign::Left => format!("{text}{}", " ".repeat(padding)),
-        ColumnAlign::Right => format!("{}{text}", " ".repeat(padding)),
+        ColumnAlign::Left => spans.into_iter().chain([spaces()]).collect(),
+        ColumnAlign::Right => std::iter::once(spaces()).chain(spans).collect(),
         ColumnAlign::Center => {
             let left = padding / 2;
             let right = padding - left;
-            format!("{}{text}{}", " ".repeat(left), " ".repeat(right))
+            let mut out = Vec::with_capacity(spans.len() + 2);
+            if left > 0 {
+                out.push(Span::styled(" ".repeat(left), base));
+            }
+            out.extend(spans);
+            if right > 0 {
+                out.push(Span::styled(" ".repeat(right), base));
+            }
+            out
         }
     }
 }
@@ -1063,7 +1042,11 @@ fn table_row(
         .iter()
         .enumerate()
         .map(|(index, width)| {
-            cell_lines(cells.get(index).map(String::as_str).unwrap_or(""), *width)
+            cell_lines(
+                cells.get(index).map(String::as_str).unwrap_or(""),
+                *width,
+                style,
+            )
         })
         .collect::<Vec<_>>();
     let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
@@ -1074,8 +1057,8 @@ fn table_row(
             if column > 0 {
                 spans.push(Span::styled(" │ ", Style::default().fg(COLORS.border)));
             }
-            let text = wrapped[column].get(row).map(String::as_str).unwrap_or("");
-            spans.push(Span::styled(pad_cell(text, *width, aligns[column]), style));
+            let cell = wrapped[column].get(row).cloned().unwrap_or_default();
+            spans.extend(pad_cell(cell, *width, aligns[column], style));
         }
         lines.push(Line::from(spans));
     }
@@ -1151,7 +1134,7 @@ fn render_table(
     let mut widths = vec![3usize; columns];
     for row in std::iter::once(header).chain(rows.iter().map(Vec::as_slice)) {
         for (index, cell) in row.iter().enumerate().take(columns) {
-            widths[index] = widths[index].max(cell.chars().count());
+            widths[index] = widths[index].max(cell_width(cell));
         }
     }
     while widths.iter().sum::<usize>() > available {
@@ -1497,6 +1480,51 @@ mod tests {
                 <= 40),
             "every table row stays within the width"
         );
+    }
+
+    #[test]
+    fn table_cells_keep_inline_markup_and_unicode_width() {
+        let lines = render(
+            "| Name | Value |\n| --- | --- |\n| **alpha** | `1` |\n| 浙江 | [docs](docs) |",
+            40,
+        );
+        let rendered = text(&lines);
+        for needle in ["alpha", "1", "浙江", "docs"] {
+            assert!(rendered.contains(needle), "missing {needle}: {rendered}");
+        }
+        for marker in ["**", "`", "]("] {
+            assert!(!rendered.contains(marker), "raw {marker}: {rendered}");
+        }
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let span = |needle: &str| {
+            spans
+                .iter()
+                .find(|span| span.content == needle)
+                .copied()
+                .unwrap_or_else(|| panic!("missing {needle}: {spans:?}"))
+        };
+        assert!(span("alpha").style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(span("1").style.bg, Some(COLORS.code_bg));
+        assert!(span("docs")
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+        assert_eq!(cell_width("浙江"), 4);
+        let widths = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.width())
+                    .sum::<usize>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(widths.len(), 4, "{rendered}");
+        assert!(widths.iter().all(|width| *width == widths[0]), "{widths:?}");
+        assert!(widths[0] <= 40, "{widths:?}");
     }
 
     #[test]

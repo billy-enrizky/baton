@@ -26,6 +26,7 @@ pub mod host;
 pub mod inbox;
 pub mod keychain;
 pub mod keymap;
+pub mod linear;
 pub mod mcp;
 pub mod memory;
 pub mod memory_files;

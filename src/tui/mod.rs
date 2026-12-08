@@ -204,7 +204,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/task",
-        "start a GitHub issue in a new worktree; /task <number> or no argument to pick",
+        "start a GitHub or Linear issue in a new worktree; /task <number>, /task linear <ENG-123>, or no argument to pick",
     ),
     ("/threads", "list threads in this directory; /threads all includes archived"),
     ("/sessions", "resume a Claude, Codex, Cursor, Grok, Antigravity, or OpenCode session in a new thread"),
@@ -6377,7 +6377,8 @@ fn command_usage(input: &str) -> Option<&'static str> {
             Some("worktree [title] | worktree <title> --repo <path> [--branch <name>]")
         }
         ("/worktrees", _) => Some("worktrees (no arguments; opens the managed-worktree report)"),
-        ("/task", _) => Some("task [issue number]"),
+        ("/task", "linear") => Some("task linear <identifier>"),
+        ("/task", _) => Some("task [issue number] | task linear <identifier>"),
         ("/open", _) => Some("open <thread id prefix>"),
         ("/files", _) => Some("files [--ignored] [query] [:<line>]"),
         ("/preview", _) => Some("preview <path>"),
@@ -6902,6 +6903,12 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
             }
         }
         "/task" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "linear",
+                "start a Linear issue by identifier",
+            );
             for (number, title) in state.known_issues.iter().take(20) {
                 let title = crate::sanitize::sanitize_single_line(title);
                 let title: String = title.chars().take(60).collect();
@@ -15917,16 +15924,92 @@ fn start_issue_task_with(
     begin_issue_task(state, store, plan);
 }
 
+struct TaskSeed {
+    root: std::path::PathBuf,
+    branch: String,
+    title: String,
+    prompt: String,
+    label: String,
+}
+
 fn begin_issue_task(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     plan: crate::tasks::TaskPlan,
 ) {
+    begin_task(
+        state,
+        store,
+        TaskSeed {
+            root: plan.root,
+            branch: format!("issue-{}", plan.issue.number),
+            title: format!("#{} {}", plan.issue.number, plan.issue.title),
+            prompt: plan.issue.prompt(),
+            label: format!("task #{}", plan.issue.number),
+        },
+    );
+}
+
+fn start_linear_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, identifier: &str) {
     if state.running {
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
-    let worktree = match crate::tasks::create_worktree(&state.home, &plan) {
+    if let Err(error) = crate::linear::validate_identifier(identifier) {
+        state.notice = Some(format!("task: {error}"));
+        return;
+    }
+    let cwd = state.thread.cwd.clone();
+    let root = match crate::worktree::repo_root(std::path::Path::new(&cwd)) {
+        Ok(root) => root,
+        Err(error) => {
+            state.notice = Some(
+                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+            );
+            return;
+        }
+    };
+    let issue = match crate::linear::fetch_issue(&state.home, identifier) {
+        Ok(issue) => issue,
+        Err(error) => {
+            state.notice = Some(
+                crate::sanitize::sanitize_terminal_text(&format!("task: {error}")).into_owned(),
+            );
+            return;
+        }
+    };
+    if issue.is_settled() {
+        state.notice = Some(format!(
+            "Linear issue {} is {}; only open issues become tasks",
+            issue.identifier,
+            if issue.state_name.is_empty() {
+                issue.state_type.as_str()
+            } else {
+                issue.state_name.as_str()
+            }
+        ));
+        return;
+    }
+    begin_task(
+        state,
+        store,
+        TaskSeed {
+            root,
+            branch: format!("linear-{}", issue.identifier.to_ascii_lowercase()),
+            title: format!("{} {}", issue.identifier, issue.title),
+            prompt: issue.prompt(),
+            label: format!("task {}", issue.identifier),
+        },
+    );
+}
+
+fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSeed) {
+    if state.running {
+        state.notice = Some("wait for the current turn to finish before starting a task".into());
+        return;
+    }
+    let worktree = match crate::tasks::create_branch_worktree(&state.home, &seed.root, &seed.branch)
+    {
         Ok(worktree) => worktree,
         Err(error) => {
             state.notice = Some(format!("cannot create task worktree: {error}"));
@@ -15934,14 +16017,13 @@ fn begin_issue_task(
         }
     };
     let setup_root =
-        crate::worktree::project_identity_root(&plan.root).unwrap_or_else(|| plan.root.clone());
-    let title = format!("#{} {}", plan.issue.number, plan.issue.title);
+        crate::worktree::project_identity_root(&seed.root).unwrap_or_else(|| seed.root.clone());
     state.stash_composer();
     state.save_run_state();
     state.thread = {
         let guard = store.lock().unwrap();
         guard.draft_thread(NewThread {
-            title,
+            title: seed.title.clone(),
             cwd: worktree.path.to_string_lossy().to_string(),
             provider_key: None,
             current_provider: state.thread.current_provider,
@@ -15967,12 +16049,12 @@ fn begin_issue_task(
     state.restore_run_state();
     let cwd = state.thread.cwd.clone();
     refresh_cwd_state(state, store, &cwd);
-    state.set_input(plan.issue.prompt());
+    state.set_input(seed.prompt);
     let thread = state.thread.clone();
     remember_open_thread(state, &thread);
     state.notice = Some(format!(
-        "task #{} ready in {} | review the prompt, then press enter",
-        plan.issue.number,
+        "{} ready in {} | review the prompt, then press enter",
+        seed.label,
         worktree.path.display()
     ));
     spawn_worktree_setup(
@@ -15980,7 +16062,7 @@ fn begin_issue_task(
         store,
         &setup_root,
         std::path::Path::new(&cwd),
-        &format!("task #{}", plan.issue.number),
+        &seed.label,
     );
 }
 
@@ -20477,13 +20559,17 @@ fn handle_command(
                 Err(error) => state.notice = Some(format!("cannot merge back: {error}")),
             }
         }
-        "/task" => match args.first() {
+        "/task" => match args.first().map(String::as_str) {
             None => open_issue_picker(state),
+            Some("linear") => match args.get(1) {
+                Some(identifier) => start_linear_task(state, store, identifier),
+                None => state.notice = Some("usage: /task linear <ENG-123>".into()),
+            },
             Some(argument) => match argument.parse::<u64>() {
                 Ok(number) => start_issue_task(state, store, number),
                 Err(_) => {
                     state.notice = Some(format!(
-                        "usage: /task [issue number]; {argument:?} is not an issue number"
+                        "usage: /task [issue number] | /task linear <identifier>; {argument:?} is not an issue number"
                     ));
                 }
             },
@@ -59060,6 +59146,92 @@ exit 1
         assert!(state.input.contains("The parser drops tokens."));
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("task #12 ready"), "{notice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linear_task_creates_a_worktree_thread_and_prompt() {
+        let home = tempfile::tempdir().unwrap();
+        let (repo, _gh) = task_repo();
+        let (endpoint, server) = crate::linear::mock_server(
+            "200 OK",
+            r#"{"data":{"issue":{"identifier":"ENG-123","title":"Fix parser","description":"Body text","url":"https://linear.app/x/ENG-123","state":{"name":"In Progress","type":"started"}}}}"#,
+        );
+        std::fs::write(
+            home.path().join("config.json"),
+            serde_json::json!({
+                "linear": {
+                    "endpoint": endpoint,
+                    "apiKeyEnv": "BATON_TEST_LINEAR_TASK_KEY"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::env::set_var("BATON_TEST_LINEAR_TASK_KEY", "test-key");
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = repo.path().to_string_lossy().to_string();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/task linear ENG-123");
+        std::env::remove_var("BATON_TEST_LINEAR_TASK_KEY");
+
+        assert_eq!(state.thread.title, "ENG-123 Fix parser");
+        assert!(
+            state.thread.cwd.contains("/worktrees/"),
+            "the thread lives in the task worktree: {}",
+            state.thread.cwd
+        );
+        assert!(std::path::Path::new(&state.thread.cwd).is_dir());
+        assert!(state.input.contains("Work on ENG-123: Fix parser"));
+        assert!(state.input.contains("Body text"));
+        assert!(state.input.contains("https://linear.app/x/ENG-123"));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("task ENG-123 ready"), "{notice}");
+        let worktrees = std::process::Command::new("git")
+            .args(["worktree", "list"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&worktrees.stdout).contains("linear-eng-123"),
+            "{}",
+            String::from_utf8_lossy(&worktrees.stdout)
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn linear_task_rejects_a_bad_identifier() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let before = state.thread.id.clone();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/task linear BAD");
+
+        assert_eq!(state.thread.id, before);
+        assert!(state.notice.as_deref().unwrap_or("").contains("ENG-123"));
+    }
+
+    #[test]
+    fn task_command_offers_linear_and_names_its_usage() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/task ".to_string();
+        let actions = suggestions_for(&state)
+            .into_iter()
+            .map(|suggestion| suggestion.insert)
+            .collect::<Vec<_>>();
+        assert!(actions.iter().any(|action| action == "/task linear"));
+        state.input = "/task linear ".to_string();
+        assert!(composer_hint(&state)
+            .as_deref()
+            .unwrap_or("")
+            .contains("task linear <identifier>"));
     }
 
     #[cfg(unix)]

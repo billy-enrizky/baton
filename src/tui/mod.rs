@@ -8156,6 +8156,36 @@ fn prepare_absolute_editor_open(
     Ok(PendingEditorOpen { command, label })
 }
 
+fn open_role_editor(
+    state: &mut TuiState,
+    path: &std::path::Path,
+    ensure: impl FnOnce() -> anyhow::Result<()>,
+) -> bool {
+    match prepare_absolute_editor_open(path, None) {
+        Ok(open) => match ensure() {
+            Ok(()) => {
+                state.notice = Some(format!("opening {}", open.label));
+                state.pending_editor_open = Some(open);
+                state.overlay = Overlay::None;
+                true
+            }
+            Err(error) => {
+                state.notice = Some(
+                    crate::sanitize::sanitize_terminal_text(&format!("roles: {error}"))
+                        .into_owned(),
+                );
+                false
+            }
+        },
+        Err(error) => {
+            state.notice = Some(
+                crate::sanitize::sanitize_terminal_text(&format!("roles: {error}")).into_owned(),
+            );
+            false
+        }
+    }
+}
+
 fn open_memory_picker(state: &mut TuiState, selected: usize) {
     let mut listing = crate::memory_files::discover(
         std::path::Path::new(&state.thread.cwd),
@@ -12114,6 +12144,32 @@ fn handle_key(
             KeyCode::Down => {
                 selected = (selected + 1) % roles.len();
                 state.overlay = Overlay::RolesPicker { selected, roles };
+            }
+            KeyCode::Char('e') => {
+                let opened = roles
+                    .get(selected)
+                    .map(|role| {
+                        open_role_editor(state, &role.prompt_path, || {
+                            crate::roles::ensure_prompt_file(&role.prompt_path, &role.prompt)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !opened {
+                    state.overlay = Overlay::RolesPicker { selected, roles };
+                }
+            }
+            KeyCode::Char('h') => {
+                let opened = roles
+                    .get(selected)
+                    .map(|role| {
+                        open_role_editor(state, &role.config_path, || {
+                            crate::roles::ensure_config_file(&role.config_path)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !opened {
+                    state.overlay = Overlay::RolesPicker { selected, roles };
+                }
             }
             KeyCode::Enter => {
                 if let Some(role) = roles.get(selected) {
@@ -24351,7 +24407,7 @@ fn draw_roles_picker(
     let selected_role = roles.get(selected);
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "roles ({}) | ↑↓ select | enter details | esc close",
+            "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
             roles.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -66346,6 +66402,93 @@ exit 1
             .unwrap_or("")
             .contains("implementor | codex/rits/deepseek-v4.1-flash"));
         assert!(matches!(state.overlay, Overlay::RolesPicker { .. }));
+    }
+
+    #[test]
+    fn roles_picker_opens_the_prompt_and_hooks_files() {
+        let _guard = tests::EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/roles");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('e')),
+        );
+        let open = state
+            .pending_editor_open
+            .as_ref()
+            .unwrap_or_else(|| panic!("prompt editor launch: {:?}", state.notice));
+        assert!(
+            open.label.ends_with("roles/orchestrator.md"),
+            "{}",
+            open.label
+        );
+        let prompt = home.path().join("roles/orchestrator.md");
+        let text = std::fs::read_to_string(&prompt).unwrap();
+        assert!(!text.trim().is_empty());
+        assert!(matches!(state.overlay, Overlay::None));
+        state.pending_editor_open = None;
+
+        handle_command(&mut state, &store, &engine_command_sender, "/roles");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('h')),
+        );
+        let open = state
+            .pending_editor_open
+            .as_ref()
+            .expect("hooks editor launch");
+        assert!(open.label.ends_with("roles.json"), "{}", open.label);
+        let config = std::fs::read_to_string(home.path().join("roles.json")).unwrap();
+        assert!(config.contains("\"hooks\""), "{config}");
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn roles_picker_does_not_create_a_prompt_without_an_editor() {
+        let _guard = tests::EDITOR_ENV_LOCK.lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let visual = std::env::var_os("VISUAL");
+        let editor = std::env::var_os("EDITOR");
+        std::env::set_var("VISUAL", home.path().join("missing-editor"));
+        std::env::remove_var("EDITOR");
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/roles");
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('e')),
+        );
+        assert!(!home.path().join("roles/orchestrator.md").exists());
+        assert!(matches!(state.overlay, Overlay::RolesPicker { .. }));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("not on PATH"),
+            "{:?}",
+            state.notice
+        );
+        match visual {
+            Some(value) => std::env::set_var("VISUAL", value),
+            None => std::env::remove_var("VISUAL"),
+        }
+        match editor {
+            Some(value) => std::env::set_var("EDITOR", value),
+            None => std::env::remove_var("EDITOR"),
+        }
     }
 
     #[test]

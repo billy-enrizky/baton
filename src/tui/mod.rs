@@ -58170,7 +58170,7 @@ exit 1
         let origin = repo.path().to_string_lossy().to_string();
         run_git(&["remote", "add", "origin", &origin]);
         run_git(&["update-ref", "refs/remotes/origin/main", &base]);
-        run_git(&["checkout", "-q", "-b", "feat/pr"]);
+        run_git(&["checkout", "-q", "-b", "issue-7"]);
         std::fs::write(repo.path().join("feature.txt"), "feature\n").unwrap();
         run_git(&["add", "."]);
         run_git(&["commit", "-q", "-m", "Add feature"]);
@@ -58180,7 +58180,7 @@ exit 1
             .output()
             .unwrap();
         let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
-        run_git(&["update-ref", "refs/remotes/origin/feat/pr", &head]);
+        run_git(&["update-ref", "refs/remotes/origin/issue-7", &head]);
 
         let gh = repo.path().join("fake-gh-pr");
         std::fs::write(
@@ -58233,9 +58233,10 @@ exit 1
         assert_eq!(plan.title, "Add feature");
         assert!(plan.body.contains("## Summary"));
         assert!(plan.body.contains("- Add feature"));
+        assert!(plan.body.ends_with("Closes #7"), "{}", plan.body);
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
-            text.contains("Pull request | example/repo | feat/pr → origin/main"),
+            text.contains("Pull request | example/repo | issue-7 → origin/main"),
             "{text}"
         );
         assert!(text.contains("title: Add feature"), "{text}");

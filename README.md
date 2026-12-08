@@ -422,7 +422,7 @@ On a wide terminal, `/diff` opens the checkpoint diff in the secondary pane so t
 
 ### 7.1 How commands behave
 
-Type `/` to see commands. Typing a command followed by a space always answers: it lists valid choices, shows the argument syntax, or says the command takes no arguments. Partial text filters the choices; Tab completes; Enter runs a complete command. If you move through the choices with Up or Down, Enter completes the highlighted one instead. The direct forms remain available for scripts. Ctrl+K opens the same actions as a palette, with thread and recent-file choices.
+Type `/` to see commands. Typing a command followed by a space always answers: it lists valid choices, shows the argument syntax, or says the command takes no arguments. Partial text filters the choices; Tab completes; Enter runs a complete command. If you move through the choices with Up or Down, Enter completes the highlighted one instead. The direct forms remain available for scripts. Ctrl+K opens the same actions as a palette, with thread and recent-file choices. An unknown command is not discarded: Baton asks whether to send it to the active harness as a prompt, so a built-in harness command stays usable. Enter sends it unchanged; `e` or Esc returns it to the composer for editing.
 
 ### 7.2 Session and model
 

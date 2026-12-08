@@ -170,6 +170,17 @@ fn tool_input_summary(input: &Value) -> Option<String> {
     None
 }
 
+/// A Claude subagent question carries its parent Task tool-use id. Prefer the
+/// recorded subagent name, and fall back to the raw id when the Task block was
+/// not seen.
+fn subagent_source(parent: Option<&str>, name: Option<&str>) -> Option<String> {
+    let parent = parent.filter(|id| !id.is_empty())?;
+    Some(
+        name.map(str::to_string)
+            .unwrap_or_else(|| parent.to_string()),
+    )
+}
+
 /// Builds the host-side answer for Claude's `can_use_tool` control request.
 /// The CLI treats `AcceptAlways` as a permanent user decision only when the
 /// answer carries its suggested permission updates.
@@ -204,6 +215,7 @@ fn permission_response(request: &Value, tool_input: &Value, decision: ApprovalDe
 async fn question_control_response(
     request_id: &str,
     tool_input: &Value,
+    source: Option<String>,
     emit: &TurnEventSender,
     request: &Value,
 ) -> Value {
@@ -218,7 +230,7 @@ async fn question_control_response(
         let _ = emit.send(TurnEvent::QuestionRequest {
             id: format!("claude:{request_id}"),
             questions,
-            source: None,
+            source,
             respond,
         });
         let answers = receiver.await.unwrap_or_default();
@@ -623,10 +635,23 @@ impl BatonAdapter for ClaudeAdapter {
                             .to_string();
                         let tool_input = request.get("input").cloned().unwrap_or(Value::Null);
                         if tool_name == QUESTION_TOOL {
+                            let parent = message
+                                .get("parent_tool_use_id")
+                                .and_then(Value::as_str);
+                            let name = parent
+                                .and_then(|id| tool_calls.get(id))
+                                .and_then(|(_, _, subagent)| subagent.as_deref());
+                            let source = subagent_source(parent, name);
                             write_value(
                                 &writer,
-                                &question_control_response(&request_id, &tool_input, &emit, &request)
-                                    .await,
+                                &question_control_response(
+                                    &request_id,
+                                    &tool_input,
+                                    source,
+                                    &emit,
+                                    &request,
+                                )
+                                .await,
                             )
                             .await?;
                             continue;
@@ -762,6 +787,20 @@ impl BatonAdapter for ClaudeAdapter {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subagent_source_prefers_the_task_name() {
+        assert_eq!(subagent_source(None, None), None);
+        assert_eq!(subagent_source(Some(""), Some("Explore")), None);
+        assert_eq!(
+            subagent_source(Some("toolu_parent"), None),
+            Some("toolu_parent".to_string())
+        );
+        assert_eq!(
+            subagent_source(Some("toolu_parent"), Some("Explore")),
+            Some("Explore".to_string())
+        );
+    }
+
     #[test]
     fn question_response_resolves_a_stable_option_id() {
         let input = json!({

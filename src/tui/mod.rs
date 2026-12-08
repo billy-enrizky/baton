@@ -157,6 +157,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/model", "set model for this thread"),
     (
+        "/image",
+        "attach a local image to the next Codex prompt: /image <path> | /image clear",
+    ),
+    (
         "/effort",
         "set reasoning effort on codex or claude: /effort opens a picker or takes low|medium|high|xhigh|max|default",
     ),
@@ -1920,7 +1924,10 @@ pub struct TuiState {
     new_agents: std::collections::HashSet<crate::types::ProviderKey>,
     history: Vec<MessageRow>,
     input: String,
+    /// Absolute image paths staged for the next Codex prompt.
+    pending_images: Vec<std::path::PathBuf>,
     thread_drafts: std::collections::HashMap<String, String>,
+    thread_image_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     input_cursor: usize,
     input_layout: std::cell::RefCell<Vec<InputRow>>,
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
@@ -2189,7 +2196,9 @@ pub fn run_tui(
         new_agents: std::collections::HashSet::new(),
         history,
         input: String::new(),
+        pending_images: Vec::new(),
         thread_drafts: std::collections::HashMap::new(),
+        thread_image_drafts: std::collections::HashMap::new(),
         input_cursor: 0,
         input_layout: std::cell::RefCell::new(Vec::new()),
         suggestion_cache: std::cell::RefCell::new(None),
@@ -6136,6 +6145,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
     match (command, action) {
         ("/switch", _) => Some("switch <provider> [model]"),
         ("/model", _) => Some("model <id>"),
+        ("/image", _) => Some("image <path> | clear"),
         ("/term", _) => Some("term [command...]"),
         ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
         ("/mode", _) => Some("mode default|acceptEdits|bypassPermissions|plan"),
@@ -15926,6 +15936,28 @@ fn dispatch_message_with_drain(
     allow_commands: bool,
     drain_queued: bool,
 ) {
+    let mut text = text;
+    if allow_commands
+        && !state.pending_images.is_empty()
+        && !text.starts_with('/')
+        && !text.starts_with('!')
+    {
+        if state.thread.session_mode != SessionMode::Single
+            || state.thread.current_provider != ProviderId::Codex
+        {
+            state.notice = Some(
+                "image attachments are supported on a Codex single-harness thread for now"
+                    .into(),
+            );
+            return;
+        }
+        let mut marked = text.trim_end().to_string();
+        for path in state.pending_images.drain(..) {
+            marked.push('\n');
+            marked.push_str(&crate::attachments::image_marker(&path));
+        }
+        text = marked;
+    }
     if let Some(command) = text.strip_prefix('!') {
         run_shell_command(state, command.trim().to_string());
         return;
@@ -19162,6 +19194,51 @@ fn handle_command(
                     }
                 },
             }
+        }
+        "/image" => {
+            let Some(action) = args.first().map(String::as_str) else {
+                state.notice = Some("/image <path> | /image clear".into());
+                return;
+            };
+            if action == "clear" {
+                state.pending_images.clear();
+                state.notice = Some("images cleared".into());
+                return;
+            }
+            if args.len() > 1 {
+                state.notice = Some("/image <path> | /image clear".into());
+                return;
+            }
+            if state.thread.session_mode != SessionMode::Single
+                || state.thread.current_provider != ProviderId::Codex
+            {
+                state.notice = Some(
+                    "image attachments are supported on a Codex single-harness thread for now"
+                        .into(),
+                );
+                return;
+            }
+            let path = resolve_move_path(&state.thread.cwd, action);
+            if let Err(error) = crate::attachments::validate_image_path(&path) {
+                state.notice = Some(format!("cannot attach image: {error}"));
+                return;
+            }
+            if !state
+                .pending_images
+                .iter()
+                .any(|existing| existing == &path)
+            {
+                if state.pending_images.len() >= 4 {
+                    state.notice = Some("at most four images per prompt".into());
+                    return;
+                }
+                state.pending_images.push(path.clone());
+            }
+            state.notice = Some(format!(
+                "image attached: {} ({} staged) | /image clear",
+                path.display(),
+                state.pending_images.len()
+            ));
         }
         "/model" => match args.first() {
             // A configured agent has no catalog to browse: its model comes from
@@ -32796,7 +32873,15 @@ impl TuiState {
             if message.role == "user" {
                 last_assistant_label = None;
                 let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
-                for (line_index, line) in wrap_transcript_text(&sanitized, width.saturating_sub(2))
+                let display = sanitized
+                    .lines()
+                    .map(|line| match crate::attachments::marker_file_name(line) {
+                        Some(name) => format!("image: {name}"),
+                        None => line.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for (line_index, line) in wrap_transcript_text(&display, width.saturating_sub(2))
                     .into_iter()
                     .enumerate()
                 {
@@ -33061,6 +33146,12 @@ impl TuiState {
             self.thread_drafts
                 .insert(self.thread.id.clone(), self.input.clone());
         }
+        if self.pending_images.is_empty() {
+            self.thread_image_drafts.remove(&self.thread.id);
+        } else {
+            self.thread_image_drafts
+                .insert(self.thread.id.clone(), self.pending_images.clone());
+        }
     }
 
     fn restore_composer(&mut self) {
@@ -33069,6 +33160,10 @@ impl TuiState {
             .remove(&self.thread.id)
             .unwrap_or_default();
         self.set_input(text);
+        self.pending_images = self
+            .thread_image_drafts
+            .remove(&self.thread.id)
+            .unwrap_or_default();
     }
 
     /// Moves the active thread's live turn buffers aside before another thread
@@ -33605,7 +33700,9 @@ mod tests {
             new_agents: std::collections::HashSet::new(),
             history,
             input: String::new(),
+            pending_images: Vec::new(),
             thread_drafts: std::collections::HashMap::new(),
+            thread_image_drafts: std::collections::HashMap::new(),
             input_cursor: 0,
             input_layout: std::cell::RefCell::new(Vec::new()),
             suggestion_cache: std::cell::RefCell::new(None),
@@ -41544,6 +41641,92 @@ JSON
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn image_command_stages_a_codex_attachment() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image {}", image.display()),
+        );
+        assert_eq!(state.pending_images, vec![image.clone()]);
+        state.set_input("describe this".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match engine_command_receiver
+            .try_recv()
+            .expect("image prompt submits")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(
+                text,
+                format!(
+                    "describe this\n{}",
+                    crate::attachments::image_marker(&image)
+                )
+            ),
+            _ => panic!("expected submit"),
+        }
+        assert!(state.pending_images.is_empty());
+    }
+
+    #[test]
+    fn image_command_refuses_a_non_codex_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Claude;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image {}", image.display()),
+        );
+        assert!(state.pending_images.is_empty());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Codex single-harness"));
+    }
+
+    #[test]
+    fn image_clear_removes_staged_images() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image {}", image.display()),
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/image clear");
+        assert!(state.pending_images.is_empty());
+        assert!(state.notice.as_deref().unwrap_or("").contains("images cleared"));
     }
 
     #[test]

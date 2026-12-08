@@ -309,6 +309,18 @@ async fn send_server_result(runtime: &Arc<CodexRuntime>, id: Value, result: Valu
     }
 }
 
+/// Turns the composer's image markers into Codex `localImage` inputs. The
+/// marker lines are removed from the text so the model sees the image once.
+fn codex_turn_input(prompt: &str) -> anyhow::Result<Value> {
+    let (text, images) = crate::attachments::split_image_markers(prompt);
+    let mut input = vec![json!({ "type": "text", "text": text })];
+    for path in images {
+        crate::attachments::validate_image_path(&path)?;
+        input.push(json!({ "type": "localImage", "path": path }));
+    }
+    Ok(json!(input))
+}
+
 /// A question from a native child thread names that child; a question from
 /// the turn's own thread has no source.
 fn question_source(params: &Value, active_thread: Option<&str>) -> Option<String> {
@@ -973,11 +985,12 @@ impl BatonAdapter for CodexAdapter {
                 json!({ "type": "workspaceWrite", "writableRoots": [], "networkAccess": false }),
             ),
         };
+        let turn_input = codex_turn_input(&input.prompt)?;
         let mut turn_params = json!({
             "threadId": thread_id,
             "cwd": input.cwd,
             "model": input.model,
-            "input": [ { "type": "text", "text": input.prompt } ],
+            "input": turn_input,
             "approvalPolicy": approval_policy,
             "sandboxPolicy": sandbox_policy,
             "approvalsReviewer": "user",
@@ -1456,6 +1469,23 @@ mod tests {
         }];
         let response = question_response(&questions, &answers);
         assert_eq!(response["answers"]["pick"]["answers"][0], "Strict");
+    }
+
+    #[test]
+    fn image_markers_become_local_image_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let prompt = format!(
+            "describe this\n{}",
+            crate::attachments::image_marker(&image)
+        );
+        let input = codex_turn_input(&prompt).unwrap();
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[0]["text"], "describe this");
+        assert_eq!(input[1]["type"], "localImage");
+        assert_eq!(input[1]["path"], image.to_string_lossy().as_ref());
+        assert!(codex_turn_input("[image: /missing.png]").is_err());
     }
 
     #[test]

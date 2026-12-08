@@ -30751,29 +30751,176 @@ fn draw_checkpoint_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// Splits one line into whitespace and non-whitespace runs. Runs keep their
+/// original text so code output and aligned tables stay literal.
+fn split_plain_chunks(line: &str) -> Vec<(String, bool)> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut current_is_space: Option<bool> = None;
+    for character in line.chars() {
+        let is_space = character.is_whitespace();
+        if current_is_space.is_some_and(|previous| previous != is_space) {
+            chunks.push((
+                std::mem::take(&mut current),
+                current_is_space.expect("a previous run"),
+            ));
+        }
+        current_is_space = Some(is_space);
+        current.push(character);
+    }
+    if !current.is_empty() {
+        chunks.push((current, current_is_space.expect("a current run")));
+    }
+    chunks
+}
+
+/// Takes a prefix no wider than `max_width` display cells.
+fn take_plain_prefix(text: &str, max_width: usize) -> (String, &str) {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (index, character) in text.char_indices() {
+        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + width > max_width && used > 0 {
+            break;
+        }
+        used += width;
+        end = index + character.len_utf8();
+        if used >= max_width {
+            break;
+        }
+    }
+    (text[..end].to_string(), &text[end..])
+}
+
+fn text_width(text: &str) -> usize {
+    text.chars()
+        .map(|character| UnicodeWidthChar::width(character).unwrap_or(0))
+        .sum()
+}
+
+/// Wraps one plain line at word boundaries while keeping leading indentation.
+/// A token wider than the row breaks only when it cannot fit anywhere else.
+fn wrap_plain_line(line: &str, width: usize) -> Vec<String> {
+    let limit = width.max(1);
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let trimmed = line.trim_start();
+    let indent_len = line.len().saturating_sub(trimmed.len());
+    let indent = &line[..indent_len];
+    let indent_width = text_width(indent).min(limit.saturating_sub(1));
+    let continuation = " ".repeat(indent_width);
+    let initial_indent = if text_width(indent) > indent_width {
+        continuation.clone()
+    } else {
+        indent.to_string()
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = initial_indent;
+    let mut current_width = indent_width.min(limit);
+    let mut pending_space: Option<String> = None;
+
+    for (chunk, is_space) in split_plain_chunks(trimmed) {
+        if is_space {
+            if current_width > indent_width {
+                pending_space = Some(chunk);
+            }
+            continue;
+        }
+        let chunk_width = text_width(&chunk);
+        let space_width = pending_space
+            .as_ref()
+            .map(|space| text_width(space))
+            .unwrap_or(0);
+        if current_width > indent_width && current_width + space_width + chunk_width > limit {
+            rows.push(current.trim_end().to_string());
+            current = continuation.clone();
+            current_width = indent_width;
+            pending_space = None;
+        }
+        if let Some(space) = pending_space.take() {
+            current.push_str(&space);
+            current_width += space_width;
+        }
+        let mut rest = chunk.as_str();
+        loop {
+            let available = limit.saturating_sub(current_width).max(1);
+            let (prefix, tail) = take_plain_prefix(rest, available);
+            current.push_str(&prefix);
+            current_width += text_width(&prefix);
+            if tail.is_empty() {
+                break;
+            }
+            rows.push(current.trim_end().to_string());
+            current = continuation.clone();
+            current_width = indent_width;
+            rest = tail;
+        }
+    }
+    if current_width > indent_width || rows.is_empty() {
+        rows.push(current.trim_end().to_string());
+    }
+    rows
+}
+
 fn wrap_transcript_text(text: &str, width: usize) -> Vec<String> {
     let text = crate::sanitize::sanitize_terminal_text(text);
+    let limit = width.saturating_sub(2).max(1);
     text.split('\n')
-        .flat_map(|line| {
-            if line.is_empty() {
-                vec![String::new()]
-            } else {
-                let mut wrapped = Vec::new();
-                let mut current = String::new();
-                for ch in line.chars() {
-                    if current.chars().count() >= width.saturating_sub(2) {
-                        wrapped.push(current.clone());
-                        current.clear();
-                    }
-                    current.push(ch);
-                }
-                if !current.is_empty() || wrapped.is_empty() {
-                    wrapped.push(current);
-                }
-                wrapped
-            }
-        })
+        .flat_map(|line| wrap_plain_line(line, limit))
         .collect()
+}
+
+/// A clean entry state for Terminal mode: no logo, no duplicated banner, and
+/// one card that names the thread that will receive the command.
+fn draw_terminal_mode_welcome(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let provider_config = thread_provider_config(state, state.thread.current_provider);
+    let model = state
+        .thread
+        .current_model
+        .clone()
+        .unwrap_or_else(|| provider_config.model.clone());
+    let lines = vec![
+        Line::styled(
+            "Terminal mode",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(
+                "{} thread | {}/{}",
+                state.thread.session_mode.as_str(),
+                state.thread.provider_key,
+                model
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "one command in this project | output stays in this thread | esc returns to chat",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    let card_width = area.width.min(96);
+    let card_height = lines.len() as u16;
+    let card = Rect {
+        x: area.x + area.width.saturating_sub(card_width) / 2,
+        y: area.y + area.height.saturating_sub(card_height) / 2,
+        width: card_width,
+        height: card_height,
+    };
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::LEFT)
+                .border_style(Style::default().fg(COLORS.warning))
+                .padding(Padding::horizontal(1)),
+        ),
+        card,
+    );
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spinner_frame: usize) {
@@ -30797,15 +30944,19 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         return;
     }
 
-    let banner = state.banner_lines();
-    if state.history.is_empty()
+    let empty_state = state.history.is_empty()
         && !state.running
         && state.streaming_text.is_empty()
         && !state.orchestration_pending
         && state.shell_output.is_none()
-        && !state.shell_running
-        && area.height >= 12
-    {
+        && !state.shell_running;
+    if empty_state && area.height >= 12 && shell_mode_input(&state.input) {
+        hide_transcript_view(state);
+        draw_terminal_mode_welcome(frame, area, state);
+        return;
+    }
+    let banner = state.banner_lines();
+    if empty_state && area.height >= 12 {
         hide_transcript_view(state);
         let banner_height = (banner.len() as u16).min(area.height);
         let banner_area = Rect {
@@ -30818,50 +30969,6 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             height: area.height.saturating_sub(banner_height),
             ..area
         };
-        if shell_mode_input(&state.input) && remaining.height >= 4 {
-            let provider_config = thread_provider_config(state, state.thread.current_provider);
-            let model = state
-                .thread
-                .current_model
-                .clone()
-                .unwrap_or_else(|| provider_config.model.clone());
-            let lines = vec![
-                Line::styled(
-                    "Terminal mode",
-                    Style::default()
-                        .fg(COLORS.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::styled(
-                    format!(
-                        "{} thread | {}/{}",
-                        state.thread.session_mode.as_str(),
-                        state.thread.provider_key,
-                        model
-                    ),
-                    Style::default().fg(COLORS.muted),
-                ),
-                Line::styled(
-                    "one command here | output stays in this thread | esc returns to chat",
-                    Style::default().fg(COLORS.muted),
-                ),
-            ];
-            let card = Rect {
-                y: remaining.y + 1,
-                height: remaining.height.saturating_sub(1).min(3),
-                ..remaining
-            };
-            frame.render_widget(
-                Paragraph::new(lines).block(
-                    Block::default()
-                        .borders(Borders::LEFT)
-                        .border_style(Style::default().fg(COLORS.warning))
-                        .padding(Padding::horizontal(1)),
-                ),
-                card,
-            );
-            return;
-        }
         let logo_height = LOGO_ROWS.len() as u16 + 2;
         if remaining.height >= logo_height {
             let top = remaining.height.saturating_sub(logo_height) / 2;
@@ -58542,12 +58649,77 @@ exit 1
             "{text}"
         );
         assert!(
-            text.contains("one command here | output stays in this thread"),
+            text.contains("one command in this project | output stays in this thread"),
             "{text}"
         );
         assert!(
             !text.contains(LOGO_ROWS[0].trim_start()),
             "the logo stays out of terminal mode: {text}"
+        );
+        assert!(
+            !text.contains("one thread | every harness | pass the baton"),
+            "terminal mode has no duplicate banner: {text}"
+        );
+        assert!(
+            !text.contains("permissions:"),
+            "terminal mode has no duplicate permission line: {text}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_command_stays_in_the_orchestrator_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.shell_bin = std::path::PathBuf::from("/bin/sh");
+        let thread_id = state.thread.id.clone();
+        let thread_count = store.lock().unwrap().list_threads(None).unwrap().len();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_message(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "!printf ORCHESTRATOR_OK".to_string(),
+            false,
+        );
+        assert_eq!(state.shell_thread_id.as_deref(), Some(thread_id.as_str()));
+        let event = state
+            .shell_receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("shell event");
+        apply_shell_event(&mut state, &store, event);
+        assert_eq!(state.thread.id, thread_id);
+        assert_eq!(state.thread.session_mode, SessionMode::Orchestrate);
+        assert_eq!(
+            store.lock().unwrap().list_threads(None).unwrap().len(),
+            thread_count,
+            "the orchestrator thread is the only thread"
+        );
+        let rows = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.role.as_str()).collect::<Vec<_>>(),
+            vec!["shell", "shell-output"]
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("• Terminal | orchestrate thread"), "{text}");
+        assert!(text.contains("│ ORCHESTRATOR_OK"), "{text}");
+    }
+
+    #[test]
+    fn wrap_transcript_text_breaks_between_words() {
+        assert_eq!(
+            wrap_transcript_text("alpha beta gamma delta", 12),
+            vec!["alpha beta", "gamma", "delta"]
+        );
+    }
+
+    #[test]
+    fn wrap_transcript_text_keeps_indentation_on_continuations() {
+        assert_eq!(
+            wrap_transcript_text("    alpha beta gamma delta", 20),
+            vec!["    alpha beta", "    gamma delta"]
         );
     }
 

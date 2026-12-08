@@ -835,6 +835,35 @@ pub struct McpConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LinearConfig {
+    /// The environment variable that holds the Linear API key.
+    #[serde(
+        default,
+        rename = "apiKeyEnv",
+        alias = "api_key_env",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_env: Option<String>,
+    /// A command that prints the Linear API key when the variable is absent.
+    #[serde(
+        default,
+        rename = "apiKeyCommand",
+        alias = "api_key_command",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub api_key_command: Vec<String>,
+    /// The GraphQL endpoint; HTTPS, or HTTP on loopback for tests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+impl LinearConfig {
+    fn is_empty(&self) -> bool {
+        self.api_key_env.is_none() && self.api_key_command.is_empty() && self.endpoint.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct BatonConfigFile {
     #[serde(default)]
     pub notifications: NotificationsConfig,
@@ -848,6 +877,8 @@ pub struct BatonConfigFile {
     /// must be absolute or start with `~/`, and the file must be owner-only.
     #[serde(default, rename = "envFile", skip_serializing_if = "Option::is_none")]
     pub env_file: Option<String>,
+    #[serde(default, skip_serializing_if = "LinearConfig::is_empty")]
+    pub linear: LinearConfig,
     /// Global key overrides, `action -> ctrl+<letter>`. Unknown actions are
     /// ignored; an invalid spec falls back to the defaults in `keymap.rs`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3152,6 +3183,7 @@ mod tests {
                 extra: BTreeMap::new(),
             },
             env_file: Some("/tmp/baton-test-env".into()),
+            linear: Default::default(),
             keymap: BTreeMap::from([("expand_diffs".to_string(), "ctrl+t".to_string())]),
             profiles: BTreeMap::from([(
                 "codex".to_string(),

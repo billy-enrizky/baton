@@ -63,6 +63,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
 | `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins. A malformed entry is ignored without rejecting the rest of the file |
 | `<provider>.mode` | `subscription` or `api` |
+| `linear` | Optional Linear task source: `apiKeyEnv` (default `LINEAR_API_KEY`), `apiKeyCommand`, and an HTTPS `endpoint` (HTTP is allowed on loopback for tests) |
 | `envFile` | A local `KEY=VALUE` file read after the environment variable; an absolute or `~/` path, a regular file, owner-only permissions, and no interpolation |
 | `<provider>.apiKeyEnv` | A variable name for a gateway key |
 | `<provider>.apiKeyCommand` | An argv command that prints the API key; spawned directly, five-second timeout, 64 KiB output cap, one non-empty line, stderr discarded, result reused for 30 seconds |
@@ -137,6 +138,19 @@ The env file holds `KEY=VALUE` lines. Blank lines and `#` comments are ignored, 
 A key command is spawned directly, never through a shell, with at most 32 arguments of 512 bytes each. Its stdout is capped at 64 KiB, stderr is discarded, and it must print one non-empty line within five seconds. The child inherits the environment and receives `BATON_PROVIDER` and `BATON_KEY_NAME`. A successful value is reused for 30 seconds so a warm-up, a model listing, and the turn share one call; a failed command is retried. `baton secret check` names `command` and reports an exit code, a timeout, empty output, or a multi-line output without printing a value. For 1Password, use `["op", "read", "op://Vault/Item/credential"]`.
 
 A key saved from `/auth` goes to the OS keychain when one is available and the provider entry keeps only an `apiKeyKeychain` account reference. If the keychain is unavailable, the key stays inline. `baton secret check` names the winning source, including `keychain`, and the active profile for every harness without printing the key. `--json` includes a `profile` field on every provider row.
+
+### Linear tasks
+
+```json
+{
+  "linear": {
+    "apiKeyEnv": "LINEAR_API_KEY",
+    "endpoint": "https://api.linear.app/graphql"
+  }
+}
+```
+
+`/task linear ENG-123` reads one open Linear issue and starts a linked worktree. The key comes from `apiKeyEnv`, then `apiKeyCommand`, which can fetch it from a password manager. The endpoint must use HTTPS; HTTP is accepted only on loopback for tests. Completed and canceled issues are refused.
 
 ## Permission modes
 

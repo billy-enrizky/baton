@@ -2,10 +2,11 @@
 //!
 //! The composer cannot pass a second field through every provider boundary, so
 //! it appends one marker line per image. The Codex adapter removes the markers
-//! and sends `localImage` items; other providers refuse the marker before a
-//! turn starts.
+//! and sends `localImage` items. Claude sends base64 image blocks. Other
+//! providers refuse the marker before a turn starts.
 
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use std::path::{Path, PathBuf};
 
 pub const MARKER_PREFIX: &str = "[image: ";
@@ -49,6 +50,34 @@ pub fn validate_image_path(path: &Path) -> Result<()> {
 
 pub fn image_marker(path: &Path) -> String {
     format!("{MARKER_PREFIX}{}]", path.display())
+}
+pub fn image_media_type(path: &Path) -> Result<&'static str> {
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Ok("image/png"),
+        "jpg" | "jpeg" => Ok("image/jpeg"),
+        "gif" => Ok("image/gif"),
+        "webp" => Ok("image/webp"),
+        _ => bail!("unsupported image type for {}", path.display()),
+    }
+}
+
+/// Reads one validated image for a provider that carries image bytes inline.
+/// The media type and standard base64 payload are returned separately because
+/// Claude's stream-json input names them as sibling fields.
+pub fn read_image_base64(path: &Path) -> Result<(&'static str, String)> {
+    validate_image_path(path)?;
+    let media_type = image_media_type(path)?;
+    let bytes =
+        std::fs::read(path).with_context(|| format!("cannot read image {}", path.display()))?;
+    Ok((
+        media_type,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
 }
 
 /// The compact transcript label for one marker line, or `None` for ordinary
@@ -125,6 +154,27 @@ mod tests {
         let (text, images) = split_image_markers(prompt);
         assert_eq!(text, prompt);
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn image_media_types_and_base64_payload_are_exact() {
+        let root = tempfile::tempdir().unwrap();
+        for (name, media_type) in [
+            ("one.png", "image/png"),
+            ("two.jpg", "image/jpeg"),
+            ("three.jpeg", "image/jpeg"),
+            ("four.gif", "image/gif"),
+            ("five.webp", "image/webp"),
+        ] {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"png").unwrap();
+            assert_eq!(image_media_type(&path).unwrap(), media_type);
+            let (kind, payload) = read_image_base64(&path).unwrap();
+            assert_eq!(kind, media_type);
+            assert_eq!(payload, "cG5n");
+        }
+        assert!(image_media_type(&root.path().join("note.txt")).is_err());
+        assert!(read_image_base64(&root.path().join("missing.png")).is_err());
     }
 
     #[test]

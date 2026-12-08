@@ -13,7 +13,7 @@ Type `/` to see the commands. The list puts the commands you used most recently 
 | `/help` | Show the common paths; `/help all` opens the full list |
 | `/switch` | Pick a harness, then a model, for this thread; `a` adds a configured ACP agent, `s` searches the ACP Registry, Enter imports an npx or uvx agent or installs a SHA-256-verified binary entry, and a new agent is marked `restart to load` |
 | `/model` | Pick a model for the current harness |
-| `/image` | Attach a local image to the next Codex prompt: `/image <path>` stages it and `/image clear` empties the list; png, jpg, jpeg, gif, or webp, at most four and 20 MiB each |
+| `/image` | Attach a local image to the next Codex prompt: bare `/image` opens a project image picker, `/image <path>` stages one directly, and `/image clear` empties the list; png, jpg, jpeg, gif, or webp, at most four and 20 MiB each |
 | `/effort` | Pick a reasoning effort on Codex or Claude; `/effort default` clears it |
 | `/mode` | Pick `default`, `acceptEdits`, `bypassPermissions`, or `plan` where the harness supports it. ACP harnesses receive the matching session mode before the prompt. An explicit non-default mode is refused when the agent cannot apply it, plan mode never sends a prompt unless the agent applied it, and a failed reset from a known non-default mode is refused |
 | `/auth` | Pick a billing mode; `/auth codex` scopes it to one harness. Subscription saves the mode and starts the harness browser sign-in; API opens the direct, Bedrock, Vercel, Azure, or third-party source, then a masked form that saves the key in the OS keychain when available |

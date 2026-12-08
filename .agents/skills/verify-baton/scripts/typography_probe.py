@@ -27,6 +27,8 @@ REPLY = """# Formatting
 
 ## Result
 
+### Use `baton` and **models**
+
 This paragraph was wrapped early
 by the fake harness.
 
@@ -196,6 +198,14 @@ def main() -> int:
             (
                 "heading levels visible",
                 "▌ Formatting" in rendered and "▎ Result" in rendered,
+            )
+        )
+        checks.append(
+            (
+                "heading inline markup",
+                "▸ Use baton and models" in rendered
+                and "`baton`" not in rendered
+                and "**models**" not in rendered,
             )
         )
         checks.append(("task checkbox", "☑ syntax highlighting" in rendered))

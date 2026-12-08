@@ -17,6 +17,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, binary_identity, pump, reap, set_size
 
+LONG_WORD = "hypercalifragilisticexpialidocious"
+LONG_PARAGRAPH = ("alpha " * 18).strip() + " " + LONG_WORD + " tail"
+LONG_LIST = (
+    "- alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu "
+    "xi omicron pi rho sigma tau upsilon phi chi psi omega"
+)
 REPLY = """# Formatting
 
 ## Result
@@ -24,7 +30,10 @@ REPLY = """# Formatting
 This paragraph was wrapped early
 by the fake harness.
 
+__LONG_PARAGRAPH__
+
 - **fast** response
+__LONG_LIST__
 - [x] syntax highlighting
 - [src/main.rs](src/main.rs)
 
@@ -50,7 +59,10 @@ reply = """# Formatting
 This paragraph was wrapped early
 by the fake harness.
 
+__LONG_PARAGRAPH__
+
 - **fast** response
+__LONG_LIST__
 - [x] syntax highlighting
 - [src/main.rs](src/main.rs)
 
@@ -100,7 +112,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
     parser.add_argument("--width", type=int, default=120)
-    parser.add_argument("--height", type=int, default=40)
+    parser.add_argument("--height", type=int, default=56)
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
@@ -113,7 +125,11 @@ def main() -> int:
     for path in (home, workdir, bin_dir, claude):
         path.mkdir()
     fake = bin_dir / "claude"
-    fake.write_text(FAKE_CLAUDE)
+    fake_script = (
+        FAKE_CLAUDE.replace("__LONG_PARAGRAPH__", LONG_PARAGRAPH)
+        .replace("__LONG_LIST__", LONG_LIST)
+    )
+    fake.write_text(fake_script)
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     (workdir / "README.md").write_text("typography probe\n")
 
@@ -169,6 +185,21 @@ def main() -> int:
             (
                 "paragraph reflow once",
                 rendered.count("This paragraph was wrapped early by the fake harness.") == 1,
+            )
+        )
+        checks.append(
+            (
+                "long word stays whole",
+                any(LONG_WORD in line for line in rendered.splitlines()),
+            )
+        )
+        checks.append(
+            (
+                "list continuation indents",
+                any(
+                    line.startswith("    ") and "psi omega" in line
+                    for line in rendered.splitlines()
+                ),
             )
         )
         checks.append(("heading marker stripped", "## Result" not in rendered and "# Formatting" not in rendered))

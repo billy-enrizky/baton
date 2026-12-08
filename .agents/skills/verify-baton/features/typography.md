@@ -27,6 +27,7 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::markdown::tests::diff_code_tints_added_and_removed_lines`
 - `tui::markdown::tests::links_keep_the_label_and_url_unless_they_match`
 - `tui::markdown::tests::renders_tables_with_alignment_and_removes_markdown_pipes`
+- `tui::markdown::tests::impossible_tables_fall_back_to_labeled_records`
 - `tui::tests::user_messages_use_a_prompt_gutter_instead_of_a_filled_block`
 - `tui::tests::repeated_assistant_identity_renders_once_per_response`
 - `tui::tests::a_persisted_final_reply_is_not_rendered_twice`
@@ -34,6 +35,7 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::tests::assistant_messages_render_basic_markdown`
 - `tui::tests::assistant_body_uses_a_two_column_gutter`
 - PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
+- PTY: `scripts/table_records_probe.py --binary target/debug/baton`. At 36 columns it renders a six-column table as `Owner: alice` and five more labeled records, keeps the following prose, rejects raw pipes, `| ---`, and the grid separator, and checks exactly one stored assistant message.
 
 ### Formal
 ```sh

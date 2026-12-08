@@ -343,40 +343,65 @@ fn push_plain(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
     }
 }
 
+fn inline_emphasis_end<'a>(rest: &'a str, marker: &str) -> Option<(&'a str, &'a str)> {
+    let end = rest.find(marker)?;
+    Some((&rest[..end], &rest[end + marker.len()..]))
+}
+
+fn preceded_by_word(previous: Option<char>) -> bool {
+    previous.is_some_and(char::is_alphanumeric)
+}
+
+/// Renders one line of inline Markdown. Emphasis, strike, and link labels
+/// recurse into this same parser, so a code span or an italic run inside bold
+/// text keeps both styles instead of exposing its markers.
 fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut rest = line;
+    let mut previous: Option<char> = None;
     while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("**") {
-            if let Some(end) = after.find("**") {
-                push_plain(&mut spans, &plain, base);
-                plain.clear();
-                push_plain(&mut spans, &after[..end], base.add_modifier(Modifier::BOLD));
-                rest = &after[end + 2..];
+        let mut emphasized = false;
+        for (marker, modifier) in [
+            ("***", Modifier::BOLD | Modifier::ITALIC),
+            ("___", Modifier::BOLD | Modifier::ITALIC),
+            ("**", Modifier::BOLD),
+            ("__", Modifier::BOLD),
+        ] {
+            if marker.starts_with('_') && (preceded_by_word(previous) || previous == Some('_')) {
                 continue;
             }
+            let Some(after) = rest.strip_prefix(marker) else {
+                continue;
+            };
+            let Some((inner, tail)) = inline_emphasis_end(after, marker) else {
+                continue;
+            };
+            if inner.is_empty() {
+                continue;
+            }
+            push_plain(&mut spans, &plain, base);
+            plain.clear();
+            spans.extend(inline_spans(inner, base.add_modifier(modifier)));
+            rest = tail;
+            previous = marker.chars().last();
+            emphasized = true;
+            break;
         }
-        if let Some(after) = rest.strip_prefix("__") {
-            if let Some(end) = after.find("__") {
-                push_plain(&mut spans, &plain, base);
-                plain.clear();
-                push_plain(&mut spans, &after[..end], base.add_modifier(Modifier::BOLD));
-                rest = &after[end + 2..];
-                continue;
-            }
+        if emphasized {
+            continue;
         }
         if let Some(after) = rest.strip_prefix("~~") {
-            if let Some(end) = after.find("~~") {
-                push_plain(&mut spans, &plain, base);
-                plain.clear();
-                push_plain(
-                    &mut spans,
-                    &after[..end],
-                    base.fg(COLORS.muted).add_modifier(Modifier::CROSSED_OUT),
-                );
-                rest = &after[end + 2..];
-                continue;
+            if let Some((inner, tail)) = inline_emphasis_end(after, "~~") {
+                if !inner.is_empty() {
+                    push_plain(&mut spans, &plain, base);
+                    plain.clear();
+                    let style = base.fg(COLORS.muted).add_modifier(Modifier::CROSSED_OUT);
+                    spans.extend(inline_spans(inner, style));
+                    rest = tail;
+                    previous = Some('~');
+                    continue;
+                }
             }
         }
         if let Some(after) = rest.strip_prefix('`') {
@@ -385,6 +410,7 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                 plain.clear();
                 push_plain(&mut spans, &after[..end], inline_code_style());
                 rest = &after[end + 1..];
+                previous = Some('`');
                 continue;
             }
         }
@@ -396,15 +422,16 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                     plain.clear();
                     let label = &after[..label_end];
                     let url = &after[url_start..url_start + url_end];
-                    push_plain(
-                        &mut spans,
-                        label,
-                        base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED),
-                    );
+                    let style = base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED);
+                    spans.extend(inline_spans(label, style).into_iter().map(|mut span| {
+                        span.style = span.style.add_modifier(Modifier::UNDERLINED);
+                        span
+                    }));
                     if label != url {
                         push_plain(&mut spans, &format!(" ({url})"), base.fg(COLORS.muted));
                     }
                     rest = &after[url_start + url_end + 1..];
+                    previous = Some(')');
                     continue;
                 }
             }
@@ -416,15 +443,13 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                     && !inner.starts_with(char::is_whitespace)
                     && !inner.ends_with(char::is_whitespace)
                     && !inner.starts_with('*')
-                    && plain
-                        .chars()
-                        .last()
-                        .is_none_or(|character| !character.is_alphanumeric())
+                    && !preceded_by_word(previous)
                 {
                     push_plain(&mut spans, &plain, base);
                     plain.clear();
-                    push_plain(&mut spans, inner, base.add_modifier(Modifier::ITALIC));
+                    spans.extend(inline_spans(inner, base.add_modifier(Modifier::ITALIC)));
                     rest = &after[end + 1..];
+                    previous = Some('*');
                     continue;
                 }
             }
@@ -436,15 +461,14 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                     && !inner.starts_with(char::is_whitespace)
                     && !inner.ends_with(char::is_whitespace)
                     && !inner.starts_with('_')
-                    && plain
-                        .chars()
-                        .last()
-                        .is_none_or(|character| !character.is_alphanumeric())
+                    && !preceded_by_word(previous)
+                    && previous != Some('_')
                 {
                     push_plain(&mut spans, &plain, base);
                     plain.clear();
-                    push_plain(&mut spans, inner, base.add_modifier(Modifier::ITALIC));
+                    spans.extend(inline_spans(inner, base.add_modifier(Modifier::ITALIC)));
                     rest = &after[end + 1..];
+                    previous = Some('_');
                     continue;
                 }
             }
@@ -452,6 +476,7 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
         let character = rest.chars().next().expect("non-empty rest");
         plain.push(character);
         rest = &rest[character.len_utf8()..];
+        previous = Some(character);
     }
     push_plain(&mut spans, &plain, base);
     if spans.is_empty() {
@@ -1644,6 +1669,56 @@ mod tests {
                 .sum::<usize>()
                 <= 16
         }));
+    }
+
+    #[test]
+    fn nested_inline_markup_keeps_inner_styles_without_markers() {
+        let lines = render("**run `baton` now** and ***strong emphasis***", 80);
+        let rendered = text(&lines);
+        assert_eq!(rendered, "run baton now and strong emphasis");
+        let spans = lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .collect::<Vec<_>>();
+        let code = spans
+            .iter()
+            .find(|span| span.content == "baton")
+            .expect("inline code span");
+        assert_eq!(code.style.bg, Some(COLORS.code_bg));
+        let bold = spans
+            .iter()
+            .find(|span| span.content == "run")
+            .expect("bold run");
+        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+        for word in ["strong", "emphasis"] {
+            let span = spans
+                .iter()
+                .find(|span| span.content == word)
+                .expect("triple emphasis span");
+            assert!(span.style.add_modifier.contains(Modifier::BOLD), "{word}");
+            assert!(span.style.add_modifier.contains(Modifier::ITALIC), "{word}");
+        }
+        assert!(!rendered.contains('`'));
+        assert!(!rendered.contains('*'));
+    }
+
+    #[test]
+    fn link_labels_parse_inline_markup() {
+        let rendered = text(&render(
+            "[run `baton` here](https://baton.openbrowser.me)",
+            90,
+        ));
+        assert!(
+            rendered.starts_with("run baton here (https://baton.openbrowser.me)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('`'), "{rendered}");
+    }
+
+    #[test]
+    fn intraword_underscores_stay_literal() {
+        let rendered = text(&render("foo__bar__baz and foo_bar_baz", 60));
+        assert_eq!(rendered, "foo__bar__baz and foo_bar_baz");
     }
 
     #[test]

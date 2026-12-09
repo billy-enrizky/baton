@@ -12,6 +12,7 @@ Type `@` and part of a path in the composer.
 
 - Directories appear first, with a trailing slash. Accepting one inserts `@dir/` and leaves the cursor inside the mention, so the next characters narrow the files in that directory.
 - Files appear ranked by how well the path matches. Tab or Enter replaces only the mention token.
+- An absolute path, or a path starting with `~/`, that names an existing file is offered as an `absolute file` and inserted unchanged. Use it for a file outside the project.
 - Ordinary text and addresses such as `a@b` never start a file search.
 
 ## Browse and search

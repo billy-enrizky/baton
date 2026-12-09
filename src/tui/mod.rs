@@ -33463,6 +33463,33 @@ fn composer_hint(state: &TuiState) -> Option<String> {
     }
 }
 
+/// Inline tints for composer tokens: a leading slash command and `@` file or
+/// `$` skill tokens. Every other character stays body text.
+fn composer_token_classes(input: &str) -> Vec<u8> {
+    let mut classes = vec![0u8; input.chars().count()];
+    let mut run_start = true;
+    let mut first_run = true;
+    for (index, character) in input.chars().enumerate() {
+        if character.is_whitespace() {
+            run_start = true;
+            first_run = false;
+        } else if run_start {
+            classes[index] = if first_run && character == '/' {
+                1
+            } else if character == '@' || character == '$' {
+                2
+            } else {
+                0
+            };
+            run_start = false;
+            first_run = false;
+        } else {
+            classes[index] = classes[index.saturating_sub(1)];
+        }
+    }
+    classes
+}
+
 fn draw_composer(
     frame: &mut ratatui::Frame,
     state: &TuiState,
@@ -33518,6 +33545,7 @@ fn draw_composer(
     };
     let input_width = area.width.saturating_sub(2).max(10) as usize;
     let chars: Vec<char> = state.input.chars().collect();
+    let token_classes = composer_token_classes(&state.input);
     let line_count = state.input.split('\n').count().max(1);
     let (cursor_line, cursor_column) = state.cursor_line_column();
     let visible_count = line_count.min(8);
@@ -33555,12 +33583,20 @@ fn draw_composer(
                 spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
             } else {
                 for absolute in start..end {
-                    let mut style = if shell_mode && absolute == 0 {
-                        Style::default()
-                            .fg(COLORS.warning)
-                            .add_modifier(Modifier::BOLD)
+                    let mut style = if shell_mode {
+                        if absolute == 0 {
+                            Style::default()
+                                .fg(COLORS.warning)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(COLORS.text)
+                        }
                     } else {
-                        Style::default().fg(COLORS.text)
+                        match token_classes.get(absolute).copied().unwrap_or(0) {
+                            1 => Style::default().fg(COLORS.accent),
+                            2 => Style::default().fg(COLORS.secondary),
+                            _ => Style::default().fg(COLORS.text),
+                        }
                     };
                     if let Some((selection_start, selection_end)) = state.selection {
                         if selection_end > selection_start
@@ -40243,6 +40279,42 @@ mod tests {
             .filter(|&x| buffer.get(x, origin_y).bg == COLORS.accent)
             .count();
         assert_eq!(world_orange, 5, "a later range highlights only that range");
+    }
+
+    #[test]
+    fn composer_tints_the_command_and_mentions() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/model @src/main.rs then a@b".to_string();
+        state.input_cursor = state.input.chars().count();
+
+        let buffer = render_state(&state, 100, 30);
+        let (origin_x, origin_y) = state.input_origin.get();
+        for offset in 0..6 {
+            assert_eq!(
+                buffer.cell((origin_x + offset, origin_y)).unwrap().fg,
+                COLORS.accent,
+                "the command token must use the accent color"
+            );
+        }
+        assert_eq!(
+            buffer.cell((origin_x + 6, origin_y)).unwrap().fg,
+            COLORS.text,
+            "the space after the command stays body text"
+        );
+        for offset in 7..19 {
+            assert_eq!(
+                buffer.cell((origin_x + offset, origin_y)).unwrap().fg,
+                COLORS.secondary,
+                "the mention must use the secondary color"
+            );
+        }
+        assert_eq!(
+            buffer.cell((origin_x + 27, origin_y)).unwrap().fg,
+            COLORS.text,
+            "an address inside a word is not a mention"
+        );
     }
 
     #[test]

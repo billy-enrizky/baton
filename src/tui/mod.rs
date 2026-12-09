@@ -6170,8 +6170,18 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
 fn input_index_at(state: &TuiState, column: u16, row: u16) -> Option<usize> {
     let layout = state.input_layout.borrow();
     let line = layout.iter().find(|line| line.screen_y == row)?;
-    let column = column.saturating_sub(line.screen_x_start) as usize;
-    Some((line.char_start + line.scroll + column).min(line.char_start + line.line_len))
+    let target = column.saturating_sub(line.screen_x_start) as usize;
+    let chars: Vec<char> = state.input.chars().collect();
+    let mut used = 0usize;
+    for offset in 0..line.line_len {
+        let character = chars.get(line.char_start + offset).copied()?;
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if target < used + character_width {
+            return Some(line.char_start + offset);
+        }
+        used += character_width;
+    }
+    Some(line.char_start + line.line_len)
 }
 
 fn char_to_byte(text: &str, index: usize) -> usize {
@@ -34052,12 +34062,31 @@ fn composer_visual_rows(
             .position(|character| *character == '\n')
             .map(|offset| line_start + offset)
             .unwrap_or(chars.len());
-        let line_len = line_end - line_start;
-        let cursor_at_end = cursor == Some(line_end) && line_len > 0 && line_len % width == 0;
-        let segments = line_len.div_ceil(width).max(1) + usize::from(cursor_at_end);
-        for segment in 0..segments {
-            let start = line_start + segment * width;
-            let len = line_end.saturating_sub(start).min(width);
+        let mut segments: Vec<(usize, usize)> = Vec::new();
+        let mut segment_start = line_start;
+        let mut used = 0usize;
+        let mut last_width = 0usize;
+        for (offset, character) in chars[line_start..line_end].iter().enumerate() {
+            let character_width = UnicodeWidthChar::width(*character).unwrap_or(0);
+            if used + character_width > width && used > 0 {
+                segments.push((segment_start, line_start + offset - segment_start));
+                segment_start = line_start + offset;
+                used = 0;
+            }
+            used += character_width;
+            last_width = used;
+        }
+        if segments.is_empty() && line_end == line_start {
+            segments.push((line_start, 0));
+        } else {
+            segments.push((segment_start, line_end - segment_start));
+        }
+        let cursor_at_end =
+            cursor == Some(line_end) && line_end > line_start && last_width == width;
+        if cursor_at_end {
+            segments.push((line_end, 0));
+        }
+        for (start, len) in segments {
             let index = rows.len();
             rows.push(ComposerVisualRow {
                 char_start: start,
@@ -34065,12 +34094,8 @@ fn composer_visual_rows(
             });
             if let Some(cursor) = cursor {
                 if cursor >= start && cursor <= start + len {
-                    if cursor == start + len && len == width && start + len < line_end {
+                    if cursor == start + len && start + len < line_end {
                         // An internal boundary belongs to the next row.
-                        continue;
-                    }
-                    if cursor == line_end && cursor_at_end && len > 0 {
-                        // The caret sits on the empty row after a full line.
                         continue;
                     }
                     cursor_row = index;
@@ -34168,7 +34193,8 @@ fn draw_composer(
             };
             spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
         } else {
-            for absolute in row.char_start..row.char_start + row.len {
+            for (absolute, character) in chars.iter().enumerate().skip(row.char_start).take(row.len)
+            {
                 let mut style = if shell_mode {
                     if absolute == 0 {
                         Style::default()
@@ -34195,7 +34221,7 @@ fn draw_composer(
                 if absolute == state.input_cursor && state.selection.is_none() {
                     style = style.patch(highlight);
                 }
-                spans.push(Span::styled(chars[absolute].to_string(), style));
+                spans.push(Span::styled(character.to_string(), style));
             }
             if cursor == row.char_start + row.len
                 && index == cursor_row
@@ -41151,6 +41177,38 @@ mod tests {
             .map(|row| row.char_start)
             .unwrap();
         assert_eq!(first, 3 * 38, "the window starts on the fourth visual row");
+    }
+
+    #[test]
+    fn a_wide_glyph_composer_line_wraps_by_display_width() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("界".repeat(20));
+        let _ = render_state(&state, 40, 30);
+        let layout: Vec<(usize, usize)> = state
+            .input_layout
+            .borrow()
+            .iter()
+            .map(|row| (row.char_start, row.line_len))
+            .collect();
+        assert_eq!(layout, vec![(0, 19), (19, 1)], "{layout:?}");
+    }
+
+    #[test]
+    fn a_click_on_a_wide_glyph_maps_to_its_character() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("界界A".to_string());
+        let _ = render_state(&state, 40, 30);
+        let (row, start_x) = {
+            let layout = state.input_layout.borrow();
+            (layout[0].screen_y, layout[0].screen_x_start)
+        };
+        assert_eq!(input_index_at(&state, start_x + 1, row), Some(0));
+        assert_eq!(input_index_at(&state, start_x + 2, row), Some(1));
+        assert_eq!(input_index_at(&state, start_x + 4, row), Some(2));
     }
 
     #[test]

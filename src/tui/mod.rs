@@ -17181,16 +17181,34 @@ fn assistant_label(provider: Option<&str>, model: Option<&str>) -> Option<String
     }
 }
 
-fn assistant_identity_line(label: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            "• ",
-            Style::default()
-                .fg(COLORS.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(label.to_string(), Style::default().fg(COLORS.muted)),
-    ])
+fn assistant_identity_lines(label: &str, width: usize) -> Vec<Line<'static>> {
+    markdown::wrap_spans_with_indent(
+        vec![
+            Span::styled(
+                "• ",
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(label.to_string(), Style::default().fg(COLORS.muted)),
+        ],
+        width.max(1),
+        2,
+    )
+}
+
+/// Wraps the header block at the transcript width. Each row keeps the three
+/// column gutter that the banner already uses, so a long harness or model name
+/// continues under the header instead of running past the right edge.
+fn wrap_banner_lines(banner: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    banner
+        .into_iter()
+        .flat_map(|line| {
+            let width = width.max(1);
+            let indent = 3.min(width.saturating_sub(1));
+            markdown::wrap_spans_with_indent(line.spans, width, indent)
+        })
+        .collect()
 }
 
 /// Assistant Markdown sits two columns inside the transcript. The identity
@@ -23171,9 +23189,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         return;
     }
     let suggestions = suggestions_for(state);
-    let composer_rows = 4u16
-        + state.visible_input_lines().saturating_sub(1) as u16
-        + if composer_hint(state).is_some() { 1 } else { 0 }
+    let composer_width = (area.width.saturating_sub(2)).max(10) as usize;
+    let meta_lines = composer_meta_lines(state, composer_width);
+    let hint_lines = composer_hint_lines(state, composer_width);
+    let composer_rows = 2u16
+        + state.visible_input_lines() as u16
+        + meta_lines.len() as u16
+        + hint_lines.len() as u16
         + if suggestions.is_empty() {
             0
         } else {
@@ -24017,7 +24039,14 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             .wrap(Wrap { trim: false });
         frame.render_widget(paragraph, chunks[3]);
     }
-    draw_composer(frame, state, chunks[4], &suggestions);
+    draw_composer(
+        frame,
+        state,
+        chunks[4],
+        &suggestions,
+        &meta_lines,
+        &hint_lines,
+    );
     draw_status(frame, state, chunks[5]);
 }
 
@@ -32649,7 +32678,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         draw_terminal_mode_welcome(frame, area, state);
         return;
     }
-    let banner = state.banner_lines();
+    let width = area.width as usize;
+    let banner = wrap_banner_lines(state.banner_lines(), width);
     if empty_state && area.height >= 12 {
         hide_transcript_view(state);
         let banner_height = (banner.len() as u16).min(area.height);
@@ -32690,7 +32720,6 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // Pre-wrap all text at the actual terminal width so line counts are exact.
     // The banner and stored history live in one cache, so a streaming frame
     // renders only the live suffix and clones only the visible rows.
-    let width = area.width as usize;
     let key = TranscriptCacheKey {
         width,
         thread_id: state.thread.id.clone(),
@@ -32720,14 +32749,18 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         && state.streaming_text.is_empty()
     {
         if let Some(provider) = state.queued_provider.clone() {
-            live.push(Line::from(vec![
-                Span::styled("○", Style::default().fg(COLORS.muted)),
-                Span::raw(" "),
-                Span::styled(
-                    format!("Queued for {provider}"),
-                    Style::default().fg(COLORS.muted),
-                ),
-            ]));
+            live.extend(markdown::wrap_spans_with_indent(
+                vec![
+                    Span::styled("○", Style::default().fg(COLORS.muted)),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("Queued for {provider}"),
+                        Style::default().fg(COLORS.muted),
+                    ),
+                ],
+                width.max(1),
+                2,
+            ));
         } else {
             live.push(Line::from(vec![
                 Span::styled(spinner, Style::default().fg(COLORS.accent)),
@@ -32762,7 +32795,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             Some(state.thread.provider_key.as_str()),
             Some(model.as_str()),
         ) {
-            live.push(assistant_identity_line(&label));
+            live.extend(assistant_identity_lines(&label, width));
         }
         live.extend(
             markdown::render(&state.streaming_text, width.saturating_sub(4).max(1))
@@ -32817,18 +32850,22 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         ]));
         if let Some(planner) = &state.orchestration_planner {
             let elapsed = TuiState::turn_elapsed_label(planner.started.elapsed().as_secs() as i64);
-            live.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(spinner, Style::default().fg(COLORS.secondary)),
-                Span::raw(" "),
-                Span::styled(
-                    format!(
-                        "coordinator | {}/{} | {} | {elapsed}",
-                        planner.provider, planner.model, planner.status
+            live.extend(markdown::wrap_spans_with_indent(
+                vec![
+                    Span::raw("  "),
+                    Span::styled(spinner, Style::default().fg(COLORS.secondary)),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!(
+                            "coordinator | {}/{} | {} | {elapsed}",
+                            planner.provider, planner.model, planner.status
+                        ),
+                        Style::default().fg(COLORS.secondary),
                     ),
-                    Style::default().fg(COLORS.secondary),
-                ),
-            ]));
+                ],
+                width.max(1),
+                4,
+            ));
             for activity in &planner.activity {
                 let (marker, color) = if activity.id.is_none() {
                     ("·", COLORS.secondary)
@@ -32837,12 +32874,16 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 } else {
                     (spinner, COLORS.accent)
                 };
-                live.push(Line::from(vec![
-                    Span::raw("      "),
-                    Span::styled(marker, Style::default().fg(color)),
-                    Span::raw(" "),
-                    Span::styled(activity.label.clone(), Style::default().fg(color)),
-                ]));
+                live.extend(markdown::wrap_spans_with_indent(
+                    vec![
+                        Span::raw("      "),
+                        Span::styled(marker, Style::default().fg(color)),
+                        Span::raw(" "),
+                        Span::styled(activity.label.clone(), Style::default().fg(color)),
+                    ],
+                    width.max(1),
+                    8,
+                ));
             }
         }
         for worker in &state.orchestration_workers {
@@ -32869,24 +32910,32 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 .as_deref()
                 .map(|error| format!(" | {error}"))
                 .unwrap_or_default();
-            live.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(marker, Style::default().fg(color)),
-                Span::raw(" "),
-                Span::styled(
-                    format!(
-                        "[{}] {} | {} | {}{}",
-                        worker.index, worker.title, model, worker.status, error
+            live.extend(markdown::wrap_spans_with_indent(
+                vec![
+                    Span::raw("  "),
+                    Span::styled(marker, Style::default().fg(color)),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!(
+                            "[{}] {} | {} | {}{}",
+                            worker.index, worker.title, model, worker.status, error
+                        ),
+                        Style::default().fg(color),
                     ),
-                    Style::default().fg(color),
-                ),
-            ]));
+                ],
+                width.max(1),
+                4,
+            ));
             for activity in &worker.activity {
-                live.push(Line::from(vec![
-                    Span::raw("      "),
-                    Span::styled("- ", Style::default().fg(COLORS.muted)),
-                    Span::styled(activity.clone(), Style::default().fg(COLORS.muted)),
-                ]));
+                live.extend(markdown::wrap_spans_with_indent(
+                    vec![
+                        Span::raw("      "),
+                        Span::styled("- ", Style::default().fg(COLORS.muted)),
+                        Span::styled(activity.clone(), Style::default().fg(COLORS.muted)),
+                    ],
+                    width.max(1),
+                    8,
+                ));
             }
         }
     }
@@ -34150,11 +34199,78 @@ fn composer_visual_rows(
     (rows, cursor_row)
 }
 
+/// The provider, model, and billing row under the composer. It wraps at the
+/// inner width so a long model identifier never runs under the border.
+fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
+    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
+    let provider_config = resolved.for_provider(state.thread.current_provider);
+    let effective_model = state
+        .thread
+        .current_model
+        .clone()
+        .unwrap_or_else(|| provider_config.model.clone());
+    let billing = if state.thread.provider_key.builtin().is_some() {
+        describe_auth(provider_config)
+    } else {
+        "configured agent".to_string()
+    };
+    let spans = if shell_mode_input(&state.input) {
+        vec![
+            Span::styled(
+                format!("{} thread", state.thread.session_mode.as_str()),
+                Style::default().fg(COLORS.muted),
+            ),
+            Span::styled(
+                format!(" | {}/{}", state.thread.provider_key, effective_model),
+                Style::default().fg(COLORS.muted),
+            ),
+        ]
+    } else {
+        vec![
+            Span::styled(
+                state.thread.provider_key.to_string(),
+                Style::default().fg(COLORS.secondary),
+            ),
+            Span::styled(
+                format!(
+                    " | {effective_model} | {billing} | mode {}{}",
+                    effective_permission_mode(
+                        state.permission_mode,
+                        provider_config.permission_mode
+                    ),
+                    state
+                        .thread
+                        .reasoning_effort
+                        .as_deref()
+                        .map(|effort| format!(" | effort {effort}"))
+                        .unwrap_or_default()
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ]
+    };
+    markdown::wrap_spans_with_indent(spans, width.max(1), 0)
+}
+
+fn composer_hint_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
+    composer_hint(state)
+        .map(|hint| {
+            markdown::wrap_spans_with_indent(
+                vec![Span::styled(hint, Style::default().fg(COLORS.accent))],
+                width.max(1),
+                0,
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn draw_composer(
     frame: &mut ratatui::Frame,
     state: &TuiState,
     area: Rect,
     suggestions: &[CommandSuggestion],
+    meta_lines: &[Line<'static>],
+    hint_lines: &[Line<'static>],
 ) {
     let mut rows: Vec<Line> = Vec::new();
     let shell_mode = shell_mode_input(&state.input);
@@ -34288,56 +34404,8 @@ fn draw_composer(
             .set((first.screen_x_start, first.screen_y));
     }
     state.input_layout.replace(layout);
-    let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
-    let provider_config = resolved.for_provider(state.thread.current_provider);
-    let effective_model = state
-        .thread
-        .current_model
-        .clone()
-        .unwrap_or_else(|| provider_config.model.clone());
-    let billing = if state.thread.provider_key.builtin().is_some() {
-        describe_auth(provider_config)
-    } else {
-        "configured agent".to_string()
-    };
-    if shell_mode {
-        rows.push(Line::from(vec![
-            Span::styled(
-                format!("{} thread", state.thread.session_mode.as_str()),
-                Style::default().fg(COLORS.muted),
-            ),
-            Span::styled(
-                format!(" | {}/{}", state.thread.provider_key, effective_model),
-                Style::default().fg(COLORS.muted),
-            ),
-        ]));
-    } else {
-        rows.push(Line::from(vec![
-            Span::styled(
-                state.thread.provider_key.to_string(),
-                Style::default().fg(COLORS.secondary),
-            ),
-            Span::styled(
-                format!(
-                    " | {effective_model} | {billing} | mode {}{}",
-                    effective_permission_mode(
-                        state.permission_mode,
-                        provider_config.permission_mode
-                    ),
-                    state
-                        .thread
-                        .reasoning_effort
-                        .as_deref()
-                        .map(|effort| format!(" | effort {effort}"))
-                        .unwrap_or_default()
-                ),
-                Style::default().fg(COLORS.muted),
-            ),
-        ]));
-    }
-    if let Some(hint) = composer_hint(state) {
-        rows.push(Line::styled(hint, Style::default().fg(COLORS.accent)));
-    }
+    rows.extend(meta_lines.iter().cloned());
+    rows.extend(hint_lines.iter().cloned());
     let border_color = if shell_mode {
         COLORS.warning
     } else if state.running {
@@ -35168,7 +35236,7 @@ impl TuiState {
                 let label = assistant_label(message.provider.as_deref(), message.model.as_deref());
                 if let Some(label) = label {
                     if last_assistant_label.as_deref() != Some(label.as_str()) {
-                        all_lines.push(assistant_identity_line(&label));
+                        all_lines.extend(assistant_identity_lines(&label, width));
                     }
                     last_assistant_label = Some(label);
                 }
@@ -68377,6 +68445,124 @@ exit 1
             text.contains("shell rg planner"),
             "the planner tool row must render: {text}"
         );
+    }
+
+    #[test]
+    fn transcript_rows_wrap_in_a_narrow_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        let model = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-with-a-long-suffix-MODEL_TAIL";
+        let mut message = history_message(&thread_id, 1);
+        message.role = "assistant".to_string();
+        message.provider = Some("codex".to_string());
+        message.model = Some(model.to_string());
+        message.text = format!(
+            "{} END_OF_RESPONSE",
+            "a deliberately long assistant response that must wrap ".repeat(3)
+        );
+        state.history = vec![message];
+        state.thread.current_model = Some(model.to_string());
+        let width = 46u16;
+        let _ = render_state(&state, width, 30);
+        let view = state.transcript_view.borrow();
+        let view = view.as_ref().expect("the transcript viewports its rows");
+        for line in view.static_plain.iter() {
+            assert!(
+                text_width(line) <= width as usize,
+                "transcript row {line:?} is wider than {width}"
+            );
+        }
+        let text = view.static_plain.join("\n");
+        assert!(
+            text.contains("MODEL_TAIL"),
+            "the model label must wrap: {text}"
+        );
+        assert!(
+            text.contains("END_OF_RESPONSE"),
+            "the response tail must wrap: {text}"
+        );
+    }
+
+    #[test]
+    fn live_orchestration_rows_wrap_in_a_narrow_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-PLANNER_MODEL_TAIL".to_string(),
+            status: "planning through a long phase label PLANNER_TAIL".to_string(),
+            thread_id: None,
+            activity: vec![PlannerActivity {
+                id: Some("tool-1".to_string()),
+                label: "shell a very long planner command that keeps going PLANNER_ACTIVITY_TAIL"
+                    .to_string(),
+                completed: false,
+            }],
+            started: std::time::Instant::now(),
+        });
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "a worker title that is deliberately long enough to overflow WORKER_TITLE_TAIL"
+                .to_string(),
+            provider: "codex".to_string(),
+            model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-WORKER_MODEL_TAIL".to_string(),
+            status: "running".to_string(),
+            worktree: None,
+            thread_id: None,
+            error: Some("an error that also needs to wrap WORKER_ERROR_TAIL".to_string()),
+            activity: vec![
+                "says a long worker message that must wrap WORKER_ACTIVITY_TAIL".to_string(),
+            ],
+        }];
+        let width = 46u16;
+        let _ = render_state(&state, width, 30);
+        let view = state.transcript_view.borrow();
+        let view = view
+            .as_ref()
+            .expect("the transcript viewports its live rows");
+        for line in &view.live_plain {
+            assert!(
+                text_width(line) <= width as usize,
+                "live row {line:?} is wider than {width}"
+            );
+        }
+        let text = view.live_plain.join("\n");
+        for tail in [
+            "PLANNER_MODEL_TAIL",
+            "PLANNER_TAIL",
+            "PLANNER_ACTIVITY_TAIL",
+            "WORKER_TITLE_TAIL",
+            "WORKER_MODEL_TAIL",
+            "WORKER_ERROR_TAIL",
+            "WORKER_ACTIVITY_TAIL",
+        ] {
+            assert!(text.contains(tail), "missing wrapped tail {tail}: {text}");
+        }
+    }
+
+    #[test]
+    fn composer_harness_line_wraps_at_narrow_width() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_model =
+            Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-COMPOSER_MODEL_TAIL".to_string());
+        let width = 46u16;
+        let text = buffer_lines(&render_state(&state, width, 30)).join("\n");
+        assert!(
+            text.contains("COMPOSER_MODEL_TAIL"),
+            "the composer harness line must wrap: {text}"
+        );
+        for line in text.lines() {
+            assert!(
+                text_width(line) <= width as usize,
+                "screen row {line:?} is wider than {width}"
+            );
+        }
     }
 
     #[test]

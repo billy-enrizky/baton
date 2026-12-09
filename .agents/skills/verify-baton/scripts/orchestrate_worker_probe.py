@@ -24,6 +24,7 @@ DEFAULT_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 FAKE_PROMPT = "Reply with a short confirmation. Do not use tools."
 REAL_PROMPT = "Read answer.txt in the current worktree and reply with only its contents."
 REAL_ANSWER = "42"
+WRAP_TAIL = "WRAP_TAIL_MARKER_DO_NOT_CUT"
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json
 import os
@@ -137,8 +138,13 @@ for line in sys.stdin:
 '''
 
 
-def plan_tasks(fake_codex: bool) -> list[dict[str, str]]:
+def plan_tasks(fake_codex: bool, long_worker_title: bool) -> list[dict[str, str]]:
     titles = ["say ok", "say ok again"] if fake_codex else ["say ok"]
+    if long_worker_title:
+        titles[-1] = (
+            "a worker title that is deliberately long enough to overflow "
+            f"a narrow transcript and end with {WRAP_TAIL}"
+        )
     return [
         {
             "title": title,
@@ -173,9 +179,14 @@ def main() -> int:
     )
     parser.add_argument("--max-dispatch-ms", type=int, default=1000)
     parser.add_argument("--max-deep-dive-ms", type=int, default=1000)
+    parser.add_argument(
+        "--long-worker-title",
+        action="store_true",
+        help="give the second fake worker a title that must wrap, then check its tail",
+    )
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
-    tasks = plan_tasks(args.fake_codex)
+    tasks = plan_tasks(args.fake_codex, args.long_worker_title)
     titles = [task["title"] for task in tasks]
     final_marker = "WORKER_DONE" if args.fake_codex else REAL_ANSWER
 
@@ -300,14 +311,28 @@ def main() -> int:
             wait_for("Orchestrating", 2.0, "orchestrating")
         coordinator_seen = wait_for("coordinator |", args.max_dispatch_ms / 1000, "coordinator")
         first_worker_seen = wait_for(f"[1] {titles[0]}", args.max_dispatch_ms / 1000, "worker")
-        all_workers_seen = wait_until(
-            lambda text: all(
+        def worker_rows_visible(text: str) -> bool:
+            return all(
                 f"[{index}] {title}" in text
+                or (
+                    args.long_worker_title
+                    and index == len(titles)
+                    and f"[{index}]" in text
+                    and WRAP_TAIL in text
+                )
                 for index, title in enumerate(titles, start=1)
-            ),
+            )
+
+        all_workers_seen = wait_until(
+            worker_rows_visible,
             args.max_dispatch_ms / 1000,
             "workers",
         )
+        wrap_tail_seen = True
+        if args.long_worker_title:
+            wrap_tail_seen = wait_for(
+                WRAP_TAIL, args.max_dispatch_ms / 1000, "wrap_tail"
+            )
         (evidence / "screen-dispatched.txt").write_text(
             read_screen()
         )
@@ -421,6 +446,7 @@ def main() -> int:
             "coordinator_seen": coordinator_seen,
             "first_worker_seen": first_worker_seen,
             "all_workers_seen": all_workers_seen,
+            "wrap_tail_seen": wrap_tail_seen,
             "picker": picker,
             "thread_row": thread_row,
             "worker_opened": selected_worker,
@@ -477,6 +503,7 @@ def main() -> int:
         and metrics["worker_row_ms"] <= budget
         and metrics.get("all_worker_rows_ms") is not None
         and metrics["all_worker_rows_ms"] <= budget
+        and metrics.get("wrap_tail_seen") is True
         and metrics.get("picker_ms") is not None
         and metrics["picker_ms"] <= budget
         and metrics.get("thread_row_ms") is not None

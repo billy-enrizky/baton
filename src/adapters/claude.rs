@@ -67,6 +67,7 @@ pub struct ClaudeAdapter {
     spawner: ClaudeSpawner,
     lifecycle: AdapterLifecycle,
     background: HashMap<String, ClaudeBackgroundState>,
+    usage: crate::claude_usage::ClaudeUsageProbe,
 }
 
 async fn write_value(writer: &SharedWriter, value: &Value) -> Result<()> {
@@ -86,6 +87,7 @@ impl ClaudeAdapter {
             spawner,
             lifecycle: AdapterLifecycle::new(),
             background: HashMap::new(),
+            usage: crate::claude_usage::ClaudeUsageProbe::from_env(),
         }
     }
 
@@ -572,6 +574,13 @@ impl BatonAdapter for ClaudeAdapter {
 
     fn lifecycle(&self) -> Option<AdapterLifecycle> {
         Some(self.lifecycle.clone())
+    }
+
+    async fn read_rate_limits(
+        &mut self,
+        auth_env: &[(String, String)],
+    ) -> Result<Option<crate::types::RateLimitInfo>> {
+        self.usage.read(auth_env).await
     }
 
     fn interrupt_handle(&self) -> Arc<dyn Fn() + Send + Sync> {

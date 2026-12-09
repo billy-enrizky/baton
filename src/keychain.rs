@@ -112,13 +112,18 @@ impl Keychain {
     }
 
     pub fn load(&self, account: &str) -> Result<Option<String>> {
+        self.load_service(SERVICE, account)
+    }
+
+    /// Reads one item from another service, for credentials another CLI owns.
+    pub fn load_service(&self, service: &str, account: &str) -> Result<Option<String>> {
         let output = match self.kind {
             Kind::Security => self
-                .command_with(&["find-generic-password", "-s", SERVICE, "-a", account, "-w"])
+                .command_with(&["find-generic-password", "-s", service, "-a", account, "-w"])
                 .output()
                 .context("cannot run security find-generic-password")?,
             Kind::SecretTool => self
-                .command_with(&["lookup", "service", SERVICE, "account", account])
+                .command_with(&["lookup", "service", service, "account", account])
                 .output()
                 .context("cannot run secret-tool lookup")?,
         };

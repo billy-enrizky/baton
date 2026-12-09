@@ -1995,6 +1995,19 @@ pub struct TokenGrant {
     digest: [u8; 32],
 }
 
+impl TokenGrant {
+    /// A grant derived from a validated OAuth access token with no project
+    /// restriction; the token's scope already bounds what it can call.
+    pub fn oauth(label: impl Into<String>, scope: McpScope) -> Self {
+        Self {
+            label: label.into(),
+            scope,
+            projects: Vec::new(),
+            digest: [0u8; 32],
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct TokenRegistryFile {
     tokens: Vec<TokenRegistryEntry>,
@@ -2158,6 +2171,7 @@ fn check_http_bind(addr: std::net::IpAddr, trusted_overlay: bool, encrypted: boo
 pub enum HttpAuth {
     Single(TokenSource),
     Registry(PathBuf),
+    OAuth { issuer: String, resource: String },
 }
 
 impl HttpAuth {
@@ -2167,6 +2181,9 @@ impl HttpAuth {
             Self::Registry(path) => {
                 Ok(AuthSnapshot::Registry(Arc::new(TokenRegistry::read(path)?)))
             }
+            Self::OAuth { issuer, resource } => Ok(AuthSnapshot::OAuth(Arc::new(
+                crate::mcp_oauth::OAuthValidator::discover(issuer, resource)?,
+            ))),
         }
     }
 
@@ -2174,6 +2191,7 @@ impl HttpAuth {
         match self {
             Self::Single(_) => "bearer token",
             Self::Registry(_) => "token registry",
+            Self::OAuth { .. } => "OAuth issuer",
         }
     }
 }
@@ -2369,6 +2387,7 @@ async fn handle_http_wait(
 enum AuthSnapshot {
     Single(String),
     Registry(Arc<TokenRegistry>),
+    OAuth(Arc<crate::mcp_oauth::OAuthValidator>),
 }
 
 enum Authorized {
@@ -2377,14 +2396,34 @@ enum Authorized {
 }
 
 impl AuthSnapshot {
-    fn authorize(&self, header: Option<&str>) -> Option<Authorized> {
+    async fn authorize(&self, header: Option<&str>) -> Option<Authorized> {
         match self {
             Self::Single(token) => bearer_authorized(header, token).then_some(Authorized::Single),
             Self::Registry(registry) => {
                 let token = bearer_value(header)?;
                 registry.authorize(token).map(Authorized::Grant)
             }
+            Self::OAuth(validator) => {
+                let token = bearer_value(header)?;
+                validator
+                    .validate(token)
+                    .await
+                    .ok()
+                    .map(Authorized::Grant)
+            }
         }
+    }
+}
+
+/// The 401 challenge. An OAuth resource names its RFC 9728 metadata document
+/// so a client can discover the authorization server without configuration.
+fn unauthorized_challenge(auth: &AuthSnapshot) -> String {
+    match auth {
+        AuthSnapshot::OAuth(validator) => format!(
+            "WWW-Authenticate: Bearer resource_metadata=\"{}\", scope=\"read operate admin\"",
+            validator.metadata_url()
+        ),
+        _ => "WWW-Authenticate: Bearer".to_string(),
     }
 }
 
@@ -2502,7 +2541,7 @@ where
     }
 
     if method == "GET" && path == "/mcp" {
-        if auth.authorize(authorization.as_deref()).is_none() {
+        if auth.authorize(authorization.as_deref()).await.is_none() {
             let body = json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -2510,8 +2549,9 @@ where
             })
             .to_string();
             let header = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
-                body.len()
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                unauthorized_challenge(&auth)
             );
             write.write_all(header.as_bytes()).await?;
             write.write_all(body.as_bytes()).await?;
@@ -2575,6 +2615,23 @@ where
         )
         .await;
     }
+    let path_only = path.split('?').next().unwrap_or(path);
+    if method == "GET"
+        && matches!(
+            path_only,
+            "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/mcp"
+        )
+    {
+        if let AuthSnapshot::OAuth(validator) = &auth {
+            return write_http_response(
+                &mut write,
+                "200 OK",
+                "application/json",
+                validator.metadata().to_string().as_bytes(),
+            )
+            .await;
+        }
+    }
     if path != "/mcp" {
         return write_http_response(
             &mut write,
@@ -2596,7 +2653,7 @@ where
         .await;
     }
 
-    let Some(authorized) = auth.authorize(authorization.as_deref()) else {
+    let Some(authorized) = auth.authorize(authorization.as_deref()).await else {
         // Drain a bounded body before closing so the client reads the 401
         // instead of a connection reset.
         if let Some(length) = content_length.filter(|length| *length <= MAX_HTTP_BODY_BYTES) {
@@ -2610,8 +2667,9 @@ where
         })
         .to_string();
         let header = format!(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
-            body.len()
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\nConnection: close\r\n\r\n",
+            body.len(),
+            unauthorized_challenge(&auth)
         );
         write.write_all(header.as_bytes()).await?;
         write.write_all(body.as_bytes()).await?;

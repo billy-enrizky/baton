@@ -31,6 +31,7 @@ pub mod keychain;
 pub mod keymap;
 pub mod linear;
 pub mod mcp;
+pub mod mcp_oauth;
 pub mod memory;
 pub mod memory_files;
 pub mod models;

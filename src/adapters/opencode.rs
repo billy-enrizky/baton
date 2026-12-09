@@ -302,6 +302,18 @@ fn summarize_tool_input(input: &Value) -> Option<String> {
     None
 }
 
+/// A form either belongs to the active session or to the global MCP
+/// elicitation owner. OpenCode's `global` sentinel is not a session, but its
+/// form still waits for an answer and is retired only by a reply or cancel.
+fn form_reply_session(form: &Value, active_session: &str) -> Option<String> {
+    let session = form.get("sessionID").and_then(Value::as_str)?;
+    if session == active_session || session == "global" {
+        Some(session.to_string())
+    } else {
+        None
+    }
+}
+
 /// Turns an OpenCode 2 form into the overlay's questions. The field shape comes
 /// from the server's `Form.Info` schema: `key`, optional `title` and
 /// `description`, an optional `options` list, `custom`, and `type`.
@@ -1057,9 +1069,7 @@ impl BatonAdapter for OpenCodeAdapter {
             }
             if event_type == "form.created" {
                 let form = data.get("form").cloned().unwrap_or(Value::Null);
-                let session_matches =
-                    form.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str());
-                if session_matches {
+                if let Some(form_session) = form_reply_session(&form, &session_id) {
                     let questions = form_question_prompts(&form);
                     let form_id = form
                         .get("id")
@@ -1067,7 +1077,7 @@ impl BatonAdapter for OpenCodeAdapter {
                         .unwrap_or("")
                         .to_string();
                     let runtime_for_reply = runtime.clone();
-                    let session_id_for_reply = session_id.clone();
+                    let session_id_for_reply = form_session;
                     if questions.is_empty() {
                         // Nothing here can be answered, and leaving the form
                         // pending would hold the turn open forever.
@@ -1287,6 +1297,24 @@ mod tests {
                 }
             ]
         })
+    }
+
+    #[test]
+    fn a_form_belongs_to_its_session_or_the_global_owner() {
+        let active = json!({"id": "f", "sessionID": "ses_test"});
+        assert_eq!(
+            form_reply_session(&active, "ses_test").as_deref(),
+            Some("ses_test")
+        );
+        let global = json!({"id": "f", "sessionID": "global"});
+        assert_eq!(
+            form_reply_session(&global, "ses_test").as_deref(),
+            Some("global")
+        );
+        let other = json!({"id": "f", "sessionID": "ses_other"});
+        assert_eq!(form_reply_session(&other, "ses_test"), None);
+        let missing = json!({"id": "f"});
+        assert_eq!(form_reply_session(&missing, "ses_test"), None);
     }
 
     #[test]

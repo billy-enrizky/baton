@@ -594,15 +594,23 @@ async fn opencode_adapter_stages_and_commits_a_history_only_revert() {
 /// A server that asks one OpenCode 2 form mid-turn and reports what the adapter
 /// posts back. The form shape and the reply route come from the server's own
 /// `Form.Info` schema and `/api/session/:sessionID/form/:formID` routes.
-fn serve_opencode_with_form(listener: std::net::TcpListener, requests: Requests) {
+fn serve_opencode_with_form(
+    listener: std::net::TcpListener,
+    requests: Requests,
+    form_session: &'static str,
+) {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { break };
         let requests = requests.clone();
-        std::thread::spawn(move || handle_form_connection(stream, &requests));
+        std::thread::spawn(move || handle_form_connection(stream, &requests, form_session));
     }
 }
 
-fn handle_form_connection(mut stream: std::net::TcpStream, requests: &Requests) {
+fn handle_form_connection(
+    mut stream: std::net::TcpStream,
+    requests: &Requests,
+    form_session: &str,
+) {
     let mut buffer = [0u8; 8192];
     let mut head = Vec::new();
     loop {
@@ -633,7 +641,7 @@ fn handle_form_connection(mut stream: std::net::TcpStream, requests: &Requests) 
             let path = parts.next().unwrap_or("").to_string();
             let body =
                 String::from_utf8_lossy(&request[..content_length.min(request.len())]).to_string();
-            respond_form(stream, &method, &path, requests, &body);
+            respond_form(stream, &method, &path, requests, &body, form_session);
             return;
         }
     }
@@ -645,6 +653,7 @@ fn respond_form(
     path: &str,
     requests: &Requests,
     body: &str,
+    form_session: &str,
 ) {
     let respond_json = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
         let response = format!(
@@ -684,7 +693,7 @@ fn respond_form(
                     "type": "form.created",
                     "data": { "form": {
                         "id": "frm_1",
-                        "sessionID": "ses_test",
+                        "sessionID": form_session,
                         "title": "Questions",
                         "fields": [
                             {
@@ -747,13 +756,14 @@ fn respond_form(
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn opencode_adapter_answers_a_v2_form_through_the_reply_route() {
+async fn v2_form_round_trip(form_session: &'static str) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let requests_for_server = requests.clone();
-    std::thread::spawn(move || serve_opencode_with_form(listener, requests_for_server));
+    std::thread::spawn(move || {
+        serve_opencode_with_form(listener, requests_for_server, form_session)
+    });
 
     let spawner: OpenCodeSpawner = Arc::new(move |_auth_env: &[(String, String)]| {
         let child = tokio::process::Command::new("sleep")
@@ -854,10 +864,6 @@ async fn opencode_adapter_answers_a_v2_form_through_the_reply_route() {
     })
     .await
     .expect("the adapter posted the form answer");
-    assert_eq!(
-        reply.0, "/api/session/ses_test/form/frm_1/reply",
-        "the reply goes to the session form route"
-    );
     let body: Value = serde_json::from_str(&reply.1).unwrap();
     assert_eq!(
         body["answer"]["q0"],
@@ -867,5 +873,24 @@ async fn opencode_adapter_answers_a_v2_form_through_the_reply_route() {
     assert_eq!(
         body["answer"]["q1"], "Yes",
         "a boolean field answers with one value"
+    );
+    reply.0
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_adapter_answers_a_v2_form_through_the_reply_route() {
+    let path = v2_form_round_trip("ses_test").await;
+    assert_eq!(
+        path, "/api/session/ses_test/form/frm_1/reply",
+        "the reply goes to the session form route"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_adapter_answers_a_global_elicitation_form() {
+    let path = v2_form_round_trip("global").await;
+    assert_eq!(
+        path, "/api/session/global/form/frm_1/reply",
+        "a global MCP elicitation replies on the global form route"
     );
 }

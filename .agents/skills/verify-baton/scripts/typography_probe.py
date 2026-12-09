@@ -52,6 +52,7 @@ Read <https://baton.openbrowser.me/docs> now.
 ```rust
 fn main() {
     let answer = 42; // proof
+    let long_code = "START_OF_LONG_CODE___________________________________________________________END_OF_LONG_CODE";
 }
 ```
 """
@@ -314,6 +315,7 @@ def main() -> int:
             )
         )
         checks.append(("code body once", rendered.count("let answer = 42; // proof") == 1))
+        checks.append(("long code line wraps", "END_OF_LONG_CODE" in rendered))
         status = rendered.splitlines()[-1] if rendered.splitlines() else ""
         checks.append(("status keeps the project leaf", "project" in status))
         checks.append(("status names the thread", "show the formatting" in status))

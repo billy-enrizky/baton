@@ -84,6 +84,8 @@ pub struct AcpAdapter {
     session_modes: Mutex<HashMap<String, String>>,
     /// Antigravity reads account quota through a separate CLI subcommand.
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
+    /// Grok reads plan usage from the CLI billing proxy with its stored login.
+    grok_usage: Option<crate::grok_usage::GrokUsageProbe>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1196,6 +1198,7 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
+            grok_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1214,6 +1217,13 @@ impl AcpAdapter {
         adapter
     }
 
+    /// The Grok adapter. The CLI owns login; this read only uses its stored session.
+    pub fn new_grok(spawner: HalvesSpawner) -> Self {
+        let mut adapter = Self::new(ProviderId::Grok, spawner);
+        adapter.grok_usage = Some(crate::grok_usage::GrokUsageProbe::from_env());
+        adapter
+    }
+
     /// An adapter for an agent the user configured by name. It speaks the
     /// generic ACP path: no provider-specific authentication or model quirks.
     pub fn configured(key: crate::types::ProviderKey, spawner: HalvesSpawner) -> Self {
@@ -1228,6 +1238,7 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
+            grok_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1517,11 +1528,14 @@ impl BatonAdapter for AcpAdapter {
         &mut self,
         auth_env: &[(String, String)],
     ) -> Result<Option<crate::types::RateLimitInfo>> {
-        let Some(usage) = self.antigravity_usage.as_ref() else {
-            return Ok(None);
-        };
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("rate-limits");
+        if let Some(usage) = self.antigravity_usage.as_ref() {
+            return usage.read(auth_env).await;
+        }
+        let Some(usage) = self.grok_usage.as_ref() else {
+            return Ok(None);
+        };
         usage.read(auth_env).await
     }
 

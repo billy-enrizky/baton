@@ -64395,7 +64395,7 @@ exit 1
             .add_message(&second, 1, "user", None, None, "pane history")
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
         assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
         assert_eq!(state.secondary_history.len(), 1);
         handle_command(&mut state, &store, &sender, "/pane close");

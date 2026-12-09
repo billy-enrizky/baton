@@ -97,7 +97,13 @@ def main() -> int:
     fake.write_text(FAKE_CODEX)
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     image = workdir / "shot.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    image.write_bytes(
+        bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc"
+            "0000001749444154789c63f8cf0004ff3149eca2ffa152834e0700e9303fc"
+            "1cfce2aab0000000049454e44ae426082"
+        )
+    )
     (workdir / "README.md").write_text("image attachment probe\n")
     log = root / "turn-start.jsonl"
 
@@ -112,6 +118,8 @@ def main() -> int:
         env["BATON_IMAGE_LOG"] = str(log)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
         os.execvpe(
             str(binary),
             [str(binary), "--yolo", "--mode", "single", "-p", "codex", "-m", "test/model"],
@@ -182,6 +190,12 @@ def main() -> int:
     checks.append(("one image item", len(image_items) == 1))
     rendered = screen_text()
     checks.append(("compact attachment row", "image: shot.png" in rendered))
+    checks.append(
+        (
+            "inline image preview",
+            any(character in rendered for character in "▀░▒▓█"),
+        )
+    )
     checks.append(("raw marker hidden", "[image:" not in rendered))
     (evidence / "screen.txt").write_text(rendered)
     (evidence / "turn-start.jsonl").write_text(log.read_text() if log.exists() else "")

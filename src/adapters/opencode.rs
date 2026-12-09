@@ -72,28 +72,38 @@ pub struct OpenCodeAdapter {
 /// receives the same path-based file attachment its own UI uses.
 fn prompt_body(prompt: &str) -> Result<Value> {
     let (text, images) = crate::attachments::split_image_markers(prompt);
+    let (text, attachments) = crate::attachments::split_file_markers(&text);
     let mut prompt_value = json!({ "text": text });
-    if images.is_empty() {
-        return Ok(json!({ "prompt": prompt_value }));
-    }
     let mut files = Vec::new();
     for path in images {
         crate::attachments::validate_image_path(&path)?;
         let mime = crate::attachments::image_media_type(&path)?;
-        let absolute = path.canonicalize().unwrap_or(path);
-        let name = absolute
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("image")
-            .to_string();
-        files.push(json!({
-            "uri": format!("file://{}", absolute.display()),
-            "mime": mime,
-            "name": name,
-        }));
+        files.push(attachment_part(path, mime, "image")?);
+    }
+    for path in attachments {
+        crate::attachments::validate_file_path(&path)?;
+        let mime = crate::attachments::file_media_type(&path);
+        files.push(attachment_part(path, mime, "file")?);
+    }
+    if files.is_empty() {
+        return Ok(json!({ "prompt": prompt_value }));
     }
     prompt_value["files"] = json!(files);
     Ok(json!({ "prompt": prompt_value }))
+}
+
+fn attachment_part(path: std::path::PathBuf, mime: &str, fallback: &str) -> Result<Value> {
+    let absolute = path.canonicalize().unwrap_or(path);
+    let name = absolute
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(fallback)
+        .to_string();
+    Ok(json!({
+        "uri": format!("file://{}", absolute.display()),
+        "mime": mime,
+        "name": name,
+    }))
 }
 
 fn parse_model_slug(slug: &str) -> Result<(String, String)> {
@@ -968,8 +978,9 @@ impl BatonAdapter for OpenCodeAdapter {
                 if !crate::attachments::split_image_markers(&input.prompt)
                     .1
                     .is_empty()
+                    || crate::attachments::has_file_markers(&input.prompt)
                 {
-                    anyhow::bail!("opencode 2 or newer is required for image attachments");
+                    anyhow::bail!("opencode 2 or newer is required for file attachments");
                 }
                 let (provider_id, model_id) = parse_model_slug(&input.model)?;
                 let body = json!({
@@ -1199,6 +1210,25 @@ mod tests {
         assert!(uri.starts_with("file://"), "{uri}");
         assert!(uri.ends_with("/shot.png"), "{uri}");
         assert!(!body.to_string().contains("[image: "));
+    }
+
+    #[test]
+    fn prompt_body_turns_file_markers_into_file_attachments() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let body = prompt_body(&format!(
+            "read this\n{}",
+            crate::attachments::file_marker(&file)
+        ))
+        .unwrap();
+        assert_eq!(body["prompt"]["text"], "read this");
+        assert_eq!(body["prompt"]["files"][0]["mime"], "text/plain");
+        assert_eq!(body["prompt"]["files"][0]["name"], "notes.txt");
+        let uri = body["prompt"]["files"][0]["uri"].as_str().unwrap();
+        assert!(uri.starts_with("file://"), "{uri}");
+        assert!(uri.ends_with("/notes.txt"), "{uri}");
+        assert!(!body.to_string().contains("[file: "));
     }
 
     #[test]

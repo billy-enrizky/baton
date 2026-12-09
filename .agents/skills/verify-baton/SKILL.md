@@ -118,6 +118,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | MCP keychain token | `scripts/mcp_keychain_probe.py` | zero, fake `security` command; starts `baton mcp --http --token-keychain`, checks readiness, initialize with the stored token, 401 with a wrong token, and a clean exit |
 | MCP HTTPS, scopes, and token reload | `scripts/mcp_https_probe.py`, `scripts/mcp_scope_probe.py`, `scripts/mcp_token_reload_probe.py`, `scripts/scoped_read_probe.py` | zero, local TLS server and temporary tokens; the HTTPS probe also opens `GET /mcp` and checks the SSE status, content type, and connected frame |
 | MCP orchestration start | `scripts/mcp_orchestration_start_probe.py` | one small Codex ICA turn with `--require-live` |
+| Model picker provider actions | `scripts/model_picker_probe.py` | zero, fake Codex; proves `/model` lists the harness, the Add a provider and Browse the agent registry rows, and that the add row opens the agent form |
 | Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small provider turn; `--provider`, `--model`, `--permission`, `--mode`, `--settle-ms`, and `--home-seed` scope the run; records the row, `Thinking`, first-text, and final-reply times |
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex ICA turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |
 | Command palette | `scripts/palette_probe.py` | zero |

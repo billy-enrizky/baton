@@ -9381,6 +9381,7 @@ CREATE TABLE audit_events (
             credits_unlimited: false,
             windows: Vec::new(),
             spend: None,
+            local_usage: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }

@@ -130,7 +130,11 @@ pub fn build_opencode_adapter_with_recorder(
         },
     );
     Arc::new(tokio::sync::Mutex::new(
-        Box::new(OpenCodeAdapter::with_recorder(spawner, recorder)) as Box<dyn BatonAdapter>,
+        Box::new(OpenCodeAdapter::with_usage(
+            spawner,
+            recorder,
+            crate::opencode_usage::OpenCodeUsageProbe::new("opencode".into()),
+        )) as Box<dyn BatonAdapter>,
     ))
 }
 

@@ -1503,4 +1503,7 @@ seconds. The build jobs were 226 seconds for Linux x64, 245 for Linux arm64,
 333 for Windows x64, 530 for macOS Intel, and 608 for macOS arm64, so the
 macOS arm64 builder was the tail. This is 29 percent shorter than the cold
 15-minute seed and 22 percent shorter than the measurement-only dispatch,
-while still leaving macOS as the release critical path.
+while still leaving macOS as the release critical path. The following tag,
+v0.4.160 in run 48375085704, took 791 seconds. Linux and Windows installers
+finished in 272 to 297 seconds, macOS arm64 in 368, and macOS Intel in 760, so
+the Intel macOS builder is still the tail even with a warm dependency cache.

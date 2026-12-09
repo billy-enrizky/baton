@@ -285,7 +285,7 @@ mod tests {
     fn rate_limit_events_carry_the_snapshot() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Codex,
-            info: RateLimitInfo {
+            info: Box::new(RateLimitInfo {
                 plan_type: Some("plus".into()),
                 primary: Some(RateLimitWindow {
                     used_percent: 12,
@@ -297,8 +297,9 @@ mod tests {
                 credits_unlimited: false,
                 windows: Vec::new(),
                 spend: None,
+                local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
-            },
+            }),
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["type"], "rate_limits");
@@ -311,7 +312,7 @@ mod tests {
     fn rate_limit_events_carry_named_windows() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Antigravity,
-            info: RateLimitInfo {
+            info: Box::new(RateLimitInfo {
                 plan_type: Some("subscription".into()),
                 primary: None,
                 secondary: None,
@@ -326,8 +327,9 @@ mod tests {
                     resets_at: None,
                 }],
                 spend: None,
+                local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
-            },
+            }),
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["provider"], "antigravity");
@@ -342,7 +344,7 @@ mod tests {
     fn rate_limit_events_carry_gateway_spend() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Codex,
-            info: RateLimitInfo {
+            info: Box::new(RateLimitInfo {
                 plan_type: Some("Gateway".into()),
                 primary: None,
                 secondary: None,
@@ -357,8 +359,9 @@ mod tests {
                     resets_at: Some(1_767_000_000),
                     reached: Some(true),
                 }),
+                local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
-            },
+            }),
         };
         let value = turn_event_json("thread-1", &event);
         assert_eq!(value["rate_limits"]["spend"]["unit"], "usd");

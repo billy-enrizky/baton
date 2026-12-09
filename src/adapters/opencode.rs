@@ -64,6 +64,7 @@ pub struct OpenCodeAdapter {
     current_model: AsyncMutex<Option<String>>,
     recorder: ProcessRecorder,
     lifecycle: AdapterLifecycle,
+    usage: Option<crate::opencode_usage::OpenCodeUsageProbe>,
 }
 
 fn parse_model_slug(slug: &str) -> Result<(String, String)> {
@@ -88,7 +89,18 @@ impl OpenCodeAdapter {
             current_model: AsyncMutex::new(None),
             recorder,
             lifecycle: AdapterLifecycle::new(),
+            usage: None,
         }
+    }
+
+    pub fn with_usage(
+        spawner: OpenCodeSpawner,
+        recorder: ProcessRecorder,
+        usage: crate::opencode_usage::OpenCodeUsageProbe,
+    ) -> Self {
+        let mut adapter = Self::with_recorder(spawner, recorder);
+        adapter.usage = Some(usage);
+        adapter
     }
 
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<OpenCodeRuntime>> {
@@ -761,6 +773,16 @@ impl BatonAdapter for OpenCodeAdapter {
                 Err(error)
             }
         }
+    }
+
+    async fn read_rate_limits(
+        &mut self,
+        auth_env: &[(String, String)],
+    ) -> Result<Option<crate::types::RateLimitInfo>> {
+        let Some(usage) = self.usage.as_ref() else {
+            return Ok(None);
+        };
+        usage.read(auth_env).await
     }
 
     async fn list_models(&mut self, input: ModelListInput) -> Result<Vec<String>> {

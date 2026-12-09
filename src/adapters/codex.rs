@@ -507,7 +507,7 @@ impl CodexAdapter {
             if let Some(info) = rate_limit_info(params.get("rateLimits")) {
                 let _ = emit.send(TurnEvent::RateLimits {
                     provider: ProviderId::Codex,
-                    info,
+                    info: Box::new(info),
                 });
             }
             return;
@@ -1218,6 +1218,7 @@ fn rate_limit_info(value: Option<&Value>) -> Option<crate::types::RateLimitInfo>
             .unwrap_or(false),
         windows: Vec::new(),
         spend: rate_limit_spend(value),
+        local_usage: None,
         reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     (info.primary.is_some()

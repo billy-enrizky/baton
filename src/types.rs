@@ -354,8 +354,24 @@ pub struct RateLimitInfo {
     /// Gateway or workspace spend control, when the provider reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend: Option<RateLimitSpend>,
+    /// Local token and cost totals for a harness that exposes no account
+    /// quota. An older stored snapshot reads as None.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_usage: Option<LocalUsage>,
     /// When Baton received the snapshot, as an RFC 3339 timestamp.
     pub reported_at: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalUsage {
+    pub sessions: u64,
+    pub messages: u64,
+    pub days: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_cost: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

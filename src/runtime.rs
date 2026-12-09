@@ -74,7 +74,7 @@ pub enum EngineEvent {
     RateLimitsLoaded {
         provider: ProviderId,
         request_id: u64,
-        info: Option<RateLimitInfo>,
+        info: Option<Box<RateLimitInfo>>,
         error: Option<String>,
     },
     TurnRejected {
@@ -985,7 +985,7 @@ pub async fn run_engine(
                     let _ = sender.send(EngineEvent::RateLimitsLoaded {
                         provider,
                         request_id,
-                        info,
+                        info: info.map(Box::new),
                         error,
                     });
                 });
@@ -4057,6 +4057,7 @@ mod tests {
                 credits_unlimited: false,
                 windows: Vec::new(),
                 spend: None,
+                local_usage: None,
                 reported_at: "2026-11-26T03:00:00Z".into(),
             }))
         }

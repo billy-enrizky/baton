@@ -123,6 +123,13 @@ pub(crate) fn list_open_issues_with(cwd: &Path, limit: usize, gh: &Path) -> Resu
     Ok(IssueList { root, repo, issues })
 }
 
+/// The origin URL, normalized for display. Empty when origin is absent.
+pub fn origin_url(root: &Path) -> String {
+    git_text(root, &["remote", "get-url", "origin"])
+        .map(|url| remote_url_for_gh(&url))
+        .unwrap_or_default()
+}
+
 pub fn create_worktree(home: &Path, plan: &TaskPlan) -> Result<WorktreeInfo> {
     create_branch_worktree(home, &plan.root, &format!("issue-{}", plan.issue.number))
 }

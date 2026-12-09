@@ -1,3 +1,16 @@
+## 2026-12-09 trusted base acquisition
+
+The per-shard setup spent 2 to 11 seconds in a second `actions/checkout` for
+the trusted base tree. The linter now accepts one fetch of the immutable base
+commit into the head clone plus `git archive FETCH_HEAD ci`, and rejects a
+fetch that reads the head SHA, a mutable ref, or no resolved base ref, and a
+job that drops the acquisition entirely. Both shapes deliver the same base
+content; the Selection job additionally archives `.github/workflows/ci.yml`
+and `rust-toolchain.toml` for its baseline comparisons. The selftest covers
+the positive swap, the dropped step, and a head-controlled ref. The workflow
+swap and its measured saving land separately because the trusted linter is
+staged from the base ref.
+
 ## 2026-12-08 PR 944, PR 946, and PR 947 timing
 
 PR 944 (heading inline Markdown) completed with lib shards at 64 to 65

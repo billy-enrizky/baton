@@ -229,6 +229,40 @@ def without_windows_steps(steps)
   end
 end
 
+# The trusted base tree may arrive as a second checkout or as one fetch of the
+# immutable base commit into the same clone. Both deliver the same content, so
+# the acquisition step is validated and compared apart from the rest of the job.
+TRUSTED_BASE_STEPS = ["Checkout trusted base tools", "Fetch trusted base tools"].freeze
+
+def trusted_base_steps(steps)
+  Array(steps).select do |step|
+    TRUSTED_BASE_STEPS.any? { |prefix| step["name"].to_s.start_with?(prefix) }
+  end
+end
+
+def without_trusted_base_steps(steps)
+  Array(steps).reject do |step|
+    TRUSTED_BASE_STEPS.any? { |prefix| step["name"].to_s.start_with?(prefix) }
+  end
+end
+
+def validate_fetch_step(name, step)
+  return unless step["name"].to_s.start_with?("Fetch trusted base tools")
+  run = step["run"].to_s
+  unless run.include?("steps.base.outputs.ref")
+    fail!("CI019", "#{name} fetches a base tree without the resolved trusted base ref")
+  end
+  unless run.include?("git fetch")
+    fail!("CI019", "#{name} does not fetch the base commit")
+  end
+  unless run.include?("git archive")
+    fail!("CI019", "#{name} does not archive the base tree")
+  end
+  if run.include?("head.sha") || run.include?("github.ref")
+    fail!("CI019", "#{name} fetches a mutable or head-controlled ref")
+  end
+end
+
 ALLOWED_ADDED_JOBS = {
   "windows" => {
     "command" => WINDOWS_COMMAND,
@@ -364,6 +398,16 @@ elsif File.file?(base_path)
       head_job = head_job.merge("steps" => strip_windows.call(windows_steps))
       base_job = base_job.merge("steps" => strip_windows.call(base_job["steps"]))
     end
+    base_trusted = trusted_base_steps(base_job["steps"])
+    head_trusted = trusted_base_steps(head_job["steps"])
+    unless base_trusted.empty?
+      unless head_trusted.size == 1
+        fail!("CI019", "job #{name} dropped the trusted base tools")
+      end
+    end
+    head_trusted.each { |step| validate_fetch_step(name, step) }
+    head_job = head_job.merge("steps" => without_trusted_base_steps(head_job["steps"]))
+    base_job = base_job.merge("steps" => without_trusted_base_steps(base_job["steps"]))
     head_shell = canonical_job_shell(head_job)
     base_shell = canonical_job_shell(base_job)
     if name == "test"

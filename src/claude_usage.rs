@@ -15,6 +15,7 @@ pub const USAGE_URL_ENV: &str = "BATON_CLAUDE_USAGE_URL";
 const DEFAULT_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const USER_AGENT: &str = "claude-code/2.1.0";
+#[cfg(target_os = "macos")]
 const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CREDENTIAL_BYTES: u64 = 64 * 1024;
@@ -25,6 +26,8 @@ const SEVEN_DAY_MINS: i64 = 10_080;
 #[derive(Debug, Clone)]
 pub struct ClaudeUsageProbe {
     config_dir: PathBuf,
+    /// Read by the macOS keychain path; the credentials file covers other hosts.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     explicit_config_dir: bool,
     /// Test seam; production falls back to `BATON_CLAUDE_USAGE_URL`.
     usage_url: Option<String>,

@@ -22610,6 +22610,18 @@ fn truncate_chars(text: &str, limit: usize) -> String {
     out
 }
 
+fn push_report_wrapped(
+    lines: &mut Vec<Line<'static>>,
+    prefix: &str,
+    text: &str,
+    style: Style,
+    width: usize,
+) {
+    for row in wrap_transcript_text(&format!("{prefix}{text}"), width.max(1)) {
+        lines.push(Line::styled(row, style));
+    }
+}
+
 fn draw_orchestration_report(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -22748,13 +22760,13 @@ fn draw_orchestration_report(
 
     let mut lines: Vec<Line> = Vec::new();
     let mut task_starts: Vec<usize> = Vec::new();
-    lines.push(Line::from(vec![
-        Span::styled("goal: ", Style::default().fg(COLORS.muted)),
-        Span::styled(
-            truncate_chars(&report.goal, width.saturating_sub(6)),
-            Style::default().fg(COLORS.text),
-        ),
-    ]));
+    push_report_wrapped(
+        &mut lines,
+        "goal: ",
+        &report.goal,
+        Style::default().fg(COLORS.text),
+        width,
+    );
     lines.push(Line::styled(
         truncate_chars(
             &format!(
@@ -22780,17 +22792,23 @@ fn draw_orchestration_report(
         Style::default().fg(COLORS.muted),
     ));
     if let Some(summary) = &report.summary {
-        lines.push(Line::styled(
-            truncate_chars(&format!("summary: {summary}"), width),
+        push_report_wrapped(
+            &mut lines,
+            "summary: ",
+            summary,
             Style::default().fg(COLORS.secondary),
-        ));
+            width,
+        );
     }
     if let Some(plan_summary) = &report.plan.summary {
         if report.summary.as_deref() != Some(plan_summary.as_str()) {
-            lines.push(Line::styled(
-                truncate_chars(&format!("plan: {plan_summary}"), width),
+            push_report_wrapped(
+                &mut lines,
+                "plan: ",
+                plan_summary,
                 Style::default().fg(COLORS.muted),
-            ));
+                width,
+            );
         }
     }
     for (index, task) in report.tasks.iter().enumerate() {
@@ -22875,23 +22893,32 @@ fn draw_orchestration_report(
             ));
         }
         if let Some(question) = task.text.as_deref().and_then(orchestrate::worker_question) {
-            lines.push(Line::styled(
-                truncate_chars(&format!("    question: {question}"), width),
+            push_report_wrapped(
+                &mut lines,
+                "    question: ",
+                &question,
                 Style::default().fg(COLORS.warning),
-            ));
+                width,
+            );
         } else if let Some(text) = &task.text {
             for line in text.lines().filter(|line| !line.trim().is_empty()).take(2) {
-                lines.push(Line::styled(
-                    truncate_chars(&format!("    {line}"), width),
+                push_report_wrapped(
+                    &mut lines,
+                    "    ",
+                    line,
                     Style::default().fg(COLORS.text),
-                ));
+                    width,
+                );
             }
         }
         if let Some(error) = &task.error {
-            lines.push(Line::styled(
-                truncate_chars(&format!("    error: {error}"), width),
+            push_report_wrapped(
+                &mut lines,
+                "    error: ",
+                error,
                 Style::default().fg(COLORS.error),
-            ));
+                width,
+            );
         }
         if let Some(review) = &task.review_status {
             let color = if matches!(review.as_str(), "request_changes" | "failed") {
@@ -22905,10 +22932,13 @@ fn draw_orchestration_report(
             ));
             if let Some(text) = &task.review_text {
                 for line in text.lines().filter(|line| !line.trim().is_empty()).take(2) {
-                    lines.push(Line::styled(
-                        truncate_chars(&format!("    {line}"), width),
+                    push_report_wrapped(
+                        &mut lines,
+                        "    ",
+                        line,
                         Style::default().fg(COLORS.text),
-                    ));
+                        width,
+                    );
                 }
             }
         }
@@ -23066,7 +23096,9 @@ fn draw_orchestration_report(
         }
     }
     frame.render_widget(
-        Paragraph::new(lines).scroll((offset.min(u16::MAX as usize) as u16, 0)),
+        Paragraph::new(lines)
+            .scroll((offset.min(u16::MAX as usize) as u16, 0))
+            .wrap(Wrap { trim: false }),
         body_area,
     );
 }
@@ -23076,7 +23108,8 @@ fn draw_floating_request(frame: &mut ratatui::Frame, area: Rect, state: &TuiStat
         if area.height < 4 {
             return;
         }
-        let height = approval_rows(approval).min(area.height as usize) as u16;
+        let height =
+            approval_rows(approval, state, area.width as usize).min(area.height as usize) as u16;
         let approval_area = Rect {
             y: area.y + area.height.saturating_sub(height),
             height,
@@ -23152,7 +23185,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         .map(|notice| wrapped_rows(notice, area.width as usize))
         .unwrap_or(0);
     let overlay_rows = if let Some(approval) = state.approvals.last() {
-        approval_rows(approval)
+        approval_rows(approval, state, area.width as usize)
     } else if let Some(question) = state.questions.last() {
         question_rows(question, area.width)
     } else {
@@ -33275,8 +33308,23 @@ fn finish_question_answers(
     }
 }
 
-fn approval_rows(approval: &ApprovalState) -> usize {
-    approval.choices.len().min(8) + 4
+fn approval_rows(approval: &ApprovalState, state: &TuiState, width: usize) -> usize {
+    approval_summary_rows(approval, state, width).len().min(6) + approval.choices.len().min(8) + 3
+}
+
+fn approval_summary_rows(approval: &ApprovalState, state: &TuiState, width: usize) -> Vec<String> {
+    let target = if approval.thread_id == state.thread.id {
+        String::new()
+    } else {
+        format!(
+            " for thread {} ",
+            &approval.thread_id[..approval.thread_id.len().min(8)]
+        )
+    };
+    wrap_transcript_text(
+        &format!("approval needed{target}: {}", approval.summary),
+        width.saturating_sub(2).max(1),
+    )
 }
 
 fn question_rows(question: &QuestionState, width: u16) -> usize {
@@ -33440,19 +33488,11 @@ fn draw_approval(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.warning));
-    let target = if approval.thread_id == state.thread.id {
-        String::new()
-    } else {
-        format!(
-            " for thread {} ",
-            &approval.thread_id[..approval.thread_id.len().min(8)]
-        )
-    };
-    let summary = format!("approval needed{target}: {}", approval.summary);
-    let mut lines = vec![Line::styled(
-        truncate_chars(&summary, area.width.saturating_sub(2) as usize),
-        Style::default().fg(COLORS.warning),
-    )];
+    let mut lines: Vec<Line> = approval_summary_rows(approval, state, area.width as usize)
+        .into_iter()
+        .take(6)
+        .map(|row| Line::styled(row, Style::default().fg(COLORS.warning)))
+        .collect();
     let visible = 8usize;
     let start = if approval.choices.len() <= visible {
         0
@@ -38936,6 +38976,29 @@ mod tests {
         assert_ne!(
             events[0].payload_digest, events[1].payload_digest,
             "the digest covers the decision"
+        );
+    }
+
+    #[test]
+    fn an_approval_summary_wraps_a_long_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (respond, _) = tokio::sync::oneshot::channel();
+        state.running = true;
+        state.approvals.push(ApprovalState {
+            thread_id: state.thread.id.clone(),
+            id: "approval-long".into(),
+            kind: "permissions".into(),
+            summary: format!("Run command\ntouch {}", "a".repeat(180) + "TAIL"),
+            choices: Vec::new(),
+            selected: 0,
+            respond,
+        });
+        let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            text.contains("TAIL"),
+            "the approval command was clipped: {text}"
         );
     }
 
@@ -67385,6 +67448,21 @@ exit 1
             message.text.contains("run abcdef12 | completed"),
             "{}",
             message.text
+        );
+    }
+
+    #[test]
+    fn orchestration_report_wraps_a_long_worker_line() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut report = sample_report(None);
+        report.tasks[0].text = Some(format!("START{}TAIL", "x".repeat(240)));
+        state.orchestration_report = Some(report);
+        let text = buffer_lines(&render_state(&state, 60, 30)).join("\n");
+        assert!(
+            text.contains("TAIL"),
+            "the long worker line was clipped: {text}"
         );
     }
 

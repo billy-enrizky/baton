@@ -1886,6 +1886,22 @@ struct ThreadRunState {
     background_tasks: Vec<BackgroundTask>,
 }
 
+/// One thread's secondary pane and split percentage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PaneLayout {
+    secondary: Option<String>,
+    split: u16,
+}
+
+impl Default for PaneLayout {
+    fn default() -> Self {
+        Self {
+            secondary: None,
+            split: 50,
+        }
+    }
+}
+
 pub struct TuiState {
     /// Terminal bell on turn end, opt-in through config.json.
     bell_enabled: bool,
@@ -1925,6 +1941,9 @@ pub struct TuiState {
     open_tabs: Vec<OpenThreadTab>,
     background_runs: std::collections::HashMap<String, ThreadRunState>,
     secondary_tab: Option<String>,
+    /// The secondary pane and split each thread last used, so a tab switch
+    /// restores that worktree's layout instead of carrying one pane around.
+    pane_layouts: std::collections::HashMap<String, PaneLayout>,
     /// A terminal shown beside the transcript. While it exists it owns every
     /// key, so the composer is visible but unfocused.
     secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
@@ -2223,6 +2242,7 @@ pub fn run_tui(
         open_tabs,
         background_runs: std::collections::HashMap::new(),
         secondary_tab: None,
+        pane_layouts: std::collections::HashMap::new(),
         secondary_terminal: None,
         terminal_focus: false,
         file_preview: None,
@@ -5521,6 +5541,12 @@ fn remember_open_thread(state: &mut TuiState, thread: &ThreadRow) {
 
 fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
     state.open_tabs.retain(|tab| tab.id() != thread_id);
+    state.pane_layouts.remove(thread_id);
+    for layout in state.pane_layouts.values_mut() {
+        if layout.secondary.as_deref() == Some(thread_id) {
+            layout.secondary = None;
+        }
+    }
     state.thread_drafts.remove(thread_id);
     state.background_runs.remove(thread_id);
     if state.secondary_tab.as_deref() == Some(thread_id) {
@@ -5815,6 +5841,7 @@ fn restore_context(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread:
 fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread: ThreadRow) {
     state.file_preview = None;
     state.file_preview_scroll_max.set(0);
+    state.stash_pane_layout();
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
@@ -5841,6 +5868,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     drop(guard);
     state.restore_composer();
     state.restore_run_state();
+    state.restore_pane_layout(store);
     refresh_cwd_state(state, store, &thread.cwd);
     state.notice = Some(match read_error {
         Some(error) if state.client_refusal.is_none() => format!(
@@ -9093,6 +9121,9 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         return;
     };
     let swaps_pane = state.secondary_tab.as_deref() == Some(thread.id.as_str());
+    if !swaps_pane {
+        state.stash_pane_layout();
+    }
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
@@ -9136,6 +9167,9 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.overlay = Overlay::None;
     state.restore_composer();
     state.restore_run_state();
+    if !swaps_pane {
+        state.restore_pane_layout(store);
+    }
     let terminal_note = terminal_follow_note(restart_terminal_for_cwd(
         state,
         std::path::Path::new(&previous_cwd),
@@ -9154,6 +9188,21 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
             .unwrap()
             .list_messages(&previous)
             .unwrap_or_default();
+        // The pair is the same layout from either side of the swap.
+        state.pane_layouts.insert(
+            state.thread.id.clone(),
+            PaneLayout {
+                secondary: Some(previous.clone()),
+                split: state.secondary_split,
+            },
+        );
+        state.pane_layouts.insert(
+            previous,
+            PaneLayout {
+                secondary: Some(state.thread.id.clone()),
+                split: state.secondary_split,
+            },
+        );
     }
 }
 
@@ -34734,6 +34783,37 @@ impl TuiState {
         }
     }
 
+    /// Saves the active thread's pane pair before another tab becomes active.
+    fn stash_pane_layout(&mut self) {
+        let layout = PaneLayout {
+            secondary: self.secondary_tab.clone(),
+            split: self.secondary_split,
+        };
+        if layout.secondary.is_none() && layout.split == PaneLayout::default().split {
+            self.pane_layouts.remove(&self.thread.id);
+        } else {
+            self.pane_layouts.insert(self.thread.id.clone(), layout);
+        }
+    }
+
+    /// Restores the active thread's pane pair. A secondary that is no longer
+    /// open, or that is the active thread, is dropped.
+    fn restore_pane_layout(&mut self, store: &Arc<Mutex<BatonStore>>) {
+        let layout = self
+            .pane_layouts
+            .remove(&self.thread.id)
+            .unwrap_or_default();
+        self.secondary_split = layout.split.clamp(20, 80);
+        let secondary = layout
+            .secondary
+            .filter(|id| id != &self.thread.id && self.open_tabs.iter().any(|tab| tab.id() == id));
+        self.secondary_history.clear();
+        if let Some(id) = &secondary {
+            self.secondary_history = store.lock().unwrap().list_messages(id).unwrap_or_default();
+        }
+        self.secondary_tab = secondary;
+    }
+
     fn restore_composer(&mut self) {
         let text = self
             .thread_drafts
@@ -35271,6 +35351,7 @@ mod tests {
             open_tabs,
             background_runs: std::collections::HashMap::new(),
             secondary_tab: None,
+            pane_layouts: std::collections::HashMap::new(),
             secondary_terminal: None,
             terminal_focus: false,
             file_preview: None,
@@ -64491,6 +64572,138 @@ exit 1
         open_thread_by_id(&mut state, store, &second.id);
         open_thread_by_id(&mut state, store, &first);
         (state, first, second.id)
+    }
+
+    #[test]
+    fn each_thread_restores_its_own_pane_layout() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, "/pane wider");
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(state.secondary_split, 55);
+
+        let third = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "third".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: state.thread.current_provider,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &third.id);
+        assert_eq!(state.thread.id, third.id);
+        assert_eq!(
+            state.secondary_tab, None,
+            "a new thread starts without a pane"
+        );
+        assert_eq!(state.secondary_split, 50);
+
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, "/pane narrower");
+        assert_eq!(state.secondary_split, 45);
+
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(state.secondary_split, 55, "the first thread keeps 55%");
+
+        open_thread_by_id(&mut state, &store, &third.id);
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(state.secondary_split, 45, "the third thread keeps 45%");
+    }
+
+    #[test]
+    fn a_swap_then_a_third_tab_restores_each_saved_split() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, "/pane wider");
+        // Focus the pane: the pair flips and keeps 55.
+        open_thread_by_id(&mut state, &store, &second);
+        assert_eq!(state.secondary_tab.as_deref(), Some(first.as_str()));
+        assert_eq!(state.secondary_split, 55);
+        // The focused thread closes its pane; the other member's saved pair
+        // must survive.
+        handle_command(&mut state, &store, &sender, "/pane close");
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(state.secondary_split, 55, "first restores the swapped 55");
+
+        let third = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "third".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: state.thread.current_provider,
+                current_model: None,
+            })
+            .unwrap();
+        load_thread_state(&mut state, &store, third.clone());
+        assert_eq!(state.thread.id, third.id);
+        assert_eq!(
+            state.secondary_tab, None,
+            "a new thread starts without a pane"
+        );
+        assert_eq!(state.secondary_split, 50);
+        handle_command(&mut state, &store, &sender, &format!("/pane open {first}"));
+        handle_command(&mut state, &store, &sender, "/pane narrower");
+        assert_eq!(state.secondary_split, 45, "third starts at 45");
+
+        // The focused thread's close cleared its own pair; it restores empty.
+        open_thread_by_id(&mut state, &store, &second);
+        assert_eq!(state.secondary_tab, None, "second has no saved pane");
+        assert_eq!(state.secondary_split, 55, "second keeps its saved split");
+
+        open_thread_by_id(&mut state, &store, &third.id);
+        assert_eq!(state.secondary_tab.as_deref(), Some(first.as_str()));
+        assert_eq!(state.secondary_split, 45, "third restores its pane and 45");
+    }
+
+    #[test]
+    fn focusing_the_secondary_swaps_the_pair_and_keeps_the_split() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, "/pane wider");
+        assert_eq!(state.secondary_split, 55);
+
+        open_thread_by_id(&mut state, &store, &second);
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.secondary_tab.as_deref(), Some(first.as_str()));
+        assert_eq!(state.secondary_split, 55, "a swap keeps the split");
+
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        assert_eq!(state.secondary_split, 55, "swapping back keeps the pair");
+    }
+
+    #[test]
+    fn closing_a_tab_drops_every_layout_that_named_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        state.stash_pane_layout();
+        assert!(state.pane_layouts.contains_key(&first));
+        forget_open_tab(&mut state, &second);
+        assert!(!state.pane_layouts.contains_key(&second));
+        assert!(state
+            .pane_layouts
+            .values()
+            .all(|layout| layout.secondary.is_none()));
     }
 
     #[test]

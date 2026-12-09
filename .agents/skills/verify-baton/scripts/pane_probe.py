@@ -255,6 +255,67 @@ def main() -> int:
             screen_text(args.width, args.height, transcript) + "\n"
         )
 
+        # A third thread remembers its own pane: alpha is shown beside third,
+        # the split moves to 45%, and a switch to another tab and back
+        # restores the pane and the split.
+        os.write(master, b"/new third\r")
+        if not wait_for_screen(
+            master, "3:third", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("/new did not add the third tab")
+        os.write(master, b"/pane\r")
+        if not wait_for_screen(
+            master, "pane | enter show", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("the third tab did not open the pane picker")
+        os.write(master, b"\r")
+        if not wait_for_screen(
+            master,
+            "pane 1alpha prompt",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the third tab did not open a pane on the first thread")
+        os.write(master, b"/pane narrower\r")
+        if not wait_for_screen(
+            master, "45% primary", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("the third tab split did not move to 45%")
+        os.write(master, b"\x1b2")
+        if not wait_for_screen(
+            master, "opened second", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("Alt+2 did not open the second tab")
+        if not wait_for_screen(
+            master,
+            "pane 1alpha prompt",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the second tab did not restore a pane")
+        os.write(master, b"\x1b3")
+        if not wait_for_screen(
+            master, "opened third", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("Alt+3 did not open the third tab")
+        if not wait_for_screen(
+            master,
+            "pane 1alpha prompt",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the third tab did not restore its pane")
+        pump(master, 0.3, transcript)
+        (evidence / "layout-screen.txt").write_text(
+            screen_text(args.width, args.height, transcript) + "\n"
+        )
+
         os.write(master, b"\x03")
         pump(master, 0.2, transcript)
         os.write(master, b"\x03")

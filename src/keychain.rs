@@ -330,8 +330,6 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 
 #[cfg(all(test, unix))]
 pub(crate) fn fake_security(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let script = root.join("security");
     let store = root.join("store");
     std::fs::create_dir_all(&store).unwrap();
@@ -364,15 +362,12 @@ pub(crate) fn fake_security(root: &Path) -> PathBuf {
          esac\n",
         store.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&script, &body);
     script
 }
 
 #[cfg(all(test, unix))]
 fn fake_secret_tool(root: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     let script = root.join("secret-tool");
     let store = root.join("store");
     std::fs::create_dir_all(&store).unwrap();
@@ -403,9 +398,21 @@ fn fake_secret_tool(root: &Path) -> PathBuf {
          esac\n",
         store.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&script, &body);
     script
+}
+
+/// Writes and makes a fake executable, then renames it into place. A path that
+/// was open for writing cannot be executed on Linux (`ETXTBSY`), so the rename
+/// removes that window.
+#[cfg(all(test, unix))]
+fn write_executable(script: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let staging = script.with_extension("staging");
+    std::fs::write(&staging, body).unwrap();
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&staging, script).unwrap();
 }
 
 #[cfg(all(test, unix))]

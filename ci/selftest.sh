@@ -170,6 +170,30 @@ if [[ $code -eq 0 ]] || ! grep -q 'CI013' <<< "$output"; then
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/trusted-fetch-base.yml" "$root/fixtures/check-ci/trusted-fetch-head.yml" 2>&1); then
+  echo "a fetch of the trusted base commit was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/trusted-fetch-base.yml" "$valid" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI019 job check dropped the trusted base tools' <<< "$output"; then
+  echo "dropping the trusted base tools was accepted" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/trusted-fetch-base.yml" "$root/fixtures/check-ci/trusted-fetch-head-ref.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'ERROR: CI019 ' <<< "$output"; then
+  echo "a fetch of a head-controlled ref was accepted" >&2
+  exit 1
+fi
+
 if ! output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/test-shard-matrix.yml" 2>&1); then
   echo "a recorded-time test matrix was refused" >&2
   printf '%s\n' "$output" >&2

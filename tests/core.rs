@@ -1192,6 +1192,50 @@ exit 1
 }
 
 #[cfg(unix)]
+fn linear_mock_server(body: String) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..position]).to_string();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.split_once(':').and_then(|(name, value)| {
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                    })
+                    .unwrap_or(0);
+                if request.len() >= position + 4 + length {
+                    break;
+                }
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        String::from_utf8_lossy(&request).to_string()
+    });
+    (format!("http://{address}/graphql"), handle)
+}
+
+#[cfg(unix)]
 fn trust_task_project(home: &Path, repo: &Path) {
     let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
         .args(["project", "trust", repo.to_str().unwrap(), "--json"])
@@ -1214,6 +1258,112 @@ fn run_task_cli(home: &Path, repo: &Path, gh: &Path) -> std::process::Output {
         .env("BATON_GH_BIN", gh)
         .output()
         .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn linear_task_cli_creates_a_worktree_and_reports_json() {
+    let (repo, _gh, _root) = task_cli_fixture("printf linear > from-linear-cli.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), repo.path());
+    let (endpoint, server) = linear_mock_server(
+        r#"{"data":{"issue":{"identifier":"ENG-123","title":"Fix parser","description":"Body text","url":"https://linear.app/x/ENG-123","state":{"name":"In Progress","type":"started"}}}}"#
+            .to_string(),
+    );
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "linear": {
+                "endpoint": endpoint,
+                "apiKeyEnv": "BATON_TEST_LINEAR_CLI_KEY"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::env::set_var("BATON_TEST_LINEAR_CLI_KEY", "test-key");
+    let task = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["task", "--linear", "ENG-123", "--json"])
+        .current_dir(repo.path())
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    std::env::remove_var("BATON_TEST_LINEAR_CLI_KEY");
+    assert!(
+        task.status.success(),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&task.stdout).unwrap();
+    assert_eq!(value["identifier"], "ENG-123");
+    assert_eq!(value["title"], "Fix parser");
+    assert!(
+        value["branch"]
+            .as_str()
+            .unwrap()
+            .ends_with("linear-eng-123"),
+        "{}",
+        value["branch"]
+    );
+    assert!(!value["repo"].as_str().unwrap().is_empty());
+    assert_eq!(value["setup"]["status"], "completed");
+    let worktree = Path::new(value["path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("from-linear-cli.txt")).unwrap(),
+        "linear"
+    );
+    let request = server.join().unwrap();
+    assert!(request
+        .to_ascii_lowercase()
+        .contains("authorization: test-key"));
+    assert!(request.contains("ENG-123"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linear_task_cli_refuses_a_settled_issue() {
+    let (repo, _gh, _root) = task_cli_fixture("printf should-not-run > settled.txt");
+    let home = tempfile::tempdir().unwrap();
+    trust_task_project(home.path(), repo.path());
+    let (endpoint, server) = linear_mock_server(
+        r#"{"data":{"issue":{"identifier":"ENG-123","title":"Done","description":"","url":"https://linear.app/x/ENG-123","state":{"name":"Done","type":"completed"}}}}"#
+            .to_string(),
+    );
+    std::fs::write(
+        home.path().join("config.json"),
+        serde_json::json!({
+            "linear": {
+                "endpoint": endpoint,
+                "apiKeyEnv": "BATON_TEST_LINEAR_CLI_SETTLED_KEY"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::env::set_var("BATON_TEST_LINEAR_CLI_SETTLED_KEY", "test-key");
+    let task = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["task", "--linear", "ENG-123", "--json"])
+        .current_dir(repo.path())
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    std::env::remove_var("BATON_TEST_LINEAR_CLI_SETTLED_KEY");
+    assert!(!task.status.success());
+    assert!(
+        String::from_utf8_lossy(&task.stderr).contains("only open issues become tasks"),
+        "{}",
+        String::from_utf8_lossy(&task.stderr)
+    );
+    let worktrees = std::process::Command::new("git")
+        .args(["worktree", "list"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&worktrees.stdout).contains("linear-eng-123"),
+        "a settled issue must not create a worktree"
+    );
+    server.join().unwrap();
 }
 
 #[cfg(unix)]

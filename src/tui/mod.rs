@@ -19571,8 +19571,14 @@ fn handle_command(
                 state.notice = Some(format!("no matches for \"{query}\""));
             } else {
                 state.notice = None;
+                // Start at the first match in the visible window. A match
+                // above the viewport is a jump backward, not the useful next
+                // result after the user has scrolled into a long transcript.
+                let selected = transcript_view_message(state)
+                    .and_then(|anchor| matches.iter().position(|(id, _)| *id >= anchor))
+                    .unwrap_or_else(|| matches.len().saturating_sub(1));
                 state.overlay = Overlay::FindPicker {
-                    selected: 0,
+                    selected,
                     matches,
                 };
             }
@@ -26968,6 +26974,42 @@ fn scroll_offset_for_message(state: &TuiState, message_id: i64) -> usize {
         .saturating_sub(viewport)
         .saturating_sub(line)
         .min(total.saturating_sub(1))
+}
+
+/// The message at the top of the transcript's visible window, allowing a
+/// message that starts above the window but continues into it. `/find` uses
+/// this as its starting point so a search does not jump above the reader.
+fn transcript_view_message(state: &TuiState) -> Option<i64> {
+    let total = state.transcript_total.get();
+    if total == 0 {
+        return None;
+    }
+    let viewport = state.transcript_viewport.get().max(1);
+    let scroll = if total > viewport {
+        state.scroll_offset.min(total.saturating_sub(1))
+    } else {
+        0
+    };
+    let start = if total <= viewport {
+        0
+    } else if scroll == 0 {
+        total.saturating_sub(viewport)
+    } else {
+        total.saturating_sub(scroll).saturating_sub(viewport)
+    };
+    let content_start = if scroll > 0 {
+        start.saturating_add(1)
+    } else {
+        start
+    };
+    let cache = state.transcript_cache.borrow();
+    cache
+        .message_lines
+        .iter()
+        .rev()
+        .find(|(_, line)| *line <= content_start)
+        .map(|(id, _)| *id)
+        .or_else(|| cache.message_lines.first().map(|(id, _)| *id))
 }
 
 fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -62053,6 +62095,13 @@ exit 1
         };
         assert_eq!(matches.len(), 2);
         assert!(matches[0].1.contains("early needle"), "{matches:?}");
+        let Overlay::FindPicker { selected, .. } = &state.overlay else {
+            panic!("expected the find picker");
+        };
+        assert_eq!(
+            *selected, 1,
+            "the first match in the visible window is selected"
+        );
 
         handle_key(
             &mut state,
@@ -62061,26 +62110,21 @@ exit 1
             key(KeyCode::Enter),
         );
         assert!(matches!(state.overlay, Overlay::None));
-        assert!(
-            state.scroll_offset > 0,
-            "the early match needs a scroll, got {}",
-            state.scroll_offset
-        );
+        assert_eq!(state.scroll_offset, 0, "the late match is already visible");
 
         handle_command(&mut state, &store, &engine_command_sender, "/find needle");
-        handle_key(
-            &mut state,
-            &store,
-            &engine_command_sender,
-            key(KeyCode::Down),
-        );
+        handle_key(&mut state, &store, &engine_command_sender, key(KeyCode::Up));
         handle_key(
             &mut state,
             &store,
             &engine_command_sender,
             key(KeyCode::Enter),
         );
-        assert_eq!(state.scroll_offset, 0, "the late match is already visible");
+        assert!(
+            state.scroll_offset > 0,
+            "the early match needs a scroll, got {}",
+            state.scroll_offset
+        );
 
         handle_command(&mut state, &store, &engine_command_sender, "/find absent");
         assert!(matches!(state.overlay, Overlay::None));

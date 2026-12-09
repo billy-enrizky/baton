@@ -155,6 +155,70 @@ fn fail_runtime(runtime: &Arc<AcpRuntime>, message: &str) {
     }
 }
 
+/// A permission request often names only a tool-call id. The title alone can
+/// be generic, so add the command or path the tool call carries when it is
+/// available. The TUI wraps the result, so a long value stays readable.
+fn approval_summary(tool_call: Option<&Value>) -> String {
+    let title = tool_call
+        .and_then(|tool_call| tool_call.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("agent requests permission");
+    let mut details: Vec<String> = Vec::new();
+    if let Some(raw) = tool_call
+        .and_then(|tool_call| tool_call.get("rawInput"))
+        .and_then(Value::as_object)
+    {
+        for key in [
+            "command",
+            "CommandLine",
+            "cmd",
+            "path",
+            "filePath",
+            "file_path",
+            "relativePath",
+        ] {
+            let Some(value) = raw
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let value: String = value.chars().take(400).collect();
+            if !title.contains(&value) && !details.contains(&value) {
+                details.push(value);
+            }
+        }
+    }
+    if let Some(locations) = tool_call
+        .and_then(|tool_call| tool_call.get("locations"))
+        .and_then(Value::as_array)
+    {
+        for location in locations {
+            let Some(path) = location
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let path: String = path.chars().take(400).collect();
+            if !title.contains(&path) && !details.contains(&path) {
+                details.push(path);
+            }
+        }
+    }
+    if details.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n{}", details.join(" | "))
+    }
+}
+
 fn register_pending(
     runtime: &AcpRuntime,
     id: u32,
@@ -196,12 +260,7 @@ async fn handle_server_request(runtime: &Arc<AcpRuntime>, id: Value, method: &st
         }
         return;
     }
-    let summary = params
-        .get("toolCall")
-        .and_then(|tool_call| tool_call.get("title"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| "agent requests permission".to_string());
+    let summary = approval_summary(params.get("toolCall"));
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -1892,10 +1951,10 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 mod tests {
     use super::{
         antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
-        antigravity_question_response, approval_decision_or_cancel, handle_session_update,
-        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, xai_question_prompts, xai_question_response, AcpAdapter,
-        HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        antigravity_question_response, approval_decision_or_cancel, approval_summary,
+        handle_session_update, permission_choices, pick_permission_option, prompt_content,
+        question_answers_or_cancel, read_acp_client_text_file, xai_question_prompts,
+        xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::types::{ApprovalDecision, QuestionAnswer, QuestionOption, QuestionPrompt};
     use serde_json::json;
@@ -2205,6 +2264,32 @@ mod tests {
         assert_eq!(choices[0].label, "Allow");
         assert_eq!(choices[1].kind, "allow_always");
         assert_eq!(choices[2].label, "Reject");
+    }
+
+    #[test]
+    fn approval_summary_adds_the_command_and_path() {
+        let command = json!({
+            "title": "Run command",
+            "rawInput": { "command": "touch approval.txt" }
+        });
+        assert_eq!(
+            approval_summary(Some(&command)),
+            "Run command\ntouch approval.txt"
+        );
+        let path = json!({
+            "title": "Edit file",
+            "locations": [{ "path": "src/lib.rs" }]
+        });
+        assert_eq!(approval_summary(Some(&path)), "Edit file\nsrc/lib.rs");
+        let named = json!({
+            "title": "touch approval.txt",
+            "rawInput": { "command": "touch approval.txt" }
+        });
+        assert_eq!(approval_summary(Some(&named)), "touch approval.txt");
+        assert_eq!(
+            approval_summary(Some(&json!({ "title": "Generic" }))),
+            "Generic"
+        );
     }
 
     #[test]

@@ -79,7 +79,7 @@ dispositions:
 | Upstream change | Disposition |
 |---|---|
 | T3 `8623a6c9c`..`962ed9cbc4`: Codex keeps `/goal` and built-in commands while unchecked or after a failed check | Adopted in v0.4.108: an unknown slash command opens a confirmation that sends the raw text to the active harness. |
-| T3 `c91e94830`: add a provider straight from the model picker | Adopted. `/model` ends with an Add a provider row and a Browse the agent registry row; Down and Up reach them, Enter opens the existing agent form or registry picker, and the rows stay visible under a filter. Proven by `model_picker_offers_and_opens_add_provider`, `model_picker_actions_stay_after_a_filtered_catalog`, and `model_picker_probe.py` (4 checks). |
+| T3 `c91e94830`: add a provider straight from the model picker | Adopted. `/model` ends with an Add a provider row and a Browse the agent registry row; Down and Up reach them, Enter opens the existing agent form or registry picker, and the rows stay visible under a filter. Proven by `model_picker_offers_and_opens_add_provider`, `model_picker_actions_stay_after_a_filtered_catalog`, and `model_picker_probe.py` (4 checks); installed 0.4.157 passed the same probe at `model-picker-probe-1796832931`. |
 | T3 `50788`: live thought previews keep `snake_case` literal | Covered by the Markdown literal guards and `arithmetic_asterisks_and_snake_case_stay_literal`. |
 | T3 `50782`: untitled subagent labels no longer end in half a flag or joined emoji | Covered by label sanitization in `/agents`; verify with a fresh child label fixture when the next subagent slice lands. |
 | T3 `50903`: Claude `CronCreate` and `/loop` keep an idle thread's process alive | Covered by the engine pool, which keeps one engine per project until shutdown. |

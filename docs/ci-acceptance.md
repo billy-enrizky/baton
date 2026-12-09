@@ -1507,3 +1507,20 @@ while still leaving macOS as the release critical path. The following tag,
 v0.4.160 in run 48375085704, took 791 seconds. Linux and Windows installers
 finished in 272 to 297 seconds, macOS arm64 in 368, and macOS Intel in 760, so
 the Intel macOS builder is still the tail even with a warm dependency cache.
+
+## 2026-12-09 X86 macOS cross-build
+
+The Intel macOS release job was the tail even with a warm Cargo cache. A
+temporary branch, `experiment/x86-cross-macos`, ran the exact release command
+`cargo build --locked --release --target x86_64-apple-darwin` on the free
+`macos-15` arm64 runner. Run 48418441130 completed in 6 minutes 13 seconds,
+with the build step at 5 minutes 46 seconds. `file` reported
+`Mach-O 64-bit executable x86_64`, and Rosetta ran the artifact as
+`baton 0.4.164 (3dea43b47d437f1ba2909acb763f997db13bb3da)`.
+
+The release workflow now builds `x86_64-apple-darwin` on `macos-15` and adds
+that target with `rustup target add` in the x86 job. The arm64 and x86_64 macOS
+jobs use the same free runner family, so this removes the slow Intel runner
+without new spend. The first tag after the change is the warm acceptance run;
+if it fails, restore `macos-15-intel` for the x86 target. The temporary
+experiment branch is deleted after the run.

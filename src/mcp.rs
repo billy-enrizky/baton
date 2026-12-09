@@ -1905,7 +1905,6 @@ const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 const MAX_HTTP_SESSION_ID_BYTES: usize = 128;
 const MAX_HTTP_SESSIONS: usize = 1024;
 const MCP_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-const MCP_STREAM_KEEPALIVE: Duration = Duration::from_secs(15);
 
 type HttpSessions = Arc<Mutex<HashMap<String, Instant>>>;
 
@@ -2273,69 +2272,6 @@ where
         }
     }
 
-    if method == "GET" && path == "/mcp" {
-        if !bearer_authorized(authorization.as_deref(), token.as_str()) {
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": { "code": -32001, "message": "unauthorized" }
-            })
-            .to_string();
-            let header = format!(
-                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nWWW-Authenticate: Bearer\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            write.write_all(header.as_bytes()).await?;
-            write.write_all(body.as_bytes()).await?;
-            write.flush().await?;
-            return Ok(());
-        }
-        if let Some(session) = mcp_session.as_deref() {
-            if !valid_http_session_id(session) {
-                return write_http_response(
-                    &mut write,
-                    "400 Bad Request",
-                    "application/json",
-                    json!({"error": "invalid Mcp-Session-Id"})
-                        .to_string()
-                        .as_bytes(),
-                )
-                .await;
-            }
-        }
-        write
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n: connected\r\n\r\n",
-            )
-            .await?;
-        write.flush().await?;
-        let shutdown = server
-            .lock()
-            .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?
-            .shutdown
-            .clone();
-        let mut check = tokio::time::interval(Duration::from_millis(250));
-        let mut keepalive = tokio::time::interval(MCP_STREAM_KEEPALIVE);
-        keepalive.tick().await;
-        loop {
-            tokio::select! {
-                _ = check.tick() => {
-                    if shutdown.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-                _ = keepalive.tick() => {
-                    if write.write_all(b": keep-alive\r\n\r\n").await.is_err() {
-                        break;
-                    }
-                    if write.flush().await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
     if method == "GET" && path == "/health" {
         return write_http_response(
             &mut write,
@@ -2368,7 +2304,13 @@ where
         .await;
     }
 
-    if !bearer_authorized(authorization.as_deref(), token.as_str()) {
+    let provided = authorization
+        .as_deref()
+        .and_then(|header| header.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, value)| value.trim())
+        .unwrap_or_default();
+    if !constant_time_eq(provided.as_bytes(), token.as_bytes()) {
         let body = json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -2596,15 +2538,6 @@ impl HttpFormat {
             }
         }
     }
-}
-
-fn bearer_authorized(authorization: Option<&str>, token: &str) -> bool {
-    let provided = authorization
-        .and_then(|header| header.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .map(|(_, value)| value.trim())
-        .unwrap_or_default();
-    constant_time_eq(provided.as_bytes(), token.as_bytes())
 }
 
 fn valid_http_session_id(session: &str) -> bool {
@@ -4258,18 +4191,6 @@ mod tests {
         .await;
         assert!(unauthorized.starts_with("HTTP/1.1 401"), "{unauthorized}");
 
-        let unauthorized_get = http_request(
-            server.clone(),
-            &token,
-            sessions.clone(),
-            "GET /mcp HTTP/1.1\r\nHost: localhost\r\n\r\n",
-        )
-        .await;
-        assert!(
-            unauthorized_get.starts_with("HTTP/1.1 401"),
-            "{unauthorized_get}"
-        );
-
         let accepted = http_request(
             server.clone(),
             &token,
@@ -4320,55 +4241,6 @@ mod tests {
         .await;
         assert!(malformed.starts_with("HTTP/1.1 400"), "{malformed}");
         assert!(malformed.contains("-32700"), "{malformed}");
-    }
-
-    #[tokio::test]
-    async fn http_get_mcp_opens_a_server_event_stream() {
-        let server = Arc::new(Mutex::new(server()));
-        let token = "a".repeat(64);
-        let (mut client, server_side) = tokio::io::duplex(16 * 1024);
-        let handle = tokio::spawn(serve_http_connection(
-            server_side,
-            server.clone(),
-            Arc::new(token.clone()),
-            Arc::new(Mutex::new(HashMap::new())),
-        ));
-        client
-            .write_all(
-                format!(
-                    "GET /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nAccept: text/event-stream\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let mut buffer = [0u8; 1024];
-            let read = tokio::time::timeout_at(deadline, client.read(&mut buffer))
-                .await
-                .unwrap()
-                .unwrap();
-            response.extend_from_slice(&buffer[..read]);
-            if String::from_utf8_lossy(&response).contains(": connected") {
-                break;
-            }
-        }
-        let text = String::from_utf8_lossy(&response);
-        assert!(text.starts_with("HTTP/1.1 200"), "{text}");
-        assert!(text.contains("Content-Type: text/event-stream"), "{text}");
-        assert!(text.contains(": connected"), "{text}");
-        server
-            .lock()
-            .unwrap()
-            .shutdown
-            .store(true, Ordering::Relaxed);
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
     }
 
     #[tokio::test]

@@ -1945,6 +1945,9 @@ pub struct TuiState {
     /// The secondary pane and split each thread last used, so a tab switch
     /// restores that worktree's layout instead of carrying one pane around.
     pane_layouts: std::collections::HashMap<String, PaneLayout>,
+    /// The secondary thread's share of the secondary column when a terminal
+    /// sits below it. 30 to 70.
+    nested_split: u16,
     /// A terminal shown beside the transcript. While it exists it owns every
     /// key, so the composer is visible but unfocused.
     secondary_terminal: Option<Box<crate::terminal::TerminalPane>>,
@@ -2244,6 +2247,7 @@ pub fn run_tui(
         background_runs: std::collections::HashMap::new(),
         secondary_tab: None,
         pane_layouts: std::collections::HashMap::new(),
+        nested_split: 50,
         secondary_terminal: None,
         terminal_focus: false,
         file_preview: None,
@@ -5652,6 +5656,26 @@ fn set_secondary_pane(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thre
     state.notice = Some(format!("secondary pane: {title}"));
 }
 
+fn adjust_nested_split(state: &mut TuiState, delta: i16) {
+    if state.secondary_terminal.is_none() || state.secondary_tab.is_none() {
+        state.notice = Some("open a secondary thread and a split terminal first".into());
+        return;
+    }
+    let next = (state.nested_split as i16 + delta).clamp(30, 70) as u16;
+    if next == state.nested_split {
+        state.notice = Some(format!(
+            "terminal stays at {}% of the secondary column",
+            100 - state.nested_split
+        ));
+        return;
+    }
+    state.nested_split = next;
+    state.notice = Some(format!(
+        "terminal {}% of the secondary column",
+        100 - state.nested_split
+    ));
+}
+
 fn adjust_secondary_split(state: &mut TuiState, delta: i16) {
     if state.secondary_tab.is_none() {
         state.notice = Some("open a second pane first with /pane".into());
@@ -6691,6 +6715,26 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 "give the secondary pane more room",
             );
             push_suggestion(&mut suggestions, command, "reset", "split the panes evenly");
+            if state.secondary_terminal.is_some() && state.secondary_tab.is_some() {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "term-wider",
+                    "give the secondary thread more of the column",
+                );
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "term-narrower",
+                    "give the terminal more of the column",
+                );
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "term-reset",
+                    "split the secondary column evenly",
+                );
+            }
             for tab in &state.open_tabs {
                 if tab.id() == state.thread.id {
                     continue;
@@ -9324,8 +9368,10 @@ enum TerminalOutcome {
     Closed,
 }
 
-/// Every key belongs to the terminal until the user closes it. The caller owns
-/// the pane's placement, so closing reports back instead of detaching here.
+/// Every key belongs to the terminal until the user closes it, except the
+/// terminal binding itself, which the caller turns into a focus toggle. The
+/// caller owns the pane's placement, so closing reports back instead of
+/// detaching here.
 fn terminal_key(
     state: &mut TuiState,
     pane: &mut crate::terminal::TerminalPane,
@@ -9507,6 +9553,20 @@ fn handle_key(
             state.terminal_focus = false;
             return;
         };
+        if state.keymap.action_for(&key) == Some("open_terminal") {
+            // The same chord that focused the pane hands the keys back to the
+            // composer while the pane stays visible, so /pane can resize it.
+            let chord = state
+                .keymap
+                .binding("open_terminal")
+                .map(|binding| binding.spec())
+                .unwrap_or_else(|| "ctrl+b".to_string());
+            state.secondary_terminal = Some(pane);
+            state.terminal_focus = false;
+            state.notice =
+                Some(format!("terminal stays open | {chord} focuses it | ctrl+g closes"));
+            return;
+        }
         if terminal_key(state, &mut pane, key) == TerminalOutcome::Handled {
             state.secondary_terminal = Some(pane);
         } else {
@@ -9811,7 +9871,13 @@ fn handle_key(
                 }
                 if state.secondary_terminal.is_some() {
                     state.terminal_focus = true;
-                    state.notice = Some("terminal focused | ctrl+g closes".into());
+                    let chord = state
+                        .keymap
+                        .binding("open_terminal")
+                        .map(|binding| binding.spec())
+                        .unwrap_or_else(|| "ctrl+b".to_string());
+                    state.notice =
+                        Some(format!("terminal focused | {chord} leaves focus | ctrl+g closes"));
                 } else {
                     handle_command(state, store, engine_command_sender, "/term --split");
                 }
@@ -21268,6 +21334,12 @@ fn handle_command(
                 state.secondary_split = 50;
                 state.notice = Some("split 50% primary".into());
             }
+            (Some("term-wider"), 1) => adjust_nested_split(state, 5),
+            (Some("term-narrower"), 1) => adjust_nested_split(state, -5),
+            (Some("term-reset"), 1) => {
+                state.nested_split = 50;
+                state.notice = Some("terminal 50% of the secondary column".into());
+            }
             (Some("focus"), 1) => {
                 if let Some(notice) = pane_switch_blocked_notice(state) {
                     state.notice = Some(notice.into());
@@ -21287,7 +21359,9 @@ fn handle_command(
                     None => state.notice = Some(format!("no open tab matches \"{prefix}\"")),
                 }
             }
-            _ => state.notice = Some("pane [open <tab>|close|focus|wider|narrower|reset]".into()),
+            _ => state.notice = Some(
+                "pane [open <tab>|close|focus|wider|narrower|reset|term-wider|term-narrower|term-reset]".into(),
+            ),
         },
         "/threads" => {
             let include_archived = match (args.first().map(String::as_str), args.len()) {
@@ -22747,7 +22821,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         }
     }
     if let Overlay::Terminal { pane } = &state.overlay {
-        draw_terminal(frame, area, pane, state.notice.as_deref());
+        draw_terminal(frame, area, pane, state.notice.as_deref(), true);
         return;
     }
     if state.file_preview.is_some() {
@@ -23007,7 +23081,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         Constraint::Min(3),
         Constraint::Length(overlay_rows as u16),
         Constraint::Length(notice_rows as u16),
-        Constraint::Length(composer_rows as u16),
+        Constraint::Length(composer_rows),
         Constraint::Length(1),
     ])
     .split(area);
@@ -30761,9 +30835,11 @@ fn open_terminal_pane(
             if split {
                 state.secondary_terminal = Some(Box::new(pane));
                 state.terminal_focus = true;
-                state.notice = Some(format!(
-                    "terminal in the secondary pane | {program} | ctrl+g closes"
-                ));
+                state.notice = Some(if state.secondary_tab.is_some() {
+                    format!("terminal below the secondary thread | {program} | ctrl+g closes")
+                } else {
+                    format!("terminal in the secondary pane | {program} | ctrl+g closes")
+                });
             } else {
                 state.overlay = Overlay::Terminal {
                     pane: Box::new(pane),
@@ -33123,17 +33199,18 @@ fn draw_terminal(
     area: Rect,
     pane: &crate::terminal::TerminalPane,
     notice: Option<&str>,
+    covers_notice: bool,
 ) {
     let (cols, rows) = pane.size();
     let mut header = match pane.exit() {
         Some(exit) if exit.success() => {
-            format!("terminal | exited 0 | {cols}x{rows} | ctrl+g close")
+            format!("terminal | exited 0 | {cols}x{rows} | ctrl+b leave | ctrl+g close")
         }
         Some(exit) => format!(
-            "terminal | exited {} | {cols}x{rows} | ctrl+g close",
+            "terminal | exited {} | {cols}x{rows} | ctrl+b leave | ctrl+g close",
             exit.code
         ),
-        None => format!("terminal | running | {cols}x{rows} | ctrl+g close"),
+        None => format!("terminal | running | {cols}x{rows} | ctrl+b leave | ctrl+g close"),
     };
     if pane.lost_output() {
         header.push_str(" | output dropped and the screen was reset");
@@ -33160,8 +33237,9 @@ fn draw_terminal(
         height: 1,
         ..area
     };
-    // The pane covers the composer and the notice area, so a copy result would
-    // otherwise be invisible. The footer carries the latest notice.
+    // A full-screen pane covers the composer and the notice area, so its
+    // footer carries the latest notice. A split pane leaves the notice row
+    // visible, so it shows only its own hints instead of repeating that row.
     let hint = match pane.copy_mode() {
         Some(cursor) => {
             let position = format!(
@@ -33175,6 +33253,13 @@ fn draw_terminal(
                 format!("copy | {position} | /{query} | n next | v select | y copy | esc exit")
             } else {
                 format!("copy | {position} | / search | v select | y copy | esc exit")
+            }
+        }
+        None if !covers_notice => {
+            if pane.exit().is_some() {
+                "the child exited; ctrl+g closes this pane".to_string()
+            } else {
+                "keys go to the child, including ctrl+c | f6 copies | ctrl+b leaves".to_string()
             }
         }
         None => match notice {
@@ -33904,11 +33989,33 @@ fn draw_secondary_pane(
     area: Rect,
     spinner_frame: usize,
 ) {
+    let has_body = state.secondary_tab.is_some() || state.secondary_diff.is_some();
     if let Some(pane) = &state.secondary_terminal {
+        if has_body {
+            let split = i32::from(state.nested_split).clamp(30, 70) as u16;
+            let [top, bottom] = Layout::vertical([
+                Constraint::Percentage(split),
+                Constraint::Percentage(100 - split),
+            ])
+            .areas(area);
+            draw_secondary_body(frame, state, top, spinner_frame);
+            state.terminal_area.set((bottom.width, bottom.height));
+            draw_terminal(frame, bottom, pane, state.notice.as_deref(), false);
+            return;
+        }
         state.terminal_area.set((area.width, area.height));
-        draw_terminal(frame, area, pane, state.notice.as_deref());
+        draw_terminal(frame, area, pane, state.notice.as_deref(), false);
         return;
     }
+    draw_secondary_body(frame, state, area, spinner_frame);
+}
+
+fn draw_secondary_body(
+    frame: &mut ratatui::Frame,
+    state: &TuiState,
+    area: Rect,
+    spinner_frame: usize,
+) {
     if let Some(diff) = &state.secondary_diff {
         draw_secondary_diff(frame, state, area, diff);
         return;
@@ -35424,6 +35531,7 @@ mod tests {
             background_runs: std::collections::HashMap::new(),
             secondary_tab: None,
             pane_layouts: std::collections::HashMap::new(),
+            nested_split: 50,
             secondary_terminal: None,
             terminal_focus: false,
             file_preview: None,
@@ -64354,6 +64462,67 @@ exit 1
         assert_eq!(state.secondary_split, 80);
     }
 
+    fn nested_pane_state(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> (TuiState, String) {
+        let (mut state, _first, second) = two_thread_state(home, store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        state.secondary_terminal = Some(Box::new(
+            crate::terminal::TerminalPane::open("/bin/cat", &[], home, 80, 12).unwrap(),
+        ));
+        (state, second)
+    }
+
+    #[test]
+    fn a_nested_split_draws_the_thread_and_the_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (state, _second) = nested_pane_state(home.path(), &store);
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(text.contains("pane 2second"), "{text}");
+        assert!(text.contains("terminal |"), "{text}");
+        let (cols, rows) = state.terminal_area.get();
+        assert!(cols > 0 && rows > 0, "the nested terminal is sized: {cols}x{rows}");
+        assert!(
+            rows < 40,
+            "the terminal takes part of the secondary column, not the whole screen: {rows}"
+        );
+    }
+
+    #[test]
+    fn pane_term_commands_resize_the_secondary_column() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _second) = nested_pane_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/pane term-narrower");
+        assert_eq!(state.nested_split, 45);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("terminal 55% of the secondary column"));
+        for _ in 0..10 {
+            handle_command(&mut state, &store, &sender, "/pane term-narrower");
+        }
+        assert_eq!(state.nested_split, 30);
+        handle_command(&mut state, &store, &sender, "/pane term-reset");
+        assert_eq!(state.nested_split, 50);
+    }
+
+    #[test]
+    fn pane_term_commands_need_both_panes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/pane term-wider");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("open a secondary thread and a split terminal first"));
+    }
+
     #[test]
     fn pane_split_moves_the_secondary_boundary() {
         let home = tempfile::tempdir().unwrap();
@@ -69204,7 +69373,23 @@ exit 1
         );
         assert_eq!(
             state.notice.as_deref(),
-            Some("terminal focused | ctrl+g closes")
+            Some("terminal focused | ctrl+b leaves focus | ctrl+g closes")
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(
+            state.secondary_terminal.is_some(),
+            "the focus toggle closed the pane"
+        );
+        assert!(!state.terminal_focus, "the pane kept the keys");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("terminal stays open | ctrl+b focuses it | ctrl+g closes")
         );
     }
 

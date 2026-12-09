@@ -1521,6 +1521,12 @@ with the build step at 5 minutes 46 seconds. `file` reported
 The release workflow now builds `x86_64-apple-darwin` on `macos-15` and adds
 that target with `rustup target add` in the x86 job. The arm64 and x86_64 macOS
 jobs use the same free runner family, so this removes the slow Intel runner
-without new spend. The first tag after the change is the warm acceptance run;
-if it fails, restore `macos-15-intel` for the x86 target. The temporary
-experiment branch is deleted after the run.
+without new spend. The first tag after the change, v0.4.165 in run
+48422005685, completed in 7 minutes 45 seconds. The x86_64 macOS job took 7
+minutes 4 seconds with a cold cross-target cache and published a Mach-O x86_64
+binary; the arm64 macOS job took 3 minutes 59 seconds. The published x86_64
+archive was downloaded again, verified at SHA-256 `81127b7e...`, reported as
+`Mach-O 64-bit executable x86_64`, and ran `baton 0.4.165` under Rosetta. The
+previous release, v0.4.164 in run 48412418111, took 11 minutes 45 seconds, and
+v0.4.163 took 22 minutes 37 seconds. The temporary experiment branch is
+deleted; `macos-15-intel` remains the rollback.

@@ -302,7 +302,7 @@ pub enum Commands {
     /// Serve the local thread store over MCP stdio or HTTP for coding agents
     #[command(group(
         clap::ArgGroup::new("mcp_token")
-            .args(["token_file", "token_keychain"])
+            .args(["token_file", "token_keychain", "token_registry"])
             .multiple(false)
     ))]
     Mcp {
@@ -315,6 +315,9 @@ pub enum Commands {
         /// Keychain account containing the bearer token
         #[arg(long, value_name = "ACCOUNT", requires = "http")]
         token_keychain: Option<String>,
+        /// JSON registry of named tokens with per-token scopes and project roots (mode 0600)
+        #[arg(long, value_name = "PATH", requires = "http", conflicts_with_all = ["scope", "allow_project"])]
+        token_registry: Option<PathBuf>,
         /// Allow a non-loopback HTTP bind on a trusted overlay
         #[arg(long, requires = "http")]
         trusted_overlay: bool,
@@ -1239,6 +1242,49 @@ mod tests {
             "read",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn mcp_token_registry_is_http_only_and_excludes_single_token_settings() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-registry",
+            "tokens.json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp {
+                token_registry: Some(path),
+                ..
+            }) => assert_eq!(path, PathBuf::from("tokens.json")),
+            _ => panic!("expected the MCP token registry"),
+        }
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--token-registry",
+            "tokens.json",
+        ])
+        .is_err());
+        for extra in [
+            vec!["--token-file", "token"],
+            vec!["--scope", "read"],
+            vec!["--allow-project", "/tmp"],
+        ] {
+            let mut args = vec![
+                "baton",
+                "mcp",
+                "--http",
+                "127.0.0.1:0",
+                "--token-registry",
+                "tokens.json",
+            ];
+            args.extend(extra);
+            assert!(Cli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

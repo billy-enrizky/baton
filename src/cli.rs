@@ -132,18 +132,17 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Create a linked worktree for a GitHub issue
+    /// Create a linked worktree for a GitHub issue or a Linear issue
+    #[command(group(
+        clap::ArgGroup::new("task_issue")
+            .required(true)
+            .args(["number", "linear"])
+    ))]
     Task {
         /// Issue number on the origin repository
-        #[arg(required_unless_present = "linear", conflicts_with = "linear")]
         number: Option<u64>,
         /// Linear issue identifier, such as ENG-123
-        #[arg(
-            long,
-            value_name = "IDENTIFIER",
-            required_unless_present = "number",
-            conflicts_with = "number"
-        )]
+        #[arg(long, value_name = "IDENTIFIER")]
         linear: Option<String>,
         /// Emit a JSON object instead of lines
         #[arg(long)]

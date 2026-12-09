@@ -7611,10 +7611,43 @@ fn rate_limit_spend_line(
 }
 
 fn rate_limit_reset(resets_at: Option<i64>, now: chrono::DateTime<chrono::Utc>) -> String {
-    resets_at
-        .and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0))
-        .map(|stamp| format!(" | resets {}", crate::snooze::wake_label(stamp, now)))
-        .unwrap_or_default()
+    let Some(stamp) = resets_at.and_then(|stamp| chrono::DateTime::from_timestamp(stamp, 0)) else {
+        return String::new();
+    };
+    // A provider clock can trail the local one; never show a negative countdown.
+    let countdown = rate_limit_countdown((stamp - now).num_seconds().max(0));
+    format!(
+        " | resets {} ({countdown})",
+        crate::snooze::wake_label(stamp, now)
+    )
+}
+
+/// Human countdown for a limit reset. Days and hours are the useful units under
+/// pressure; minutes matter inside the hour.
+fn rate_limit_countdown(seconds: i64) -> String {
+    if seconds < 60 {
+        return "in under a minute".to_string();
+    }
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        return format!("in {minutes}m");
+    }
+    let hours = minutes / 60;
+    let rest = minutes % 60;
+    if hours < 24 {
+        return if rest == 0 {
+            format!("in {hours}h")
+        } else {
+            format!("in {hours}h {rest}m")
+        };
+    }
+    let days = hours / 24;
+    let rest_hours = hours % 24;
+    if rest_hours == 0 {
+        format!("in {days}d")
+    } else {
+        format!("in {days}d {rest_hours}h")
+    }
 }
 
 fn apply_archive_command(
@@ -50442,6 +50475,21 @@ exit 1
             outline.contains("spend 8000/25000 USD | 68% left"),
             "{outline}"
         );
+    }
+
+    #[test]
+    fn limit_resets_name_the_clock_and_a_countdown() {
+        assert_eq!(rate_limit_countdown(30), "in under a minute");
+        assert_eq!(rate_limit_countdown(90), "in 1m");
+        assert_eq!(rate_limit_countdown(2 * 3600 + 15 * 60), "in 2h 15m");
+        assert_eq!(rate_limit_countdown(3 * 3600), "in 3h");
+        assert_eq!(rate_limit_countdown(3 * 24 * 3600 + 4 * 3600), "in 3d 4h");
+        assert_eq!(rate_limit_countdown(-10), "in under a minute");
+        let now = chrono::DateTime::from_timestamp(1_893_456_000, 0).unwrap();
+        let label = rate_limit_reset(Some(1_893_456_000 + 2 * 3600 + 15 * 60), now);
+        assert!(label.contains("resets "), "{label}");
+        assert!(label.contains("(in 2h 15m)"), "{label}");
+        assert!(rate_limit_reset(None, now).is_empty());
     }
 
     #[test]

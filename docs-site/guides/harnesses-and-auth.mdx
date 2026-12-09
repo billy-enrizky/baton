@@ -91,7 +91,7 @@ Antigravity runs `agy acp` and appends `/v1beta`, so its base URL is the endpoin
 
 When a Codex gateway reports spend controls, `/limits` and `/status` show the USD or credit cap, used amount, remaining percent, reset, and whether the cap is reached.
 
-A Claude subscription login also supplies account limits. `/limits` reads the OAuth token Claude Code stored and calls the usage endpoint, then shows the five-hour and seven-day windows with used percent and reset; API-key billing has no subscription window.
+A Claude subscription login also supplies account limits. `/limits` reads the OAuth token Claude Code stored and calls the usage endpoint, then shows the five-hour and seven-day windows with used percent, the reset clock, and a countdown; API-key billing has no subscription window.
 
 A Grok subscription login also supplies plan usage. `/limits` reads the session in `$GROK_HOME/auth.json` and calls the CLI billing proxy, then shows the weekly credit percentage and any monthly budget.
 

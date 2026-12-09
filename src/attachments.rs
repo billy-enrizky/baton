@@ -140,13 +140,11 @@ pub fn read_image_base64(path: &Path) -> Result<(&'static str, String)> {
 /// text. The full path stays in the stored prompt for the adapter.
 /// The kind and file name of a full-line attachment marker.
 pub fn attachment_marker(line: &str) -> Option<(&'static str, String)> {
-    let (kind, rest) = if let Some(rest) = line.strip_prefix(MARKER_PREFIX) {
-        ("image", rest)
-    } else if let Some(rest) = line.strip_prefix(FILE_MARKER_PREFIX) {
-        ("file", rest)
-    } else {
-        return None;
-    };
+    let image = line.strip_prefix(MARKER_PREFIX).map(|rest| ("image", rest));
+    let file = line
+        .strip_prefix(FILE_MARKER_PREFIX)
+        .map(|rest| ("file", rest));
+    let (kind, rest) = image.or(file)?;
     let path = rest.strip_suffix(']')?.trim();
     if path.is_empty() {
         return None;

@@ -163,6 +163,7 @@ fn wait_for_health(port: u16, child: &mut Child) -> bool {
 #[test]
 fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
     let issuer = Issuer::start();
+    let second_issuer = Issuer::start();
     let port = free_port();
     let resource = format!("http://127.0.0.1:{port}/mcp");
     let home = tempfile::tempdir().unwrap();
@@ -174,6 +175,8 @@ fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
             &format!("127.0.0.1:{port}"),
             "--oauth-issuer",
             &format!("http://127.0.0.1:{}", issuer.port),
+            "--oauth-issuer",
+            &format!("http://127.0.0.1:{}", second_issuer.port),
             "--oauth-resource",
             &resource,
         ])
@@ -190,6 +193,7 @@ fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
     }
     let read = issuer.token("read", &resource, 300);
     let operate = issuer.token("operate", &resource, 300);
+    let second_read = second_issuer.token("read", &resource, 300);
 
     let (status, _, discovery) = http(
         port,
@@ -201,9 +205,15 @@ fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
     );
     assert_eq!(status, 200);
     assert_eq!(discovery["resource"], resource.as_str());
+    let servers = discovery["authorization_servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 2);
     assert_eq!(
-        discovery["authorization_servers"][0],
-        format!("http://127.0.0.1:{}", issuer.port)
+        servers[0],
+        json!(format!("http://127.0.0.1:{}", issuer.port))
+    );
+    assert_eq!(
+        servers[1],
+        json!(format!("http://127.0.0.1:{}", second_issuer.port))
     );
 
     let (status, challenge, _) = http(
@@ -228,6 +238,18 @@ fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
     );
     assert_eq!(status, 200, "{initialize}");
     assert_eq!(initialize["result"]["serverInfo"]["name"], "baton");
+    let (status, _, second_initialize) = http(
+        port,
+        "POST",
+        "/mcp",
+        Some(&second_read),
+        None,
+        Some(json!({"jsonrpc":"2.0","id":10,"method":"initialize","params":{}})),
+    );
+    assert_eq!(
+        status, 200,
+        "a token from the second issuer was refused: {second_initialize}"
+    );
     let session = initialize_session(port, &read);
     let (status, _, tools) = http(
         port,

@@ -454,6 +454,51 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
                 }
             }
         }
+        if rest.starts_with('<') {
+            if let Some(end) = rest.find('>') {
+                let inner = &rest[1..end];
+                if inner.starts_with("http://") || inner.starts_with("https://") {
+                    push_plain(&mut spans, &plain, base);
+                    plain.clear();
+                    push_plain(
+                        &mut spans,
+                        inner,
+                        base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED),
+                    );
+                    rest = &rest[end + 1..];
+                    previous = Some('>');
+                    continue;
+                }
+            }
+        }
+        if rest.starts_with("http://") || rest.starts_with("https://") {
+            let word_boundary = previous.is_none_or(|character| !character.is_alphanumeric());
+            if word_boundary {
+                let scheme_len = if rest.starts_with("https://") { 8 } else { 7 };
+                let mut end = rest
+                    .find(|character: char| {
+                        character.is_whitespace() || ")]}>\"'".contains(character)
+                    })
+                    .unwrap_or(rest.len());
+                while end > scheme_len
+                    && matches!(rest.as_bytes()[end - 1], b'.' | b',' | b';' | b':')
+                {
+                    end -= 1;
+                }
+                if end > scheme_len {
+                    push_plain(&mut spans, &plain, base);
+                    plain.clear();
+                    push_plain(
+                        &mut spans,
+                        &rest[..end],
+                        base.fg(COLORS.secondary).add_modifier(Modifier::UNDERLINED),
+                    );
+                    previous = rest[..end].chars().last();
+                    rest = &rest[end..];
+                    continue;
+                }
+            }
+        }
         if let Some(after) = rest.strip_prefix('_') {
             if let Some(end) = after.find('_') {
                 let inner = &after[..end];
@@ -1612,6 +1657,37 @@ mod tests {
         assert_eq!(rendered, "docs (https://example.com)");
         let file = text(&render("[src/main.rs](src/main.rs)", 80));
         assert_eq!(file, "src/main.rs");
+    }
+
+    #[test]
+    fn a_bare_url_is_underlined_and_keeps_its_text() {
+        let lines = render("see https://baton.openbrowser.me/docs now", 80);
+        assert_eq!(text(&lines), "see https://baton.openbrowser.me/docs now");
+        assert!(lines.iter().flat_map(|line| line.spans.iter()).any(|span| {
+            span.content.contains("https://baton.openbrowser.me/docs")
+                && span.style.fg == Some(COLORS.secondary)
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
+    }
+
+    #[test]
+    fn a_bare_url_leaves_sentence_punctuation_plain() {
+        let lines = render("visit https://example.com. then", 80);
+        assert_eq!(text(&lines), "visit https://example.com. then");
+        assert!(lines.iter().flat_map(|line| line.spans.iter()).any(|span| {
+            span.content == "https://example.com"
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
+    }
+
+    #[test]
+    fn an_angle_bracket_autolink_drops_the_brackets_and_keeps_the_style() {
+        let lines = render("<https://example.com/path> then", 80);
+        assert_eq!(text(&lines), "https://example.com/path then");
+        assert!(lines.iter().flat_map(|line| line.spans.iter()).any(|span| {
+            span.content == "https://example.com/path"
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)
+        }));
     }
 
     #[test]

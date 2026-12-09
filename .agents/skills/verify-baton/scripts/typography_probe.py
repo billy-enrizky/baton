@@ -230,6 +230,7 @@ def main() -> int:
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
         checks.append(("turn completed", wait_for_screen(master, "let answer = 42; // proof", args.timeout, transcript, args.width, args.height)))
+        wait_for_screen(master, "worked for", 5.0, transcript, args.width, args.height)
         time.sleep(1.0)
         pump(master, 0.2, transcript)
         rendered = screen_text(transcript, args.width, args.height)
@@ -343,7 +344,9 @@ def main() -> int:
             connection.close()
     except sqlite3.Error:
         assistant_messages = None
-    checks.append(("turn duration footer", "worked for 1s" in rendered))
+    checks.append(
+        ("turn duration footer", re.search(r"worked for \d+s", rendered) is not None)
+    )
     checks.append(("one stored assistant message", assistant_messages == 1))
     summary = {
         "checks": {name: ok for name, ok in checks},

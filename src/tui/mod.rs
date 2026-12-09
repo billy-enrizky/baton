@@ -162,6 +162,10 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "attach a local image to the next prompt on Codex, Claude, or an ACP harness: /image <path> | /image clear",
     ),
     (
+        "/file",
+        "attach a local file to the next prompt on an OpenCode 2 single-harness thread: /file <path> | /file clear",
+    ),
+    (
         "/effort",
         "set reasoning effort on codex or claude: /effort opens a picker or takes low|medium|high|xhigh|max|default",
     ),
@@ -1956,8 +1960,11 @@ pub struct TuiState {
     input: String,
     /// Absolute image paths staged for the next Codex prompt.
     pending_images: Vec<std::path::PathBuf>,
+    /// Absolute non-image file paths staged for the next prompt.
+    pending_files: Vec<std::path::PathBuf>,
     thread_drafts: std::collections::HashMap<String, String>,
     thread_image_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
+    thread_file_drafts: std::collections::HashMap<String, Vec<std::path::PathBuf>>,
     input_cursor: usize,
     input_layout: std::cell::RefCell<Vec<InputRow>>,
     suggestion_cache: std::cell::RefCell<Option<(SuggestionCacheKey, Vec<CommandSuggestion>)>>,
@@ -2051,6 +2058,8 @@ pub struct TuiState {
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
     files_picker_include_ignored: bool,
+    /// True while the files picker stages attachments instead of inserting a path.
+    files_picker_attach: bool,
     /// The selected file's preview, reloaded only when the selection or line
     /// target changes.
     files_picker_preview: std::cell::RefCell<Option<std::rc::Rc<FilesPickerPreview>>>,
@@ -2234,8 +2243,10 @@ pub fn run_tui(
         history,
         input: String::new(),
         pending_images: Vec::new(),
+        pending_files: Vec::new(),
         thread_drafts: std::collections::HashMap::new(),
         thread_image_drafts: std::collections::HashMap::new(),
+        thread_file_drafts: std::collections::HashMap::new(),
         input_cursor: 0,
         input_layout: std::cell::RefCell::new(Vec::new()),
         suggestion_cache: std::cell::RefCell::new(None),
@@ -2315,6 +2326,7 @@ pub fn run_tui(
         files_picker_receiver,
         files_picker_request: 0,
         files_picker_include_ignored: false,
+        files_picker_attach: false,
         files_picker_preview: std::cell::RefCell::new(None),
         registry_picker_sender,
         registry_picker_receiver,
@@ -5939,7 +5951,12 @@ fn open_file_preview(state: &mut TuiState, raw: &str) -> bool {
     }
 }
 
-fn open_files_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, args: &[String]) {
+fn open_files_picker(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    args: &[String],
+    attach: bool,
+) {
     let mut include_ignored = false;
     let mut terms = Vec::new();
     for arg in args {
@@ -5960,6 +5977,7 @@ fn open_files_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, args:
     let request = state.files_picker_request + 1;
     state.files_picker_request = request;
     state.files_picker_include_ignored = include_ignored;
+    state.files_picker_attach = attach;
     let project = crate::files::recent_project_key(&state.thread.cwd);
     let recent = store
         .lock()
@@ -6392,6 +6410,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/switch", _) => Some("switch <provider> [model]"),
         ("/model", _) => Some("model <id>"),
         ("/image", _) => Some("image <path> | clear"),
+        ("/file", _) => Some("file <path> | clear"),
         ("/term", _) => Some("term [command...]"),
         ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
         ("/mode", _) => Some("mode default|acceptEdits|bypassPermissions|plan"),
@@ -14800,6 +14819,30 @@ fn handle_key(
                         if let Some(path) = entries.get(*index).cloned() {
                             let project = crate::files::recent_project_key(&state.thread.cwd);
                             let _ = store.lock().unwrap().record_recent_file(&project, &path);
+                            if state.files_picker_attach {
+                                let resolved = resolve_move_path(&state.thread.cwd, &path);
+                                if let Err(error) =
+                                    crate::attachments::validate_file_path(&resolved)
+                                {
+                                    state.notice = Some(format!("cannot attach file: {error}"));
+                                } else if !state
+                                    .pending_files
+                                    .iter()
+                                    .any(|existing| existing == &resolved)
+                                {
+                                    if state.pending_files.len() >= 4 {
+                                        state.notice = Some("at most four files per prompt".into());
+                                    } else {
+                                        state.pending_files.push(resolved.clone());
+                                        state.notice = Some(format!(
+                                            "file attached: {} ({} staged) | /file clear",
+                                            resolved.display(),
+                                            state.pending_files.len()
+                                        ));
+                                    }
+                                }
+                                return;
+                            }
                             let target = match line {
                                 Some(line) => format!("{path}:{line}"),
                                 None => path.clone(),
@@ -16807,20 +16850,26 @@ fn dispatch_message_with_drain(
 ) {
     let mut text = text;
     if allow_commands
-        && !state.pending_images.is_empty()
+        && (!state.pending_images.is_empty() || !state.pending_files.is_empty())
         && !text.starts_with('/')
         && !text.starts_with('!')
     {
-        if !image_attachments_allowed(state) {
-            state.notice = Some(
-                IMAGE_ATTACHMENT_SUPPORT.into(),
-            );
+        if !state.pending_images.is_empty() && !image_attachments_allowed(state) {
+            state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
+            return;
+        }
+        if !state.pending_files.is_empty() && !file_attachments_allowed(state) {
+            state.notice = Some(FILE_ATTACHMENT_SUPPORT.into());
             return;
         }
         let mut marked = text.trim_end().to_string();
         for path in state.pending_images.drain(..) {
             marked.push('\n');
             marked.push_str(&crate::attachments::image_marker(&path));
+        }
+        for path in state.pending_files.drain(..) {
+            marked.push('\n');
+            marked.push_str(&crate::attachments::file_marker(&path));
         }
         text = marked;
     }
@@ -18869,6 +18918,34 @@ fn open_image_picker(state: &mut TuiState) {
     state.notice = Some("images: enter attaches, e edits a path, c clears, esc closes".into());
 }
 
+/// Non-image file parts are an OpenCode 2 feature; other harnesses get text only.
+const FILE_ATTACHMENT_SUPPORT: &str =
+    "file attachments are supported on an OpenCode 2 single-harness thread";
+
+fn file_attachments_allowed(state: &TuiState) -> bool {
+    state.thread.session_mode == SessionMode::Single
+        && state.thread.current_provider == ProviderId::OpenCode
+}
+
+fn stage_file(state: &mut TuiState, path: std::path::PathBuf) {
+    if let Err(error) = crate::attachments::validate_file_path(&path) {
+        state.notice = Some(format!("cannot attach file: {error}"));
+        return;
+    }
+    if !state.pending_files.iter().any(|existing| existing == &path) {
+        if state.pending_files.len() >= 4 {
+            state.notice = Some("at most four files per prompt".into());
+            return;
+        }
+        state.pending_files.push(path.clone());
+    }
+    state.notice = Some(format!(
+        "file attached: {} ({} staged) | /file clear",
+        path.display(),
+        state.pending_files.len()
+    ));
+}
+
 fn handle_command(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -20161,6 +20238,31 @@ fn handle_command(
                 state.pending_images.len()
             ));
         }
+        "/file" => {
+            let Some(action) = args.first().map(String::as_str) else {
+                if !file_attachments_allowed(state) {
+                    state.notice = Some(FILE_ATTACHMENT_SUPPORT.into());
+                    return;
+                }
+                open_files_picker(state, store, &[], true);
+                return;
+            };
+            if action == "clear" {
+                state.pending_files.clear();
+                state.notice = Some("files cleared".into());
+                return;
+            }
+            if args.len() > 1 {
+                state.notice = Some("/file <path> | /file clear".into());
+                return;
+            }
+            if !file_attachments_allowed(state) {
+                state.notice = Some(FILE_ATTACHMENT_SUPPORT.into());
+                return;
+            }
+            let path = resolve_move_path(&state.thread.cwd, action);
+            stage_file(state, path);
+        }
         "/model" => match args.first() {
             // A configured agent has no catalog to browse: its model comes from
             // the config entry and travels to the agent as its session model.
@@ -21310,11 +21412,11 @@ fn handle_command(
             }
         }
         "/files" => {
-            open_files_picker(state, store, &args);
+            open_files_picker(state, store, &args, false);
         }
         "/preview" => {
             if args.is_empty() {
-                open_files_picker(state, store, &[]);
+                open_files_picker(state, store, &[], false);
                 state.notice = Some("select a file, then press ctrl+p to preview".into());
             } else {
                 let raw = args.join(" ");
@@ -23251,6 +23353,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     frame,
                     chunks[2],
                     FilesPickerView {
+                        attach: state.files_picker_attach,
                         entries,
                         filtered,
                         selected: *selected,
@@ -29556,6 +29659,7 @@ struct FilesPickerPreview {
 }
 
 struct FilesPickerView<'a> {
+    attach: bool,
     entries: &'a [String],
     filtered: &'a [usize],
     selected: usize,
@@ -30264,6 +30368,7 @@ fn files_picker_preview(
 
 fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerView<'_>) {
     let FilesPickerView {
+        attach,
         entries,
         filtered,
         selected,
@@ -30329,10 +30434,15 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     } else {
         filtered.len().to_string()
     };
-    let action = if filter.is_empty() {
-        "enter insert | ctrl+p preview | ctrl+o open | esc close"
-    } else {
-        "enter insert | ctrl+p preview | ctrl+o open | esc clear | esc again close"
+    let action = match (attach, filter.is_empty()) {
+        (true, true) => "enter attach | ctrl+p preview | ctrl+o open | esc close",
+        (true, false) => {
+            "enter attach | ctrl+p preview | ctrl+o open | esc clear | esc again close"
+        }
+        (false, true) => "enter insert | ctrl+p preview | ctrl+o open | esc close",
+        (false, false) => {
+            "enter insert | ctrl+p preview | ctrl+o open | esc clear | esc again close"
+        }
     };
     let line_label = line
         .map(|line| format!(" | line {line}"))
@@ -34270,8 +34380,8 @@ impl TuiState {
                 let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
                 let display = sanitized
                     .lines()
-                    .map(|line| match crate::attachments::marker_file_name(line) {
-                        Some(name) => format!("image: {name}"),
+                    .map(|line| match crate::attachments::attachment_marker(line) {
+                        Some((kind, name)) => format!("{kind}: {name}"),
                         None => line.to_string(),
                     })
                     .collect::<Vec<_>>()
@@ -34551,6 +34661,12 @@ impl TuiState {
             self.thread_image_drafts
                 .insert(self.thread.id.clone(), self.pending_images.clone());
         }
+        if self.pending_files.is_empty() {
+            self.thread_file_drafts.remove(&self.thread.id);
+        } else {
+            self.thread_file_drafts
+                .insert(self.thread.id.clone(), self.pending_files.clone());
+        }
     }
 
     fn restore_composer(&mut self) {
@@ -34561,6 +34677,10 @@ impl TuiState {
         self.set_input(text);
         self.pending_images = self
             .thread_image_drafts
+            .remove(&self.thread.id)
+            .unwrap_or_default();
+        self.pending_files = self
+            .thread_file_drafts
             .remove(&self.thread.id)
             .unwrap_or_default();
     }
@@ -35106,8 +35226,10 @@ mod tests {
             history,
             input: String::new(),
             pending_images: Vec::new(),
+            pending_files: Vec::new(),
             thread_drafts: std::collections::HashMap::new(),
             thread_image_drafts: std::collections::HashMap::new(),
+            thread_file_drafts: std::collections::HashMap::new(),
             input_cursor: 0,
             input_layout: std::cell::RefCell::new(Vec::new()),
             suggestion_cache: std::cell::RefCell::new(None),
@@ -35187,6 +35309,7 @@ mod tests {
             files_picker_receiver,
             files_picker_request: 0,
             files_picker_include_ignored: false,
+            files_picker_attach: false,
             files_picker_preview: std::cell::RefCell::new(None),
             registry_picker_sender,
             registry_picker_receiver,
@@ -43553,6 +43676,190 @@ JSON
             .as_deref()
             .unwrap_or("")
             .contains("images cleared"));
+    }
+
+    #[test]
+    fn file_command_stages_an_opencode_attachment() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/file {}", file.display()),
+        );
+        assert_eq!(state.pending_files, vec![file]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("file attached"));
+    }
+
+    #[test]
+    fn file_command_refuses_other_harnesses() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/file {}", file.display()),
+        );
+        assert!(state.pending_files.is_empty());
+        assert!(state.notice.as_deref().unwrap_or("").contains("OpenCode 2"));
+    }
+
+    #[test]
+    fn file_clear_removes_staged_files() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/file {}", file.display()),
+        );
+        handle_command(&mut state, &store, &engine_command_sender, "/file clear");
+        assert!(state.pending_files.is_empty());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("files cleared"));
+    }
+
+    #[test]
+    fn bare_file_command_opens_the_picker_in_attach_mode() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/file");
+        assert!(matches!(state.overlay, Overlay::FilesPicker { .. }));
+        assert!(state.files_picker_attach);
+    }
+
+    #[test]
+    fn files_picker_attach_enter_stages_instead_of_inserting() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        state.files_picker_attach = true;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        state.overlay = Overlay::FilesPicker {
+            selected: 0,
+            query: String::new(),
+            entries: vec!["report.pdf".into()],
+            filtered: vec![0],
+            base_query: String::new(),
+            line: None,
+            command_line: None,
+            recent: Vec::new(),
+            truncated: false,
+            loading: false,
+            request: 1,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert_eq!(state.pending_files, vec![file]);
+        assert_eq!(state.input, "");
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn staged_files_append_markers_after_images_on_dispatch() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("shot.png");
+        let file = home.path().join("report.pdf");
+        std::fs::write(&image, b"png").unwrap();
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        state.pending_images = vec![image.clone()];
+        state.pending_files = vec![file.clone()];
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("read these".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match engine_command_receiver
+            .try_recv()
+            .expect("file prompt submits")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(
+                text,
+                format!(
+                    "read these\n{}\n{}",
+                    crate::attachments::image_marker(&image),
+                    crate::attachments::file_marker(&file)
+                )
+            ),
+            _ => panic!("expected submit"),
+        }
+        assert!(state.pending_images.is_empty());
+        assert!(state.pending_files.is_empty());
+    }
+
+    #[test]
+    fn staged_files_refuse_a_thread_that_cannot_carry_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        state.pending_files = vec![file.clone()];
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("read this".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(
+            engine_command_receiver.try_recv().is_err(),
+            "a refused attachment must not submit"
+        );
+        assert_eq!(state.pending_files, vec![file], "the staging survives");
+        assert!(state.notice.as_deref().unwrap_or("").contains("OpenCode 2"));
     }
 
     #[test]

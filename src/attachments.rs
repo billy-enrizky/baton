@@ -10,7 +10,9 @@ use base64::Engine;
 use std::path::{Path, PathBuf};
 
 pub const MARKER_PREFIX: &str = "[image: ";
+pub const FILE_MARKER_PREFIX: &str = "[file: ";
 pub const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
 pub fn is_image_path(path: &Path) -> bool {
@@ -48,6 +50,60 @@ pub fn validate_image_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_file_path(path: &Path) -> Result<()> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("cannot read file {}", path.display()))?;
+    if !metadata.is_file() {
+        bail!("file path is not a file: {}", path.display());
+    }
+    if metadata.len() == 0 {
+        bail!("file is empty: {}", path.display());
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        bail!(
+            "file is larger than 20 MiB: {} ({} bytes)",
+            path.display(),
+            metadata.len()
+        );
+    }
+    Ok(())
+}
+
+pub fn file_marker(path: &Path) -> String {
+    format!("{FILE_MARKER_PREFIX}{}]", path.display())
+}
+
+pub fn file_media_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "json" => "application/json",
+        "jsonl" => "application/x-ndjson",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "rs" => "text/x-rust",
+        "py" => "text/x-python",
+        "js" => "text/javascript",
+        "ts" => "text/typescript",
+        _ => "application/octet-stream",
+    }
+}
+
 pub fn image_marker(path: &Path) -> String {
     format!("{MARKER_PREFIX}{}]", path.display())
 }
@@ -82,19 +138,55 @@ pub fn read_image_base64(path: &Path) -> Result<(&'static str, String)> {
 
 /// The compact transcript label for one marker line, or `None` for ordinary
 /// text. The full path stays in the stored prompt for the adapter.
-pub fn marker_file_name(line: &str) -> Option<String> {
-    let rest = line.strip_prefix(MARKER_PREFIX)?;
+/// The kind and file name of a full-line attachment marker.
+pub fn attachment_marker(line: &str) -> Option<(&'static str, String)> {
+    let image = line.strip_prefix(MARKER_PREFIX).map(|rest| ("image", rest));
+    let file = line
+        .strip_prefix(FILE_MARKER_PREFIX)
+        .map(|rest| ("file", rest));
+    let (kind, rest) = image.or(file)?;
     let path = rest.strip_suffix(']')?.trim();
     if path.is_empty() {
         return None;
     }
-    Some(
+    Some((
+        kind,
         Path::new(path)
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or(path)
             .to_string(),
-    )
+    ))
+}
+
+pub fn marker_file_name(line: &str) -> Option<String> {
+    attachment_marker(line).map(|(_, name)| name)
+}
+
+/// Splits one prompt into text without file-marker lines and the file paths in
+/// marker order.
+pub fn split_file_markers(prompt: &str) -> (String, Vec<PathBuf>) {
+    let mut lines = Vec::new();
+    let mut files = Vec::new();
+    for line in prompt.lines() {
+        if let Some(rest) = line.strip_prefix(FILE_MARKER_PREFIX) {
+            if let Some(path) = rest.strip_suffix(']') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    files.push(PathBuf::from(path));
+                    continue;
+                }
+            }
+        }
+        lines.push(line);
+    }
+    (lines.join("\n").trim_end().to_string(), files)
+}
+
+pub fn has_file_markers(prompt: &str) -> bool {
+    prompt
+        .lines()
+        .any(|line| line.starts_with(FILE_MARKER_PREFIX) && line.ends_with(']'))
 }
 
 /// Splits one prompt into text without marker lines and the image paths in
@@ -146,6 +238,47 @@ mod tests {
         );
         assert_eq!(marker_file_name("inline [image: /tmp/shot.png]"), None);
         assert_eq!(marker_file_name("[image: ]"), None);
+    }
+
+    #[test]
+    fn file_markers_round_trip_and_label_the_file() {
+        let prompt = format!("read this\n{}\n", file_marker(Path::new("/tmp/report.pdf")));
+        let (text, files) = split_file_markers(&prompt);
+        assert_eq!(text, "read this");
+        assert_eq!(files, vec![PathBuf::from("/tmp/report.pdf")]);
+        assert!(has_file_markers(&prompt));
+        assert_eq!(
+            attachment_marker("[file: /tmp/report.pdf]"),
+            Some(("file", "report.pdf".to_string()))
+        );
+        assert_eq!(
+            attachment_marker("[image: /tmp/shot.png]"),
+            Some(("image", "shot.png".to_string()))
+        );
+    }
+
+    #[test]
+    fn file_validation_refuses_missing_and_empty_files() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(validate_file_path(&root.path().join("missing.pdf")).is_err());
+        let empty = root.path().join("empty.pdf");
+        std::fs::File::create(&empty).unwrap();
+        assert!(validate_file_path(&empty).is_err());
+        let text = root.path().join("note.txt");
+        std::fs::write(&text, "hello").unwrap();
+        assert!(validate_file_path(&text).is_ok());
+    }
+
+    #[test]
+    fn file_media_types_cover_common_documents() {
+        assert_eq!(file_media_type(Path::new("report.pdf")), "application/pdf");
+        assert_eq!(file_media_type(Path::new("note.txt")), "text/plain");
+        assert_eq!(file_media_type(Path::new("data.json")), "application/json");
+        assert_eq!(file_media_type(Path::new("table.csv")), "text/csv");
+        assert_eq!(
+            file_media_type(Path::new("binary.bin")),
+            "application/octet-stream"
+        );
     }
 
     #[test]

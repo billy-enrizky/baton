@@ -25,6 +25,16 @@ Type `@` and part of a path in the composer.
 
 `/files` and `/grep` use `rg` when it is installed and fall back to `git ls-files` and `git grep` inside a repository. Ctrl+O opens the selected file in `VISUAL` or `EDITOR`.
 
+## Attach a file
+
+```text
+/file
+/file report.pdf
+/file clear
+```
+
+`/file` stages a local non-image file for the next prompt on an OpenCode 2 single-harness thread. Bare `/file` opens the project file picker in attach mode, where Enter attaches the selected file instead of inserting its path. The transcript shows `file: <name>`, the marker line is stripped from the prompt text, and the adapter sends one file part with a local `file://` URI, the MIME type, and the file name. A file must exist, be non-empty, and be 20 MiB or smaller; a prompt carries at most four. Other harnesses receive text only and refuse the staging before a turn starts.
+
 ## Memory files
 
 ```text

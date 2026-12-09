@@ -18804,7 +18804,7 @@ fn start_draft_thread(
 }
 
 /// Claude and Codex accept image bytes on their single-harness turn paths.
-const IMAGE_ATTACHMENT_SUPPORT: &str = "image attachments are supported on a Codex, Claude, Grok, Cursor, Antigravity, or configured ACP single-harness thread";
+const IMAGE_ATTACHMENT_SUPPORT: &str = "image attachments are supported on a Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or configured ACP single-harness thread";
 
 fn image_attachments_allowed(state: &TuiState) -> bool {
     state.thread.session_mode == SessionMode::Single
@@ -18814,6 +18814,7 @@ fn image_attachments_allowed(state: &TuiState) -> bool {
                 | ProviderId::Claude
                 | ProviderId::Grok
                 | ProviderId::Cursor
+                | ProviderId::OpenCode
                 | ProviderId::Antigravity
         ) || state.thread.provider_key.builtin().is_none())
 }
@@ -43486,12 +43487,12 @@ JSON
     }
 
     #[test]
-    fn image_command_refuses_an_unsupported_thread() {
+    fn image_command_refuses_a_multi_harness_thread() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.thread.current_provider = ProviderId::OpenCode;
-        state.thread.session_mode = SessionMode::Single;
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Orchestrate;
         let image = home.path().join("shot.png");
         std::fs::write(&image, b"png").unwrap();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -43506,7 +43507,7 @@ JSON
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("configured ACP single-harness"));
+            .contains("single-harness"));
     }
 
     #[test]

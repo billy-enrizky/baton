@@ -1491,11 +1491,14 @@ fn main_result(started: Instant) -> Result<()> {
             }
             match http {
                 Some(addr) => {
-                    let auth = if let Some(issuer) = oauth_issuer {
+                    let auth = if !oauth_issuer.is_empty() {
                         let resource = oauth_resource.ok_or_else(|| {
                             anyhow::anyhow!("--oauth-issuer needs --oauth-resource")
                         })?;
-                        mcp::HttpAuth::OAuth { issuer, resource }
+                        mcp::HttpAuth::OAuth {
+                            issuers: oauth_issuer,
+                            resource,
+                        }
                     } else if let Some(path) = token_registry {
                         mcp::HttpAuth::Registry(path)
                     } else {

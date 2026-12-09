@@ -318,9 +318,9 @@ pub enum Commands {
         /// JSON registry of named tokens with per-token scopes and project roots (mode 0600)
         #[arg(long, value_name = "PATH", requires = "http", conflicts_with_all = ["scope", "allow_project"])]
         token_registry: Option<PathBuf>,
-        /// OAuth authorization server issuer URL; Baton validates its RS256 access tokens
-        #[arg(long, value_name = "URL", requires_all = ["http", "oauth_resource"], conflicts_with_all = ["scope", "allow_project"])]
-        oauth_issuer: Option<String>,
+        /// OAuth authorization server issuer URL; repeat to trust several servers
+        #[arg(long, value_name = "URL", action = clap::ArgAction::Append, requires_all = ["http", "oauth_resource"], conflicts_with_all = ["scope", "allow_project"])]
+        oauth_issuer: Vec<String>,
         /// Public resource URL this OAuth server represents; required with --oauth-issuer
         #[arg(long, value_name = "URL", requires_all = ["http", "oauth_issuer"])]
         oauth_resource: Option<String>,
@@ -1259,17 +1259,25 @@ mod tests {
             "127.0.0.1:0",
             "--oauth-issuer",
             "https://auth.example.com",
+            "--oauth-issuer",
+            "https://login.example.net",
             "--oauth-resource",
             "https://baton.example.com/mcp",
         ])
         .unwrap();
         match cli.command {
             Some(Commands::Mcp {
-                oauth_issuer: Some(issuer),
+                oauth_issuer: issuers,
                 oauth_resource: Some(resource),
                 ..
             }) => {
-                assert_eq!(issuer, "https://auth.example.com");
+                assert_eq!(
+                    issuers,
+                    [
+                        "https://auth.example.com".to_string(),
+                        "https://login.example.net".to_string()
+                    ]
+                );
                 assert_eq!(resource, "https://baton.example.com/mcp");
             }
             _ => panic!("expected the OAuth settings"),

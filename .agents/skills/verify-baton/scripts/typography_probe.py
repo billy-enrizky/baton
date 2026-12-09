@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import pty
+import re
 import sqlite3
 import stat
 import sys
@@ -100,6 +101,25 @@ def wait_for_screen(master, needle, timeout, transcript, width, height):
     return False
 
 
+def composer_tinted(transcript, prefix, color, length, width, height):
+    screen = Screen(width, height)
+    screen.feed(bytes(transcript).decode("utf-8", "replace"))
+    for y, line in enumerate(screen.lines()):
+        if line.startswith("│" + prefix):
+            values = [screen.cell_fg(1 + offset, y) for offset in range(length)]
+            return values == [color] * length
+    return False
+
+
+def wait_for_tint(master, transcript, prefix, color, length, width, height, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pump(master, 0.1, transcript)
+        if composer_tinted(transcript, prefix, color, length, width, height):
+            return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default="target/debug/baton")
@@ -136,6 +156,8 @@ def main() -> int:
         env["CLAUDE_CONFIG_DIR"] = str(claude)
         env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env.pop("NO_COLOR", None)
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
         os.execvpe(
@@ -158,6 +180,48 @@ def main() -> int:
     checks: list[tuple[str, bool]] = []
     try:
         assert wait_for_screen(master, "Ask anything", args.timeout, transcript, args.width, args.height), "composer"
+        for character in "/goal":
+            os.write(master, character.encode())
+            pump(master, 0.05, transcript)
+        checks.append(
+            (
+                "composer command tint",
+                wait_for_tint(
+                    master,
+                    transcript,
+                    "/goal",
+                    (240, 198, 116),
+                    5,
+                    args.width,
+                    args.height,
+                    args.timeout,
+                ),
+            )
+        )
+        for _ in range(5):
+            os.write(master, b"\x7f")
+            pump(master, 0.05, transcript)
+        for character in "@README.md":
+            os.write(master, character.encode())
+            pump(master, 0.05, transcript)
+        checks.append(
+            (
+                "composer mention tint",
+                wait_for_tint(
+                    master,
+                    transcript,
+                    "@README.md",
+                    (196, 181, 253),
+                    9,
+                    args.width,
+                    args.height,
+                    args.timeout,
+                ),
+            )
+        )
+        for _ in range(10):
+            os.write(master, b"\x7f")
+            pump(master, 0.05, transcript)
         for character in "show the formatting":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
@@ -251,6 +315,7 @@ def main() -> int:
         reap(pid, 5)
 
     (evidence / "screen.txt").write_text(screen_text(transcript, args.width, args.height))
+    (evidence / "transcript.bin").write_bytes(bytes(transcript))
     assistant_messages = None
     try:
         connection = sqlite3.connect(f"file:{home / 'baton.sqlite'}?mode=ro", uri=True)

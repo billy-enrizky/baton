@@ -709,7 +709,7 @@ chmod 600 ~/.baton/mcp-token
 baton mcp --http 127.0.0.1:8787 --token-file ~/.baton/mcp-token
 ```
 
-The endpoint is `POST /mcp`. `DELETE /mcp` ends a session. `GET /health` answers a readiness object without a token.
+The endpoint is `POST /mcp`. `DELETE /mcp` ends a session. `GET /mcp` opens a long-lived SSE stream with an initial `: connected` comment and a keep-alive every 15 seconds; it closes when the server shuts down or the client disconnects. `GET /health` answers a readiness object without a token.
 
 A successful `initialize` returns an `Mcp-Session-Id` header. Send that header on every later `POST /mcp`. A missing id gets 400. An unknown or ended id gets 404. The server keeps at most 1,024 live sessions and answers 503 when full until a session ends, expires, or the server restarts. A session expires after 30 minutes without a request. Any accepted request refreshes it. An expired id gets 404.
 

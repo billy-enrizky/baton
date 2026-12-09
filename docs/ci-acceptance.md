@@ -1475,3 +1475,13 @@ longest jobs were the library shards at 53 to 61 seconds in the most recent
 three runs, so fixed setup and queue time still push the whole run past the
 one-minute target. The crate split remains the no-spend lever and a larger
 runner remains the spend item; both stay recorded and neither is enabled.
+
+## 2026-12-09 Release-build cache
+
+The release jobs had no Cargo cache, so every tag built every dependency cold.
+The v0.4.157 release run 48343387681 took 18 minutes; the Intel macOS job was
+the tail and spent most of that time compiling dependencies. The build job now
+restores and saves a per-target `Swatinem/rust-cache` entry keyed by
+`release-<target>`, so only the Baton crate recompiles on later tags. The cache
+is saved on tag pushes only. The first tag after this change pays the cold cost
+and seeds the cache; the next tag is the warm measurement.

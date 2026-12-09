@@ -42,6 +42,7 @@ pub mod viewport;
 mod capability;
 mod diff_render;
 mod file_preview;
+mod image_preview;
 mod markdown;
 
 use viewport::wrapped_rows;
@@ -34530,31 +34531,64 @@ impl TuiState {
             if message.role == "user" {
                 last_assistant_label = None;
                 let sanitized = crate::sanitize::sanitize_terminal_text(&message.text);
-                let display = sanitized
-                    .lines()
-                    .map(|line| match crate::attachments::attachment_marker(line) {
-                        Some((kind, name)) => format!("{kind}: {name}"),
-                        None => line.to_string(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                for (line_index, line) in wrap_transcript_text(&display, width.saturating_sub(2))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let mut spans = Vec::new();
-                    if line_index == 0 {
-                        spans.push(Span::styled(
+                let body_width = width.saturating_sub(2);
+                let mut first = true;
+                for raw in sanitized.lines() {
+                    let prefix = if first { "› " } else { "  " };
+                    if let Some((kind, name)) = crate::attachments::attachment_marker(raw) {
+                        all_lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default()
+                                    .fg(COLORS.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!("{kind}: {name}"),
+                                Style::default().fg(COLORS.text),
+                            ),
+                        ]));
+                        first = false;
+                        if kind == "image" {
+                            if let Some(path) = crate::attachments::marker_path(raw) {
+                                let cells = body_width.min(26) as u32;
+                                if let Some(preview) =
+                                    image_preview::preview(&path, cells, self.monochrome)
+                                {
+                                    for line in preview.iter() {
+                                        let mut spans = vec![Span::raw("  ")];
+                                        spans.extend(line.spans.iter().cloned());
+                                        all_lines.push(Line::from(spans));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    for wrapped in wrap_transcript_text(raw, body_width) {
+                        let prefix = if first { "› " } else { "  " };
+                        all_lines.push(Line::from(vec![
+                            Span::styled(
+                                prefix,
+                                Style::default()
+                                    .fg(COLORS.accent)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(wrapped, Style::default().fg(COLORS.text)),
+                        ]));
+                        first = false;
+                    }
+                }
+                if first {
+                    all_lines.push(Line::from(vec![
+                        Span::styled(
                             "› ",
                             Style::default()
                                 .fg(COLORS.accent)
                                 .add_modifier(Modifier::BOLD),
-                        ));
-                    } else {
-                        spans.push(Span::raw("  "));
-                    }
-                    spans.push(Span::styled(line, Style::default().fg(COLORS.text)));
-                    all_lines.push(Line::from(spans));
+                        ),
+                        Span::styled(String::new(), Style::default().fg(COLORS.text)),
+                    ]));
                 }
             } else {
                 let label = assistant_label(message.provider.as_deref(), message.model.as_deref());
@@ -40430,6 +40464,51 @@ mod tests {
     }
 
     #[test]
+    fn the_transcript_draws_a_preview_under_an_image_attachment_row() {
+        let home = tempfile::tempdir().unwrap();
+        let image = home.path().join("shot.png");
+        let mut pixels = image::RgbImage::new(4, 2);
+        for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+            *pixel = if (x + y) % 2 == 0 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            };
+        }
+        pixels.save(&image).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "preview".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: None,
+            })
+            .unwrap();
+        let history = vec![MessageRow {
+            id: 1,
+            thread_id: thread.id.clone(),
+            turn: 1,
+            role: "user".into(),
+            provider: None,
+            model: None,
+            text: format!(
+                "describe this\n{}",
+                crate::attachments::image_marker(&image)
+            ),
+            created_at: String::new(),
+        }];
+        let mut state = test_state(home.path(), &store, history);
+        state.thread = thread;
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("image: shot.png"), "{text}");
+        assert!(text.contains('▀'), "the preview draws half blocks: {text}");
+    }
+
+    #[test]
     fn composer_tints_the_command_and_mentions() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -43906,9 +43985,7 @@ JSON
         let body = if write_image {
             format!("#!/bin/sh\ncp '{}' \"$1\"\n", fixture.display())
         } else {
-            "#!/bin/sh
-exit 0
-".to_string()
+            "#!/bin/sh\nexit 0\n".to_string()
         };
         std::fs::write(&script, body).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

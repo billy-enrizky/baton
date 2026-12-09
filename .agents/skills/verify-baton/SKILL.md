@@ -111,7 +111,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |
 | Codex user-input questions | `scripts/question_probe.py` | zero, fake Codex app-server |
-| Codex and Claude image attachments | `scripts/image_attachment_probe.py`, `scripts/claude_image_attachment_probe.py` | zero, fake Codex app-server and fake Claude stream; checks the picker, compact attachment row, stripped marker, Codex `localImage`, and Claude base64 `image/png` block |
+| Codex and Claude image attachments | `scripts/image_attachment_probe.py`, `scripts/claude_image_attachment_probe.py` | zero, fake Codex app-server and fake Claude stream; checks the picker, compact attachment row, inline half-block preview, stripped marker, Codex `localImage`, and Claude base64 `image/png` block |
 | Codex plan and `/plan` overlay | `scripts/plan_probe.py` | zero, fake Codex app-server |
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
 | Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py` | zero, fake hosts and temporary sockets |

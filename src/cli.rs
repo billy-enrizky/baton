@@ -106,6 +106,9 @@ pub enum Commands {
         /// Emit one JSON event per line, then the final result object
         #[arg(long, conflicts_with = "json")]
         stream_json: bool,
+        /// Stop the turn after this many seconds; 0 waits indefinitely
+        #[arg(long = "timeout", value_name = "SECONDS", default_value_t = 0)]
+        timeout_secs: u64,
         /// Do not run the reviewer after a worker follow-up commit
         #[arg(long = "no-review")]
         no_review: bool,
@@ -1800,6 +1803,20 @@ mod tests {
                 assert!(stream_json);
                 assert!(!json);
             }
+            _ => panic!("expected the exec command"),
+        }
+    }
+
+    #[test]
+    fn exec_timeout_defaults_to_waiting_and_accepts_a_limit() {
+        let cli = Cli::try_parse_from(["baton", "exec", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { timeout_secs, .. }) => assert_eq!(timeout_secs, 0),
+            _ => panic!("expected the exec command"),
+        }
+        let cli = Cli::try_parse_from(["baton", "exec", "--timeout", "900", "hi"]).unwrap();
+        match cli.command {
+            Some(Commands::Exec { timeout_secs, .. }) => assert_eq!(timeout_secs, 900),
             _ => panic!("expected the exec command"),
         }
     }

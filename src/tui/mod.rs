@@ -7441,14 +7441,12 @@ fn age_label(reported_at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
-/// The place a harness exposes plan usage when it has no account-level read
+/// The place a harness exposes plan usage when Baton has no read
 /// Baton can call. The report names it instead of telling the user to refresh
 /// a read that will never return data.
 fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
     match provider {
-        ProviderId::Claude => {
-            Some("run /usage inside Claude Code; Baton has no account-level read")
-        }
+        ProviderId::Claude => Some("sign in with `claude auth login` to read subscription limits"),
         ProviderId::Cursor => {
             Some("open the Cursor usage dashboard; cursor-agent has no usage command")
         }
@@ -50449,6 +50447,44 @@ exit 1
     }
 
     #[test]
+    fn limits_render_claude_subscription_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.rate_limits.insert(
+            ProviderId::Claude,
+            crate::types::RateLimitInfo {
+                plan_type: Some("max_20x".into()),
+                primary: Some(crate::types::RateLimitWindow {
+                    used_percent: 42,
+                    window_duration_mins: Some(300),
+                    resets_at: None,
+                }),
+                secondary: Some(crate::types::RateLimitWindow {
+                    used_percent: 17,
+                    window_duration_mins: Some(10_080),
+                    resets_at: None,
+                }),
+                credits_balance: None,
+                credits_unlimited: false,
+                windows: Vec::new(),
+                spend: None,
+                local_usage: None,
+                reported_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            },
+        );
+        state.thread.current_provider = ProviderId::Claude;
+        state.thread.provider_key = ProviderId::Claude.into();
+        let text = rate_limit_lines(&state).join("\n");
+        assert!(text.contains("claude | max_20x | reported"), "{text}");
+        assert!(text.contains("primary | 5h window | 42% used"), "{text}");
+        assert!(
+            text.contains("secondary | 168h window | 17% used"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn limits_name_why_a_harness_has_no_data() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -50458,7 +50494,7 @@ exit 1
         let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(
             text.contains(
-                "claude | no rate-limit data yet | run /usage inside Claude Code; Baton has no account-level read"
+                "claude | no rate-limit data yet | sign in with `claude auth login` to read subscription limits"
             ),
             "{text}"
         );
@@ -50497,7 +50533,7 @@ exit 1
         );
         assert!(
             report.contains(
-                "claude | no rate-limit data from this harness | run /usage inside Claude Code"
+                "claude | no rate-limit data from this harness | sign in with `claude auth login` to read subscription limits"
             ),
             "{report}"
         );

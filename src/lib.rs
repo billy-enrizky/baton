@@ -12,6 +12,7 @@ pub mod claude_usage;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
+pub mod cursor_usage;
 pub mod doctor;
 pub mod egress;
 pub mod env_file;

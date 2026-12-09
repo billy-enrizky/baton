@@ -7448,7 +7448,7 @@ fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
     match provider {
         ProviderId::Claude => Some("sign in with `claude auth login` to read subscription limits"),
         ProviderId::Cursor => {
-            Some("open the Cursor usage dashboard; cursor-agent has no usage command")
+            Some("sign in with `cursor-agent login` or the Cursor app to read plan usage")
         }
         ProviderId::Grok => Some("sign in with `grok login` to read plan usage"),
         ProviderId::OpenCode => {

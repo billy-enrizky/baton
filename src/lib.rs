@@ -21,6 +21,7 @@ pub mod frontmatter;
 pub mod git_workflow;
 pub mod grants;
 pub mod grep;
+pub mod grok_usage;
 pub mod handoff;
 pub mod harness_config;
 pub mod host;

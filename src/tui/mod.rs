@@ -7450,9 +7450,7 @@ fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
         ProviderId::Cursor => {
             Some("open the Cursor usage dashboard; cursor-agent has no usage command")
         }
-        ProviderId::Grok => {
-            Some("run /usage inside grok; its CLI cannot print plan usage to Baton")
-        }
+        ProviderId::Grok => Some("sign in with `grok login` to read plan usage"),
         ProviderId::OpenCode => {
             Some("read local opencode stats totals with /limits; no account quota is exposed")
         }
@@ -50528,7 +50526,9 @@ exit 1
         state.thread.current_provider = ProviderId::Grok;
         let report = rate_limit_lines(&state).join("\n");
         assert!(
-            report.contains("grok | no rate-limit data yet | run /usage inside grok"),
+            report.contains(
+                "grok | no rate-limit data yet | sign in with `grok login` to read plan usage"
+            ),
             "{report}"
         );
         assert!(

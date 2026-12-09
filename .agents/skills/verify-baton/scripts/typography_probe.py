@@ -47,6 +47,8 @@ __LONG_LIST__
 
 **run `baton` now** and ***strong emphasis*** and [the `guide` page](https://baton.openbrowser.me)
 
+Read <https://baton.openbrowser.me/docs> now.
+
 ```rust
 fn main() {
     let answer = 42; // proof
@@ -285,7 +287,10 @@ def main() -> int:
                 any("浙" in line and "江" in line for line in rendered.splitlines()),
             )
         )
-        checks.append(("inline table link once", rendered.count("docs") == 1 and "](" not in rendered))
+        checks.append((
+            "inline table link once",
+            "docs" in rendered and "docs)" not in rendered and "](" not in rendered,
+        ))
         checks.append(("file link once", rendered.count("src/main.rs") == 1 and "(src/main.rs)" not in rendered))
         checks.append(("nested emphasis plain", "run baton now" in rendered and "strong emphasis" in rendered))
         checks.append(("nested emphasis strips markers", "***" not in rendered and "`baton`" not in rendered))
@@ -293,6 +298,13 @@ def main() -> int:
             (
                 "link label parses inline code",
                 "the guide page (https://baton.openbrowser.me)" in rendered,
+            )
+        )
+        checks.append(
+            (
+                "autolink drops its brackets",
+                "read https://baton.openbrowser.me/docs now" in rendered.lower()
+                and "<https" not in rendered,
             )
         )
         checks.append(

@@ -15,6 +15,10 @@ Type `@` and part of a path in the composer.
 - An absolute path, or a path starting with `~/`, that names an existing file is offered as an `absolute file` and inserted unchanged. Use it for a file outside the project.
 - Ordinary text and addresses such as `a@b` never start a file search.
 
+## Paste an image
+
+Copy an image or a screenshot in any application, then press Ctrl+V in the composer or run `/image paste`. Baton reads the clipboard through the platform tool (`osascript` on macOS, `wl-paste` or `xclip` on Linux, PowerShell on Windows), writes the PNG under `$BATON_HOME/paste/`, and stages it like `/image <path>` for the next prompt. A clipboard without an image reports that in the notice. Pasted files are removed after seven days.
+
 ## Browse and search
 
 | Command | What it does |

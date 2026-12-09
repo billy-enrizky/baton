@@ -159,6 +159,21 @@ pub fn attachment_marker(line: &str) -> Option<(&'static str, String)> {
     ))
 }
 
+/// The path of a full-line attachment marker, for rendering its preview.
+pub fn marker_path(line: &str) -> Option<PathBuf> {
+    for prefix in [MARKER_PREFIX, FILE_MARKER_PREFIX] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            if let Some(path) = rest.strip_suffix(']') {
+                let path = path.trim();
+                if !path.is_empty() {
+                    return Some(PathBuf::from(path));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn marker_file_name(line: &str) -> Option<String> {
     attachment_marker(line).map(|(_, name)| name)
 }

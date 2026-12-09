@@ -316,6 +316,87 @@ def main() -> int:
             screen_text(args.width, args.height, transcript) + "\n"
         )
 
+        # With a secondary thread and a split terminal open, the terminal sits
+        # below the thread. Ctrl+B hands the keys back to the composer without
+        # closing it, so /pane can resize the secondary column.
+        os.write(master, b"/term --split\r")
+        if not wait_for_screen(
+            master,
+            "terminal below the secondary thread",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("/term --split did not open the nested terminal")
+        if not wait_for_screen(
+            master,
+            "terminal | running",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the nested terminal header did not render")
+        if not wait_for_screen(
+            master,
+            "pane 1alpha prompt",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the nested split dropped the secondary thread")
+        pump(master, 0.3, transcript)
+        (evidence / "nested-screen.txt").write_text(
+            screen_text(args.width, args.height, transcript) + "\n"
+        )
+
+        os.write(master, b"\x02")
+        if not wait_for_screen(
+            master,
+            "terminal stays open",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("ctrl+b did not return the keys to the composer")
+        os.write(master, b"/pane term-narrower\r")
+        if not wait_for_screen(
+            master,
+            "terminal 55% of the secondary column",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("/pane term-narrower did not resize the column")
+        os.write(master, b"/pane term-reset\r")
+        if not wait_for_screen(
+            master,
+            "terminal 50% of the secondary column",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("/pane term-reset did not reset the column")
+        pump(master, 0.3, transcript)
+        (evidence / "nested-resize-screen.txt").write_text(
+            screen_text(args.width, args.height, transcript) + "\n"
+        )
+        os.write(master, b"\x02")
+        if not wait_for_screen(
+            master, "terminal focused", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("ctrl+b did not focus the nested terminal")
+        os.write(master, b"\x07")
+        if not wait_for_screen(
+            master, "terminal closed", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("ctrl+g did not close the nested terminal")
+
         os.write(master, b"\x03")
         pump(master, 0.2, transcript)
         os.write(master, b"\x03")

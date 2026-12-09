@@ -266,6 +266,10 @@ def main() -> int:
                 return True
         return False
 
+    def sgr_mouse(button: int, column: int, row: int, pressed: bool) -> bytes:
+        final = "M" if pressed else "m"
+        return f"\x1b[<{button};{column + 1};{row + 1}{final}".encode()
+
     def tool_in_worker_transcript(text: str) -> bool:
         lines = text.splitlines()
         tool = next((index for index, line in enumerate(lines) if "DEEP_TOOL" in line), None)
@@ -279,6 +283,8 @@ def main() -> int:
         )
         return tool is not None and tool < orchestration
 
+    worker_tab_seen = False
+    orchestrator_tab_seen = False
     marks: dict[str, float] = {}
     metrics: dict[str, object] = {}
     try:
@@ -305,6 +311,36 @@ def main() -> int:
         (evidence / "screen-dispatched.txt").write_text(
             read_screen()
         )
+        # Worker threads join the tab strip as they start. Click the second
+        # tab (worker 1), then click the orchestrator tab to return.
+        tabs_ready = wait_until(
+            lambda text: any("2:" in line for line in text.splitlines()),
+            args.max_dispatch_ms / 1000,
+            "tabs",
+        )
+        assert tabs_ready, "the worker tab never joined the tab strip"
+        lines = read_screen().splitlines()
+        tab_row, tab_line = next(
+            (index, line) for index, line in enumerate(lines) if "2:" in line
+        )
+        worker_column = tab_line.find("2:")
+        os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
+        os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
+        worker_tab_seen = wait_for(
+            "worktrees/", args.max_dispatch_ms / 1000, "worker_tab"
+        )
+        (evidence / "screen-tab-worker.txt").write_text(read_screen())
+        lines = read_screen().splitlines()
+        tab_row, tab_line = next(
+            (index, line) for index, line in enumerate(lines) if "1:" in line
+        )
+        orchestrator_column = tab_line.find("1:")
+        os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
+        os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
+        orchestrator_tab_seen = wait_for(
+            "baton-orchestrate-repo", args.max_dispatch_ms / 1000, "orchestrator_tab"
+        )
+        (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # Open the worker picker and the worker's own thread.
         for character in "/workers":
             os.write(master, character.encode())
@@ -395,6 +431,8 @@ def main() -> int:
             if "worker_tool" in marks
             else None,
             "tool_seen": tool_seen if args.fake_codex else None,
+            "worker_tab_seen": worker_tab_seen,
+            "orchestrator_tab_seen": orchestrator_tab_seen,
             "live_seen": live_seen,
             "live_before_final": live_before_final,
             "final_seen": final_seen,
@@ -444,6 +482,8 @@ def main() -> int:
         and metrics.get("thread_row_ms") is not None
         and metrics["thread_row_ms"] <= budget
         and metrics.get("opened") is True
+        and metrics.get("worker_tab_seen") is True
+        and metrics.get("orchestrator_tab_seen") is True
         and metrics.get("final_seen") is True
     )
     if args.fake_codex:

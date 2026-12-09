@@ -135,7 +135,16 @@ pub enum Commands {
     /// Create a linked worktree for a GitHub issue
     Task {
         /// Issue number on the origin repository
-        number: u64,
+        #[arg(required_unless_present = "linear", conflicts_with = "linear")]
+        number: Option<u64>,
+        /// Linear issue identifier, such as ENG-123
+        #[arg(
+            long,
+            value_name = "IDENTIFIER",
+            required_unless_present = "number",
+            conflicts_with = "number"
+        )]
+        linear: Option<String>,
         /// Emit a JSON object instead of lines
         #[arg(long)]
         json: bool,
@@ -1250,6 +1259,30 @@ mod tests {
             _ => panic!("expected MCP project allowlist"),
         }
         assert!(Cli::try_parse_from(["baton", "mcp", "--allow-project", "/tmp"]).is_err());
+    }
+
+    #[test]
+    fn task_commands_parse_a_number_or_a_linear_identifier() {
+        let cli = Cli::try_parse_from(["baton", "task", "12"]).unwrap();
+        match cli.command {
+            Some(Commands::Task {
+                number: Some(12),
+                linear: None,
+                json: false,
+            }) => {}
+            _ => panic!("expected task 12"),
+        }
+        let cli = Cli::try_parse_from(["baton", "task", "--linear", "ENG-123", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Task {
+                number: None,
+                linear: Some(identifier),
+                json: true,
+            }) => assert_eq!(identifier, "ENG-123"),
+            _ => panic!("expected a Linear task"),
+        }
+        assert!(Cli::try_parse_from(["baton", "task"]).is_err());
+        assert!(Cli::try_parse_from(["baton", "task", "12", "--linear", "ENG-123"]).is_err());
     }
 
     #[test]

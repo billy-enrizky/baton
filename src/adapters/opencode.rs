@@ -67,6 +67,35 @@ pub struct OpenCodeAdapter {
     usage: Option<crate::opencode_usage::OpenCodeUsageProbe>,
 }
 
+/// Build the v2 prompt body. Image markers become `PromptInputFileAttachment`
+/// entries with a local `file://` URI and their real media type, so OpenCode
+/// receives the same path-based file attachment its own UI uses.
+fn prompt_body(prompt: &str) -> Result<Value> {
+    let (text, images) = crate::attachments::split_image_markers(prompt);
+    let mut prompt_value = json!({ "text": text });
+    if images.is_empty() {
+        return Ok(json!({ "prompt": prompt_value }));
+    }
+    let mut files = Vec::new();
+    for path in images {
+        crate::attachments::validate_image_path(&path)?;
+        let mime = crate::attachments::image_media_type(&path)?;
+        let absolute = path.canonicalize().unwrap_or(path);
+        let name = absolute
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("image")
+            .to_string();
+        files.push(json!({
+            "uri": format!("file://{}", absolute.display()),
+            "mime": mime,
+            "name": name,
+        }));
+    }
+    prompt_value["files"] = json!(files);
+    Ok(json!({ "prompt": prompt_value }))
+}
+
 fn parse_model_slug(slug: &str) -> Result<(String, String)> {
     match slug.split_once('/') {
         Some((provider_id, model_id)) if !provider_id.is_empty() && !model_id.is_empty() => {
@@ -912,8 +941,8 @@ impl BatonAdapter for OpenCodeAdapter {
                 let _ = self
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
                     .await;
-                // opencode >= 2 wraps the prompt text: {"prompt": {"text": ...}}.
-                let prompt_body = json!({ "prompt": { "text": input.prompt } });
+                // opencode >= 2 wraps the prompt text and accepts file parts.
+                let prompt_body = prompt_body(&input.prompt)?;
                 let admitted = self
                     .post(
                         &runtime,
@@ -936,6 +965,12 @@ impl BatonAdapter for OpenCodeAdapter {
                 }
             }
             OpenCodeVersion::V1 => {
+                if !crate::attachments::split_image_markers(&input.prompt)
+                    .1
+                    .is_empty()
+                {
+                    anyhow::bail!("opencode 2 or newer is required for image attachments");
+                }
                 let (provider_id, model_id) = parse_model_slug(&input.model)?;
                 let body = json!({
                     "model": { "providerID": provider_id, "modelID": model_id },
@@ -1146,6 +1181,42 @@ pub async fn wait_for_server_url(child_stdout: tokio::process::ChildStdout) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_body_turns_image_markers_into_file_attachments() {
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let body = prompt_body(&format!(
+            "describe this\n{}",
+            crate::attachments::image_marker(&image)
+        ))
+        .unwrap();
+        assert_eq!(body["prompt"]["text"], "describe this");
+        assert_eq!(body["prompt"]["files"][0]["mime"], "image/png");
+        assert_eq!(body["prompt"]["files"][0]["name"], "shot.png");
+        let uri = body["prompt"]["files"][0]["uri"].as_str().unwrap();
+        assert!(uri.starts_with("file://"), "{uri}");
+        assert!(uri.ends_with("/shot.png"), "{uri}");
+        assert!(!body.to_string().contains("[image: "));
+    }
+
+    #[test]
+    fn prompt_body_without_images_has_no_files_list() {
+        let body = prompt_body("hello").unwrap();
+        assert_eq!(body["prompt"]["text"], "hello");
+        assert!(body["prompt"].get("files").is_none());
+    }
+
+    #[test]
+    fn prompt_body_refuses_a_missing_image() {
+        let error = prompt_body(&crate::attachments::image_marker(std::path::Path::new(
+            "/definitely/missing/shot.png",
+        )))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("cannot read image"), "{error}");
+    }
 
     fn form() -> Value {
         json!({

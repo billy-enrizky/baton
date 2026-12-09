@@ -6038,6 +6038,19 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
     Some((start, cursor, chars[start + 1..cursor].iter().collect()))
 }
 
+fn absolute_file_mention(query: &str) -> Option<String> {
+    let expanded = if let Some(rest) = query.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest).to_string_lossy().to_string()
+    } else {
+        query.to_string()
+    };
+    let path = std::path::Path::new(&expanded);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    Some(expanded)
+}
+
 fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     if state.input.starts_with('/') || shell_mode_input(&state.input) {
         return Vec::new();
@@ -6045,10 +6058,17 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
     let Some((start, end, query)) = file_reference_token(&state.input, state.input_cursor) else {
         return Vec::new();
     };
-    if state.file_ref.entries.is_empty() {
-        return Vec::new();
-    }
     let mut suggestions: Vec<CommandSuggestion> = Vec::new();
+    if let Some(path) = absolute_file_mention(&query) {
+        suggestions.push(CommandSuggestion {
+            insert: path,
+            description: "absolute file".to_string(),
+            replace: Some((start, end)),
+        });
+    }
+    if state.file_ref.entries.is_empty() {
+        return suggestions;
+    }
     if !query.trim().is_empty() {
         for directory in crate::files::directory_candidates(
             &state.file_ref.entries,
@@ -59997,6 +60017,38 @@ exit 1
         );
         assert_eq!(state.input, "explain @src/parser/mod.rs ");
         assert_eq!(state.input_cursor, state.input.chars().count());
+    }
+
+    #[test]
+    fn absolute_file_reference_is_offered_and_inserted() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("outside.txt");
+        std::fs::write(&file, "outside").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.entries.clear();
+        state.input = format!("@{}", file.display());
+        state.input_cursor = state.input.chars().count();
+
+        let suggestions = suggestions_for(&state);
+        assert_eq!(suggestions[0].insert, file.display().to_string());
+        assert_eq!(suggestions[0].description, "absolute file");
+
+        state.suggestion_index = 0;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Tab),
+        );
+        assert_eq!(state.input, format!("@{} ", file.display()));
+    }
+
+    #[test]
+    fn relative_or_missing_paths_are_not_absolute_mentions() {
+        assert_eq!(absolute_file_mention("notes.txt"), None);
+        assert_eq!(absolute_file_mention("/definitely/missing/notes.txt"), None);
     }
 
     #[test]

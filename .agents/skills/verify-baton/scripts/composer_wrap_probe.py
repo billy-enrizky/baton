@@ -157,6 +157,20 @@ def main() -> int:
         (evidence / "wrap-screen.txt").write_text(screen + "\n")
         os.write(master, b"\x1b")
         pump(master, 0.2, transcript)
+        wide = "界" * 40
+        for character in wide:
+            os.write(master, character.encode())
+            pump(master, 0.005, transcript)
+        if not wait_for_screen(
+            master, "界", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("the wide composer line did not render")
+        wide_screen = screen_text(args.width, args.height, transcript)
+        wide_rows = [line for line in wide_screen.splitlines() if "界" in line]
+        checks.append(("wide glyphs wrap", len(wide_rows) >= 2))
+        (evidence / "wide-screen.txt").write_text(wide_screen + "\n")
+        os.write(master, b"\x1b")
+        pump(master, 0.2, transcript)
         os.write(master, b"\x03")
         pump(master, 0.2, transcript)
         os.write(master, b"\x03")

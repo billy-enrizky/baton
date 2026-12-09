@@ -166,6 +166,7 @@ fn main_result(started: Instant) -> Result<()> {
         prompt,
         json,
         stream_json,
+        timeout_secs,
         no_review,
         no_handoff,
         preview_handoff,
@@ -200,6 +201,7 @@ fn main_result(started: Instant) -> Result<()> {
             provider: cli.provider.clone(),
             model: cli.model.clone(),
             effort: cli.effort.clone(),
+            timeout: (*timeout_secs > 0).then_some(*timeout_secs),
             yolo: cli.yolo,
             full_auto: cli.full_auto,
             plan: cli.plan,
@@ -619,6 +621,7 @@ fn main_result(started: Instant) -> Result<()> {
             ssh: _,
             json,
             stream_json,
+            timeout_secs,
             no_review,
             no_handoff,
             preview_handoff,
@@ -898,11 +901,27 @@ fn main_result(started: Instant) -> Result<()> {
                 );
                 let _ = std::io::stdout().flush();
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            let deadline = (timeout_secs > 0)
+                .then(|| std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs));
             loop {
-                if std::time::Instant::now() > deadline {
-                    timed_out = true;
-                    break;
+                if let Some(deadline) = deadline {
+                    if std::time::Instant::now() > deadline {
+                        timed_out = true;
+                        let _ = engine_command_sender.send(EngineCommand::Interrupt {
+                            thread_id: thread.id.clone(),
+                        });
+                        let settle = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while std::time::Instant::now() < settle {
+                            match engine_event_receiver
+                                .recv_timeout(std::time::Duration::from_millis(100))
+                            {
+                                Ok(EngineEvent::TurnFinished { .. }) => break,
+                                Ok(_) => {}
+                                Err(_) => {}
+                            }
+                        }
+                        break;
+                    }
                 }
                 while let Ok((event_thread, event)) = turn_event_receiver.try_recv() {
                     if event_thread != thread.id {
@@ -1066,12 +1085,13 @@ fn main_result(started: Instant) -> Result<()> {
                 println!();
             }
             if timed_out {
+                let timeout_error = format!("exec timed out after {timeout_secs}s");
                 let mut value = exec_events::result_json(&exec_events::ExecResult {
                     thread_id: &thread.id,
                     effort: requested_effort.as_deref(),
                     ok: false,
                     phase: "unverified",
-                    error: Some("exec timed out after 300s"),
+                    error: Some(timeout_error.as_str()),
                     text: "",
                     worker_followup: None,
                     review: None,
@@ -1083,7 +1103,7 @@ fn main_result(started: Instant) -> Result<()> {
                 } else if json {
                     println!("{}", serde_json::to_string_pretty(&value)?);
                 } else {
-                    eprintln!("exec timed out after 300s");
+                    eprintln!("{timeout_error}");
                 }
                 std::process::exit(1);
             }

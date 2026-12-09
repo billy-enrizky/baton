@@ -1446,6 +1446,7 @@ fn main_result(started: Instant) -> Result<()> {
             http,
             token_file,
             token_keychain,
+            token_registry,
             trusted_overlay,
             tls_cert,
             tls_key,
@@ -1488,20 +1489,27 @@ fn main_result(started: Instant) -> Result<()> {
             }
             match http {
                 Some(addr) => {
-                    let token_source = match (token_file, token_keychain) {
-                        (Some(path), None) => mcp::TokenSource::File(path),
-                        (None, Some(account)) => {
-                            let keychain = keychain::Keychain::system().ok_or_else(|| {
-                                anyhow::anyhow!("no OS keychain is available; use --token-file")
-                            })?;
-                            mcp::TokenSource::Keychain { keychain, account }
-                        }
-                        _ => anyhow::bail!("--http needs --token-file or --token-keychain"),
+                    let auth = if let Some(path) = token_registry {
+                        mcp::HttpAuth::Registry(path)
+                    } else {
+                        let token_source = match (token_file, token_keychain) {
+                            (Some(path), None) => mcp::TokenSource::File(path),
+                            (None, Some(account)) => {
+                                let keychain = keychain::Keychain::system().ok_or_else(|| {
+                                    anyhow::anyhow!("no OS keychain is available; use --token-file")
+                                })?;
+                                mcp::TokenSource::Keychain { keychain, account }
+                            }
+                            _ => anyhow::bail!(
+                                "--http needs --token-file, --token-keychain, or --token-registry"
+                            ),
+                        };
+                        mcp::HttpAuth::Single(token_source)
                     };
                     mcp::run_http(
                         server,
                         &addr,
-                        token_source,
+                        auth,
                         trusted_overlay,
                         tls_cert.as_deref().zip(tls_key.as_deref()),
                     )

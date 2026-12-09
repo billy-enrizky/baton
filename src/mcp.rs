@@ -3,8 +3,10 @@
 //! orchestration start over stdio, and orchestration settle. `--read-only`
 //! hides those mutating tools and refuses queue clear.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -223,7 +225,7 @@ impl McpServer {
         }
     }
 
-    fn require_thread_project(&self, thread: &ThreadRow) -> Result<()> {
+    fn require_thread_project(&self, thread: &ThreadRow, projects: &[String]) -> Result<()> {
         let cwd = std::path::Path::new(&thread.cwd);
         // A thread created with a relative -C path stores it verbatim, so it
         // must resolve against this server's start directory, not the MCP
@@ -233,7 +235,7 @@ impl McpServer {
         } else {
             self.cwd.join(cwd)
         };
-        if crate::grants::allows_project(&self.allowed_projects, &resolved) {
+        if crate::grants::allows_project(projects, &resolved) {
             return Ok(());
         }
         anyhow::bail!(
@@ -260,6 +262,14 @@ impl McpServer {
     }
 
     pub fn handle(&self, frame: Value) -> Option<Value> {
+        self.handle_with(frame, None)
+    }
+
+    /// Handles one frame under a registry grant when the HTTP request carried
+    /// one, otherwise under the server-wide scope.
+    pub fn handle_with(&self, frame: Value, grant: Option<&TokenGrant>) -> Option<Value> {
+        let scope = self.effective_scope(grant);
+        let projects = self.effective_projects(grant);
         let id = frame.get("id").cloned()?;
         let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
         let params = frame.get("params").cloned().unwrap_or(Value::Null);
@@ -274,13 +284,13 @@ impl McpServer {
                     instructions.push_str(
                         " baton_orchestration_start is available only over stdio. baton_orchestration_wait runs outside the HTTP server lock, so other tools keep answering while it waits.",
                     );
-                    if !self.allowed_projects.is_empty() {
+                    if !projects.is_empty() {
                         instructions.push_str(&format!(
                             " This HTTP token is limited to {} project root(s).",
-                            self.allowed_projects.len()
+                            projects.len()
                         ));
                     }
-                    match self.scope {
+                    match scope {
                         Some(McpScope::Read) => instructions.push_str(
                             " This HTTP token allows read scope; baton_fork, baton_send, queue clear, and baton_orchestration_settle are blocked.",
                         ),
@@ -330,16 +340,16 @@ impl McpServer {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": self.visible_tools() })),
+            "tools/list" => Ok(json!({ "tools": self.visible_tools(scope) })),
             "tools/call" => {
-                if let Some(reason) = self.refusal_reason(&params) {
+                if let Some(reason) = self.refusal_reason(&params, scope) {
                     return Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32003, "message": reason }
                     }));
                 }
-                self.call_tool(&params)
+                self.call_tool(&params, scope, projects)
             }
             _ => {
                 return Some(json!({
@@ -359,16 +369,26 @@ impl McpServer {
         })
     }
 
-    fn refusal_reason(&self, params: &Value) -> Option<String> {
+    fn effective_scope(&self, grant: Option<&TokenGrant>) -> Option<McpScope> {
+        grant.map(|grant| grant.scope).or(self.scope)
+    }
+
+    fn effective_projects<'a>(&'a self, grant: Option<&'a TokenGrant>) -> &'a [String] {
+        grant
+            .map(|grant| grant.projects.as_slice())
+            .unwrap_or(&self.allowed_projects)
+    }
+
+    fn refusal_reason(&self, params: &Value, scope: Option<McpScope>) -> Option<String> {
         let name = params.get("name").and_then(Value::as_str)?;
         if let Some(allowed) = &self.allowed_tools {
             if !allowed.contains(name) {
                 return Some(format!("MCP server does not allow {name}"));
             }
         }
-        if !scope_allows(self.scope, name, params) {
+        if !scope_allows(scope, name, params) {
             let required = required_scope(name, params);
-            let allowed = self.scope.map(McpScope::as_str).unwrap_or("all");
+            let allowed = scope.map(McpScope::as_str).unwrap_or("all");
             return Some(format!(
                 "{allowed} scope refuses {name}; it requires {} scope",
                 required.as_str()
@@ -404,7 +424,7 @@ impl McpServer {
         None
     }
 
-    fn visible_tools(&self) -> Vec<Value> {
+    fn visible_tools(&self, scope: Option<McpScope>) -> Vec<Value> {
         let mut tools = tool_descriptors(self.access);
         if self.transport == McpTransport::Http {
             tools.retain(|tool| tool["name"] != "baton_orchestration_start");
@@ -419,12 +439,18 @@ impl McpServer {
         tools.retain(|tool| {
             tool.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| scope_allows(self.scope, name, &json!({})))
+                .is_some_and(|name| scope_allows(scope, name, &json!({})))
         });
         tools
     }
 
-    fn call_tool(&self, params: &Value) -> Result<Value> {
+    fn call_tool(
+        &self,
+        params: &Value,
+        scope: Option<McpScope>,
+        projects: &[String],
+    ) -> Result<Value> {
+        let _ = scope;
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -433,7 +459,7 @@ impl McpServer {
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        match self.tool_value(name, &arguments) {
+        match self.tool_value(name, &arguments, projects) {
             Ok(value) => Ok(tool_content(&value, false)),
             Err(error) => Ok(tool_content(&json!({ "error": error.to_string() }), true)),
         }
@@ -850,7 +876,7 @@ impl McpServer {
         Ok(Some(canonical))
     }
 
-    fn tool_value(&self, name: &str, arguments: &Value) -> Result<Value> {
+    fn tool_value(&self, name: &str, arguments: &Value, projects: &[String]) -> Result<Value> {
         match name {
             "baton_status" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
@@ -981,7 +1007,7 @@ impl McpServer {
                     .and_then(Value::as_bool)
                     .unwrap_or(false)
                 {
-                    self.require_thread_project(&thread)?;
+                    self.require_thread_project(&thread, projects)?;
                     let audit = self.mutation_audit(
                         &thread.id,
                         crate::audit::AuditAction::QueueClear,
@@ -1010,7 +1036,7 @@ impl McpServer {
             }
             "baton_send" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
-                self.require_thread_project(&thread)?;
+                self.require_thread_project(&thread, projects)?;
                 if let Some(policy) = crate::policy::load()? {
                     if let Some(reason) = policy.provider_denial(&thread.provider_key) {
                         anyhow::bail!("{reason}");
@@ -1292,7 +1318,7 @@ impl McpServer {
             }
             "baton_fork" => {
                 let thread = self.resolve_thread(argument_thread(arguments))?;
-                self.require_thread_project(&thread)?;
+                self.require_thread_project(&thread, projects)?;
                 let turn = arguments.get("turn").and_then(Value::as_i64);
                 let title = arguments
                     .get("title")
@@ -1955,6 +1981,129 @@ fn validate_token(value: &str) -> Result<String> {
     Ok(token.to_string())
 }
 
+const MAX_TOKEN_REGISTRY_TOKENS: usize = 64;
+const MAX_TOKEN_REGISTRY_BYTES: u64 = 256 * 1024;
+
+/// One registry entry. The secret is never stored: the registry keeps the
+/// SHA-256 of each token, so the file is not itself a credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TokenGrant {
+    pub label: String,
+    pub scope: McpScope,
+    /// Canonical project roots; empty allows every project.
+    pub projects: Vec<String>,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenRegistryFile {
+    tokens: Vec<TokenRegistryEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenRegistryEntry {
+    label: String,
+    sha256: String,
+    scope: Option<String>,
+    #[serde(default)]
+    projects: Vec<PathBuf>,
+}
+
+/// Several named tokens for one HTTP server, each with its own scope and
+/// project allowlist. Removing a token and sending SIGHUP revokes it.
+#[derive(Clone, Debug, Default)]
+pub struct TokenRegistry {
+    grants: Vec<TokenGrant>,
+}
+
+impl TokenRegistry {
+    pub fn read(path: &Path) -> Result<Self> {
+        let raw = read_regular_file(path, "token registry", true)?;
+        if raw.len() as u64 > MAX_TOKEN_REGISTRY_BYTES {
+            bail!("token registry is larger than 256 KiB");
+        }
+        let parsed: TokenRegistryFile = serde_json::from_slice(&raw)
+            .with_context(|| format!("token registry {} is not valid JSON", path.display()))?;
+        if parsed.tokens.is_empty() {
+            bail!("token registry needs at least one token");
+        }
+        if parsed.tokens.len() > MAX_TOKEN_REGISTRY_TOKENS {
+            bail!("token registry holds at most {MAX_TOKEN_REGISTRY_TOKENS} tokens");
+        }
+        let mut grants = Vec::with_capacity(parsed.tokens.len());
+        let mut labels = BTreeSet::new();
+        let mut digests = BTreeSet::new();
+        for entry in parsed.tokens {
+            let label = entry.label.trim().to_string();
+            if label.is_empty() || label.len() > 64 || label.chars().any(char::is_control) {
+                bail!("token registry label must be 1 to 64 printable characters");
+            }
+            if !labels.insert(label.clone()) {
+                bail!("token registry repeats label {label}");
+            }
+            let digest = parse_token_digest(&entry.sha256)?;
+            if !digests.insert(digest) {
+                bail!("token registry repeats a token digest");
+            }
+            let scope = entry
+                .scope
+                .as_deref()
+                .and_then(McpScope::parse)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "token registry entry {label} needs scope read, operate, or admin"
+                    )
+                })?;
+            let projects = if entry.projects.is_empty() {
+                Vec::new()
+            } else {
+                canonical_projects(entry.projects)?
+            };
+            grants.push(TokenGrant {
+                label,
+                scope,
+                projects,
+                digest,
+            });
+        }
+        Ok(Self { grants })
+    }
+
+    /// Returns the grant whose digest matches, without leaking which entry
+    /// matched through an early exit.
+    pub fn authorize(&self, token: &str) -> Option<TokenGrant> {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let mut found = None;
+        for grant in &self.grants {
+            if constant_time_eq(&digest, &grant.digest) {
+                found = Some(grant.clone());
+            }
+        }
+        found
+    }
+
+    pub fn len(&self) -> usize {
+        self.grants.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.grants.is_empty()
+    }
+}
+
+fn parse_token_digest(raw: &str) -> Result<[u8; 32]> {
+    let text = raw.trim();
+    if text.len() != 64 || !text.chars().all(|value| value.is_ascii_hexdigit()) {
+        bail!("token registry sha256 must be 64 hex characters");
+    }
+    let mut digest = [0u8; 32];
+    for (index, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16)
+            .map_err(|_| anyhow::anyhow!("token registry sha256 is not valid hex"))?;
+    }
+    Ok(digest)
+}
+
 /// Where the MCP HTTP bearer token lives. A file is the portable default; a
 /// keychain account avoids a plaintext token on disk.
 #[derive(Debug, Clone)]
@@ -1978,12 +2127,6 @@ impl TokenSource {
             }
         }
     }
-}
-
-fn reload_token(current: &RwLock<String>, source: &TokenSource) -> Result<()> {
-    let token = source.read()?;
-    *current.write().expect("MCP token lock poisoned") = token;
-    Ok(())
 }
 
 /// Load a PEM certificate chain and a private PKCS#8 key for HTTPS.
@@ -2011,16 +2154,40 @@ fn check_http_bind(addr: std::net::IpAddr, trusted_overlay: bool, encrypted: boo
     Ok(())
 }
 
+/// The HTTP credential source: one token or a registry of scoped tokens.
+pub enum HttpAuth {
+    Single(TokenSource),
+    Registry(PathBuf),
+}
+
+impl HttpAuth {
+    fn load(&self) -> Result<AuthSnapshot> {
+        match self {
+            Self::Single(source) => Ok(AuthSnapshot::Single(source.read()?)),
+            Self::Registry(path) => {
+                Ok(AuthSnapshot::Registry(Arc::new(TokenRegistry::read(path)?)))
+            }
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Single(_) => "bearer token",
+            Self::Registry(_) => "token registry",
+        }
+    }
+}
+
 pub fn run_http(
     server: McpServer,
     addr: &str,
-    token_source: TokenSource,
+    auth_source: HttpAuth,
     trusted_overlay: bool,
     tls: Option<(&Path, &Path)>,
 ) -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let server = server.with_http().with_shutdown(shutdown.clone());
-    let token = Arc::new(RwLock::new(token_source.read()?));
+    let auth = Arc::new(RwLock::new(auth_source.load()?));
     let tls_acceptor = tls
         .map(|(cert_path, key_path)| {
             let identity = read_tls_identity(cert_path, key_path)?;
@@ -2076,34 +2243,36 @@ pub fn run_http(
                     break;
                 }
                 _ = reload_signal => {
-                    match reload_token(&token, &token_source) {
-                        Ok(()) => eprintln!("baton: reloaded the MCP bearer token"),
+                    match auth_source.load() {
+                        Ok(next) => {
+                            *auth.write().expect("MCP auth lock poisoned") = next;
+                            eprintln!("baton: reloaded the MCP {}", auth_source.label());
+                        }
                         Err(error) => eprintln!(
-                            "baton: MCP token reload failed: {error}; keeping the current token"
+                            "baton: MCP {} reload failed: {error}; keeping the current set",
+                            auth_source.label()
                         ),
                     }
                 }
                 accepted = listener.accept() => {
                     let (stream, _) = accepted.context("accept MCP HTTP connection")?;
                     let server = server.clone();
-                    let token = Arc::new(
-                        token
-                            .read()
-                            .expect("MCP token lock poisoned")
-                            .clone(),
-                    );
+                    let auth = auth
+                        .read()
+                        .expect("MCP auth lock poisoned")
+                        .clone();
                     let tls_acceptor = tls_acceptor.clone();
                     let sessions = sessions.clone();
                     tokio::spawn(async move {
                         let result = match tls_acceptor {
                             Some(acceptor) => match acceptor.accept(stream).await {
                                 Ok(stream) => {
-                                    serve_http_connection(stream, server, token, sessions).await
+                                    serve_http_connection(stream, server, auth, sessions).await
                                 }
                                 Err(error) => Err(anyhow::Error::new(error)
                                     .context("MCP TLS handshake")),
                             },
-                            None => serve_http_connection(stream, server, token, sessions).await,
+                            None => serve_http_connection(stream, server, auth, sessions).await,
                         };
                         if let Err(error) = result {
                             eprintln!("baton: MCP HTTP connection: {error}");
@@ -2124,7 +2293,11 @@ fn is_http_wait_call(frame: &Value) -> bool {
 
 /// A blocking wait over HTTP runs on a worker thread with its own read-only
 /// store handle, so the shared server mutex is free for every other tool.
-async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Result<Option<Value>> {
+async fn handle_http_wait(
+    server: &Arc<Mutex<McpServer>>,
+    frame: Value,
+    grant: Option<&TokenGrant>,
+) -> Result<Option<Value>> {
     let id = frame.get("id").cloned().unwrap_or(Value::Null);
     let params = frame.get("params").cloned().unwrap_or(Value::Null);
     let (store_path, cwd, refusal, shutdown, waits) = {
@@ -2134,7 +2307,7 @@ async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Resul
         (
             guard.store_path.clone(),
             guard.cwd.clone(),
-            guard.refusal_reason(&params),
+            guard.refusal_reason(&params, guard.effective_scope(grant)),
             guard.shutdown.clone(),
             guard.http_waits.clone(),
         )
@@ -2189,10 +2362,36 @@ async fn handle_http_wait(server: &Arc<Mutex<McpServer>>, frame: Value) -> Resul
     }))
 }
 
+/// A per-connection snapshot of the HTTP credentials. A SIGHUP replacement
+/// applies to new connections; an in-flight request keeps the set it started
+/// with.
+#[derive(Clone, Debug)]
+enum AuthSnapshot {
+    Single(String),
+    Registry(Arc<TokenRegistry>),
+}
+
+enum Authorized {
+    Single,
+    Grant(TokenGrant),
+}
+
+impl AuthSnapshot {
+    fn authorize(&self, header: Option<&str>) -> Option<Authorized> {
+        match self {
+            Self::Single(token) => bearer_authorized(header, token).then_some(Authorized::Single),
+            Self::Registry(registry) => {
+                let token = bearer_value(header)?;
+                registry.authorize(token).map(Authorized::Grant)
+            }
+        }
+    }
+}
+
 async fn serve_http_connection<S>(
     stream: S,
     server: Arc<Mutex<McpServer>>,
-    token: Arc<String>,
+    auth: AuthSnapshot,
     sessions: HttpSessions,
 ) -> Result<()>
 where
@@ -2303,7 +2502,7 @@ where
     }
 
     if method == "GET" && path == "/mcp" {
-        if !bearer_authorized(authorization.as_deref(), token.as_str()) {
+        if auth.authorize(authorization.as_deref()).is_none() {
             let body = json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -2397,7 +2596,13 @@ where
         .await;
     }
 
-    if !bearer_authorized(authorization.as_deref(), token.as_str()) {
+    let Some(authorized) = auth.authorize(authorization.as_deref()) else {
+        // Drain a bounded body before closing so the client reads the 401
+        // instead of a connection reset.
+        if let Some(length) = content_length.filter(|length| *length <= MAX_HTTP_BODY_BYTES) {
+            let mut discard = vec![0u8; length];
+            let _ = reader.read_exact(&mut discard).await;
+        }
         let body = json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -2412,7 +2617,11 @@ where
         write.write_all(body.as_bytes()).await?;
         write.flush().await?;
         return Ok(());
-    }
+    };
+    let grant = match authorized {
+        Authorized::Single => None,
+        Authorized::Grant(grant) => Some(grant),
+    };
 
     if let Some(session) = mcp_session.as_deref() {
         if !valid_http_session_id(session) {
@@ -2530,12 +2739,12 @@ where
     }
     let format = HttpFormat::negotiate(accept.as_deref());
     let response = if is_http_wait_call(&frame) {
-        handle_http_wait(&server, frame).await?
+        handle_http_wait(&server, frame, grant.as_ref()).await?
     } else {
         server
             .lock()
             .map_err(|_| anyhow::anyhow!("MCP server lock poisoned"))?
-            .handle(frame)
+            .handle_with(frame, grant.as_ref())
     };
     match response {
         Some(response) => {
@@ -2627,13 +2836,18 @@ impl HttpFormat {
     }
 }
 
-fn bearer_authorized(authorization: Option<&str>, token: &str) -> bool {
+fn bearer_value(authorization: Option<&str>) -> Option<&str> {
     let provided = authorization
         .and_then(|header| header.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
         .map(|(_, value)| value.trim())
         .unwrap_or_default();
-    constant_time_eq(provided.as_bytes(), token.as_bytes())
+    (!provided.is_empty()).then_some(provided)
+}
+
+fn bearer_authorized(authorization: Option<&str>, token: &str) -> bool {
+    bearer_value(authorization)
+        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), token.as_bytes()))
 }
 
 fn valid_http_session_id(session: &str) -> bool {
@@ -2887,7 +3101,11 @@ mod tests {
         let path = dir.path().join("state.sqlite");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&cwd).unwrap();
-        let server = McpServer::new(BatonStore::open(&path).unwrap(), dir.path().to_path_buf(), cwd);
+        let server = McpServer::new(
+            BatonStore::open(&path).unwrap(),
+            dir.path().to_path_buf(),
+            cwd,
+        );
         seed_running_orchestration(&server);
 
         let timed = tool_json(
@@ -3373,7 +3591,7 @@ mod tests {
         let (http_server, _root) = start_server();
         let http = http_server.with_http();
         let names = http
-            .visible_tools()
+            .visible_tools(http.scope)
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
             .collect::<Vec<_>>();
@@ -3392,7 +3610,7 @@ mod tests {
         let (server, _root) = start_server();
         let read = server.with_http().with_scope(Some(McpScope::Read));
         let read_names = read
-            .visible_tools()
+            .visible_tools(read.scope)
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
@@ -3432,7 +3650,7 @@ mod tests {
         let (server, _root) = start_server();
         let operate = server.with_http().with_scope(Some(McpScope::Operate));
         let operate_names = operate
-            .visible_tools()
+            .visible_tools(operate.scope)
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
@@ -3473,7 +3691,7 @@ mod tests {
         let (server, _root) = start_server();
         let admin = server.with_http().with_scope(Some(McpScope::Admin));
         let admin_names = admin
-            .visible_tools()
+            .visible_tools(admin.scope)
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_string))
             .collect::<Vec<_>>();
@@ -3623,7 +3841,7 @@ mod tests {
         );
         assert_eq!(response["error"]["code"], -32003);
         assert!(http
-            .visible_tools()
+            .visible_tools(http.scope)
             .iter()
             .all(|tool| tool["name"] != "baton_orchestration_start"));
 
@@ -3637,7 +3855,7 @@ mod tests {
         );
         assert_eq!(response["error"]["code"], -32003);
         assert!(read_only
-            .visible_tools()
+            .visible_tools(read_only.scope)
             .iter()
             .all(|tool| tool["name"] != "baton_orchestration_start"));
         assert!(read_only.store.list_audit_events(10).unwrap().is_empty());
@@ -4161,7 +4379,7 @@ mod tests {
             serve_http_connection(
                 stream,
                 server,
-                Arc::new(expected_token),
+                AuthSnapshot::Single(expected_token),
                 Arc::new(Mutex::new(HashMap::new())),
             )
             .await
@@ -4244,14 +4462,20 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let current = RwLock::new("b".repeat(64));
-        reload_token(&current, &TokenSource::File(path.clone())).unwrap();
-        assert_eq!(*current.read().unwrap(), token);
+        let auth = HttpAuth::Single(TokenSource::File(path.clone()));
+        let loaded = auth.load().unwrap();
+        let AuthSnapshot::Single(current) = &loaded else {
+            panic!("expected a single-token snapshot");
+        };
+        assert_eq!(current, &token);
 
         std::fs::write(&path, "short").unwrap();
-        let error = reload_token(&current, &TokenSource::File(path.clone())).unwrap_err();
+        let error = auth.load().unwrap_err();
         assert!(error.to_string().contains("32 to 512"), "{error}");
-        assert_eq!(*current.read().unwrap(), token);
+        let AuthSnapshot::Single(current) = &loaded else {
+            panic!("expected a single-token snapshot");
+        };
+        assert_eq!(current, &token);
     }
 
     async fn http_request(
@@ -4261,8 +4485,8 @@ mod tests {
         request: &str,
     ) -> String {
         let (mut client, server_side) = tokio::io::duplex(16 * 1024);
-        let token = Arc::new(token.to_string());
-        let handle = tokio::spawn(serve_http_connection(server_side, server, token, sessions));
+        let auth = AuthSnapshot::Single(token.to_string());
+        let handle = tokio::spawn(serve_http_connection(server_side, server, auth, sessions));
         client.write_all(request.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         client.read_to_end(&mut response).await.unwrap();
@@ -4397,7 +4621,7 @@ mod tests {
         let handle = tokio::spawn(serve_http_connection(
             server_side,
             server.clone(),
-            Arc::new(token.clone()),
+            AuthSnapshot::Single(token.clone()),
             Arc::new(Mutex::new(HashMap::new())),
         ));
         client
@@ -5266,6 +5490,164 @@ mod tests {
             server.store.list_queued_messages(&thread_id).unwrap().len(),
             2
         );
+    }
+
+    fn write_registry(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("tokens.json");
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn digest(token: &str) -> String {
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    }
+
+    #[test]
+    fn token_registry_reads_scopes_and_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let body = format!(
+            r#"{{"tokens":[
+                {{"label":"dashboard","sha256":"{}","scope":"read"}},
+                {{"label":"agent","sha256":"{}","scope":"operate","projects":["{}"]}}
+            ]}}"#,
+            digest("read-token-000000000000000000000000"),
+            digest("operate-token-00000000000000000000000"),
+            inside.display()
+        );
+        let registry = TokenRegistry::read(&write_registry(dir.path(), &body)).unwrap();
+        assert_eq!(registry.len(), 2);
+        let read = registry
+            .authorize("read-token-000000000000000000000000")
+            .unwrap();
+        assert_eq!(read.label, "dashboard");
+        assert_eq!(read.scope, McpScope::Read);
+        assert!(read.projects.is_empty());
+        let operate = registry
+            .authorize("operate-token-00000000000000000000000")
+            .unwrap();
+        assert_eq!(operate.scope, McpScope::Operate);
+        assert_eq!(
+            operate.projects,
+            vec![inside.canonicalize().unwrap().to_string_lossy().to_string()]
+        );
+        assert!(registry.authorize("other-token").is_none());
+    }
+
+    #[test]
+    fn token_registry_refuses_duplicate_labels_and_digests() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = digest("same-token-00000000000000000000000000");
+        let duplicate_label = format!(
+            r#"{{"tokens":[{{"label":"same","sha256":"{one}","scope":"read"}},{{"label":"same","sha256":"{}","scope":"read"}}]}}"#,
+            digest("other-token-0000000000000000000000000")
+        );
+        let error = TokenRegistry::read(&write_registry(dir.path(), &duplicate_label))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("repeats label"), "{error}");
+        let duplicate_digest = format!(
+            r#"{{"tokens":[{{"label":"one","sha256":"{one}","scope":"read"}},{{"label":"two","sha256":"{one}","scope":"operate"}}]}}"#
+        );
+        let error = TokenRegistry::read(&write_registry(dir.path(), &duplicate_digest))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("repeats a token digest"), "{error}");
+    }
+
+    #[test]
+    fn token_registry_requires_a_scope_and_a_hex_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_scope = format!(
+            r#"{{"tokens":[{{"label":"one","sha256":"{}"}}]}}"#,
+            digest("token-000000000000000000000000000000")
+        );
+        let error = TokenRegistry::read(&write_registry(dir.path(), &missing_scope))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("needs scope"), "{error}");
+        let short = r#"{"tokens":[{"label":"one","sha256":"abcd","scope":"read"}]}"#;
+        let error = TokenRegistry::read(&write_registry(dir.path(), short))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("64 hex characters"), "{error}");
+    }
+
+    fn grant(label: &str, scope: McpScope, projects: Vec<String>) -> TokenGrant {
+        TokenGrant {
+            label: label.to_string(),
+            scope,
+            projects,
+            digest: [0u8; 32],
+        }
+    }
+
+    #[test]
+    fn a_read_grant_hides_and_refuses_mutations() {
+        let server = server();
+        let read = grant("dashboard", McpScope::Read, Vec::new());
+        let listed = server
+            .handle_with(
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+                Some(&read),
+            )
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"baton_fork"), "{names:?}");
+        let call = server
+            .handle_with(
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"baton_fork","arguments":{"thread":"x"}}}),
+                Some(&read),
+            )
+            .unwrap();
+        assert_eq!(call["error"]["code"], -32003);
+        let operate = grant("agent", McpScope::Operate, Vec::new());
+        let listed = server
+            .handle_with(
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
+                Some(&operate),
+            )
+            .unwrap();
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"baton_fork"), "{names:?}");
+        assert!(!names.contains(&"baton_orchestration_settle"), "{names:?}");
+    }
+
+    #[test]
+    fn a_grant_project_list_overrides_the_server_list() {
+        let server = server();
+        let outside = tempfile::tempdir().unwrap();
+        let restricted = grant(
+            "outside",
+            McpScope::Operate,
+            vec![outside.path().to_string_lossy().to_string()],
+        );
+        let thread = server
+            .store
+            .list_threads(None)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let error = server
+            .require_thread_project(&thread, &restricted.projects)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside the allowed projects"), "{error}");
     }
 
     #[test]

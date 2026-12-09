@@ -876,6 +876,9 @@ struct OrchestrationWorkerView {
 
 /// How many worker activity rows stay on screen per worker.
 const WORKER_ACTIVITY_ROWS: usize = 4;
+/// A running worker that has sent no tool, message, or text event for this
+/// long gets a quiet marker on its tab.
+const WORKER_QUIET_AFTER_SECS: u64 = 60;
 
 /// The harness that is planning or coordinating the current run. It is set on
 /// the submit frame, before the planner has answered.
@@ -33160,6 +33163,14 @@ fn worker_timing_label(worker: &OrchestrationWorkerView) -> String {
     }
 }
 
+fn worker_quiet_for(state: &TuiState, thread_id: &str) -> Option<u64> {
+    let worker = state.orchestration_workers.iter().find(|worker| {
+        worker.thread_id.as_deref() == Some(thread_id) && worker.status == "running"
+    })?;
+    let quiet = worker.last_activity?.elapsed().as_secs();
+    (quiet >= WORKER_QUIET_AFTER_SECS).then_some(quiet)
+}
+
 /// The audit payload for one answered request. Provider option labels are
 /// recorded; free-text answers are counted, never committed, because the log
 /// stores only a digest and a custom answer can carry a secret.
@@ -34552,7 +34563,11 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 .unwrap_or(&[])
         };
         let marker = if running {
-            " *"
+            if worker_quiet_for(state, tab.id()).is_some() {
+                " ~"
+            } else {
+                " *"
+            }
         } else if background_needs_input(tasks) {
             " ?"
         } else if !tasks.is_empty() {
@@ -68707,6 +68722,46 @@ exit 1
             !text.contains("8m "),
             "a settled worker stops its clock: {text}"
         );
+    }
+
+    #[test]
+    fn a_quiet_worker_tab_gets_a_tilde_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut worker_thread = state.thread.clone();
+        worker_thread.id = "worker-thread".to_string();
+        worker_thread.title = "worker one".to_string();
+        state.open_tabs.push(OpenThreadTab {
+            thread: worker_thread,
+        });
+        state.background_runs.insert(
+            "worker-thread".to_string(),
+            ThreadRunState {
+                running: true,
+                provider_finished: false,
+                ..ThreadRunState::default()
+            },
+        );
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker one".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-test".to_string(),
+            status: "running".to_string(),
+            started_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(120)),
+            last_activity: Some(std::time::Instant::now() - std::time::Duration::from_secs(70)),
+            worktree: None,
+            thread_id: Some("worker-thread".to_string()),
+            error: None,
+            activity: Vec::new(),
+        }];
+        let text = buffer_lines(&render_state(&state, 120, 30))[0].clone();
+        assert!(text.contains("2:worker one ~"), "{text}");
+
+        state.orchestration_workers[0].last_activity = Some(std::time::Instant::now());
+        let text = buffer_lines(&render_state(&state, 120, 30))[0].clone();
+        assert!(text.contains("2:worker one *"), "{text}");
     }
 
     #[test]

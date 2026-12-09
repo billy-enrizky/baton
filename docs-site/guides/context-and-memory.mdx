@@ -17,7 +17,7 @@ Type `@` and part of a path in the composer.
 
 ## Paste an image
 
-Copy an image or a screenshot in any application, then press Ctrl+V in the composer or run `/image paste`. Baton reads the clipboard through the platform tool (`osascript` on macOS, `wl-paste` or `xclip` on Linux, PowerShell on Windows), writes the PNG under `$BATON_HOME/paste/`, and stages it like `/image <path>` for the next prompt. A clipboard without an image reports that in the notice. Pasted files are removed after seven days.
+Copy an image or a screenshot in any application, then press Ctrl+V in the composer or run `/image paste`. Baton reads the clipboard through the platform tool (`osascript` on macOS, `wl-paste` or `xclip` on Linux, PowerShell on Windows), writes the PNG under `$BATON_HOME/paste/`, and stages it like `/image <path>` for the next prompt. A clipboard without an image reports that in the notice. Pasted files are removed after seven days. The transcript draws a small half-block preview under each attached image: truecolor terminals keep the image colors, and a monochrome terminal gets a luminance ramp. Decoding is capped at 4096 pixels per side and 64 MiB of working memory, and the preview is cached by path, modification time, width, and color mode.
 
 ## Browse and search
 

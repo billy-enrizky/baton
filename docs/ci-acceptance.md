@@ -1,3 +1,26 @@
+## 2026-12-09 trusted base fetch measurement
+
+The second `actions/checkout` for the trusted base tree is gone from Check,
+Build, Test, and Windows. Each job now fetches the immutable base commit into
+the head clone (0.7 seconds for an old main commit in a scratch clone) and
+archives `ci/` (about 0.1 seconds). The measured step time is 0.0 seconds in
+every job of push run [48249150595](https://github.com/billy-enrizky/baton/actions/runs/48249150595)
+and pull request run [48248701881](https://github.com/billy-enrizky/baton/actions/runs/48248701881),
+against 0.7 to 10.8 seconds for the checkout in earlier runs. The Selection
+job keeps the checkout because its event-diff recompute needs a git HEAD at
+the base commit.
+
+The same push run finished `Verify` 74 seconds after creation, with `Test
+(lib-4)` at 58 seconds: 2.3 seconds of job setup, 1.7 of head checkout, 0.0 of
+base fetch, 3.2 of toolchain restore, 0.5 of Rust setup, 5.0 of Cargo cache
+restore, and 38.9 in the Test step. The Test step is still dominated by
+changed-crate codegen; runner variance between 31 and 46 seconds was observed
+on identical no-Rust-change heads, so wall time remains 74 to 82 seconds. The
+one-minute p50 target stays open on the codegen and cache floor, not on the
+base checkout. The remaining options are unchanged: a crate split, a larger
+hosted runner (a spend item, not enabled), or a maintainer-approved command
+change.
+
 ## 2026-12-09 trusted base acquisition
 
 The per-shard setup spent 2 to 11 seconds in a second `actions/checkout` for

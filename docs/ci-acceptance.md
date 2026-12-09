@@ -1458,3 +1458,20 @@ a CI win because `Swatinem/rust-cache` already restores the dependency target.
 The remaining no-spend lever is a crate split that removes the TUI test module
 from the library harness. The remaining lever that costs money is a larger
 runner. The larger runner stays a spend item and is not enabled.
+
+## 2026-12-09 Toolchain cache and the current window
+
+The test job restores the pinned toolchain cache, but its save condition names
+a shard `lib`, which the matrix never has. The save cannot run after a Rust
+version change, so a new pin installs the toolchain in every shard and the
+cache stays stale. CI013 blocks this one-line `if` fix from a pull request; it
+needs a maintainer-approved workflow change with `--allow-change` or a fresh
+seed from the base branch. Warm runs are unaffected while the current cache is
+present, and this PR records the condition rather than weakening the guard.
+
+The last 15 source pull requests before this change finished in 66 to 105
+seconds, an 80-second median (runs 48228042085 through 48314131493). Their
+longest jobs were the library shards at 53 to 61 seconds in the most recent
+three runs, so fixed setup and queue time still push the whole run past the
+one-minute target. The crate split remains the no-spend lever and a larger
+runner remains the spend item; both stay recorded and neither is enabled.

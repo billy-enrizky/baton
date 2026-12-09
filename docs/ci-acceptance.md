@@ -1528,5 +1528,9 @@ binary; the arm64 macOS job took 3 minutes 59 seconds. The published x86_64
 archive was downloaded again, verified at SHA-256 `81127b7e...`, reported as
 `Mach-O 64-bit executable x86_64`, and ran `baton 0.4.165` under Rosetta. The
 previous release, v0.4.164 in run 48412418111, took 11 minutes 45 seconds, and
-v0.4.163 took 22 minutes 37 seconds. The temporary experiment branch is
-deleted; `macos-15-intel` remains the rollback.
+v0.4.163 took 22 minutes 37 seconds. The next tag, v0.4.166 in run 48428065888,
+took 9 minutes 8 seconds. The x86_64 macOS cross job warmed to 5 minutes 28
+seconds; Windows took 7 minutes 51 seconds and macOS arm64 took 8 minutes 23
+seconds, so runner variance moved the tail but the former 12 to 20 minute Intel
+job is gone. The temporary experiment branch is deleted; `macos-15-intel`
+remains the rollback.

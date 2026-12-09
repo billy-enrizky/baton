@@ -55,6 +55,8 @@ def main() -> int:
         return 2
 
     home, work, root = prepare()
+    outside = root / "outside.txt"
+    outside.write_text("# outside fixture\n")
     evidence = Path(args.evidence_dir) / f"file-ref-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
     master, slave = pty.openpty()
@@ -130,6 +132,22 @@ def main() -> int:
             missing.append("an email address opened the mention picker")
         if "loading project files" in address:
             missing.append("an email address started an index load")
+        for _ in range(len("mail a@b")):
+            os.write(master, b"\x7f")
+        pump(master, 0.4, transcript)
+
+        os.write(master, f"@{outside}".encode())
+        pump(master, 0.8, transcript)
+        absolute = screen_text(transcript, args.width, args.height)
+        (evidence / "absolute-mention.txt").write_text(absolute + "\n")
+        if "absolute file" not in absolute:
+            missing.append("an absolute path did not offer an absolute file")
+        os.write(master, b"\t")
+        pump(master, 0.6, transcript)
+        absolute_inserted = screen_text(transcript, args.width, args.height)
+        (evidence / "absolute-inserted.txt").write_text(absolute_inserted + "\n")
+        if f"@{outside} " not in absolute_inserted:
+            missing.append("the absolute path was not inserted as a mention")
 
         os.write(master, b"\x03")
         pump(master, 0.2, transcript)

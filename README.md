@@ -469,7 +469,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/files` | Pick a project file, insert its path or `path:line`, open it in your editor, or press Ctrl+P to preview it |
 | `/preview` | Open a read-only project file snapshot with line numbers and scrolling; `/preview <path>[:line]` opens it directly, bare `/preview` opens the file picker, and Esc closes |
 | `/grep` | Search project contents, insert `path:line`, or open the match |
-| `/find` | Search the conversation |
+| `/find` | Search the conversation; the picker starts at the first match in the visible window |
 | `/activity`, `/commands`, `/agents` | Inspect turns, tool calls, and subagent calls |
 | `/usage`, `/context`, `/status`, `/turns`, `/limits` | Inspect usage with a scope and grouping picker, plus context (including percent of the model-reported window, or an explicit unknown), status with effective and selected permissions, the provider default, host memory and disk availability, load per CPU, and the cached plan and window percentages, turn history, and live or stored rate-limit windows with the snapshot's age, where a harness without data says why; the composer warns at 80 percent with `/compact`, the window plus the latest usage persist with their model across restarts, with Claude reporting a window from its result frame, Codex reporting `modelContextWindow` in its token-usage event, and ACP harnesses reporting used tokens and size from `usage_update` |
 | `/memory` | Open Claude and Codex instruction files, project memory, any parent `CLAUDE.md` or `AGENTS.md` between the repository root and the working directory, and Codex fallback filenames from `config.toml` at the working directory and its parents |

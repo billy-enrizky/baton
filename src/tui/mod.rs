@@ -35558,21 +35558,6 @@ impl TuiState {
         (start, end)
     }
 
-    fn cursor_line_column(&self) -> (usize, usize) {
-        let chars: Vec<char> = self.input.chars().collect();
-        let cursor = self.input_cursor.min(chars.len());
-        let line = chars[..cursor]
-            .iter()
-            .filter(|character| **character == '\n')
-            .count();
-        let column = chars[..cursor]
-            .iter()
-            .rposition(|character| *character == '\n')
-            .map(|index| cursor - index - 1)
-            .unwrap_or(cursor);
-        (line, column)
-    }
-
     fn visible_input_lines(&self) -> usize {
         let width = self.composer_width.get().max(1);
         let chars: Vec<char> = self.input.chars().collect();
@@ -65023,7 +65008,7 @@ exit 1
             .add_message(&second, 1, "user", None, None, "pane history")
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
         assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
         assert_eq!(state.secondary_history.len(), 1);
         handle_command(&mut state, &store, &sender, "/pane close");

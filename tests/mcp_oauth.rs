@@ -168,7 +168,9 @@ fn oauth_discovery_and_scoped_tokens_work_over_the_real_cli() {
     let resource = format!("http://127.0.0.1:{port}/mcp");
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_baton"))
+    let binary = std::env::var("BATON_TEST_BINARY")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_baton").to_string());
+    let mut child = Command::new(binary)
         .args([
             "mcp",
             "--http",

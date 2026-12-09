@@ -1903,6 +1903,64 @@ impl Default for PaneLayout {
     }
 }
 
+/// Which edge a drag moves. `origin` and `span` describe the axis the split
+/// measures, so a drag converts a screen coordinate into a percentage without
+/// asking the layout again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneDragKind {
+    SecondaryColumn,
+    SecondaryRow,
+    NestedRow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaneDrag {
+    kind: PaneDragKind,
+    origin: u16,
+    span: u16,
+}
+
+impl PaneDrag {
+    fn split_at(self, column: u16, row: u16) -> u16 {
+        let position = match self.kind {
+            PaneDragKind::SecondaryColumn => column,
+            PaneDragKind::SecondaryRow | PaneDragKind::NestedRow => row,
+        };
+        let offset = position.saturating_sub(self.origin).min(self.span) as u32;
+        let percent = (offset * 100 / u32::from(self.span.max(1))) as u16;
+        match self.kind {
+            PaneDragKind::SecondaryColumn => percent.clamp(20, 80),
+            PaneDragKind::SecondaryRow => 100u16.saturating_sub(percent).clamp(20, 80),
+            PaneDragKind::NestedRow => percent.clamp(30, 70),
+        }
+    }
+}
+
+/// A drawn pane edge and the rectangle around it that accepts a drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaneDivider {
+    drag: PaneDrag,
+    at: u16,
+    cross: u16,
+    cross_span: u16,
+}
+
+impl PaneDivider {
+    fn hits(self, column: u16, row: u16) -> bool {
+        let along = match self.drag.kind {
+            PaneDragKind::SecondaryColumn => column,
+            PaneDragKind::SecondaryRow | PaneDragKind::NestedRow => row,
+        };
+        let cross = match self.drag.kind {
+            PaneDragKind::SecondaryColumn => row,
+            PaneDragKind::SecondaryRow | PaneDragKind::NestedRow => column,
+        };
+        along.abs_diff(self.at) <= 1
+            && cross >= self.cross
+            && cross < self.cross.saturating_add(self.cross_span)
+    }
+}
+
 pub struct TuiState {
     /// Terminal bell on turn end, opt-in through config.json.
     bell_enabled: bool,
@@ -1960,6 +2018,12 @@ pub struct TuiState {
     terminal_area: std::cell::Cell<(u16, u16)>,
     /// Whether the transcript area can show a secondary pane.
     secondary_pane_fits: std::cell::Cell<bool>,
+    /// The last drawn edge between the primary and secondary panes.
+    secondary_divider: std::cell::Cell<Option<PaneDivider>>,
+    /// The last drawn edge between the secondary thread and its terminal.
+    nested_divider: std::cell::Cell<Option<PaneDivider>>,
+    /// The edge a mouse drag is moving.
+    pane_drag: std::cell::Cell<Option<PaneDrag>>,
     /// The last model-reported context window for each thread. Session-only:
     /// a harness that never reports one leaves the percentage unknown.
     context_windows: std::collections::HashMap<String, i64>,
@@ -2254,6 +2318,9 @@ pub fn run_tui(
         file_preview_scroll_max: std::cell::Cell::new(0),
         terminal_area: std::cell::Cell::new((0, 0)),
         secondary_pane_fits: std::cell::Cell::new(false),
+        secondary_divider: std::cell::Cell::new(None),
+        nested_divider: std::cell::Cell::new(None),
+        pane_drag: std::cell::Cell::new(None),
         context_windows: std::collections::HashMap::new(),
         context_used: std::collections::HashMap::new(),
         secondary_split: 50,
@@ -2940,6 +3007,64 @@ fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
             _ => {}
         }
         return;
+    }
+    let panes_visible = state.secondary_tab.is_some()
+        || state.secondary_diff.is_some()
+        || state.secondary_terminal.is_some();
+    let pane_surface = matches!(state.overlay, Overlay::None)
+        && state.review.is_none()
+        && state.activity.is_none()
+        && state.orchestration_report.is_none();
+    if pane_surface {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = if panes_visible {
+                    state
+                        .nested_divider
+                        .get()
+                        .filter(|divider| divider.hits(mouse.column, mouse.row))
+                        .or_else(|| {
+                            state
+                                .secondary_divider
+                                .get()
+                                .filter(|divider| divider.hits(mouse.column, mouse.row))
+                        })
+                } else {
+                    None
+                };
+                if let Some(divider) = hit {
+                    state.pane_drag.set(Some(divider.drag));
+                    return;
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some(drag) = state.pane_drag.get() {
+                    let split = drag.split_at(mouse.column, mouse.row);
+                    match drag.kind {
+                        PaneDragKind::SecondaryColumn | PaneDragKind::SecondaryRow => {
+                            state.secondary_split = split;
+                        }
+                        PaneDragKind::NestedRow => state.nested_split = split,
+                    }
+                    return;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(drag) = state.pane_drag.take() {
+                    state.notice = Some(match drag.kind {
+                        PaneDragKind::SecondaryColumn | PaneDragKind::SecondaryRow => {
+                            format!("split {}% primary", state.secondary_split)
+                        }
+                        PaneDragKind::NestedRow => format!(
+                            "terminal {}% of the secondary column",
+                            100 - state.nested_split
+                        ),
+                    });
+                    return;
+                }
+            }
+            _ => {}
+        }
     }
     if state.terminal_focus {
         if let Some(pane) = state.secondary_terminal.as_mut() {
@@ -23105,6 +23230,16 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Constraint::Percentage(secondary_percent),
         ])
         .split(transcript_area);
+        state.secondary_divider.set(Some(PaneDivider {
+            drag: PaneDrag {
+                kind: PaneDragKind::SecondaryColumn,
+                origin: transcript_area.x,
+                span: transcript_area.width,
+            },
+            at: panes[1].x,
+            cross: transcript_area.y,
+            cross_span: transcript_area.height,
+        }));
         draw_transcript(frame, state, panes[0], spinner_frame);
         draw_secondary_pane(frame, state, panes[1], spinner_frame);
     } else if pane_split {
@@ -23113,9 +23248,20 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Constraint::Percentage(primary_percent),
         ])
         .split(transcript_area);
+        state.secondary_divider.set(Some(PaneDivider {
+            drag: PaneDrag {
+                kind: PaneDragKind::SecondaryRow,
+                origin: transcript_area.y,
+                span: transcript_area.height,
+            },
+            at: panes[1].y,
+            cross: transcript_area.x,
+            cross_span: transcript_area.width,
+        }));
         draw_secondary_pane(frame, state, panes[0], spinner_frame);
         draw_transcript(frame, state, panes[1], spinner_frame);
     } else {
+        state.secondary_divider.set(None);
         draw_transcript(frame, state, transcript_area, spinner_frame);
     }
     if let Some(approval) = state.approvals.last() {
@@ -33990,6 +34136,7 @@ fn draw_secondary_pane(
     spinner_frame: usize,
 ) {
     let has_body = state.secondary_tab.is_some() || state.secondary_diff.is_some();
+    state.nested_divider.set(None);
     if let Some(pane) = &state.secondary_terminal {
         if has_body {
             let split = i32::from(state.nested_split).clamp(30, 70) as u16;
@@ -33998,6 +34145,16 @@ fn draw_secondary_pane(
                 Constraint::Percentage(100 - split),
             ])
             .areas(area);
+            state.nested_divider.set(Some(PaneDivider {
+                drag: PaneDrag {
+                    kind: PaneDragKind::NestedRow,
+                    origin: area.y,
+                    span: area.height,
+                },
+                at: bottom.y,
+                cross: area.x,
+                cross_span: area.width,
+            }));
             draw_secondary_body(frame, state, top, spinner_frame);
             state.terminal_area.set((bottom.width, bottom.height));
             draw_terminal(frame, bottom, pane, state.notice.as_deref(), false);
@@ -35538,6 +35695,9 @@ mod tests {
             file_preview_scroll_max: std::cell::Cell::new(0),
             terminal_area: std::cell::Cell::new((0, 0)),
             secondary_pane_fits: std::cell::Cell::new(true),
+            secondary_divider: std::cell::Cell::new(None),
+            nested_divider: std::cell::Cell::new(None),
+            pane_drag: std::cell::Cell::new(None),
             context_windows: std::collections::HashMap::new(),
             context_used: std::collections::HashMap::new(),
             secondary_split: 50,
@@ -64507,6 +64667,92 @@ exit 1
         assert_eq!(state.nested_split, 30);
         handle_command(&mut state, &store, &sender, "/pane term-reset");
         assert_eq!(state.nested_split, 50);
+    }
+
+    #[test]
+    fn dragging_the_secondary_divider_moves_the_split() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        let _ = render_state(&state, 140, 40);
+        let divider = state.secondary_divider.get().expect("a drawn divider");
+        let row = divider.cross + 2;
+        let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), divider.at, row),
+        );
+        assert_eq!(state.pane_drag.get(), Some(divider.drag));
+        let target = divider.drag.origin + divider.drag.span * 65 / 100;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), target, row),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), target, row),
+        );
+        assert_eq!(state.secondary_split, 65);
+        assert_eq!(state.pane_drag.get(), None);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("65% primary"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn dragging_the_nested_divider_moves_the_terminal_row() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _second) = nested_pane_state(home.path(), &store);
+        let _ = render_state(&state, 140, 40);
+        let divider = state.nested_divider.get().expect("a drawn divider");
+        let column = divider.cross + 4;
+        let mouse = |kind: MouseEventKind, column: u16, row: u16| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Down(MouseButton::Left), column, divider.at),
+        );
+        assert_eq!(state.pane_drag.get(), Some(divider.drag));
+        let target = divider.drag.origin + (divider.drag.span * 60 + 50) / 100;
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Drag(MouseButton::Left), column, target),
+        );
+        handle_mouse(
+            &mut state,
+            mouse(MouseEventKind::Up(MouseButton::Left), column, target),
+        );
+        assert_eq!(state.nested_split, 60);
+        assert_eq!(state.pane_drag.get(), None);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("terminal 40% of the secondary column"),
+            "{:?}",
+            state.notice
+        );
     }
 
     #[test]

@@ -115,7 +115,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Codex plan and `/plan` overlay | `scripts/plan_probe.py` | zero, fake Codex app-server |
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
 | Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py` | zero, fake hosts and temporary sockets |
-| MCP HTTPS, scopes, and token reload | `scripts/mcp_https_probe.py`, `scripts/mcp_scope_probe.py`, `scripts/mcp_token_reload_probe.py`, `scripts/scoped_read_probe.py` | zero, local TLS server and temporary tokens |
+| MCP HTTPS, scopes, and token reload | `scripts/mcp_https_probe.py`, `scripts/mcp_scope_probe.py`, `scripts/mcp_token_reload_probe.py`, `scripts/scoped_read_probe.py` | zero, local TLS server and temporary tokens; the HTTPS probe also opens `GET /mcp` and checks the SSE status, content type, and connected frame |
 | MCP orchestration start | `scripts/mcp_orchestration_start_probe.py` | one small Codex ICA turn with `--require-live` |
 | Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small provider turn; `--provider`, `--model`, `--permission`, `--mode`, `--settle-ms`, and `--home-seed` scope the run; records the row, `Thinking`, first-text, and final-reply times |
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex ICA turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |

@@ -156,6 +156,25 @@ def run(binary: str, evidence: Path) -> dict:
                 session=session,
             )
             tools_names = [tool["name"] for tool in tools["result"]["tools"]]
+            stream_connection = http.client.HTTPSConnection(
+                "127.0.0.1", port, context=context, timeout=10
+            )
+            stream_connection.request(
+                "GET",
+                "/mcp",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "text/event-stream",
+                    "Mcp-Session-Id": session,
+                },
+            )
+            stream_response = stream_connection.getresponse()
+            stream_status = stream_response.status
+            stream_connected = (
+                stream_response.read1(64).decode("utf-8", "replace").find(": connected") >= 0
+            )
+            stream_content_type = stream_response.getheader("content-type", "")
+            stream_connection.close()
             result = {
                 "health": health,
                 "initialize_status": initialize_status,
@@ -172,6 +191,9 @@ def run(binary: str, evidence: Path) -> dict:
                 "status_status": status_status,
                 "status_error": status["result"].get("isError"),
                 "status_provider": json.loads(status["result"]["content"][0]["text"])["provider"],
+                "stream_status": stream_status,
+                "stream_connected": stream_connected,
+                "stream_content_type": stream_content_type,
             }
             delete_status, _, _ = request(
                 context, port, token, None, session=session, http_method="DELETE"
@@ -189,6 +211,9 @@ def run(binary: str, evidence: Path) -> dict:
                 and result["status_status"] == 200
                 and not result["status_error"]
                 and result["status_provider"] == "codex"
+                and result["stream_status"] == 200
+                and result["stream_connected"]
+                and "text/event-stream" in result["stream_content_type"]
                 and result["delete_status"] == 204
             )
         finally:

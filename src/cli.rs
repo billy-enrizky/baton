@@ -300,13 +300,21 @@ pub enum Commands {
         command: AuditCommand,
     },
     /// Serve the local thread store over MCP stdio or HTTP for coding agents
+    #[command(group(
+        clap::ArgGroup::new("mcp_token")
+            .args(["token_file", "token_keychain"])
+            .multiple(false)
+    ))]
     Mcp {
         /// Listen for MCP HTTP requests on this host:port
-        #[arg(long, value_name = "ADDR", requires = "token_file")]
+        #[arg(long, value_name = "ADDR", requires = "mcp_token")]
         http: Option<String>,
         /// File containing the bearer token (mode 0600)
         #[arg(long, value_name = "PATH", requires = "http")]
         token_file: Option<PathBuf>,
+        /// Keychain account containing the bearer token
+        #[arg(long, value_name = "ACCOUNT", requires = "http")]
+        token_keychain: Option<String>,
         /// Allow a non-loopback HTTP bind on a trusted overlay
         #[arg(long, requires = "http")]
         trusted_overlay: bool,
@@ -1229,6 +1237,38 @@ mod tests {
             "token",
             "--scope",
             "read",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn mcp_keychain_token_requires_http_and_parses() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-keychain",
+            "baton-mcp",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp {
+                token_keychain: Some(account),
+                ..
+            }) => assert_eq!(account, "baton-mcp"),
+            _ => panic!("expected a keychain token"),
+        }
+        assert!(Cli::try_parse_from(["baton", "mcp", "--http", "127.0.0.1:0"]).is_err());
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--token-file",
+            "token",
+            "--token-keychain",
+            "baton-mcp",
         ])
         .is_err());
     }

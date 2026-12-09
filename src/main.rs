@@ -1,8 +1,8 @@
 use baton::{
     acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
-    exec_events, files, grants, grep, host, inbox, linear, mcp, orchestrate, paths, process,
-    project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize, scanner,
-    schedule, serve, shell, status, store, tasks, tui, types, usage, worktree,
+    exec_events, files, grants, grep, host, inbox, keychain, linear, mcp, orchestrate, paths,
+    process, project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize,
+    scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree,
 };
 
 use anyhow::{Context, Result};
@@ -1445,6 +1445,7 @@ fn main_result(started: Instant) -> Result<()> {
         cli::Commands::Mcp {
             http,
             token_file,
+            token_keychain,
             trusted_overlay,
             tls_cert,
             tls_key,
@@ -1487,12 +1488,20 @@ fn main_result(started: Instant) -> Result<()> {
             }
             match http {
                 Some(addr) => {
-                    let token_file =
-                        token_file.ok_or_else(|| anyhow::anyhow!("--http needs --token-file"))?;
+                    let token_source = match (token_file, token_keychain) {
+                        (Some(path), None) => mcp::TokenSource::File(path),
+                        (None, Some(account)) => {
+                            let keychain = keychain::Keychain::system().ok_or_else(|| {
+                                anyhow::anyhow!("no OS keychain is available; use --token-file")
+                            })?;
+                            mcp::TokenSource::Keychain { keychain, account }
+                        }
+                        _ => anyhow::bail!("--http needs --token-file or --token-keychain"),
+                    };
                     mcp::run_http(
                         server,
                         &addr,
-                        &token_file,
+                        token_source,
                         trusted_overlay,
                         tls_cert.as_deref().zip(tls_key.as_deref()),
                     )

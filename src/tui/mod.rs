@@ -159,7 +159,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/model", "set model for this thread"),
     (
         "/image",
-        "attach a local image to the next prompt on Codex, Claude, or an ACP harness: /image <path> | /image clear",
+        "attach a local image to the next prompt on Codex, Claude, or an ACP harness: /image <path>, /image paste, or /image clear",
     ),
     (
         "/file",
@@ -6437,7 +6437,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
     match (command, action) {
         ("/switch", _) => Some("switch <provider> [model]"),
         ("/model", _) => Some("model <id>"),
-        ("/image", _) => Some("image <path> | clear"),
+        ("/image", _) => Some("image <path> | paste | clear"),
         ("/file", _) => Some("file <path> | clear"),
         ("/term", _) => Some("term [command...]"),
         ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
@@ -9596,6 +9596,16 @@ fn handle_key(
                 return;
             }
         }
+    }
+
+    if key.code == KeyCode::Char('v')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(state.overlay, Overlay::None)
+        && state.approvals.is_empty()
+        && state.questions.is_empty()
+    {
+        paste_clipboard_image(state);
+        return;
     }
 
     if !state.approvals.is_empty() {
@@ -18996,6 +19006,30 @@ fn open_image_picker(state: &mut TuiState) {
     state.notice = Some("images: enter attaches, e edits a path, c clears, esc closes".into());
 }
 
+/// Reads an OS clipboard image into the next prompt's attachments.
+fn paste_clipboard_image(state: &mut TuiState) {
+    if !image_attachments_allowed(state) {
+        state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
+        return;
+    }
+    if state.pending_images.len() >= 4 {
+        state.notice = Some("at most four images per prompt".into());
+        return;
+    }
+    match crate::clipboard::read_image(&state.home) {
+        Ok(Some(path)) => {
+            state.pending_images.push(path.clone());
+            state.notice = Some(format!(
+                "image pasted: {} ({} staged) | /image clear",
+                path.display(),
+                state.pending_images.len()
+            ));
+        }
+        Ok(None) => state.notice = Some("no image on the clipboard".into()),
+        Err(error) => state.notice = Some(format!("cannot read a clipboard image: {error}")),
+    }
+}
+
 /// Non-image file parts are an OpenCode 2 feature; other harnesses get text only.
 const FILE_ATTACHMENT_SUPPORT: &str =
     "file attachments are supported on an OpenCode 2 single-harness thread";
@@ -20286,8 +20320,12 @@ fn handle_command(
                 state.notice = Some("images cleared".into());
                 return;
             }
+            if action == "paste" && args.len() == 1 {
+                paste_clipboard_image(state);
+                return;
+            }
             if args.len() > 1 {
-                state.notice = Some("/image <path> | /image clear".into());
+                state.notice = Some("/image <path> | /image paste | /image clear".into());
                 return;
             }
             if !image_attachments_allowed(state) {
@@ -43858,6 +43896,106 @@ JSON
             .as_deref()
             .unwrap_or("")
             .contains("images cleared"));
+    }
+
+    fn clipboard_seam(dir: &std::path::Path, png: &[u8], write_image: bool) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = dir.join("clipboard-fixture.png");
+        std::fs::write(&fixture, png).unwrap();
+        let script = dir.join("clipboard-image");
+        let body = if write_image {
+            format!("#!/bin/sh\ncp '{}' \"$1\"\n", fixture.display())
+        } else {
+            "#!/bin/sh
+exit 0
+".to_string()
+        };
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        script
+    }
+
+    const CLIPBOARD_PNG: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R',
+    ];
+
+    #[test]
+    fn ctrl_v_stages_a_clipboard_image() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let script = clipboard_seam(home.path(), CLIPBOARD_PNG, true);
+        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+        );
+        std::env::remove_var("BATON_CLIPBOARD_IMAGE_COMMAND");
+        drop(guard);
+        assert_eq!(state.pending_images.len(), 1);
+        assert!(state.pending_images[0].starts_with(home.path().join("paste")));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("image pasted"));
+    }
+
+    #[test]
+    fn image_paste_reports_an_empty_clipboard() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let script = clipboard_seam(home.path(), CLIPBOARD_PNG, false);
+        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/image paste");
+        std::env::remove_var("BATON_CLIPBOARD_IMAGE_COMMAND");
+        drop(guard);
+        assert!(state.pending_images.is_empty());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("no image on the clipboard"));
+    }
+
+    #[test]
+    fn ctrl_v_keeps_a_picker_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        state.overlay = Overlay::ThreadPicker {
+            selected: 0,
+            threads: Vec::new(),
+            action: ThreadPickerAction::Open,
+        };
+        let script = clipboard_seam(home.path(), CLIPBOARD_PNG, true);
+        let guard = crate::clipboard::TEST_ENV_LOCK.lock().unwrap();
+        std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", &script);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('v'), KeyModifiers::CONTROL),
+        );
+        std::env::remove_var("BATON_CLIPBOARD_IMAGE_COMMAND");
+        drop(guard);
+        assert!(state.pending_images.is_empty());
+        assert!(matches!(state.overlay, Overlay::ThreadPicker { .. }));
     }
 
     #[test]

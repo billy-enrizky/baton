@@ -3590,7 +3590,7 @@ fn apply_engine_event(
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits(provider, &info);
                     }
-                    state.rate_limits.insert(provider, info);
+                    state.rate_limits.insert(provider, *info);
                     state.limits_error = None;
                     state.notice = None;
                 }
@@ -5151,7 +5151,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             if let Ok(guard) = state.store.lock() {
                 let _ = guard.save_rate_limits(provider, &info);
             }
-            state.rate_limits.insert(provider, info);
+            state.rate_limits.insert(provider, *info);
             state.limits_error = None;
             if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
                 let lines = rate_limit_lines(state);
@@ -7368,6 +7368,14 @@ fn rate_limit_outline(state: &TuiState) -> String {
     if let Some(spend) = info.spend.as_ref() {
         parts.push(rate_limit_spend_outline(spend));
     }
+    if let Some(local) = info.local_usage.as_ref() {
+        parts.push(format!(
+            "input {} | output {} | cost {}",
+            crate::usage::format_token_count(local.input_tokens as i64),
+            crate::usage::format_token_count(local.output_tokens as i64),
+            local.total_cost
+        ));
+    }
     format!(
         "limits: {provider} | {} | cached; /limits refreshes",
         parts.join(" | ")
@@ -7409,7 +7417,7 @@ fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
             Some("run /usage inside grok; its CLI cannot print plan usage to Baton")
         }
         ProviderId::OpenCode => {
-            Some("run opencode stats for local token and cost totals; no account quota is exposed")
+            Some("read local opencode stats totals with /limits; no account quota is exposed")
         }
         ProviderId::Codex | ProviderId::Antigravity => None,
     }
@@ -7483,6 +7491,20 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
         }
         if let Some(spend) = info.spend.as_ref() {
             lines.push(format!("  {}", rate_limit_spend_line(spend, now)));
+        }
+        if let Some(local) = info.local_usage.as_ref() {
+            lines.push(format!(
+                "  local totals | {} sessions | {} messages | {} days",
+                local.sessions, local.messages, local.days
+            ));
+            lines.push(format!(
+                "  tokens | input {} | output {} | cache read {} | cache write {}",
+                crate::usage::format_token_count(local.input_tokens as i64),
+                crate::usage::format_token_count(local.output_tokens as i64),
+                crate::usage::format_token_count(local.cache_read_tokens as i64),
+                crate::usage::format_token_count(local.cache_write_tokens as i64)
+            ));
+            lines.push(format!("  cost | {}", local.total_cost));
         }
     }
     if !seen {
@@ -45591,6 +45613,7 @@ JSON
             credits_unlimited: false,
             windows: Vec::new(),
             spend: None,
+            local_usage: None,
             reported_at: "2026-12-06T00:00:00.000Z".to_string(),
         }
     }
@@ -49809,6 +49832,7 @@ exit 1
             credits_unlimited: false,
             windows: Vec::new(),
             spend: None,
+            local_usage: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -49829,6 +49853,7 @@ exit 1
                 resets_at: None,
                 reached: Some(false),
             }),
+            local_usage: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
     }
@@ -49859,8 +49884,60 @@ exit 1
                 },
             ],
             spend: None,
+            local_usage: None,
             reported_at: "2026-11-26T03:00:00Z".into(),
         }
+    }
+
+    fn local_usage_rate_limits() -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: Some("local stats".into()),
+            primary: None,
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: Some(crate::types::LocalUsage {
+                sessions: 20,
+                messages: 4,
+                days: 13,
+                input_tokens: 71_600,
+                output_tokens: 23,
+                cache_read_tokens: 1_800,
+                cache_write_tokens: 0,
+                total_cost: "$0.00".into(),
+            }),
+            reported_at: "2026-11-26T03:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn local_usage_renders_sessions_tokens_and_cost() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.provider_key = ProviderId::OpenCode.into();
+        state
+            .rate_limits
+            .insert(ProviderId::OpenCode, local_usage_rate_limits());
+        let lines = rate_limit_lines(&state).join("\n");
+        assert!(lines.contains("opencode | local stats"), "{lines}");
+        assert!(
+            lines.contains("local totals | 20 sessions | 4 messages | 13 days"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("tokens | input 71.6k | output 23 | cache read 1.8k | cache write 0"),
+            "{lines}"
+        );
+        assert!(lines.contains("cost | $0.00"), "{lines}");
+        let outline = rate_limit_outline(&state);
+        assert!(
+            outline.contains("input 71.6k | output 23 | cost $0.00"),
+            "{outline}"
+        );
     }
 
     #[test]
@@ -50032,7 +50109,7 @@ exit 1
         );
         assert!(
             report.contains(
-                "opencode | no rate-limit data from this harness | run opencode stats for local token and cost totals; no account quota is exposed"
+                "opencode | no rate-limit data from this harness | read local opencode stats totals with /limits; no account quota is exposed"
             ),
             "{report}"
         );
@@ -50069,7 +50146,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Codex,
                 request_id: 1,
-                info: Some(codex_rate_limits()),
+                info: Some(Box::new(codex_rate_limits())),
                 error: None,
             },
             &engine_command_sender,
@@ -50127,7 +50204,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Codex,
                 request_id: 1,
-                info: Some(codex_rate_limits()),
+                info: Some(Box::new(codex_rate_limits())),
                 error: None,
             },
             &engine_command_sender,
@@ -50143,7 +50220,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Claude,
                 request_id: 2,
-                info: Some(newer),
+                info: Some(Box::new(newer)),
                 error: None,
             },
             &engine_command_sender,
@@ -50214,7 +50291,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
-                info: codex_rate_limits(),
+                info: Box::new(codex_rate_limits()),
             },
         );
         let stored = store.lock().unwrap().load_rate_limits().unwrap();
@@ -50244,7 +50321,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
-                info: codex_rate_limits(),
+                info: Box::new(codex_rate_limits()),
             },
         );
         assert_eq!(state.rate_limits.len(), 1);

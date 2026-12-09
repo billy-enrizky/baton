@@ -32,6 +32,7 @@ pub mod memory;
 pub mod memory_files;
 pub mod models;
 pub mod notify;
+pub mod opencode_usage;
 pub mod orchestrate;
 pub mod paths;
 pub mod policy;

@@ -65008,7 +65008,7 @@ exit 1
             .add_message(&second, 1, "user", None, None, "pane history")
             .unwrap();
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
         assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
         assert_eq!(state.secondary_history.len(), 1);
         handle_command(&mut state, &store, &sender, "/pane close");
@@ -65078,7 +65078,7 @@ exit 1
     fn nested_pane_state(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> (TuiState, String) {
         let (mut state, _first, second) = two_thread_state(home, store);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
         state.secondary_terminal = Some(Box::new(
             crate::terminal::TerminalPane::open("/bin/cat", &[], home, 80, 12).unwrap(),
         ));

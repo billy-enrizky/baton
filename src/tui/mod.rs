@@ -590,6 +590,10 @@ enum ToolStatus {
     Stopped,
 }
 
+/// Trailing rows in the model picker that add a provider instead of choosing
+/// a model. They stay visible when the catalog is filtered.
+const MODEL_PICKER_ACTIONS: usize = 2;
+
 #[derive(Debug, Clone)]
 struct AgentEntry {
     id: Option<String>,
@@ -9667,6 +9671,39 @@ fn dispatch_terminal_event(
     }
 }
 
+fn open_agent_add(state: &mut TuiState) {
+    state.overlay = Overlay::AgentAdd(AgentAddForm {
+        step: AgentAddStep::Name,
+        name: String::new(),
+        command: String::new(),
+        args: "--acp".to_string(),
+        model: String::new(),
+        error: None,
+    });
+}
+
+fn open_registry_picker(state: &mut TuiState) {
+    state.registry_request = state.registry_request.wrapping_add(1);
+    let request = state.registry_request;
+    state.overlay = Overlay::RegistryPicker {
+        selected: 0,
+        query: String::new(),
+        agents: Vec::new(),
+        filtered: Vec::new(),
+        loading: true,
+        request,
+        error: None,
+    };
+    let sender = state.registry_picker_sender.clone();
+    let url = crate::acp_registry::registry_url();
+    std::thread::spawn(move || {
+        let result = crate::acp_registry::fetch(&url)
+            .map(|index| index.agents)
+            .map_err(|error| error.to_string());
+        let _ = sender.send(RegistryPickerEvent::Loaded { request, result });
+    });
+}
+
 fn handle_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -10890,37 +10927,8 @@ fn handle_key(
                     selected = (selected + 1) % count;
                     state.overlay = Overlay::SwitchPicker { selected };
                 }
-                KeyCode::Char('a') => {
-                    state.overlay = Overlay::AgentAdd(AgentAddForm {
-                        step: AgentAddStep::Name,
-                        name: String::new(),
-                        command: String::new(),
-                        args: "--acp".to_string(),
-                        model: String::new(),
-                        error: None,
-                    });
-                }
-                KeyCode::Char('s') => {
-                    state.registry_request = state.registry_request.wrapping_add(1);
-                    let request = state.registry_request;
-                    state.overlay = Overlay::RegistryPicker {
-                        selected: 0,
-                        query: String::new(),
-                        agents: Vec::new(),
-                        filtered: Vec::new(),
-                        loading: true,
-                        request,
-                        error: None,
-                    };
-                    let sender = state.registry_picker_sender.clone();
-                    let url = crate::acp_registry::registry_url();
-                    std::thread::spawn(move || {
-                        let result = crate::acp_registry::fetch(&url)
-                            .map(|index| index.agents)
-                            .map_err(|error| error.to_string());
-                        let _ = sender.send(RegistryPickerEvent::Loaded { request, result });
-                    });
-                }
+                KeyCode::Char('a') => open_agent_add(state),
+                KeyCode::Char('s') => open_registry_picker(state),
                 KeyCode::Enter => {
                     let target = targets.get(selected).cloned();
                     if let Some(reason) = target.as_ref().and_then(|target| {
@@ -11441,6 +11449,7 @@ fn handle_key(
             switch_mode,
         } => {
             let filtered = model_filter_indices(&models, &filter);
+            let count = filtered.len() + MODEL_PICKER_ACTIONS;
             match key.code {
                 KeyCode::Esc => {
                     if filter.is_empty() {
@@ -11466,24 +11475,31 @@ fn handle_key(
                     selected = 0;
                 }
                 KeyCode::Up => {
-                    if !filtered.is_empty() {
-                        selected = (selected + filtered.len() - 1) % filtered.len();
+                    if count > 0 {
+                        selected = (selected + count - 1) % count;
                     }
                 }
                 KeyCode::Down => {
-                    if !filtered.is_empty() {
-                        selected = (selected + 1) % filtered.len();
+                    if count > 0 {
+                        selected = (selected + 1) % count;
                     }
                 }
                 KeyCode::PageUp => {
                     selected = selected.saturating_sub(10);
                 }
                 KeyCode::PageDown => {
-                    if !filtered.is_empty() {
-                        selected = (selected + 10).min(filtered.len() - 1);
+                    if count > 0 {
+                        selected = (selected + 10).min(count - 1);
                     }
                 }
                 KeyCode::Enter => {
+                    if selected >= filtered.len() {
+                        match selected - filtered.len() {
+                            0 => open_agent_add(state),
+                            _ => open_registry_picker(state),
+                        }
+                        return;
+                    }
                     if let Some(index) = filtered.get(selected) {
                         if let Some(model) = models.get(*index).cloned() {
                             if switch_mode {
@@ -23028,7 +23044,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => auth_source_rows(state, *provider, target).len() + 4,
             Overlay::AuthValue { .. } => 8,
             Overlay::ModelPicker { models, filter, .. } => {
-                model_filter_indices(models, filter).len().min(8) + 4
+                model_filter_indices(models, filter).len().min(8) + 4 + MODEL_PICKER_ACTIONS
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
@@ -24858,8 +24874,11 @@ fn draw_model_picker(
     };
     let filtered = model_filter_indices(models, filter);
     let visible = filtered.len().min(8);
+    let on_action = selected >= filtered.len();
     let start = if visible == 0 || filtered.len() <= visible {
         0
+    } else if on_action {
+        filtered.len() - visible
     } else {
         selected
             .saturating_sub(visible / 2)
@@ -24896,6 +24915,21 @@ fn draw_model_picker(
         };
         let cursor = if index == selected { "❯" } else { " " };
         lines.push(Line::styled(format!("{cursor} {marker} {model}"), style));
+    }
+    for (offset, label) in ["Add a provider", "Browse the agent registry"]
+        .iter()
+        .enumerate()
+    {
+        let index = filtered.len() + offset;
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(format!("{cursor} + {label}"), style));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -39996,6 +40030,52 @@ mod tests {
             !text.contains("model-00"),
             "first row should be outside the window"
         );
+    }
+
+    #[test]
+    fn model_picker_offers_and_opens_add_provider() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ModelPicker {
+            provider: ProviderId::Codex,
+            models: vec!["alpha-model".into(), "beta-model".into()],
+            selected: 2,
+            filter: String::new(),
+            switch_mode: false,
+        };
+        let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
+        assert!(text.contains("Add a provider"), "{text}");
+        assert!(text.contains("Browse the agent registry"), "{text}");
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(
+            matches!(state.overlay, Overlay::AgentAdd(_)),
+            "the add-provider row did not open the agent form"
+        );
+    }
+
+    #[test]
+    fn model_picker_actions_stay_after_a_filtered_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ModelPicker {
+            provider: ProviderId::Codex,
+            models: vec!["alpha-model".into(), "beta-model".into()],
+            selected: 0,
+            filter: "beta".into(),
+            switch_mode: false,
+        };
+        let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
+        assert!(text.contains("beta-model"), "{text}");
+        assert!(text.contains("Add a provider"), "{text}");
+        assert!(text.contains("Browse the agent registry"), "{text}");
     }
 
     #[test]

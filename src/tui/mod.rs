@@ -878,6 +878,45 @@ struct OrchestrationPlannerView {
     provider: crate::types::ProviderKey,
     model: String,
     status: String,
+    /// The coordinator harness thread id, once its subprocess prints it.
+    thread_id: Option<String>,
+    /// Phases and tool calls from the coordinator, newest last, bounded so the
+    /// planning stretch never becomes a blank screen.
+    activity: Vec<PlannerActivity>,
+    started: std::time::Instant,
+}
+
+struct PlannerActivity {
+    id: Option<String>,
+    label: String,
+    completed: bool,
+}
+
+fn push_planner_activity(
+    planner: &mut OrchestrationPlannerView,
+    id: Option<String>,
+    label: String,
+    completed: bool,
+) {
+    if let Some(id) = id.as_deref() {
+        if let Some(existing) = planner
+            .activity
+            .iter_mut()
+            .find(|activity| activity.id.as_deref() == Some(id))
+        {
+            existing.label = label;
+            existing.completed = completed;
+            return;
+        }
+    }
+    planner.activity.push(PlannerActivity {
+        id,
+        label,
+        completed,
+    });
+    if planner.activity.len() > 6 {
+        planner.activity.remove(0);
+    }
 }
 
 /// One dispatched harness in the `/workers` picker. Live runs use the
@@ -1867,6 +1906,15 @@ struct OpenThreadTab {
     thread: ThreadRow,
 }
 
+/// One clickable tab label from the last frame.
+#[derive(Debug, Clone)]
+struct TabHit {
+    row: u16,
+    start: u16,
+    end: u16,
+    index: usize,
+}
+
 impl OpenThreadTab {
     fn id(&self) -> &str {
         &self.thread.id
@@ -2002,6 +2050,7 @@ pub struct TuiState {
     memory_environment: crate::memory_files::MemoryEnvironment,
     thread: ThreadRow,
     open_tabs: Vec<OpenThreadTab>,
+    tab_hits: std::cell::RefCell<Vec<TabHit>>,
     background_runs: std::collections::HashMap<String, ThreadRunState>,
     secondary_tab: Option<String>,
     /// The secondary pane and split each thread last used, so a tab switch
@@ -2114,6 +2163,9 @@ pub struct TuiState {
     selection_anchor: Option<usize>,
     selection: Option<(usize, usize)>,
     input_origin: std::cell::Cell<(u16, u16)>,
+    /// The composer's inner width from the last frame, so the pre-draw height
+    /// calculation can count soft-wrapped rows.
+    composer_width: std::cell::Cell<usize>,
     transcript_view: std::cell::RefCell<Option<TranscriptViewport>>,
     transcript_selection: std::cell::Cell<Option<(TranscriptPoint, TranscriptPoint)>>,
     transcript_anchor: std::cell::Cell<Option<TranscriptPoint>>,
@@ -2312,6 +2364,7 @@ pub fn run_tui(
         memory_environment: crate::memory_files::MemoryEnvironment::from_env(),
         thread,
         open_tabs,
+        tab_hits: std::cell::RefCell::new(Vec::new()),
         background_runs: std::collections::HashMap::new(),
         secondary_tab: None,
         pane_layouts: std::collections::HashMap::new(),
@@ -2389,6 +2442,7 @@ pub fn run_tui(
         selection_anchor: None,
         selection: None,
         input_origin: std::cell::Cell::new((0, 0)),
+        composer_width: std::cell::Cell::new(80),
         transcript_view: std::cell::RefCell::new(None),
         transcript_selection: std::cell::Cell::new(None),
         transcript_anchor: std::cell::Cell::new(None),
@@ -2993,7 +3047,30 @@ fn resume_tui<W: std::io::Write>(
 /// the selected lines. The transcript uses absolute rendered-line indices so
 /// scrolling does not shift an existing selection.
 fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
+    handle_mouse_with_store(state, None, mouse);
+}
+
+fn handle_mouse_with_store(
+    state: &mut TuiState,
+    store: Option<&Arc<Mutex<BatonStore>>>,
+    mouse: crossterm::event::MouseEvent,
+) {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if let (Some(store), MouseEventKind::Down(MouseButton::Left)) = (store, mouse.kind) {
+        let hit = state
+            .tab_hits
+            .borrow()
+            .iter()
+            .find(|hit| hit.row == mouse.row && mouse.column >= hit.start && mouse.column < hit.end)
+            .map(|hit| hit.index);
+        if let Some(index) = hit {
+            if pane_switch_blocked_notice(state).is_some() {
+                return;
+            }
+            switch_open_tab(state, store, index);
+            return;
+        }
+    }
     if let Some(mut preview) = state.file_preview.take() {
         let max = state.file_preview_scroll_max.get();
         match mouse.kind {
@@ -3973,6 +4050,53 @@ fn apply_orchestration_event(
             }
         }
         OrchestrationEvent::Progress(progress) => match progress {
+            OrchestrationProgress::PlannerPhase { status } => {
+                if let Some(planner) = &mut state.orchestration_planner {
+                    planner.status = status.clone();
+                    push_planner_activity(planner, None, status.clone(), true);
+                }
+                state.notice = Some(format!("orchestrating: {status}"));
+            }
+            OrchestrationProgress::PlannerThread { thread_id } => {
+                if let Some(planner) = &mut state.orchestration_planner {
+                    let short = thread_id[..8.min(thread_id.len())].to_string();
+                    planner.thread_id = Some(thread_id.clone());
+                    push_planner_activity(
+                        planner,
+                        None,
+                        format!("coordinator thread {short}"),
+                        true,
+                    );
+                }
+            }
+            OrchestrationProgress::PlannerTool {
+                id,
+                tool,
+                detail,
+                completed,
+                exit_code,
+            } => {
+                if let Some(planner) = &mut state.orchestration_planner {
+                    let mut label = match detail {
+                        Some(detail) if !detail.is_empty() => format!("{tool} {detail}"),
+                        _ => tool,
+                    };
+                    if completed {
+                        if let Some(code) = exit_code.filter(|code| *code != 0) {
+                            label.push_str(&format!(" (exit {code})"));
+                        }
+                    }
+                    push_planner_activity(planner, id, label, completed);
+                }
+            }
+            OrchestrationProgress::PlannerMessage { text } => {
+                if let Some(planner) = &mut state.orchestration_planner {
+                    if let Some(line) = text.lines().find(|line| !line.trim().is_empty()) {
+                        let summary: String = line.trim().chars().take(100).collect();
+                        push_planner_activity(planner, None, format!("says: {summary}"), true);
+                    }
+                }
+            }
             OrchestrationProgress::PlanReady { tasks, .. } => {
                 state.orchestration_workers = tasks
                     .iter()
@@ -4001,6 +4125,9 @@ fn apply_orchestration_event(
             } => {
                 let view = orchestration_worker(state, index, &title);
                 view.thread_id = Some(thread_id.clone());
+                if let Ok(Some(thread)) = store.lock().unwrap().get_thread(&thread_id) {
+                    remember_open_thread(state, &thread);
+                }
                 if state.thread.id == thread_id {
                     state.running = true;
                     state.provider_finished = false;
@@ -4818,6 +4945,9 @@ fn start_orchestration_preview(
         provider: provider.into(),
         model: model.clone(),
         status: "planning".into(),
+        thread_id: None,
+        activity: Vec::new(),
+        started: std::time::Instant::now(),
     });
     let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
@@ -4981,7 +5111,10 @@ fn start_orchestration(
     state.orchestration_planner = Some(OrchestrationPlannerView {
         provider: provider.into(),
         model: model.clone(),
-        status: "planned".into(),
+        status: "planning".into(),
+        thread_id: None,
+        activity: Vec::new(),
+        started: std::time::Instant::now(),
     });
     let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
@@ -9478,8 +9611,7 @@ fn palette_filter_indices(items: &[PaletteItem], query: &str) -> Vec<usize> {
 fn pane_switch_blocked_notice(state: &TuiState) -> Option<&'static str> {
     if !state.approvals.is_empty() || !state.questions.is_empty() {
         Some("answer the pending request before switching tabs")
-    } else if state.orchestration_pending
-        || state.multi.is_some()
+    } else if state.multi.is_some()
         || state.review.is_some()
         || state.orchestration_report.is_some()
         || state.activity.is_some()
@@ -9665,7 +9797,7 @@ fn dispatch_terminal_event(
                 handle_key(state, store, engine_command_sender, key);
             }
         }
-        Event::Mouse(mouse) => handle_mouse(state, mouse),
+        Event::Mouse(mouse) => handle_mouse_with_store(state, Some(store), mouse),
         Event::Paste(text) => handle_paste(state, &text),
         _ => {}
     }
@@ -13523,8 +13655,8 @@ fn handle_key(
                 }
                 1 => match state.goal.clone() {
                     Some(goal) => {
-                        state.set_goal_state(store, Some(goal), true);
-                        state.notice = Some("goal paused (not injected into new turns)".into());
+                        state.set_goal_for_project(store, Some(goal), true);
+                        state.notice = Some("goal paused for this project's harnesses".into());
                     }
                     None => {
                         state.notice =
@@ -13533,8 +13665,8 @@ fn handle_key(
                 },
                 2 => match state.goal.clone() {
                     Some(goal) => {
-                        state.set_goal_state(store, Some(goal), false);
-                        state.notice = Some("goal resumed".into());
+                        state.set_goal_for_project(store, Some(goal), false);
+                        state.notice = Some("goal resumed for this project's harnesses".into());
                     }
                     None => {
                         state.notice =
@@ -13542,8 +13674,8 @@ fn handle_key(
                     }
                 },
                 _ => {
-                    state.set_goal_state(store, None, false);
-                    state.notice = Some("goal cleared".into());
+                    state.set_goal_for_project(store, None, false);
+                    state.notice = Some("goal cleared for this project's harnesses".into());
                 }
             },
             _ => {
@@ -19137,6 +19269,10 @@ fn start_draft_thread(
 ) {
     state.stash_composer();
     state.save_run_state();
+    let inherited_goal = (cwd == state.thread.cwd)
+        .then(|| state.goal.clone())
+        .flatten();
+    let inherited_paused = state.goal_paused;
     state.thread = {
         let guard = store.lock().unwrap();
         guard.draft_thread(NewThread {
@@ -19152,10 +19288,10 @@ fn start_draft_thread(
     state.history.clear();
     state.queued_messages.clear();
     state.thread.reasoning_effort = None;
-    state.goal = None;
-    state.goal_paused = false;
-    state.thread.goal = None;
-    state.thread.goal_paused = false;
+    state.goal = inherited_goal;
+    state.goal_paused = state.goal.is_some() && inherited_paused;
+    state.thread.goal = state.goal.clone();
+    state.thread.goal_paused = state.goal_paused;
     state.branch_label = None;
     clear_diff_views(state);
     state.shell_output = None;
@@ -19313,8 +19449,8 @@ fn handle_command(
             if let Some(action) = args.first().map(String::as_str) {
                 match action {
                     "clear" => {
-                        state.set_goal_state(store, None, false);
-                        state.notice = Some("goal cleared".into());
+                        state.set_goal_for_project(store, None, false);
+                        state.notice = Some("goal cleared for this project's harnesses".into());
                     }
                     "pause" => {
                         if state.goal.is_none() {
@@ -19322,8 +19458,9 @@ fn handle_command(
                                 Some("no goal to pause; set one with /goal <criteria>".into());
                         } else {
                             let goal = state.goal.clone();
-                            state.set_goal_state(store, goal, true);
-                            state.notice = Some("goal paused (not injected into new turns)".into());
+                            state.set_goal_for_project(store, goal, true);
+                            state.notice =
+                                Some("goal paused for this project's harnesses".into());
                         }
                     }
                     "resume" => {
@@ -19332,14 +19469,16 @@ fn handle_command(
                                 Some("no goal to resume; set one with /goal <criteria>".into());
                         } else {
                             let goal = state.goal.clone();
-                            state.set_goal_state(store, goal, false);
-                            state.notice = Some("goal resumed".into());
+                            state.set_goal_for_project(store, goal, false);
+                            state.notice = Some("goal resumed for this project's harnesses".into());
                         }
                     }
                     _ => {
                         let goal = args.join(" ");
-                        state.set_goal_state(store, Some(goal.clone()), false);
-                        state.notice = Some(format!("goal set: {goal}"));
+                        state.set_goal_for_project(store, Some(goal.clone()), false);
+                        state.notice = Some(format!(
+                            "goal set for this project's harnesses: {goal}"
+                        ));
                     }
                 }
             } else {
@@ -32634,18 +32773,34 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             ),
         ]));
         if let Some(planner) = &state.orchestration_planner {
+            let elapsed = TuiState::turn_elapsed_label(planner.started.elapsed().as_secs() as i64);
             live.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(spinner, Style::default().fg(COLORS.secondary)),
                 Span::raw(" "),
                 Span::styled(
                     format!(
-                        "coordinator | {}/{} | {}",
+                        "coordinator | {}/{} | {} | {elapsed}",
                         planner.provider, planner.model, planner.status
                     ),
                     Style::default().fg(COLORS.secondary),
                 ),
             ]));
+            for activity in &planner.activity {
+                let (marker, color) = if activity.id.is_none() {
+                    ("·", COLORS.secondary)
+                } else if activity.completed {
+                    ("✓", COLORS.success)
+                } else {
+                    (spinner, COLORS.accent)
+                };
+                live.push(Line::from(vec![
+                    Span::raw("      "),
+                    Span::styled(marker, Style::default().fg(color)),
+                    Span::raw(" "),
+                    Span::styled(activity.label.clone(), Style::default().fg(color)),
+                ]));
+            }
         }
         for worker in &state.orchestration_workers {
             let (marker, color) = if worker.status.starts_with("completed") {
@@ -33872,6 +34027,64 @@ fn composer_token_classes(input: &str) -> Vec<u8> {
     classes
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposerVisualRow {
+    char_start: usize,
+    len: usize,
+}
+
+/// Splits the composer into visual rows at the inner width. A row never mixes
+/// logical lines, and a cursor at the end of a full row gets its own empty row
+/// so the typing caret appears on the next line. Returns the rows and the row
+/// that owns the cursor.
+fn composer_visual_rows(
+    chars: &[char],
+    width: usize,
+    cursor: Option<usize>,
+) -> (Vec<ComposerVisualRow>, usize) {
+    let width = width.max(1);
+    let mut rows = Vec::new();
+    let mut cursor_row = 0;
+    let mut line_start = 0;
+    loop {
+        let line_end = chars[line_start..]
+            .iter()
+            .position(|character| *character == '\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(chars.len());
+        let line_len = line_end - line_start;
+        let cursor_at_end = cursor == Some(line_end) && line_len > 0 && line_len % width == 0;
+        let segments = line_len.div_ceil(width).max(1) + usize::from(cursor_at_end);
+        for segment in 0..segments {
+            let start = line_start + segment * width;
+            let len = line_end.saturating_sub(start).min(width);
+            let index = rows.len();
+            rows.push(ComposerVisualRow {
+                char_start: start,
+                len,
+            });
+            if let Some(cursor) = cursor {
+                if cursor >= start && cursor <= start + len {
+                    if cursor == start + len && len == width && start + len < line_end {
+                        // An internal boundary belongs to the next row.
+                        continue;
+                    }
+                    if cursor == line_end && cursor_at_end && len > 0 {
+                        // The caret sits on the empty row after a full line.
+                        continue;
+                    }
+                    cursor_row = index;
+                }
+            }
+        }
+        if line_end >= chars.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    (rows, cursor_row)
+}
+
 fn draw_composer(
     frame: &mut ratatui::Frame,
     state: &TuiState,
@@ -33926,96 +34139,82 @@ fn draw_composer(
         Style::default().fg(Color::Black).bg(COLORS.accent)
     };
     let input_width = area.width.saturating_sub(2).max(10) as usize;
+    state.composer_width.set(input_width);
     let chars: Vec<char> = state.input.chars().collect();
     let token_classes = composer_token_classes(&state.input);
-    let line_count = state.input.split('\n').count().max(1);
-    let (cursor_line, cursor_column) = state.cursor_line_column();
-    let visible_count = line_count.min(8);
-    let first_line = if line_count > visible_count {
-        cursor_line
+    let cursor = state.input_cursor.min(chars.len());
+    let (visual_rows, cursor_row) = composer_visual_rows(&chars, input_width, Some(cursor));
+    let visible_count = visual_rows.len().min(8);
+    let first_line = if visual_rows.len() > visible_count {
+        cursor_row
             .saturating_sub(visible_count.saturating_sub(1))
-            .min(line_count - visible_count)
+            .min(visual_rows.len() - visible_count)
     } else {
         0
     };
     let mut layout: Vec<InputRow> = Vec::new();
-    let mut line_char_start = 0usize;
-    for line_index in 0..line_count {
-        let line_end = chars[line_char_start..]
-            .iter()
-            .position(|character| *character == '\n')
-            .map(|offset| line_char_start + offset)
-            .unwrap_or(chars.len());
-        if line_index >= first_line && line_index < first_line + visible_count {
-            let line_len = line_end - line_char_start;
-            let scroll = if line_index == cursor_line {
-                cursor_column.saturating_sub(input_width.saturating_sub(1))
+    for (index, row) in visual_rows
+        .iter()
+        .enumerate()
+        .skip(first_line)
+        .take(visible_count)
+    {
+        let mut spans: Vec<Span> = Vec::new();
+        if state.input.is_empty() {
+            let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
+                "Ask anything; baton will split the work across harnesses"
             } else {
-                0
+                "Ask anything..."
             };
-            let start = line_char_start + scroll.min(line_len);
-            let end = (start + input_width).min(line_end);
-            let mut spans: Vec<Span> = Vec::new();
-            if state.input.is_empty() && line_index == 0 {
-                let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
-                    "Ask anything; baton will split the work across harnesses"
-                } else {
-                    "Ask anything..."
-                };
-                spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
-            } else {
-                for absolute in start..end {
-                    let mut style = if shell_mode {
-                        if absolute == 0 {
-                            Style::default()
-                                .fg(COLORS.warning)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(COLORS.text)
-                        }
+            spans.push(Span::styled(placeholder, Style::default().fg(COLORS.muted)));
+        } else {
+            for absolute in row.char_start..row.char_start + row.len {
+                let mut style = if shell_mode {
+                    if absolute == 0 {
+                        Style::default()
+                            .fg(COLORS.warning)
+                            .add_modifier(Modifier::BOLD)
                     } else {
-                        match token_classes.get(absolute).copied().unwrap_or(0) {
-                            1 => Style::default().fg(COLORS.accent),
-                            2 => Style::default().fg(COLORS.secondary),
-                            _ => Style::default().fg(COLORS.text),
-                        }
-                    };
-                    if let Some((selection_start, selection_end)) = state.selection {
-                        if selection_end > selection_start
-                            && absolute >= selection_start
-                            && absolute < selection_end
-                        {
-                            style = style.patch(highlight);
-                        }
+                        Style::default().fg(COLORS.text)
                     }
-                    if absolute == state.input_cursor && state.selection.is_none() {
+                } else {
+                    match token_classes.get(absolute).copied().unwrap_or(0) {
+                        1 => Style::default().fg(COLORS.accent),
+                        2 => Style::default().fg(COLORS.secondary),
+                        _ => Style::default().fg(COLORS.text),
+                    }
+                };
+                if let Some((selection_start, selection_end)) = state.selection {
+                    if selection_end > selection_start
+                        && absolute >= selection_start
+                        && absolute < selection_end
+                    {
                         style = style.patch(highlight);
                     }
-                    spans.push(Span::styled(chars[absolute].to_string(), style));
                 }
-                if state.input_cursor == line_end
-                    && line_index == cursor_line
-                    && state.selection.is_none()
-                {
-                    spans.push(Span::styled(" ", highlight));
+                if absolute == state.input_cursor && state.selection.is_none() {
+                    style = style.patch(highlight);
                 }
+                spans.push(Span::styled(chars[absolute].to_string(), style));
             }
-            if spans.is_empty() {
-                spans.push(Span::raw(""));
+            if cursor == row.char_start + row.len
+                && index == cursor_row
+                && state.selection.is_none()
+            {
+                spans.push(Span::styled(" ", highlight));
             }
-            rows.push(Line::from(spans));
-            layout.push(InputRow {
-                screen_y: area.y + 1 + (input_row_index + (line_index - first_line)) as u16,
-                screen_x_start: area.x + 1,
-                char_start: line_char_start,
-                line_len,
-                scroll,
-            });
         }
-        if line_end >= chars.len() {
-            break;
+        if spans.is_empty() {
+            spans.push(Span::raw(""));
         }
-        line_char_start = line_end + 1;
+        rows.push(Line::from(spans));
+        layout.push(InputRow {
+            screen_y: area.y + 1 + (input_row_index + (index - first_line)) as u16,
+            screen_x_start: area.x + 1,
+            char_start: row.char_start,
+            line_len: row.len,
+            scroll: 0,
+        });
     }
     if let Some(first) = layout.first() {
         state
@@ -34101,6 +34300,7 @@ fn draw_composer(
 }
 
 fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    state.tab_hits.borrow_mut().clear();
     if area.height == 0 {
         return;
     }
@@ -34140,6 +34340,17 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         if !spans.is_empty() && used + length + 1 > width {
             break;
         }
+        if !spans.is_empty() {
+            used += 1;
+        }
+        let start = area.x + used as u16;
+        let end = start.saturating_add(length as u16);
+        state.tab_hits.borrow_mut().push(TabHit {
+            row: area.y,
+            start,
+            end,
+            index,
+        });
         let active = tab.id() == state.thread.id;
         let style = if active && state.monochrome {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -34152,7 +34363,6 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         };
         if !spans.is_empty() {
             spans.push(Span::raw(" "));
-            used += 1;
         }
         spans.push(Span::styled(label, style));
         used += length;
@@ -35130,6 +35340,28 @@ impl TuiState {
         self.sync_active_tab();
     }
 
+    /// A goal names project work, not one harness. Set, pause, resume, or
+    /// clear it on every open tab in the same working directory so switching
+    /// to another harness keeps the objective in every thread.
+    fn set_goal_for_project(
+        &mut self,
+        store: &Arc<Mutex<BatonStore>>,
+        goal: Option<String>,
+        paused: bool,
+    ) {
+        let cwd = self.thread.cwd.clone();
+        self.set_goal_state(store, goal.clone(), paused);
+        let guard = store.lock().unwrap();
+        for tab in &mut self.open_tabs {
+            if tab.thread.id == self.thread.id || tab.thread.cwd != cwd {
+                continue;
+            }
+            tab.thread.goal = goal.clone();
+            tab.thread.goal_paused = paused;
+            let _ = guard.set_thread_goal(&tab.thread.id, goal.as_deref(), paused);
+        }
+    }
+
     /// Keeps composer text with the thread it was typed in, so a tab switch
     /// never sends one thread's draft to another.
     fn stash_composer(&mut self) {
@@ -35326,23 +35558,14 @@ impl TuiState {
         (start, end)
     }
 
-    fn cursor_line_column(&self) -> (usize, usize) {
+    fn visible_input_lines(&self) -> usize {
+        let width = self.composer_width.get().max(1);
         let chars: Vec<char> = self.input.chars().collect();
         let cursor = self.input_cursor.min(chars.len());
-        let line = chars[..cursor]
-            .iter()
-            .filter(|character| **character == '\n')
-            .count();
-        let column = chars[..cursor]
-            .iter()
-            .rposition(|character| *character == '\n')
-            .map(|index| cursor - index - 1)
-            .unwrap_or(cursor);
-        (line, column)
-    }
-
-    fn visible_input_lines(&self) -> usize {
-        self.input.split('\n').count().clamp(1, 8)
+        composer_visual_rows(&chars, width, Some(cursor))
+            .0
+            .len()
+            .clamp(1, 8)
     }
 
     fn store_rows(&self) -> Option<Vec<crate::store::UsageRow>> {
@@ -35719,6 +35942,7 @@ mod tests {
             ),
             thread,
             open_tabs,
+            tab_hits: std::cell::RefCell::new(Vec::new()),
             background_runs: std::collections::HashMap::new(),
             secondary_tab: None,
             pane_layouts: std::collections::HashMap::new(),
@@ -35796,6 +36020,7 @@ mod tests {
             selection_anchor: None,
             selection: None,
             input_origin: std::cell::Cell::new((0, 0)),
+            composer_width: std::cell::Cell::new(80),
             transcript_view: std::cell::RefCell::new(None),
             transcript_selection: std::cell::Cell::new(None),
             transcript_anchor: std::cell::Cell::new(None),
@@ -40854,6 +41079,78 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
         assert!(text.contains("image: shot.png"), "{text}");
         assert!(text.contains('▀'), "the preview draws half blocks: {text}");
+    }
+
+    #[test]
+    fn a_long_composer_line_wraps_onto_the_next_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("x".repeat(90));
+        let _ = render_state(&state, 40, 30);
+        let layout: Vec<(u16, usize, usize)> = state
+            .input_layout
+            .borrow()
+            .iter()
+            .map(|row| (row.screen_y, row.char_start, row.line_len))
+            .collect();
+        assert_eq!(layout.len(), 3, "{layout:?}");
+        assert_eq!(layout[0].1, 0);
+        assert_eq!(layout[1].1, 38);
+        assert_eq!(layout[2].1, 76);
+        assert!(
+            layout[1].0 > layout[0].0,
+            "the second row is below the first"
+        );
+    }
+
+    #[test]
+    fn a_full_composer_row_puts_the_caret_on_the_next_row() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("y".repeat(38));
+        let _ = render_state(&state, 40, 30);
+        let layout: Vec<(usize, usize)> = state
+            .input_layout
+            .borrow()
+            .iter()
+            .map(|row| (row.char_start, row.line_len))
+            .collect();
+        assert_eq!(layout, vec![(0, 38), (38, 0)]);
+    }
+
+    #[test]
+    fn a_click_on_a_wrapped_composer_row_maps_to_the_character() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("z".repeat(90));
+        let _ = render_state(&state, 40, 30);
+        let (row, x) = {
+            let layout = state.input_layout.borrow();
+            let row = layout[1].screen_y;
+            let x = layout[1].screen_x_start + 5;
+            (row, x)
+        };
+        let index = input_index_at(&state, x, row).expect("a wrapped row hit");
+        assert_eq!(index, 43);
+    }
+
+    #[test]
+    fn a_long_composer_keeps_the_caret_row_in_the_visible_window() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("w".repeat(400));
+        let _ = render_state(&state, 40, 30);
+        let first = state
+            .input_layout
+            .borrow()
+            .first()
+            .map(|row| row.char_start)
+            .unwrap();
+        assert_eq!(first, 3 * 38, "the window starts on the fourth visual row");
     }
 
     #[test]
@@ -47292,6 +47589,82 @@ JSON
             EngineCommand::Submit { text, .. } => assert_eq!(text, "follow up"),
             _ => panic!("expected submit"),
         }
+    }
+
+    #[test]
+    fn goal_is_set_for_every_open_harness_thread_in_the_project() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/goal ship the project");
+        assert_eq!(state.goal.as_deref(), Some("ship the project"));
+        for id in [&first, &second] {
+            let thread = store.lock().unwrap().get_thread(id).unwrap().unwrap();
+            assert_eq!(thread.goal.as_deref(), Some("ship the project"), "{id}");
+        }
+        for tab in &state.open_tabs {
+            assert_eq!(tab.thread.goal.as_deref(), Some("ship the project"));
+            assert!(!tab.thread.goal_paused);
+        }
+    }
+
+    #[test]
+    fn goal_clear_reaches_every_open_harness_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/goal ship the project");
+        handle_command(&mut state, &store, &sender, "/goal clear");
+        for id in [&first, &second] {
+            let thread = store.lock().unwrap().get_thread(id).unwrap().unwrap();
+            assert_eq!(thread.goal, None, "{id}");
+        }
+        assert!(state.open_tabs.iter().all(|tab| tab.thread.goal.is_none()));
+    }
+
+    #[test]
+    fn a_new_harness_thread_inherits_the_project_goal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/goal ship the project");
+        handle_command(&mut state, &store, &sender, "/new next");
+        assert_eq!(state.goal.as_deref(), Some("ship the project"));
+        assert_eq!(state.thread.goal.as_deref(), Some("ship the project"));
+    }
+
+    #[test]
+    fn a_thread_in_another_project_keeps_its_own_goal() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = state.thread.id.clone();
+        let other_thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other project".into(),
+                cwd: other.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        open_thread_by_id(&mut state, &store, &other_thread.id);
+        open_thread_by_id(&mut state, &store, &first);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/goal ship this project");
+        let other_row = store
+            .lock()
+            .unwrap()
+            .get_thread(&other_thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_row.goal, None);
     }
 
     #[test]
@@ -64705,7 +65078,7 @@ exit 1
     fn nested_pane_state(home: &std::path::Path, store: &Arc<Mutex<BatonStore>>) -> (TuiState, String) {
         let (mut state, _first, second) = two_thread_state(home, store);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
-        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, store, &sender, &format!("/pane open {second}"));
         state.secondary_terminal = Some(Box::new(
             crate::terminal::TerminalPane::open("/bin/cat", &[], home, 80, 12).unwrap(),
         ));
@@ -67741,6 +68114,107 @@ exit 1
     }
 
     #[test]
+    fn clicking_a_tab_switches_to_it() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let _ = render_state(&state, 120, 30);
+        let hit = state.tab_hits.borrow()[1].clone();
+        handle_mouse_with_store(
+            &mut state,
+            Some(&store),
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hit.start + 1,
+                row: hit.row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn a_worker_thread_gets_a_tab_when_it_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 1".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.orchestration_pending = true;
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker 1".into(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        assert!(state.open_tabs.iter().any(|tab| tab.id() == worker.id));
+    }
+
+    #[test]
+    fn planner_progress_rows_update_live() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "gpt-test".to_string(),
+            status: "planning".to_string(),
+            thread_id: None,
+            activity: Vec::new(),
+            started: std::time::Instant::now(),
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::PlannerPhase {
+                status: "planner attempt 1".into(),
+            }),
+        );
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::PlannerTool {
+                id: Some("tool-1".into()),
+                tool: "shell".into(),
+                detail: Some("rg planner".into()),
+                completed: false,
+                exit_code: None,
+            }),
+        );
+        let running = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(running.contains("planner attempt 1"), "{running}");
+        assert!(running.contains("shell rg planner"), "{running}");
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::PlannerTool {
+                id: Some("tool-1".into()),
+                tool: "shell".into(),
+                detail: Some("rg planner".into()),
+                completed: true,
+                exit_code: Some(0),
+            }),
+        );
+        let planner = state.orchestration_planner.as_ref().unwrap();
+        assert_eq!(planner.activity.len(), 2);
+        assert!(planner.activity[1].completed);
+    }
+
+    #[test]
     fn the_planner_row_shows_before_the_plan() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -67750,11 +68224,22 @@ exit 1
             provider: ProviderId::Codex.into(),
             model: "gpt-test".to_string(),
             status: "planning".to_string(),
+            thread_id: None,
+            activity: vec![PlannerActivity {
+                id: Some("tool-1".into()),
+                label: "shell rg planner".into(),
+                completed: false,
+            }],
+            started: std::time::Instant::now(),
         });
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
             text.contains("coordinator | codex/gpt-test | planning"),
             "{text}"
+        );
+        assert!(
+            text.contains("shell rg planner"),
+            "the planner tool row must render: {text}"
         );
     }
 

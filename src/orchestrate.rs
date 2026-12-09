@@ -474,6 +474,22 @@ pub struct WorkerResult {
 
 #[derive(Debug, Clone)]
 pub enum OrchestrationProgress {
+    /// A coordinator phase before any worker starts, such as a hook or a
+    /// planner attempt. The TUI keeps this beside the coordinator row so the
+    /// planning stretch is not a blank screen.
+    PlannerPhase { status: String },
+    /// The coordinator's own harness thread id, for a deep dive while it runs.
+    PlannerThread { thread_id: String },
+    /// One tool call the coordinator started or finished.
+    PlannerTool {
+        id: Option<String>,
+        tool: String,
+        detail: Option<String>,
+        completed: bool,
+        exit_code: Option<i64>,
+    },
+    /// A whole coordinator message before the plan is parsed.
+    PlannerMessage { text: String },
     PlanReady {
         summary: Option<String>,
         tasks: Vec<PlanTask>,
@@ -697,6 +713,36 @@ fn bounded_stream_text(text: &str) -> String {
 
 pub fn render_progress(event: &OrchestrationProgress) -> String {
     match event {
+        OrchestrationProgress::PlannerPhase { status } => format!("coordinator: {status}"),
+        OrchestrationProgress::PlannerThread { thread_id } => format!(
+            "coordinator thread {}",
+            &thread_id[..8.min(thread_id.len())]
+        ),
+        OrchestrationProgress::PlannerTool {
+            tool,
+            detail,
+            completed,
+            exit_code,
+            ..
+        } => format!(
+            "coordinator tool: {}",
+            if *completed {
+                let mark = if exit_code.unwrap_or(0) == 0 {
+                    "done"
+                } else {
+                    "failed"
+                };
+                format!("{mark} {tool}")
+            } else {
+                match detail {
+                    Some(detail) => format!("{tool} {detail}"),
+                    None => tool.clone(),
+                }
+            }
+        ),
+        OrchestrationProgress::PlannerMessage { text } => {
+            format!("coordinator says: {text}")
+        }
         OrchestrationProgress::PlanReady { summary, tasks } => format!(
             "plan: {} worker(s){}",
             tasks.len(),
@@ -783,6 +829,32 @@ pub fn render_progress(event: &OrchestrationProgress) -> String {
 /// One JSONL row for `baton orchestrate --stream-json`.
 pub fn progress_json(event: &OrchestrationProgress) -> serde_json::Value {
     let mut value = match event {
+        OrchestrationProgress::PlannerPhase { status } => serde_json::json!({
+            "type": "planner_phase",
+            "status": status,
+        }),
+        OrchestrationProgress::PlannerThread { thread_id } => serde_json::json!({
+            "type": "planner_thread",
+            "thread_id": thread_id,
+        }),
+        OrchestrationProgress::PlannerTool {
+            id,
+            tool,
+            detail,
+            completed,
+            exit_code,
+        } => serde_json::json!({
+            "type": "planner_tool",
+            "id": id,
+            "tool": tool,
+            "detail": detail,
+            "completed": completed,
+            "exit_code": exit_code,
+        }),
+        OrchestrationProgress::PlannerMessage { text } => serde_json::json!({
+            "type": "planner_message",
+            "text": text,
+        }),
         OrchestrationProgress::PlanReady { summary, tasks } => serde_json::json!({
             "type": "plan",
             "summary": summary,
@@ -1484,7 +1556,7 @@ fn coordinator_command(
         .arg(provider.as_str())
         .arg("-m")
         .arg(model)
-        .arg("--json");
+        .arg("--stream-json");
     if let Some(effort) = effort {
         command.arg("--effort").arg(effort);
     }
@@ -1507,6 +1579,7 @@ fn run_coordinator(
     effort: Option<&str>,
     permission_mode: PermissionMode,
     cancel: Option<&OrchestrationCancel>,
+    progress: Option<&ProgressFn<'_>>,
 ) -> Result<String> {
     #[cfg(test)]
     if let Some(runner) = planner_override() {
@@ -1517,7 +1590,29 @@ fn run_coordinator(
     let binary = std::env::current_exe()?;
     let mut command = coordinator_command(&binary, cwd, provider, model, effort, permission_mode);
     command.arg(prompt).env("BATON_HOME", &temp_home);
-    let output = run_command_cancellable(command, cancel);
+    let relay = |line: &str| {
+        if let Some(thread_id) = worker_thread_row(line) {
+            emit(progress, OrchestrationProgress::PlannerThread { thread_id });
+            return;
+        }
+        if let Some(tool) = worker_tool_row(line) {
+            emit(
+                progress,
+                OrchestrationProgress::PlannerTool {
+                    id: tool.id,
+                    tool: tool.tool,
+                    detail: tool.detail,
+                    completed: tool.completed,
+                    exit_code: tool.exit_code,
+                },
+            );
+            return;
+        }
+        if let Some(text) = worker_message_row(line) {
+            emit(progress, OrchestrationProgress::PlannerMessage { text });
+        }
+    };
+    let output = run_command_cancellable_streaming(command, cancel, &relay);
     let _ = std::fs::remove_dir_all(&temp_home);
     let output = output?;
     if output.cancelled {
@@ -1685,6 +1780,7 @@ pub fn coordinator_role_for(goal: &str, plan_path: Option<&Path>) -> RoleId {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_planner(
     goal: &str,
     cwd: &Path,
@@ -1699,7 +1795,14 @@ fn run_planner(
     effort: Option<&str>,
     default_worker: ProviderId,
     conversation_context: Option<&str>,
+    progress: Option<&ProgressFn<'_>>,
 ) -> Result<Plan> {
+    emit(
+        progress,
+        OrchestrationProgress::PlannerPhase {
+            status: "before_plan hooks".into(),
+        },
+    );
     crate::roles::run_hooks_from(roles, "before_plan", cwd)?;
     let policy = crate::policy::load()?;
     let base_prompt = planner_prompt(
@@ -1714,6 +1817,12 @@ fn run_planner(
     let fallback = planner_failure_plan(goal, available, roles, home);
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
+        emit(
+            progress,
+            OrchestrationProgress::PlannerPhase {
+                status: format!("planner attempt {}", attempt + 1),
+            },
+        );
         let prompt = if attempt == 0 {
             base_prompt.clone()
         } else {
@@ -1733,6 +1842,7 @@ fn run_planner(
             effort,
             permission_mode,
             cancel,
+            progress,
         ) {
             Ok(text) => text,
             Err(error) if error.to_string() == CANCELLED_ERROR => return Err(error),
@@ -1751,7 +1861,21 @@ fn run_planner(
         match parse_plan(&text, max_tasks).and_then(|plan| {
             validate_plan_providers(&plan, available, &agents, policy.as_ref()).map(|()| plan)
         }) {
-            Ok(plan) => return finish_plan(plan, roles, cwd),
+            Ok(plan) => {
+                emit(
+                    progress,
+                    OrchestrationProgress::PlannerPhase {
+                        status: format!("plan ready: {} task(s)", plan.tasks.len()),
+                    },
+                );
+                emit(
+                    progress,
+                    OrchestrationProgress::PlannerPhase {
+                        status: "after_plan hooks".into(),
+                    },
+                );
+                return finish_plan(plan, roles, cwd);
+            }
             Err(error) => {
                 last_error = Some(error);
             }
@@ -1761,6 +1885,18 @@ fn run_planner(
     if std::env::var_os("BATON_ORCHESTRATE_DEBUG").is_some() {
         eprintln!("[orchestrate] planner failed; using one direct worker: {error}");
     }
+    emit(
+        progress,
+        OrchestrationProgress::PlannerPhase {
+            status: "planner failed; using one direct worker".into(),
+        },
+    );
+    emit(
+        progress,
+        OrchestrationProgress::PlannerPhase {
+            status: "after_plan hooks".into(),
+        },
+    );
     finish_plan(plan_after_planner_failure(&fallback, &error)?, roles, cwd)
 }
 
@@ -3835,6 +3971,35 @@ pub fn plan_with_context(
     cancel: Option<&OrchestrationCancel>,
     conversation_context: Option<&str>,
 ) -> Result<Plan> {
+    plan_with_progress(
+        goal,
+        cwd,
+        home,
+        coordinator_provider,
+        coordinator_model,
+        max_tasks,
+        plan_path,
+        permission_mode,
+        cancel,
+        conversation_context,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn plan_with_progress(
+    goal: &str,
+    cwd: &Path,
+    home: &Path,
+    coordinator_provider: ProviderId,
+    coordinator_model: &str,
+    max_tasks: usize,
+    plan_path: Option<&Path>,
+    permission_mode: PermissionMode,
+    cancel: Option<&OrchestrationCancel>,
+    conversation_context: Option<&str>,
+    progress: Option<&ProgressFn<'_>>,
+) -> Result<Plan> {
     if max_tasks == 0 {
         anyhow::bail!("max tasks must be at least 1");
     }
@@ -3889,6 +4054,7 @@ pub fn plan_with_context(
             planner.effort.as_deref(),
             default_worker,
             conversation_context,
+            progress,
         )?,
     };
     if plan_path.is_none() && !greeting {
@@ -4071,7 +4237,7 @@ fn run_with_worker_bin_and_progress(
     let implementor = registry.get(RoleId::Implementor);
     let implementor_prompt = implementor.prompt.clone();
     let repo_root = worktree::repo_root(cwd).context("orchestrate requires a git repository")?;
-    let plan = plan_with_context(
+    let plan = plan_with_progress(
         goal,
         cwd,
         home,
@@ -4082,6 +4248,7 @@ fn run_with_worker_bin_and_progress(
         permission_mode,
         cancel,
         conversation_context,
+        progress,
     )?;
     let run_id = run_id
         .map(str::to_string)
@@ -4474,6 +4641,12 @@ fn run_with_worker_bin_and_progress(
             verdict.as_str(),
             &tasks,
             |prompt| {
+                emit(
+                    progress,
+                    OrchestrationProgress::PlannerPhase {
+                        status: "coordinator answer".into(),
+                    },
+                );
                 // The answer turn only reads the evidence in its prompt.
                 // Plan mode keeps a settled run from editing the source.
                 run_coordinator(
@@ -4484,6 +4657,7 @@ fn run_with_worker_bin_and_progress(
                     orchestrator.effort.as_deref(),
                     PermissionMode::Plan,
                     cancel,
+                    progress,
                 )
             },
         ) {
@@ -5422,6 +5596,7 @@ printf worker > worker.txt"#,
             &roles,
             None,
             ProviderId::Codex,
+            None,
             None,
         )
         .unwrap_err();
@@ -7963,6 +8138,60 @@ printf 'worker\n' > worker.txt",
         assert_eq!(reported.3.as_deref(), Some("turn-1"));
         assert_eq!(reported.4[0].content, "step one");
         assert_eq!(reported.5.as_deref(), Some("check"));
+    }
+
+    #[test]
+    fn planner_progress_names_each_phase_before_plan_ready() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_planner_override();
+            }
+        }
+        let _clear = ClearOnDrop;
+        set_planner_override(std::sync::Arc::new(|_prompt: &str| {
+            Ok(r#"{"summary":"one","tasks":[{"title":"task","provider":"codex","prompt":"do it"}]}"#
+                .to_string())
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let events = std::sync::Mutex::new(Vec::new());
+        let progress = |event: OrchestrationProgress| {
+            events.lock().unwrap().push(event);
+        };
+        let plan = plan_with_progress(
+            "ship it",
+            cwd.path(),
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            None,
+            PermissionMode::Default,
+            None,
+            None,
+            Some(&progress as &ProgressFn<'_>),
+        )
+        .unwrap();
+        assert_eq!(plan.tasks.len(), 1);
+        let phases: Vec<String> = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrchestrationProgress::PlannerPhase { status } => Some(status),
+                _ => None,
+            })
+            .collect();
+        assert!(phases.iter().any(|phase| phase == "before_plan hooks"));
+        assert!(phases.iter().any(|phase| phase == "planner attempt 1"));
+        assert!(
+            phases
+                .iter()
+                .any(|phase| phase.contains("plan ready: 1 task")),
+            "{phases:?}"
+        );
+        assert!(phases.iter().any(|phase| phase == "after_plan hooks"));
     }
 
     #[test]

@@ -1938,7 +1938,11 @@ fn read_regular_file(path: &Path, label: &str, private: bool) -> Result<Vec<u8>>
 pub fn read_token_file(path: &Path) -> Result<String> {
     let text = String::from_utf8(read_regular_file(path, "token", true)?)
         .with_context(|| format!("token file {} is not UTF-8", path.display()))?;
-    let token = text.trim();
+    validate_token(&text)
+}
+
+fn validate_token(value: &str) -> Result<String> {
+    let token = value.trim();
     if !(32..=512).contains(&token.len()) {
         anyhow::bail!("token must be 32 to 512 characters");
     }
@@ -1951,8 +1955,33 @@ pub fn read_token_file(path: &Path) -> Result<String> {
     Ok(token.to_string())
 }
 
-fn reload_token(current: &RwLock<String>, token_file: &Path) -> Result<()> {
-    let token = read_token_file(token_file)?;
+/// Where the MCP HTTP bearer token lives. A file is the portable default; a
+/// keychain account avoids a plaintext token on disk.
+#[derive(Debug, Clone)]
+pub enum TokenSource {
+    File(PathBuf),
+    Keychain {
+        keychain: crate::keychain::Keychain,
+        account: String,
+    },
+}
+
+impl TokenSource {
+    pub fn read(&self) -> Result<String> {
+        match self {
+            Self::File(path) => read_token_file(path),
+            Self::Keychain { keychain, account } => {
+                let token = keychain
+                    .load(account)?
+                    .ok_or_else(|| anyhow::anyhow!("no MCP token in keychain account {account}"))?;
+                validate_token(&token)
+            }
+        }
+    }
+}
+
+fn reload_token(current: &RwLock<String>, source: &TokenSource) -> Result<()> {
+    let token = source.read()?;
     *current.write().expect("MCP token lock poisoned") = token;
     Ok(())
 }
@@ -1985,13 +2014,13 @@ fn check_http_bind(addr: std::net::IpAddr, trusted_overlay: bool, encrypted: boo
 pub fn run_http(
     server: McpServer,
     addr: &str,
-    token_file: &Path,
+    token_source: TokenSource,
     trusted_overlay: bool,
     tls: Option<(&Path, &Path)>,
 ) -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let server = server.with_http().with_shutdown(shutdown.clone());
-    let token = Arc::new(RwLock::new(read_token_file(token_file)?));
+    let token = Arc::new(RwLock::new(token_source.read()?));
     let tls_acceptor = tls
         .map(|(cert_path, key_path)| {
             let identity = read_tls_identity(cert_path, key_path)?;
@@ -2047,7 +2076,7 @@ pub fn run_http(
                     break;
                 }
                 _ = reload_signal => {
-                    match reload_token(&token, token_file) {
+                    match reload_token(&token, &token_source) {
                         Ok(()) => eprintln!("baton: reloaded the MCP bearer token"),
                         Err(error) => eprintln!(
                             "baton: MCP token reload failed: {error}; keeping the current token"
@@ -4166,6 +4195,44 @@ mod tests {
         server_task.await.unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn keychain_token_source_reads_a_stored_token() {
+        let root = tempfile::tempdir().unwrap();
+        let keychain = crate::keychain::Keychain::with_command(
+            crate::keychain::Kind::Security,
+            crate::keychain::fake_security(root.path()),
+        );
+        let token = "k".repeat(64);
+        keychain.store("mcp-token", &token).unwrap();
+        let source = TokenSource::Keychain {
+            keychain,
+            account: "mcp-token".into(),
+        };
+        assert_eq!(source.read().unwrap(), token);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keychain_token_source_names_a_missing_account() {
+        let root = tempfile::tempdir().unwrap();
+        let keychain = crate::keychain::Keychain::with_command(
+            crate::keychain::Kind::Security,
+            crate::keychain::fake_security(root.path()),
+        );
+        let error = TokenSource::Keychain {
+            keychain,
+            account: "missing".into(),
+        }
+        .read()
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("no MCP token in keychain account"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn token_reload_keeps_the_old_value_when_the_file_is_invalid() {
         let dir = tempfile::tempdir().unwrap();
@@ -4178,11 +4245,11 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let current = RwLock::new("b".repeat(64));
-        reload_token(&current, &path).unwrap();
+        reload_token(&current, &TokenSource::File(path.clone())).unwrap();
         assert_eq!(*current.read().unwrap(), token);
 
         std::fs::write(&path, "short").unwrap();
-        let error = reload_token(&current, &path).unwrap_err();
+        let error = reload_token(&current, &TokenSource::File(path.clone())).unwrap_err();
         assert!(error.to_string().contains("32 to 512"), "{error}");
         assert_eq!(*current.read().unwrap(), token);
     }

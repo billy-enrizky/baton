@@ -693,10 +693,8 @@ pub fn build_adapters(
             )) as Box<dyn crate::adapters::BatonAdapter>,
         )),
         Arc::new(tokio::sync::Mutex::new(
-            Box::new(crate::adapters::acp::AcpAdapter::new(
-                ProviderId::Grok,
-                grok_spawner,
-            )) as Box<dyn crate::adapters::BatonAdapter>,
+            Box::new(crate::adapters::acp::AcpAdapter::new_grok(grok_spawner))
+                as Box<dyn crate::adapters::BatonAdapter>,
         )),
         crate::provider_runtime::build_opencode_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(Box::new(

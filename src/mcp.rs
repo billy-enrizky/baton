@@ -2171,7 +2171,10 @@ fn check_http_bind(addr: std::net::IpAddr, trusted_overlay: bool, encrypted: boo
 pub enum HttpAuth {
     Single(TokenSource),
     Registry(PathBuf),
-    OAuth { issuer: String, resource: String },
+    OAuth {
+        issuers: Vec<String>,
+        resource: String,
+    },
 }
 
 impl HttpAuth {
@@ -2181,8 +2184,8 @@ impl HttpAuth {
             Self::Registry(path) => {
                 Ok(AuthSnapshot::Registry(Arc::new(TokenRegistry::read(path)?)))
             }
-            Self::OAuth { issuer, resource } => Ok(AuthSnapshot::OAuth(Arc::new(
-                crate::mcp_oauth::OAuthValidator::discover(issuer, resource)?,
+            Self::OAuth { issuers, resource } => Ok(AuthSnapshot::OAuth(Arc::new(
+                crate::mcp_oauth::OAuthValidator::discover(issuers, resource)?,
             ))),
         }
     }
@@ -2191,7 +2194,7 @@ impl HttpAuth {
         match self {
             Self::Single(_) => "bearer token",
             Self::Registry(_) => "token registry",
-            Self::OAuth { .. } => "OAuth issuer",
+            Self::OAuth { .. } => "OAuth issuers",
         }
     }
 }

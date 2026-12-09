@@ -51,70 +51,99 @@ struct Claims {
 
 #[derive(Debug)]
 pub struct OAuthValidator {
-    issuer: Url,
     resource: Url,
-    jwks_uri: Url,
-    keys: RwLock<Vec<Jwk>>,
+    issuers: Vec<IssuerState>,
     last_refresh: Mutex<Instant>,
     min_refresh: Duration,
     client: reqwest::Client,
 }
 
+/// One trusted authorization server and the keys currently accepted for it.
+/// Each issuer keeps its own key set, so a key from one server never validates
+/// a token that names another server.
+#[derive(Debug)]
+struct IssuerState {
+    issuer: Url,
+    jwks_uri: Url,
+    keys: RwLock<Vec<Jwk>>,
+}
+
 impl OAuthValidator {
-    /// Fetches the authorization-server metadata and its JWKS. Fails closed:
-    /// a missing or malformed document stops the server from starting.
-    pub fn discover(issuer: &str, resource: &str) -> Result<Self> {
-        Self::discover_with_refresh(issuer, resource, DEFAULT_REFRESH)
+    /// Fetches every authorization-server metadata document and its JWKS.
+    /// Fails closed: a missing or malformed document for any configured issuer
+    /// stops the server from starting.
+    pub fn discover(issuers: &[String], resource: &str) -> Result<Self> {
+        Self::discover_with_refresh(issuers, resource, DEFAULT_REFRESH)
     }
 
     #[doc(hidden)]
     pub fn discover_with_refresh(
-        issuer: &str,
+        issuers: &[String],
         resource: &str,
         min_refresh: Duration,
     ) -> Result<Self> {
-        let issuer = validate_url(issuer, "authorization server")?;
+        if issuers.is_empty() {
+            bail!("at least one OAuth authorization server is required");
+        }
         let resource = validate_url(resource, "resource")?;
-        if resource.scheme() == "http" && !is_loopback(&resource) && !is_loopback(&issuer) {
-            // A public resource behind TLS must not advertise a plain issuer.
-            bail!("OAuth resource must use https unless both endpoints are loopback");
-        }
-        let metadata_url = authorization_server_metadata_url(&issuer);
-        let metadata: AuthorizationServerMetadata =
-            serde_json::from_value(blocking_json(&metadata_url)?)
-                .context("authorization server metadata did not parse")?;
-        if let Some(reported) = metadata.issuer.as_deref() {
-            if reported.trim_end_matches('/') != issuer.as_str().trim_end_matches('/') {
-                bail!("authorization server metadata names a different issuer");
-            }
-        }
-        let jwks_uri = metadata
-            .jwks_uri
-            .as_deref()
-            .context("authorization server metadata has no jwks_uri")?;
-        let jwks_uri = validate_url(jwks_uri, "jwks_uri")?;
-        let keys = parse_jwks(blocking_json(&jwks_uri)?)?;
         let client = reqwest::Client::builder()
             .timeout(FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("cannot create the OAuth client")?;
+        let mut states = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for raw in issuers {
+            let issuer = validate_url(raw, "authorization server")?;
+            if resource.scheme() == "http" && !is_loopback(&resource) && !is_loopback(&issuer) {
+                // A public resource behind TLS must not advertise a plain issuer.
+                bail!("OAuth resource must use https unless both endpoints are loopback");
+            }
+            let normalized = issuer.as_str().trim_end_matches('/').to_string();
+            if !seen.insert(normalized.clone()) {
+                bail!("authorization server {normalized} is listed twice");
+            }
+            let metadata_url = authorization_server_metadata_url(&issuer);
+            let metadata: AuthorizationServerMetadata =
+                serde_json::from_value(blocking_json(&metadata_url)?)
+                    .context("authorization server metadata did not parse")?;
+            if let Some(reported) = metadata.issuer.as_deref() {
+                if reported.trim_end_matches('/') != normalized {
+                    bail!("authorization server metadata names a different issuer");
+                }
+            }
+            let jwks_uri = metadata
+                .jwks_uri
+                .as_deref()
+                .context("authorization server metadata has no jwks_uri")?;
+            let jwks_uri = validate_url(jwks_uri, "jwks_uri")?;
+            let keys = parse_jwks(blocking_json(&jwks_uri)?)?;
+            states.push(IssuerState {
+                issuer,
+                jwks_uri,
+                keys: RwLock::new(keys),
+            });
+        }
         Ok(Self {
-            issuer,
             resource,
-            jwks_uri,
-            keys: RwLock::new(keys),
+            issuers: states,
             last_refresh: Mutex::new(Instant::now()),
             min_refresh,
             client,
         })
     }
 
-    /// The RFC 9728 protected-resource document.
+    /// The RFC 9728 protected-resource document. Every trusted issuer is
+    /// advertised so a client can choose one.
     pub fn metadata(&self) -> Value {
+        let servers: Vec<&str> = self
+            .issuers
+            .iter()
+            .map(|issuer| issuer.issuer.as_str().trim_end_matches('/'))
+            .collect();
         json!({
             "resource": self.resource.as_str(),
-            "authorization_servers": [self.issuer.as_str().trim_end_matches('/')],
+            "authorization_servers": servers,
             "scopes_supported": SUPPORTED_SCOPES,
             "bearer_methods_supported": ["header"],
             "resource_name": "Baton",
@@ -136,17 +165,12 @@ impl OAuthValidator {
         if header.alg != Algorithm::RS256 {
             bail!("access token must be signed with RS256");
         }
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_audience(&[self.resource.as_str()]);
-        validation.set_issuer(&[self.issuer.as_str().trim_end_matches('/')]);
-        validation.leeway = LEEWAY_SECONDS;
-        validation.validate_nbf = true;
-        let attempt = self.decode_with_keys(token, header.kid.as_deref(), &validation);
+        let attempt = self.decode_with_issuers(token, header.kid.as_deref());
         let claims = match attempt {
             Ok(claims) => claims,
             Err(_) if self.may_refresh() => {
-                self.refresh_keys().await?;
-                self.decode_with_keys(token, header.kid.as_deref(), &validation)?
+                self.refresh_all().await;
+                self.decode_with_issuers(token, header.kid.as_deref())?
             }
             Err(error) => return Err(error),
         };
@@ -161,6 +185,52 @@ impl OAuthValidator {
         ))
     }
 
+    /// Tries every trusted issuer. The signature and the issuer claim must
+    /// agree with one issuer's key set, so key material from one server cannot
+    /// validate a token that names another.
+    fn decode_with_issuers(&self, token: &str, kid: Option<&str>) -> Result<Claims> {
+        let mut last = None;
+        for issuer in &self.issuers {
+            let mut validation = Validation::new(Algorithm::RS256);
+            validation.set_audience(&[self.resource.as_str()]);
+            validation.set_issuer(&[issuer.issuer.as_str().trim_end_matches('/')]);
+            validation.leeway = LEEWAY_SECONDS;
+            validation.validate_nbf = true;
+            match issuer.decode_with_keys(token, kid, &validation) {
+                Ok(claims) => return Ok(claims),
+                Err(error) => last = Some(error),
+            }
+        }
+        match last {
+            Some(error) => Err(error),
+            None => bail!("no trusted authorization server matched"),
+        }
+    }
+
+    fn may_refresh(&self) -> bool {
+        let mut last = self
+            .last_refresh
+            .lock()
+            .expect("OAuth refresh lock poisoned");
+        if last.elapsed() < self.min_refresh {
+            return false;
+        }
+        *last = Instant::now();
+        true
+    }
+
+    /// Refreshes every issuer's keys once. A fetch failure for one issuer
+    /// leaves its current keys in place and does not block another issuer.
+    async fn refresh_all(&self) {
+        for issuer in &self.issuers {
+            if let Ok(keys) = issuer.fetch_keys(&self.client).await {
+                *issuer.keys.write().expect("OAuth key lock poisoned") = keys;
+            }
+        }
+    }
+}
+
+impl IssuerState {
     fn decode_with_keys(
         &self,
         token: &str,
@@ -197,22 +267,8 @@ impl OAuthValidator {
         }
     }
 
-    fn may_refresh(&self) -> bool {
-        let mut last = self
-            .last_refresh
-            .lock()
-            .expect("OAuth refresh lock poisoned");
-        if last.elapsed() < self.min_refresh {
-            return false;
-        }
-        *last = Instant::now();
-        true
-    }
-
-    async fn refresh_keys(&self) -> Result<()> {
-        let keys = parse_jwks(fetch_json_async(&self.client, &self.jwks_uri).await?)?;
-        *self.keys.write().expect("OAuth key lock poisoned") = keys;
-        Ok(())
+    async fn fetch_keys(&self, client: &reqwest::Client) -> Result<Vec<Jwk>> {
+        parse_jwks(fetch_json_async(client, &self.jwks_uri).await?)
     }
 }
 
@@ -392,13 +448,13 @@ mod tests {
         }
     }
 
-    fn validator(issuer: &FakeIssuer) -> OAuthValidator {
-        OAuthValidator::discover_with_refresh(
-            &format!("http://127.0.0.1:{}", issuer.port),
-            &format!("http://127.0.0.1:{}/mcp", issuer.port),
-            Duration::ZERO,
-        )
-        .unwrap()
+    fn validator(issuers: &[&FakeIssuer]) -> OAuthValidator {
+        let urls: Vec<String> = issuers
+            .iter()
+            .map(|issuer| format!("http://127.0.0.1:{}", issuer.port))
+            .collect();
+        let resource = format!("http://127.0.0.1:{}/mcp", issuers[0].port);
+        OAuthValidator::discover_with_refresh(&urls, &resource, Duration::ZERO).unwrap()
     }
 
     fn claims(issuer: &FakeIssuer, scope: &str, exp_offset: i64, aud: &str) -> Value {
@@ -415,7 +471,7 @@ mod tests {
     fn a_valid_token_maps_its_scope() {
         let signer = signer("key-1");
         let issuer = fake_issuer(json!({"keys": [signer.jwk]}));
-        let validator = validator(&issuer);
+        let validator = validator(&[&issuer]);
         let aud = format!("http://127.0.0.1:{}/mcp", issuer.port);
         let token = token(&signer, "key-1", claims(&issuer, "read operate", 300, &aud));
         let grant = runtime()
@@ -436,7 +492,7 @@ mod tests {
     fn the_metadata_document_names_the_resource_and_issuer() {
         let signer = signer("key-1");
         let issuer = fake_issuer(json!({"keys": [signer.jwk]}));
-        let validator = validator(&issuer);
+        let validator = validator(&[&issuer]);
         let metadata = validator.metadata();
         assert_eq!(
             metadata["resource"],
@@ -456,11 +512,79 @@ mod tests {
     }
 
     #[test]
+    fn the_metadata_document_names_every_trusted_issuer() {
+        let first = signer("key-1");
+        let second = signer("key-2");
+        let issuer_a = fake_issuer(json!({"keys": [first.jwk]}));
+        let issuer_b = fake_issuer(json!({"keys": [second.jwk]}));
+        let validator = validator(&[&issuer_a, &issuer_b]);
+        let servers = validator.metadata()["authorization_servers"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(
+            servers[0],
+            json!(format!("http://127.0.0.1:{}", issuer_a.port))
+        );
+        assert_eq!(
+            servers[1],
+            json!(format!("http://127.0.0.1:{}", issuer_b.port))
+        );
+    }
+
+    #[test]
+    fn a_token_from_the_second_issuer_validates() {
+        let first = signer("key-1");
+        let second = signer("key-1");
+        let issuer_a = fake_issuer(json!({"keys": [first.jwk]}));
+        let issuer_b = fake_issuer(json!({"keys": [second.jwk]}));
+        let validator = validator(&[&issuer_a, &issuer_b]);
+        let aud = format!("http://127.0.0.1:{}/mcp", issuer_a.port);
+        let token = token(&second, "key-1", claims(&issuer_b, "operate", 300, &aud));
+        let grant = runtime()
+            .block_on(async { validator.validate(&token).await })
+            .unwrap();
+        assert_eq!(grant.scope, McpScope::Operate);
+    }
+
+    #[test]
+    fn a_token_from_an_unknown_issuer_is_refused() {
+        let first = signer("key-1");
+        let second = signer("key-1");
+        let stranger = signer("key-1");
+        let issuer_a = fake_issuer(json!({"keys": [first.jwk]}));
+        let issuer_b = fake_issuer(json!({"keys": [second.jwk]}));
+        let issuer_c = fake_issuer(json!({"keys": [stranger.jwk]}));
+        let validator = validator(&[&issuer_a, &issuer_b]);
+        let aud = format!("http://127.0.0.1:{}/mcp", issuer_a.port);
+        let token = token(&stranger, "key-1", claims(&issuer_c, "admin", 300, &aud));
+        let result = runtime().block_on(async { validator.validate(&token).await });
+        assert!(result.is_err(), "an unknown issuer was accepted");
+    }
+
+    #[test]
+    fn a_trusted_issuer_claim_with_another_issuers_key_is_refused() {
+        let first = signer("key-1");
+        let second = signer("key-1");
+        let issuer_a = fake_issuer(json!({"keys": [first.jwk]}));
+        let issuer_b = fake_issuer(json!({"keys": [second.jwk]}));
+        let validator = validator(&[&issuer_a, &issuer_b]);
+        let aud = format!("http://127.0.0.1:{}/mcp", issuer_a.port);
+        let token = token(&second, "key-1", claims(&issuer_a, "admin", 300, &aud));
+        let result = runtime().block_on(async { validator.validate(&token).await });
+        assert!(
+            result.is_err(),
+            "another issuer's key validated a trusted issuer claim"
+        );
+    }
+
+    #[test]
     fn the_validation_matrix_rejects_each_attack() {
         let signing_key = signer("key-1");
         let other_key = signer("key-1");
         let issuer = fake_issuer(json!({"keys": [signing_key.jwk.clone()]}));
-        let validator = validator(&issuer);
+        let validator = validator(&[&issuer]);
         let runtime = runtime();
         let aud = format!("http://127.0.0.1:{}/mcp", issuer.port);
         let good = token(&signing_key, "key-1", claims(&issuer, "read", 300, &aud));
@@ -526,7 +650,7 @@ mod tests {
         let first = signer("key-1");
         let second = signer("key-2");
         let issuer = fake_issuer(json!({"keys": [first.jwk]}));
-        let validator = validator(&issuer);
+        let validator = validator(&[&issuer]);
         let runtime = runtime();
         let aud = format!("http://127.0.0.1:{}/mcp", issuer.port);
         let first_token = token(&first, "key-1", claims(&issuer, "read", 300, &aud));
@@ -553,8 +677,8 @@ mod tests {
 
     #[test]
     fn a_plain_http_issuer_is_refused_off_loopback() {
-        let error = match OAuthValidator::discover("http://example.com", "https://example.com/mcp")
-        {
+        let issuers = ["http://example.com".to_string()];
+        let error = match OAuthValidator::discover(&issuers, "https://example.com/mcp") {
             Ok(_) => panic!("a plain-http issuer off loopback was accepted"),
             Err(error) => error.to_string(),
         };

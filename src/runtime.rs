@@ -687,10 +687,8 @@ pub fn build_adapters(
         )),
         crate::provider_runtime::build_codex_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(
-            Box::new(crate::adapters::acp::AcpAdapter::new(
-                ProviderId::Cursor,
-                cursor_spawner,
-            )) as Box<dyn crate::adapters::BatonAdapter>,
+            Box::new(crate::adapters::acp::AcpAdapter::new_cursor(cursor_spawner))
+                as Box<dyn crate::adapters::BatonAdapter>,
         )),
         Arc::new(tokio::sync::Mutex::new(
             Box::new(crate::adapters::acp::AcpAdapter::new_grok(grok_spawner))

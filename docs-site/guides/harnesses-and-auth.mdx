@@ -95,6 +95,8 @@ A Claude subscription login also supplies account limits. `/limits` reads the OA
 
 A Grok subscription login also supplies plan usage. `/limits` reads the session in `$GROK_HOME/auth.json` and calls the CLI billing proxy, then shows the weekly credit percentage and any monthly budget.
 
+A Cursor sign-in also supplies plan usage. `/limits` reads the session from `cursor-agent` or the Cursor app and calls the dashboard summary, then shows the billing-cycle plan percentage and the Cursor-models, other-models, and on-demand pools.
+
 A subscription login also supplies Antigravity account limits. `/limits` runs `agy usage --json` with a private copied credential and lists every Gemini and Claude/GPT window with used percent, duration, and reset. API-key billing has no account quota. Antigravity 1.5.22 or newer is required.
 
 If `agy` ends a turn with its network issue notice, Baton marks the turn failed and keeps it retryable with `/retry` instead of recording the notice as the answer.

@@ -86,6 +86,8 @@ pub struct AcpAdapter {
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
     /// Grok reads plan usage from the CLI billing proxy with its stored login.
     grok_usage: Option<crate::grok_usage::GrokUsageProbe>,
+    /// Cursor reads plan usage from its dashboard summary.
+    cursor_usage: Option<crate::cursor_usage::CursorUsageProbe>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -1199,6 +1201,7 @@ impl AcpAdapter {
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             grok_usage: None,
+            cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1214,6 +1217,13 @@ impl AcpAdapter {
         adapter.antigravity_usage = Some(
             crate::antigravity_usage::AntigravityUsageProbe::new(command, profile_dir),
         );
+        adapter
+    }
+
+    /// The Cursor adapter. The CLI or IDE owns login; this read only uses it.
+    pub fn new_cursor(spawner: HalvesSpawner) -> Self {
+        let mut adapter = Self::new(ProviderId::Cursor, spawner);
+        adapter.cursor_usage = Some(crate::cursor_usage::CursorUsageProbe::from_env());
         adapter
     }
 
@@ -1239,6 +1249,7 @@ impl AcpAdapter {
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
             grok_usage: None,
+            cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -1533,7 +1544,10 @@ impl BatonAdapter for AcpAdapter {
         if let Some(usage) = self.antigravity_usage.as_ref() {
             return usage.read(auth_env).await;
         }
-        let Some(usage) = self.grok_usage.as_ref() else {
+        if let Some(usage) = self.grok_usage.as_ref() {
+            return usage.read(auth_env).await;
+        }
+        let Some(usage) = self.cursor_usage.as_ref() else {
             return Ok(None);
         };
         usage.read(auth_env).await

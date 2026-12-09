@@ -7,7 +7,9 @@ pub fn baton_home() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".baton")
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".baton")
 }
 
 pub fn baton_db_path() -> PathBuf {
@@ -21,7 +23,9 @@ pub fn claude_global_settings_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".claude")
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".claude")
 }
 
 pub fn codex_global_home() -> PathBuf {
@@ -31,7 +35,9 @@ pub fn codex_global_home() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".codex")
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".codex")
 }
 
 pub fn cursor_global_home() -> PathBuf {
@@ -43,6 +49,25 @@ pub fn cursor_global_home() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".cursor")
+}
+
+/// The Cursor IDE's global storage database, where `cursorAuth/*` keys live.
+pub fn cursor_desktop_state_db() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    let root = dirs::home_dir().map(|home| home.join("Library/Application Support/Cursor"));
+    #[cfg(target_os = "windows")]
+    let root = std::env::var("APPDATA")
+        .ok()
+        .map(PathBuf::from)
+        .map(|app_data| app_data.join("Cursor"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let root = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+        .map(|config| config.join("Cursor"));
+    root.map(|root| root.join("User/globalStorage/state.vscdb"))
 }
 
 pub fn grok_global_home() -> PathBuf {

@@ -502,7 +502,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/runs` | List runs and open a report to settle, review, merge, ship, or archive |
 | `/agents` | Inspect subagent calls, live and persisted |
 
-The orchestration view lists the coordinator and every planned worker as soon as the plan exists. Baton reserves each worker's thread as soon as its worktree is ready, before the harness process starts when the store is available; otherwise the child reports its thread when it starts. `/workers` can open a live harness thread without waiting for the run to finish. The open worker thread shows its reply and tool rows as they stream. When the worker finishes, the stored transcript replaces the live state.
+The orchestration view lists the coordinator and every planned worker as soon as the plan exists. Baton reserves each worker's thread as soon as its worktree is ready, before the harness process starts when the store is available; otherwise the child reports its thread when it starts. A running worker row shows its elapsed time, and after one minute without a tool, message, or text event it also shows how long it has been quiet; a settled worker stops its clock. `/workers` can open a live harness thread without waiting for the run to finish. The open worker thread shows its reply and tool rows as they stream. When the worker finishes, the stored transcript replaces the live state.
 
 ### 7.6 Git
 

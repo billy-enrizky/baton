@@ -328,6 +328,11 @@ def main() -> int:
             args.max_dispatch_ms / 1000,
             "workers",
         )
+        worker_elapsed_seen = wait_until(
+            lambda text: re.search(r"running \| \d+[sm]", text) is not None,
+            args.max_dispatch_ms / 1000,
+            "worker_elapsed",
+        )
         wrap_tail_seen = True
         if args.long_worker_title:
             wrap_tail_seen = wait_for(
@@ -446,6 +451,7 @@ def main() -> int:
             "coordinator_seen": coordinator_seen,
             "first_worker_seen": first_worker_seen,
             "all_workers_seen": all_workers_seen,
+            "worker_elapsed_seen": worker_elapsed_seen,
             "wrap_tail_seen": wrap_tail_seen,
             "picker": picker,
             "thread_row": thread_row,
@@ -503,6 +509,7 @@ def main() -> int:
         and metrics["worker_row_ms"] <= budget
         and metrics.get("all_worker_rows_ms") is not None
         and metrics["all_worker_rows_ms"] <= budget
+        and metrics.get("worker_elapsed_seen") is True
         and metrics.get("wrap_tail_seen") is True
         and metrics.get("picker_ms") is not None
         and metrics["picker_ms"] <= budget

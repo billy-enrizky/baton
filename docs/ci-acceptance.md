@@ -1497,3 +1497,10 @@ the existing release after 11 seconds (`release v0.4.158 must be an
 unpublished, non-prerelease draft`), which is the intended guard for a
 measurement-only dispatch. The warm release path is about 43 percent shorter
 than the cold seed, and the next real tag should use the same warm path.
+
+The first real tag with the caches, v0.4.159 in run 48369595815, took 641
+seconds. The build jobs were 226 seconds for Linux x64, 245 for Linux arm64,
+333 for Windows x64, 530 for macOS Intel, and 608 for macOS arm64, so the
+macOS arm64 builder was the tail. This is 29 percent shorter than the cold
+15-minute seed and 22 percent shorter than the measurement-only dispatch,
+while still leaving macOS as the release critical path.

@@ -921,7 +921,7 @@ In a directory with no threads, `baton status` still exits 0. The text form says
 
 ```sh
 baton chat [--ssh <host>] [--thread id] [--mode single|orchestrate] [prompt]
-baton exec -p <provider> [--effort level] [--no-handoff] [--yes] [--json | --stream-json] "prompt"
+baton exec -p <provider> [--effort level] [--timeout seconds] [--no-handoff] [--yes] [--json | --stream-json] "prompt"
 baton exec --ssh <host> [flags] "prompt"
 baton spawn [--ssh <host>] [-p provider] [--json] "task"
 baton exec -t <worker-thread> [--json] [--no-review] [--no-handoff] [--yes] "answer"
@@ -932,7 +932,7 @@ baton fork [-t id] [--turn n] [--native] [--json] [title]
 baton rewind [-t id] --turn N [--native] [--json]
 ```
 
-`baton exec --ssh <host>` runs the turn through the remote host's own Baton. The local process forwards stdio and the remote exit code, never opens the local store, and does not reap local processes. `baton spawn --ssh <host>` does the same for a remote worker: the remote Baton creates the worktree, runs the task, and returns the remote worker JSON. The remote host needs `baton` on its non-interactive PATH; set `BATON_SSH_BATON` to name a different remote executable. Baton forwards the working directory unless `-C` names another path, so that path must exist on the remote host. The user, port, and identity come from the SSH config; `BATON_SSH_CONFIG` passes a non-default config with `-F`. Baton also sets `ServerAliveInterval=15` and `ServerAliveCountMax=3`, so a dead network or remote host fails the command instead of leaving the terminal waiting. The remote shell must be POSIX. A remote turn's provider children belong to the remote Baton, so local `baton ps` and shutdown cannot see or reap them.
+`baton exec --timeout <seconds>` stops the turn after that many seconds and exits with a timeout result; the default `0` waits indefinitely, so an orchestration worker is not cut off at five minutes. `baton exec --ssh <host>` runs the turn through the remote host's own Baton. The local process forwards stdio and the remote exit code, never opens the local store, and does not reap local processes. `baton spawn --ssh <host>` does the same for a remote worker: the remote Baton creates the worktree, runs the task, and returns the remote worker JSON. The remote host needs `baton` on its non-interactive PATH; set `BATON_SSH_BATON` to name a different remote executable. Baton forwards the working directory unless `-C` names another path, so that path must exist on the remote host. The user, port, and identity come from the SSH config; `BATON_SSH_CONFIG` passes a non-default config with `-F`. Baton also sets `ServerAliveInterval=15` and `ServerAliveCountMax=3`, so a dead network or remote host fails the command instead of leaving the terminal waiting. The remote shell must be POSIX. A remote turn's provider children belong to the remote Baton, so local `baton ps` and shutdown cannot see or reap them.
 `baton chat --ssh <host>` opens the full TUI on the remote host over an SSH pseudo-terminal. The local process opens no store; the remote store and host claim own the work. It forwards `--thread`, `--provider`, `--model`, `--effort`, `--mode`, the permission flags, the harness home overrides, and an optional prompt after `--`. The local working directory is forwarded as `--cwd` unless `-C` names another path, so that path must exist on the remote host. The command needs an interactive terminal because the remote TUI needs one.
 
 ### 12.3 Orchestration

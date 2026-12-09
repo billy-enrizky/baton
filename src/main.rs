@@ -1,6 +1,6 @@
 use baton::{
     acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
-    exec_events, files, grants, grep, host, inbox, mcp, orchestrate, paths, process,
+    exec_events, files, grants, grep, host, inbox, linear, mcp, orchestrate, paths, process,
     project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize, scanner,
     schedule, serve, shell, status, store, tasks, tui, types, usage, worktree,
 };
@@ -1159,13 +1159,67 @@ fn main_result(started: Instant) -> Result<()> {
             }
             return Ok(());
         }
-        cli::Commands::Task { number, json } => {
+        cli::Commands::Task {
+            number,
+            linear: linear_identifier,
+            json,
+        } => {
             if cli.mode.is_some() {
                 anyhow::bail!("--mode applies to the interactive TUI; omit it for task");
             }
             if cli.thread.is_some() {
                 anyhow::bail!("task creates a new worktree; omit --thread");
             }
+            if let Some(identifier) = linear_identifier {
+                let root =
+                    worktree::repo_root(&cwd).context("a Linear task needs a git repository")?;
+                let issue = linear::fetch_issue(&home, &identifier)?;
+                if issue.is_settled() {
+                    anyhow::bail!(
+                        "Linear issue {} is {}; only open issues become tasks",
+                        issue.identifier,
+                        if issue.state_name.is_empty() {
+                            issue.state_type.as_str()
+                        } else {
+                            issue.state_name.as_str()
+                        }
+                    );
+                }
+                let branch = format!("linear-{}", issue.identifier.to_ascii_lowercase());
+                let worktree = tasks::create_branch_worktree(&home, &root, &branch)?;
+                if !json {
+                    let base = worktree.base_ref.chars().take(8).collect::<String>();
+                    println!(
+                        "task {} at {} on branch {} from {}",
+                        issue.identifier,
+                        worktree.path.display(),
+                        worktree.branch,
+                        base
+                    );
+                    println!("{}", issue.url);
+                }
+                let setup_root =
+                    worktree::project_identity_root(&root).unwrap_or_else(|| root.clone());
+                let setup = run_task_setup(&home, &setup_root, &worktree.path, json)?;
+                if json {
+                    let value = serde_json::json!({
+                        "identifier": issue.identifier,
+                        "title": issue.title,
+                        "url": issue.url,
+                        "repo": tasks::origin_url(&root),
+                        "path": worktree.path.to_string_lossy(),
+                        "branch": worktree.branch,
+                        "base": worktree.base_ref,
+                        "setup": setup.json,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                if setup.failed {
+                    anyhow::bail!("task setup failed");
+                }
+                return Ok(());
+            }
+            let number = number.context("task needs an issue number or --linear <identifier>")?;
             let plan = tasks::plan_task(&cwd, number)?;
             let worktree = tasks::create_worktree(&home, &plan)?;
             if !json {

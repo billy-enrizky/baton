@@ -888,6 +888,7 @@ baton login <provider>             # sign in to a provider
 baton logout <provider>            # sign out of a provider
 baton default <provider>           # set the default provider
 baton task <number>                # linked worktree for a GitHub issue
+baton task --linear ENG-123        # linked worktree for a Linear issue
 # In the TUI: /task linear ENG-123 # linked worktree for a Linear issue
 baton threads [--json]
 baton inbox [--json]
@@ -908,7 +909,7 @@ baton host stop [--json]            # signal the verified host and wait
 baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
 
-`baton task` runs a trusted `baton.json` setup in its new checkout. A failed setup command stops the run, is audited, and makes `baton task` exit nonzero. If a live host owns the store, the task still reports the created worktree and marks setup skipped.
+`baton task` runs a trusted `baton.json` setup in its new checkout. A failed setup command stops the run, is audited, and makes `baton task` exit nonzero. If a live host owns the store, the task still reports the created worktree and marks setup skipped. `baton task --linear ENG-123 --json` reports `identifier`, `title`, `url`, `repo`, `path`, `branch`, `base`, and `setup`; the branch is `linear-eng-123`. A settled Linear issue is refused before a worktree is created.
 
 In a directory with no threads, `baton status` still exits 0. The text form says `no thread in this directory yet. Run baton to start one.`, and `--json` keeps the usual shape with `thread_id: null`, `turn_count: 0`, and `next_action: "start a thread with baton"`.
 

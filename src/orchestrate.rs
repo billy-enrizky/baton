@@ -6841,6 +6841,10 @@ printf worker > worker.txt"#,
             "1"
         );
         let lines: Vec<&str> = args.lines().collect();
+        assert!(
+            !lines.contains(&"--timeout"),
+            "a worker command must not impose a wall-clock limit: {args}"
+        );
         let model_index = lines
             .iter()
             .position(|line| *line == "-m")

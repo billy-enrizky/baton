@@ -111,6 +111,12 @@ def screen_text(width: int, height: int, transcript: bytearray) -> str:
     return "\n".join(screen.lines())
 
 
+def sgr_mouse(button: int, column: int, row: int, pressed: bool) -> bytes:
+    """One SGR (1006) mouse event; coordinates are 1-based on the wire."""
+    final = "M" if pressed else "m"
+    return f"\x1b[<{button};{column + 1};{row + 1}{final}".encode()
+
+
 def wait_for_screen(
     fd: int,
     needle: str,
@@ -216,6 +222,47 @@ def main() -> int:
         (evidence / "pane-screen.txt").write_text(
             screen_text(args.width, args.height, transcript) + "\n"
         )
+
+        # Drag the divider with the mouse: the pane header must move right.
+        before_lines = screen_text(args.width, args.height, transcript).splitlines()
+        divider_line = next(
+            line for line in before_lines if "┌ pane 1alpha prompt" in line
+        )
+        divider_column = divider_line.index("┌ pane 1alpha prompt")
+        drag_row = 10
+        target_column = args.width * 60 // 100
+        os.write(master, sgr_mouse(0, divider_column, drag_row, True))
+        pump(master, 0.1, transcript)
+        os.write(master, sgr_mouse(32, target_column, drag_row, True))
+        pump(master, 0.1, transcript)
+        os.write(master, sgr_mouse(0, target_column, drag_row, False))
+        if not wait_for_screen(
+            master,
+            "split 60% primary",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the mouse drag did not move the secondary divider")
+        after_lines = screen_text(args.width, args.height, transcript).splitlines()
+        moved_line = next(
+            line for line in after_lines if "┌ pane 1alpha prompt" in line
+        )
+        moved_column = moved_line.index("┌ pane 1alpha prompt")
+        if moved_column <= divider_column:
+            raise RuntimeError(
+                f"the pane header did not move right: {divider_column} -> {moved_column}"
+            )
+        pump(master, 0.3, transcript)
+        (evidence / "drag-screen.txt").write_text(
+            screen_text(args.width, args.height, transcript) + "\n"
+        )
+        os.write(master, b"/pane reset\r")
+        if not wait_for_screen(
+            master, "split 50% primary", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("/pane reset did not restore the 50% split")
 
         os.write(master, b"\x1bw")
         if not wait_for_screen(

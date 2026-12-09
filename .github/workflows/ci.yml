@@ -224,15 +224,13 @@ jobs:
             ref=$(git rev-parse HEAD~1)
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Checkout trusted base tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ steps.base.outputs.ref }}
-          fetch-depth: 1
-          path: base
-          persist-credentials: false
-          sparse-checkout: /ci/
-          sparse-checkout-cone-mode: false
+      - name: Fetch trusted base tools
+        run: |
+          set -euo pipefail
+          ref='${{ steps.base.outputs.ref }}'
+          git fetch --no-tags --quiet --depth=1 origin "$ref"
+          mkdir -p base
+          git archive FETCH_HEAD ci | tar -x -C base
       - name: Stage trusted tools
         run: |
           set -euo pipefail
@@ -328,15 +326,13 @@ jobs:
             ref=$(git rev-parse HEAD~1)
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Checkout trusted base tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ steps.base.outputs.ref }}
-          fetch-depth: 1
-          path: base
-          persist-credentials: false
-          sparse-checkout: /ci/
-          sparse-checkout-cone-mode: false
+      - name: Fetch trusted base tools
+        run: |
+          set -euo pipefail
+          ref='${{ steps.base.outputs.ref }}'
+          git fetch --no-tags --quiet --depth=1 origin "$ref"
+          mkdir -p base
+          git archive FETCH_HEAD ci | tar -x -C base
       - name: Stage trusted tools
         run: |
           set -euo pipefail
@@ -447,15 +443,13 @@ jobs:
             ref=$(git rev-parse HEAD~1)
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Checkout trusted base tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ steps.base.outputs.ref }}
-          fetch-depth: 1
-          path: base
-          persist-credentials: false
-          sparse-checkout: /ci/
-          sparse-checkout-cone-mode: false
+      - name: Fetch trusted base tools
+        run: |
+          set -euo pipefail
+          ref='${{ steps.base.outputs.ref }}'
+          git fetch --no-tags --quiet --depth=1 origin "$ref"
+          mkdir -p base
+          git archive FETCH_HEAD ci | tar -x -C base
       - name: Stage trusted tools
         run: |
           set -euo pipefail
@@ -546,15 +540,13 @@ jobs:
             ref=$(git rev-parse HEAD~1)
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - name: Checkout trusted base tools
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ steps.base.outputs.ref }}
-          fetch-depth: 1
-          path: base
-          persist-credentials: false
-          sparse-checkout: /ci/
-          sparse-checkout-cone-mode: false
+      - name: Fetch trusted base tools
+        run: |
+          set -euo pipefail
+          ref='${{ steps.base.outputs.ref }}'
+          git fetch --no-tags --quiet --depth=1 origin "$ref"
+          mkdir -p base
+          git archive FETCH_HEAD ci | tar -x -C base
       - name: Stage trusted tools
         run: |
           set -euo pipefail

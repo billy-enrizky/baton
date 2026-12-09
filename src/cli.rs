@@ -302,7 +302,7 @@ pub enum Commands {
     /// Serve the local thread store over MCP stdio or HTTP for coding agents
     #[command(group(
         clap::ArgGroup::new("mcp_token")
-            .args(["token_file", "token_keychain", "token_registry"])
+            .args(["token_file", "token_keychain", "token_registry", "oauth_issuer"])
             .multiple(false)
     ))]
     Mcp {
@@ -318,6 +318,12 @@ pub enum Commands {
         /// JSON registry of named tokens with per-token scopes and project roots (mode 0600)
         #[arg(long, value_name = "PATH", requires = "http", conflicts_with_all = ["scope", "allow_project"])]
         token_registry: Option<PathBuf>,
+        /// OAuth authorization server issuer URL; Baton validates its RS256 access tokens
+        #[arg(long, value_name = "URL", requires_all = ["http", "oauth_resource"], conflicts_with_all = ["scope", "allow_project"])]
+        oauth_issuer: Option<String>,
+        /// Public resource URL this OAuth server represents; required with --oauth-issuer
+        #[arg(long, value_name = "URL", requires_all = ["http", "oauth_issuer"])]
+        oauth_resource: Option<String>,
         /// Allow a non-loopback HTTP bind on a trusted overlay
         #[arg(long, requires = "http")]
         trusted_overlay: bool,
@@ -1240,6 +1246,54 @@ mod tests {
             "token",
             "--scope",
             "read",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn mcp_oauth_requires_a_resource_and_excludes_static_tokens() {
+        let cli = Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--oauth-issuer",
+            "https://auth.example.com",
+            "--oauth-resource",
+            "https://baton.example.com/mcp",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Mcp {
+                oauth_issuer: Some(issuer),
+                oauth_resource: Some(resource),
+                ..
+            }) => {
+                assert_eq!(issuer, "https://auth.example.com");
+                assert_eq!(resource, "https://baton.example.com/mcp");
+            }
+            _ => panic!("expected the OAuth settings"),
+        }
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--oauth-issuer",
+            "https://auth.example.com",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "baton",
+            "mcp",
+            "--http",
+            "127.0.0.1:0",
+            "--oauth-issuer",
+            "https://auth.example.com",
+            "--oauth-resource",
+            "https://baton.example.com/mcp",
+            "--token-file",
+            "token",
         ])
         .is_err());
     }

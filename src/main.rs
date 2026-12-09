@@ -1447,6 +1447,8 @@ fn main_result(started: Instant) -> Result<()> {
             token_file,
             token_keychain,
             token_registry,
+            oauth_issuer,
+            oauth_resource,
             trusted_overlay,
             tls_cert,
             tls_key,
@@ -1489,7 +1491,12 @@ fn main_result(started: Instant) -> Result<()> {
             }
             match http {
                 Some(addr) => {
-                    let auth = if let Some(path) = token_registry {
+                    let auth = if let Some(issuer) = oauth_issuer {
+                        let resource = oauth_resource.ok_or_else(|| {
+                            anyhow::anyhow!("--oauth-issuer needs --oauth-resource")
+                        })?;
+                        mcp::HttpAuth::OAuth { issuer, resource }
+                    } else if let Some(path) = token_registry {
                         mcp::HttpAuth::Registry(path)
                     } else {
                         let token_source = match (token_file, token_keychain) {

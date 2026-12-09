@@ -23081,7 +23081,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
         Constraint::Min(3),
         Constraint::Length(overlay_rows as u16),
         Constraint::Length(notice_rows as u16),
-        Constraint::Length(composer_rows as u16),
+        Constraint::Length(composer_rows),
         Constraint::Length(1),
     ])
     .split(area);

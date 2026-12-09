@@ -40,6 +40,7 @@ pub struct SshExec {
     pub provider: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub timeout: Option<u64>,
     pub yolo: bool,
     pub full_auto: bool,
     pub plan: bool,
@@ -68,6 +69,10 @@ impl SshExec {
         push_option(&mut argv, "--provider", self.provider.as_deref());
         push_option(&mut argv, "--model", self.model.as_deref());
         push_option(&mut argv, "--effort", self.effort.as_deref());
+        if let Some(timeout) = self.timeout {
+            argv.push("--timeout".to_string());
+            argv.push(timeout.to_string());
+        }
         if self.yolo {
             argv.push("--yolo".to_string());
         }
@@ -459,6 +464,7 @@ mod tests {
             provider: None,
             model: None,
             effort: None,
+            timeout: None,
             yolo: false,
             full_auto: false,
             plan: false,
@@ -481,6 +487,7 @@ mod tests {
             provider: Some("codex".to_string()),
             model: Some("gpt-6".to_string()),
             effort: Some("high".to_string()),
+            timeout: Some(900),
             yolo: true,
             json: true,
             no_review: true,
@@ -504,6 +511,8 @@ mod tests {
                 "gpt-6",
                 "--effort",
                 "high",
+                "--timeout",
+                "900",
                 "--yolo",
                 "--json",
                 "--no-review",

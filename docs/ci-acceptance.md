@@ -1485,3 +1485,15 @@ restores and saves a per-target `Swatinem/rust-cache` entry keyed by
 `release-<target>`, so only the Baton crate recompiles on later tags. The cache
 is saved on tag pushes only. The first tag after this change pays the cold cost
 and seeds the cache; the next tag is the warm measurement.
+
+## 2026-12-09 Warm release build
+
+Tag v0.4.158 seeded the per-target release caches in run 48359150171. That
+cold run took about 15 minutes. A `workflow_dispatch` for the same tag, run
+48364281232, restored the caches: the build jobs took 241 seconds for Linux
+x64, 253 for Linux arm64, 278 for macOS arm64, 450 for Windows x64, and 467
+for macOS Intel. The whole run took 509 seconds. The publish step then refused
+the existing release after 11 seconds (`release v0.4.158 must be an
+unpublished, non-prerelease draft`), which is the intended guard for a
+measurement-only dispatch. The warm release path is about 43 percent shorter
+than the cold seed, and the next real tag should use the same warm path.

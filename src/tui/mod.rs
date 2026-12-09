@@ -860,6 +860,11 @@ struct OrchestrationWorkerView {
     provider: String,
     model: String,
     status: String,
+    /// Set when the worker process starts, so a long turn shows its age.
+    started_at: Option<std::time::Instant>,
+    /// The last tool, message, or text event. A long silence is visible
+    /// without killing a worker that is still thinking.
+    last_activity: Option<std::time::Instant>,
     worktree: Option<String>,
     /// The worker thread, once the subprocess prints its deep-dive handle.
     thread_id: Option<String>,
@@ -4107,6 +4112,8 @@ fn apply_orchestration_event(
                         provider: task.provider.clone(),
                         model: String::new(),
                         status: "queued".to_string(),
+                        started_at: None,
+                        last_activity: None,
                         worktree: None,
                         thread_id: None,
                         error: None,
@@ -4125,6 +4132,7 @@ fn apply_orchestration_event(
             } => {
                 let view = orchestration_worker(state, index, &title);
                 view.thread_id = Some(thread_id.clone());
+                view.last_activity = Some(std::time::Instant::now());
                 if let Ok(Some(thread)) = store.lock().unwrap().get_thread(&thread_id) {
                     remember_open_thread(state, &thread);
                 }
@@ -4138,6 +4146,13 @@ fn apply_orchestration_event(
                 }
             }
             OrchestrationProgress::WorkerTextDelta { index, text, .. } => {
+                if let Some(view) = state
+                    .orchestration_workers
+                    .iter_mut()
+                    .find(|worker| worker.index == index)
+                {
+                    view.last_activity = Some(std::time::Instant::now());
+                }
                 let thread_id = state
                     .orchestration_workers
                     .iter()
@@ -4168,6 +4183,9 @@ fn apply_orchestration_event(
                 view.provider = provider.to_string();
                 view.model = model;
                 view.status = "running".to_string();
+                let now = std::time::Instant::now();
+                view.started_at = Some(now);
+                view.last_activity = Some(now);
                 view.worktree = worktree.map(|path| path.display().to_string());
             }
             OrchestrationProgress::WorkerFinished {
@@ -4192,6 +4210,7 @@ fn apply_orchestration_event(
                     status
                 };
                 view.error = error;
+                view.last_activity = Some(std::time::Instant::now());
                 if let Some(thread_id) = thread_id {
                     if state.thread.id == thread_id {
                         let history = store.lock().unwrap().list_messages(&thread_id).ok();
@@ -4224,6 +4243,7 @@ fn apply_orchestration_event(
                     .find(|worker| worker.index == index)
                     .and_then(|worker| worker.thread_id.clone());
                 let view = orchestration_worker(state, index, &title);
+                view.last_activity = Some(std::time::Instant::now());
                 let label = if completed {
                     let mark = if exit_code.unwrap_or(0) == 0 {
                         "done"
@@ -4277,6 +4297,7 @@ fn apply_orchestration_event(
                     .find(|worker| worker.index == index)
                     .and_then(|worker| worker.thread_id.clone());
                 let view = orchestration_worker(state, index, &title);
+                view.last_activity = Some(std::time::Instant::now());
                 view.activity
                     .push(format!("says {}", truncate_chars(&text, 160)));
                 if view.activity.len() > WORKER_ACTIVITY_ROWS {
@@ -4429,6 +4450,8 @@ fn orchestration_worker<'a>(
         provider: "codex".to_string(),
         model: String::new(),
         status: "queued".to_string(),
+        started_at: None,
+        last_activity: None,
         worktree: None,
         thread_id: None,
         error: None,
@@ -32910,6 +32933,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 .as_deref()
                 .map(|error| format!(" | {error}"))
                 .unwrap_or_default();
+            let timing = worker_timing_label(worker);
             live.extend(markdown::wrap_spans_with_indent(
                 vec![
                     Span::raw("  "),
@@ -32917,8 +32941,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                     Span::raw(" "),
                     Span::styled(
                         format!(
-                            "[{}] {} | {} | {}{}",
-                            worker.index, worker.title, model, worker.status, error
+                            "[{}] {} | {} | {}{}{}",
+                            worker.index, worker.title, model, worker.status, timing, error
                         ),
                         Style::default().fg(color),
                     ),
@@ -33067,6 +33091,31 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         visible
     };
     frame.render_widget(Paragraph::new(render_lines), area);
+}
+
+/// A running worker shows its age and, after a full minute without a tool,
+/// message, or text event, how long it has been quiet. A long turn stays
+/// visible without being killed, and a stalled one is distinguishable.
+fn worker_timing_label(worker: &OrchestrationWorkerView) -> String {
+    if worker.status != "running" {
+        return String::new();
+    }
+    let Some(started) = worker.started_at else {
+        return String::new();
+    };
+    let elapsed = TuiState::turn_elapsed_label(started.elapsed().as_secs() as i64);
+    let quiet = worker
+        .last_activity
+        .map(|at| at.elapsed().as_secs())
+        .unwrap_or(0);
+    if quiet >= 60 {
+        format!(
+            " | {elapsed} | quiet {}",
+            TuiState::turn_elapsed_label(quiet as i64)
+        )
+    } else {
+        format!(" | {elapsed}")
+    }
 }
 
 /// The audit payload for one answered request. Provider option labels are
@@ -67764,6 +67813,8 @@ exit 1
             provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: None,
@@ -67832,6 +67883,8 @@ exit 1
             provider: ProviderId::Claude.to_string(),
             model: "claude-test".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: None,
@@ -67901,6 +67954,8 @@ exit 1
             provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: None,
@@ -67993,6 +68048,8 @@ exit 1
             provider: ProviderId::Claude.to_string(),
             model: "claude-test".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: None,
@@ -68191,6 +68248,8 @@ exit 1
                 provider: ProviderId::Codex.to_string(),
                 model: "gpt-test".to_string(),
                 status: "running".to_string(),
+                started_at: None,
+                last_activity: None,
                 worktree: None,
                 thread_id: Some(worker.id.clone()),
                 error: None,
@@ -68202,6 +68261,8 @@ exit 1
                 provider: ProviderId::Claude.to_string(),
                 model: String::new(),
                 status: "queued".to_string(),
+                started_at: None,
+                last_activity: None,
                 worktree: None,
                 thread_id: None,
                 error: None,
@@ -68225,6 +68286,8 @@ exit 1
             provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "queued".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: None,
@@ -68293,6 +68356,8 @@ exit 1
             provider: ProviderId::Codex.to_string(),
             model: "gpt-test".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: Some(worker.id.clone()),
             error: None,
@@ -68511,6 +68576,8 @@ exit 1
             provider: "codex".to_string(),
             model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-WORKER_MODEL_TAIL".to_string(),
             status: "running".to_string(),
+            started_at: None,
+            last_activity: None,
             worktree: None,
             thread_id: None,
             error: Some("an error that also needs to wrap WORKER_ERROR_TAIL".to_string()),
@@ -68563,6 +68630,39 @@ exit 1
                 "screen row {line:?} is wider than {width}"
             );
         }
+    }
+
+    #[test]
+    fn a_running_worker_row_shows_elapsed_and_quiet_time() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_workers = vec![OrchestrationWorkerView {
+            index: 1,
+            title: "worker".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-test".to_string(),
+            status: "running".to_string(),
+            started_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(125)),
+            last_activity: Some(std::time::Instant::now() - std::time::Duration::from_secs(65)),
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        }];
+        let text = buffer_lines(&render_state(&state, 140, 30)).join("\n");
+        assert!(text.contains("running | 2m "), "{text}");
+        assert!(text.contains("quiet 1m"), "{text}");
+
+        state.orchestration_workers[0].status = "completed".to_string();
+        state.orchestration_workers[0].started_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(500));
+        let text = buffer_lines(&render_state(&state, 140, 30)).join("\n");
+        assert!(
+            !text.contains("8m "),
+            "a settled worker stops its clock: {text}"
+        );
     }
 
     #[test]

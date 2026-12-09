@@ -8,6 +8,7 @@ pub mod attachments;
 pub mod audit;
 pub mod checkpoints;
 pub mod claim;
+pub mod claude_usage;
 pub mod cli;
 pub mod clipboard;
 pub mod config;

@@ -1046,7 +1046,7 @@ Codex rate limits also show a gateway or workspace spend cap when the account re
 
 For a subscription login, `/limits` runs `agy usage --json` with a private copied credential and shows every Gemini and Claude/GPT quota window. API-key billing has no account quota. The command requires Antigravity 1.5.22 or newer.
 
-Harnesses without an account-level read name their own usage path. Claude Code and Grok show `/usage` inside the harness, and Cursor points at its usage dashboard. OpenCode has no account quota, so `/limits` runs `opencode stats` and shows local sessions, messages, days, input and output tokens, cache reads and writes, and total cost.
+A Claude subscription read calls the account usage endpoint with the token from the Claude Code login, so `/limits` shows the five-hour and seven-day windows, the used percentage, and the reset time; API-key billing has no subscription window. Grok shows `/usage` inside the harness, and Cursor points at its usage dashboard. OpenCode has no account quota, so `/limits` runs `opencode stats` and shows local sessions, messages, days, input and output tokens, cache reads and writes, and total cost.
 
 `contextWindows.<provider>.<model>` supplies an exact context window for a harness that does not report one. `/context` shows it as `configured`, and a model-reported window always wins. Values must be positive integers at most 100,000,000; a malformed, zero, negative, or oversized value is ignored without rejecting the rest of the config. The lookup uses the thread's effective model, including a `defaultModels` fallback, and counts only usage recorded for that provider and model.
 

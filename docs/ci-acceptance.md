@@ -1,3 +1,63 @@
+## 2026-12-10 v0.4.177 release and installed verification
+
+Worker tabs were appended in the order their worktrees finished, so the tab
+strip could show worker 2 before worker 1. Pull request 1114 gives every
+worker tab the run generation, orchestration source, and plan index, inserts
+it after that source in plan order, sorts workers in place when the source tab
+is closed, and moves them back under the source when it reopens. A new run in
+the same source does not adopt an earlier run's workers, and a stale event
+cannot retag another run's tab. A Baton-driven review through `baton exec` on
+the configured Codex harness found the generation, closed-source, and
+stale-retag cases; all three have tests.
+
+CI run [48548653429](https://github.com/billy-enrizky/baton/actions/runs/48548653429)
+passed with `Test (lib-3)` the tail at 1 minute 10 seconds. The pull request
+merged as `8b017c4d`. Pull request 1115 bumped the package and merged as
+`4a1ac87f`; CI run
+[48549070631](https://github.com/billy-enrizky/baton/actions/runs/48549070631)
+passed with `Test (lib-2)` the tail at 1 minute 8 seconds.
+
+The library suite passed 2172 tests, all 19 `tests/serve.rs` integration tests
+passed, format debt was 487, Clippy debt 57, and doc links, parity paths, and
+the 22-page docs build passed. The `worker-tab-order-state-machine` gate
+passed its real config with 8 distinct states and two mutants: appending
+instead of inserting violates `Ordered`, and allowing a duplicate start
+violates `Unique`. The `thread-tabs-state-machine` gate passed 4,049 distinct
+states and every mutant.
+
+Release run [48549369166](https://github.com/billy-enrizky/baton/actions/runs/48549369166)
+published v0.4.177 in 7 minutes 24 seconds. Windows took 6 minutes 49 seconds,
+macOS x86 6 minutes 39 seconds, macOS arm64 4 minutes 10 seconds, and the Linux
+targets 3 minutes 50 seconds to 4 minutes 6 seconds. The tap commit is
+`cdb8ed8`.
+
+The curl installer and Homebrew both report
+`baton 0.4.177 (4a1ac87fe1c56cbba06fb3b9d91b91cc17cceeee)`, and the three
+binaries (release archive, curl install, and Homebrew) have the same SHA-256,
+`9c61baea690245f71ba33dac1ea3b397aaabf0c8f37f58ce3701053884701a62`;
+`brew test baton` passed.
+
+The installed three-worker probe at
+`orchestrate-worker-probe-1796907489` passed with click max 12 ms and Tab,
+Shift+Tab, and Alt max 6 ms. The installed real one-worker probe at
+`orchestrate-worker-probe-1796907513` passed with click max 6 ms and every
+later switch at 0 ms. The installed slash sweep passed 67 of 67 commands with
+provenance true at `slash-sweep-1796907550`.
+
+The docs deployment succeeded, and these cache-busted pages return 200 with the
+plan-order wording:
+
+```sh
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/reference/keyboard/?cb=<value>'
+```
+
+The pull request median is still about 1 minute 25 seconds. The measured Test
+step spends about 36 seconds compiling the library test binary before it runs
+the shard, so the next CI slice targets that compile step rather than adding a
+shard.
+
 ## 2026-12-10 v0.4.176 release and installed verification
 
 Pull request 1111 adds per-follow-up remote queue listing and delete. The first

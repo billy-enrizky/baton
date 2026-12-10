@@ -213,6 +213,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_timed_out_command_kills_its_process_group() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let error = run_with_shell(
+            Path::new("/bin/sh"),
+            dir.path(),
+            &command,
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "grandchild {pid} survived the process-group kill"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_hung_command_times_out_and_is_killed() {
         let cwd = std::env::temp_dir();
         let error = run_with_shell(

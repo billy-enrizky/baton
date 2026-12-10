@@ -6091,7 +6091,9 @@ fn order_worker_tabs(state: &mut TuiState) {
     state.open_tabs = rest;
 }
 
-fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
+fn forget_tab_layout(state: &mut TuiState, thread_id: &str) {
+    let closes_pair =
+        state.thread.id == thread_id || state.secondary_tab.as_deref() == Some(thread_id);
     state.open_tabs.retain(|tab| tab.id() != thread_id);
     state.pane_layouts.remove(thread_id);
     for layout in state.pane_layouts.values_mut() {
@@ -6099,12 +6101,16 @@ fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
             layout.secondary = None;
         }
     }
-    state.thread_drafts.remove(thread_id);
-    state.background_runs.remove(thread_id);
-    if state.secondary_tab.as_deref() == Some(thread_id) {
+    if closes_pair {
         state.secondary_tab = None;
         state.secondary_history.clear();
     }
+}
+
+fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
+    forget_tab_layout(state, thread_id);
+    state.thread_drafts.remove(thread_id);
+    state.background_runs.remove(thread_id);
 }
 
 fn close_active_tab(
@@ -6146,11 +6152,7 @@ fn close_active_tab(
         .map(|tab| tab.title().to_string())
         .unwrap_or_default();
     state.stash_composer();
-    state.open_tabs.remove(index);
-    if state.secondary_tab.as_deref() == Some(thread_id.as_str()) {
-        state.secondary_tab = None;
-        state.secondary_history.clear();
-    }
+    forget_tab_layout(state, &thread_id);
     if state.open_tabs.is_empty() {
         handle_command(state, store, engine_command_sender, "/new");
         state.notice = Some(format!("closed {title} | started a new thread"));
@@ -65969,6 +65971,22 @@ exit 1
     }
 
     #[test]
+    fn a_terminal_in_another_directory_stays_put() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let own = tempfile::tempdir().unwrap();
+        state.secondary_terminal = Some(Box::new(
+            crate::terminal::TerminalPane::open("/bin/cat", &[], own.path(), 80, 12).unwrap(),
+        ));
+        let old = state.thread.cwd.clone();
+        let new = tempfile::tempdir().unwrap();
+        let follow = restart_terminal_for_cwd(&mut state, std::path::Path::new(&old), new.path());
+        assert!(matches!(follow, TerminalFollow::OtherDirectory));
+        assert!(state.secondary_terminal.is_some());
+    }
+
+    #[test]
     fn a_nested_split_draws_the_thread_and_the_terminal() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -66412,6 +66430,25 @@ exit 1
     }
 
     #[test]
+    fn closing_a_tab_clears_a_secondary_pane_that_named_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        assert_eq!(state.secondary_tab.as_deref(), Some(second.as_str()));
+        open_thread_by_id(&mut state, &store, &second);
+        assert_eq!(state.thread.id, second);
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.secondary_tab, None);
+        assert!(state
+            .pane_layouts
+            .get(&first)
+            .is_none_or(|layout| layout.secondary.is_none()));
+    }
+
+    #[test]
     fn tab_close_refuses_running_and_queued_work() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -66437,6 +66474,30 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("queued messages"));
+
+        state.queued_messages.clear();
+        state.orchestration_pending = true;
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.open_tabs.len(), 2);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("orchestration is starting"));
+
+        state.orchestration_pending = false;
+        state
+            .background_runs
+            .entry(second.clone())
+            .or_default()
+            .running = true;
+        handle_command(&mut state, &store, &sender, "/tab close");
+        assert_eq!(state.open_tabs.len(), 2);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("background turn"));
     }
 
     #[test]
@@ -69215,6 +69276,95 @@ exit 1
             },
         );
         assert_eq!(state.thread.id, second.id);
+    }
+
+    #[test]
+    fn a_queued_worker_row_is_not_a_click_target() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_workers.push(OrchestrationWorkerView {
+            index: 1,
+            title: "queued worker".into(),
+            provider: "codex".into(),
+            model: String::new(),
+            status: "queued".into(),
+            started_at: None,
+            last_activity: None,
+            worktree: None,
+            thread_id: None,
+            error: None,
+            activity: Vec::new(),
+        });
+        let _ = render_state(&state, 120, 40);
+        let view = state.transcript_view.borrow();
+        assert!(
+            view.as_ref()
+                .expect("the transcript was rendered")
+                .worker_rows
+                .is_empty(),
+            "a queued worker has no thread to open"
+        );
+    }
+
+    #[test]
+    fn clicking_a_worker_row_reopens_a_closed_worker_tab() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 1".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker 1".into(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        state.open_tabs.retain(|tab| tab.id() != worker.id);
+        assert!(!state.open_tabs.iter().any(|tab| tab.id() == worker.id));
+        let _ = render_state(&state, 120, 40);
+        let (column, row) = {
+            let view = state.transcript_view.borrow();
+            let view = view.as_ref().expect("the transcript was rendered");
+            let hit = view
+                .worker_rows
+                .iter()
+                .find(|hit| hit.thread_id == worker.id)
+                .expect("the started worker row is a click target");
+            let offset = hit
+                .start
+                .checked_sub(view.content_start)
+                .expect("the worker row is below the viewport start");
+            assert!(offset < view.content_rows);
+            (view.area.x + 2, view.content_top + offset as u16)
+        };
+        handle_mouse_with_store(
+            &mut state,
+            Some(&store),
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.thread.id, worker.id);
+        assert!(state.open_tabs.iter().any(|tab| tab.id() == worker.id));
     }
 
     #[test]

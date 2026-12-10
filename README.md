@@ -836,7 +836,7 @@ Follow-up and TUI `/worktree` run completion, abandonment, `baton default` and `
 
 `--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. The cursor is the last message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle, so a client can watch a turn without the TUI.
 
-`--submit <text>` starts a turn on that thread through the host engine. The host starts or reuses one engine for the thread's project directory and keeps it until shutdown. Attach never starts an engine in the client process.
+`--submit <text>` starts a turn on that thread through the host engine. If the thread has exactly one pending question and every prompt accepts the text, it answers that question instead and prints the request id; a question that needs option labels or several prompts still uses `--answer`. The host starts or reuses one engine for the thread's project directory and keeps it until shutdown. Attach never starts an engine in the client process.
 
 A directory that is missing or not a directory answers `wrong_project`. A thread in bypass mode or above the grant ceiling answers `ceiling`.
 

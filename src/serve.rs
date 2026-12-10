@@ -1780,6 +1780,121 @@ fn submit_request(
             ),
         );
     }
+    let pending = engine.list_questions(&grant.project_allowlist, Some(thread_id));
+    if !pending.is_empty() {
+        if !grant.scopes.iter().any(|scope| scope == "approve") {
+            return error_response(
+                id,
+                "not_permitted",
+                "answering a pending question needs the approve scope",
+            );
+        }
+        if pending.len() > 1 {
+            return error_response(
+                id,
+                "malformed_line",
+                "several questions are pending; use --answer with a request id",
+            );
+        }
+        let row = &pending[0];
+        let request_id = match row.get("request_id").and_then(Value::as_str) {
+            Some(request) if !request.is_empty() => request,
+            _ => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    "the pending question has no request id",
+                )
+            }
+        };
+        let prompts = match row.get("questions").and_then(Value::as_array) {
+            Some(prompts) if !prompts.is_empty() => prompts,
+            _ => {
+                return error_response(id, "malformed_line", "the pending question has no prompts")
+            }
+        };
+        let mut answers = Vec::with_capacity(prompts.len());
+        for prompt in prompts {
+            let Some(prompt_id) = prompt
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                return error_response(id, "malformed_line", "a pending question prompt has no id");
+            };
+            answers.push(crate::types::QuestionAnswer {
+                id: prompt_id.to_string(),
+                answers: vec![text.to_string()],
+            });
+        }
+        match engine.take_question(&grant.project_allowlist, request_id, &answers) {
+            Ok((engine_link, taken)) => {
+                let body = json!({
+                    "request_id": taken.pending.id,
+                    "thread_id": taken.pending.thread_id,
+                    "prompts": taken.pending.questions.len(),
+                    "answered": true,
+                    "accepted": true,
+                });
+                match store.claim_idempotent_request(
+                    key,
+                    SUBMIT_OPERATION,
+                    &taken.pending.thread_id,
+                    &body.to_string(),
+                ) {
+                    Ok(Some(stored)) => {
+                        engine_link.put_back_question(taken);
+                        return replay_response(id, &stored);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        engine_link.put_back_question(taken);
+                        return error_response(id, "idempotency_conflict", error.to_string());
+                    }
+                }
+                let audit = match crate::audit::grant_event(
+                    &grant.grant_id,
+                    &engine_link.environment(),
+                    Some(&taken.pending.id),
+                    Some(&taken.pending.thread_id),
+                    crate::audit::AuditAction::QuestionAnswer,
+                    &crate::audit::question_answer_payload(
+                        &taken.pending.id,
+                        &taken.pending.questions,
+                        &taken.answers,
+                    ),
+                ) {
+                    Ok(audit) => audit,
+                    Err(error) => {
+                        engine_link.put_back_question(taken);
+                        let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
+                        return error_response(id, "internal", error.to_string());
+                    }
+                };
+                if let Err(error) = store.append_audit_event(&audit) {
+                    engine_link.put_back_question(taken);
+                    let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
+                    return error_response(id, "internal", error.to_string());
+                }
+                let _ = taken.pending.respond.send(taken.answers);
+                return response(id, body);
+            }
+            Err(QuestionTakeError::Invalid(error)) => {
+                return error_response(
+                    id,
+                    "malformed_line",
+                    format!("{error}; use --answer with a request id"),
+                )
+            }
+            Err(QuestionTakeError::NotFound) => {
+                return error_response(
+                    id,
+                    "not_found",
+                    format!("no pending question matches {request_id}"),
+                )
+            }
+        }
+    }
     let engine = match engine.engine_for(&cwd) {
         Ok(engine) => engine,
         Err(error) => {
@@ -4500,6 +4615,99 @@ mod tests {
         questions.clear_thread("thread-1");
         assert!(first_receiver.try_recv().is_err());
         assert!(questions.list(None).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn submit_answers_a_single_free_text_question() {
+        use crate::grants::{mint, GrantRequest, Scope};
+        use crate::types::{QuestionAnswer, QuestionPrompt};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let grant = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate, Scope::Approve]),
+        )
+        .unwrap();
+        let thread = store.list_threads(None).unwrap().remove(0);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let link = EngineLink::new(
+            sender,
+            home.path().to_path_buf(),
+            root.path().to_path_buf(),
+            Arc::new(Mutex::new(RemoteApprovals::default())),
+            Arc::new(Mutex::new(RemoteQuestions::default())),
+        );
+        let engine = EnginePool::from_link(link.clone());
+        let (respond, mut answer_receiver) = tokio::sync::oneshot::channel();
+        link.questions.lock().unwrap().insert(
+            thread.id.clone(),
+            "q-submit".into(),
+            vec![QuestionPrompt {
+                id: "name".into(),
+                header: "Name".into(),
+                question: "What name?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            respond,
+        );
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":1,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"blue","idempotency_key":"submit-answer"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let response = handle_socket_line(&store, &request, Some(&engine));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["answered"], true);
+        assert_eq!(response["result"]["accepted"], true);
+        assert_eq!(response["result"]["request_id"], "q-submit");
+        assert_eq!(
+            answer_receiver.try_recv().unwrap(),
+            vec![QuestionAnswer {
+                id: "name".into(),
+                answers: vec!["blue".into()]
+            }]
+        );
+        assert!(engine.list_questions(&[], None).is_empty());
+        assert!(store
+            .list_audit_events(20)
+            .unwrap()
+            .iter()
+            .any(|event| event.action == "question.answer"));
+
+        let operate = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let (respond, _receiver) = tokio::sync::oneshot::channel();
+        link.questions.lock().unwrap().insert(
+            thread.id.clone(),
+            "q-denied".into(),
+            vec![QuestionPrompt {
+                id: "note".into(),
+                header: "Note".into(),
+                question: "Anything else?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            respond,
+        );
+        let denied = format!(
+            r#"{{"v":1,"kind":"request","id":2,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"private","idempotency_key":"submit-denied"}}}}"#,
+            operate.summary.grant_id, operate.secret, thread.id
+        );
+        let denied = handle_socket_line(&store, &denied, Some(&engine));
+        assert_eq!(denied["error"]["code"], "not_permitted", "{denied}");
+        assert_eq!(engine.list_questions(&[], None).len(), 1);
     }
 
     #[cfg(unix)]

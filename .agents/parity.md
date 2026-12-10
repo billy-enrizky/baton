@@ -127,9 +127,9 @@ terminal-relevant dispositions:
 | Upstream change | Disposition |
 |---|---|
 | T3 `967296b304`: thread send answers a pending question, and the thread list shows it | Recorded. Baton exposes `attach --respond` and `--answer` with the approve scope and lists pending questions; a plain `attach --submit` still starts a turn instead of answering. |
-| T3 `5a366da720`: cancelling an older queued remote follow-up stops only that run | Recorded for the queue review; Baton clears the queue or cancels the active turn, not one stored follow-up. |
+| T3 `5a366da720`: cancelling an older queued remote follow-up stops only that run | Recorded for the remote queue review. The TUI `/queue` `d` action removes one stored follow-up without cancelling the active turn; the remote attach surface still clears the queue or cancels the active turn. |
 | T3 `edc1b8e482`: preserve citation and question voice input across thread switches | Covered by per-thread composer drafts; voice input is not a Baton surface. |
-| T3 `591c753776`: deleting a worktree no longer stalls server file I/O | Recorded: `baton worktrees --clean` removes checkouts synchronously and a large checkout can block the TUI. |
+| T3 `591c753776`: deleting a worktree no longer stalls server file I/O | Recorded: the `/worktrees` picker `c` action removes the checkout inline in the TUI process, and `baton worktrees --clean` removes synchronously in its own process; a large checkout can block the caller. |
 | Orca `633011e304`: wait for startup output before inferring TUI idle | Not applicable: Baton reads ACP and app-server frames rather than inferring idleness from terminal silence. |
 | Orca `446e91819b`: keep Kimi replies together across empty thought updates | Not applicable: Baton ignores `agent_thought_chunk`, so an empty thought cannot split a reply. |
 | Orca `8042797d3e`: unify model picker legacy folding and search tags | Recorded for the model picker review; Baton filters model names and descriptions but has no legacy alias folding. |

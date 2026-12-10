@@ -296,6 +296,8 @@ def main() -> int:
 
     worker_tab_seen = False
     orchestrator_tab_seen = False
+    tab_key_worker_seen = False
+    backtab_orchestrator_seen = False
     marks: dict[str, float] = {}
     metrics: dict[str, object] = {}
     try:
@@ -371,6 +373,21 @@ def main() -> int:
             "baton-orchestrate-repo", args.max_dispatch_ms / 1000, "orchestrator_tab"
         )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
+        # An empty composer makes Tab cycle to the next open thread and
+        # Shift+Tab return. This is the one-key path through an orchestrator
+        # and its workers.
+        os.write(master, b"\t")
+        tab_key_worker_seen = wait_for(
+            "worktrees/", args.max_dispatch_ms / 1000, "tab_key_worker"
+        )
+        (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
+        os.write(master, b"\x1b[Z")
+        backtab_orchestrator_seen = wait_for(
+            "baton-orchestrate-repo",
+            args.max_dispatch_ms / 1000,
+            "backtab_orchestrator",
+        )
+        (evidence / "screen-tab-key-orchestrator.txt").write_text(read_screen())
         # Open the worker picker and the worker's own thread.
         for character in "/workers":
             os.write(master, character.encode())
@@ -465,6 +482,8 @@ def main() -> int:
             "tool_seen": tool_seen if args.fake_codex else None,
             "worker_tab_seen": worker_tab_seen,
             "orchestrator_tab_seen": orchestrator_tab_seen,
+            "tab_key_worker_seen": tab_key_worker_seen,
+            "backtab_orchestrator_seen": backtab_orchestrator_seen,
             "live_seen": live_seen,
             "live_before_final": live_before_final,
             "final_seen": final_seen,
@@ -518,6 +537,8 @@ def main() -> int:
         and metrics.get("opened") is True
         and metrics.get("worker_tab_seen") is True
         and metrics.get("orchestrator_tab_seen") is True
+        and metrics.get("tab_key_worker_seen") is True
+        and metrics.get("backtab_orchestrator_seen") is True
         and metrics.get("final_seen") is True
     )
     if args.fake_codex:

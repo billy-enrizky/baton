@@ -32251,7 +32251,6 @@ fn draw_project_trust_confirm(
             Style::default().fg(COLORS.muted),
         ));
         for command in teardown.iter().take(12 - shown) {
-            shown += 1;
             lines.push(Line::styled(
                 format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
                 Style::default().fg(COLORS.text),

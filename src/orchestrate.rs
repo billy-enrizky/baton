@@ -2811,7 +2811,7 @@ fn run_worker_inner(
     let mut commit = None;
     // A completed worker runs its post hook before the commit, so formatting
     // and validation changes belong to the same commit.
-    if status == "completed" {
+    if matches!(status, "completed" | "needs_input") {
         if let Err(hook_error) = crate::roles::run_hooks(home, "after_implement", &worker_cwd) {
             status = "failed";
             error = Some(format!("after_implement hook failed: {hook_error}"));
@@ -4228,7 +4228,16 @@ pub fn plan_with_progress(
     };
     let greeting = coordinator_role_for(goal, plan_path) == RoleId::Orchestrator;
     let mut plan = match plan_path {
-        Some(path) => load_plan(path, max_tasks)?,
+        Some(path) => {
+            emit(
+                progress,
+                OrchestrationProgress::PlannerPhase {
+                    status: "before_plan hooks".into(),
+                },
+            );
+            crate::roles::run_hooks_from(&registry, "before_plan", cwd)?;
+            load_plan(path, max_tasks)?
+        }
         None if greeting => fallback_plan_from_role(goal, orchestrator, home),
         None => run_planner(
             goal,
@@ -4257,6 +4266,15 @@ pub fn plan_with_progress(
             normalize_plan_for_role(&mut plan, normalization_role, home);
         }
         plan.role_defaults_applied = true;
+    }
+    if plan_path.is_some() {
+        emit(
+            progress,
+            OrchestrationProgress::PlannerPhase {
+                status: "after_plan hooks".into(),
+            },
+        );
+        plan = finish_plan(plan, &registry, cwd)?;
     }
     Ok(plan)
 }
@@ -5018,6 +5036,7 @@ pub struct WorkerFollowupOutcome {
 /// thread is not attached to an orchestration task.
 pub fn record_worker_followup(
     store: &BatonStore,
+    home: &Path,
     thread_id: &str,
     ok: bool,
     error: Option<&str>,
@@ -5070,6 +5089,24 @@ pub fn record_worker_followup(
     let path = Path::new(worktree_path);
     if !path.is_dir() {
         return Ok(None);
+    }
+    if let Err(error) = crate::roles::run_hooks(home, "after_implement", path) {
+        let detail = format!("after_implement hook failed: {error}");
+        store
+            .update_orchestration_task_failure(&task.id, "failed", text.as_deref(), &detail)
+            .and_then(|()| store.refresh_orchestration_run_status(&task.run_id))
+            .map_err(|error| {
+                anyhow::anyhow!("worker hook failure recorded but run update failed: {error}")
+            })?;
+        return Ok(Some(WorkerFollowupOutcome {
+            run_id: task.run_id,
+            task_id: task.id,
+            title: task.title,
+            status: "failed".to_string(),
+            commit: None,
+            question: None,
+            error: Some(detail),
+        }));
     }
     let commit = worktree::commit_changes(path, &format!("baton worker: {}", task.title))
         .map_err(|error| anyhow::anyhow!("worker follow-up commit failed: {error}"))?;
@@ -5823,6 +5860,75 @@ printf worker > worker.txt"#,
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_plan_file_runs_before_and_after_plan_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("roles.json"),
+            r#"{"hooks":{"before_plan":[{"argv":["sh","-c","echo before >> hooks.txt"]}],"after_plan":[{"argv":["sh","-c","echo after >> hooks.txt"]}]}}"#,
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let plan_path = cwd.path().join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"summary":"one","tasks":[{"title":"task","provider":"codex","prompt":"do one"}]}"#,
+        )
+        .unwrap();
+        let plan = plan_with_progress(
+            "goal",
+            cwd.path(),
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            Some(&plan_path),
+            PermissionMode::Default,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.tasks.len(), 1);
+        let hooks = std::fs::read_to_string(cwd.path().join("hooks.txt")).unwrap();
+        assert_eq!(hooks.lines().collect::<Vec<_>>(), vec!["before", "after"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_plan_file_after_plan_hook_rejects_the_plan() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("roles.json"),
+            r#"{"hooks":{"after_plan":[{"argv":["sh","-c","echo rejected >&2; exit 4"]}]}}"#,
+        )
+        .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let plan_path = cwd.path().join("plan.json");
+        std::fs::write(
+            &plan_path,
+            r#"{"summary":"one","tasks":[{"title":"task","provider":"codex","prompt":"do one"}]}"#,
+        )
+        .unwrap();
+        let error = plan_with_progress(
+            "goal",
+            cwd.path(),
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            Some(&plan_path),
+            PermissionMode::Default,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("after_plan"), "{error}");
+        assert!(error.to_string().contains("rejected"), "{error}");
+    }
+
+    #[cfg(unix)]
     fn hook_fixture(
         roles: &str,
         worker_body: &str,
@@ -5915,6 +6021,45 @@ printf worker > worker.txt"#,
                 .exists(),
             "the worker must not start after a failing hook"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_needs_input_worker_runs_after_implement_before_the_commit() {
+        let (home, repo, worker) = hook_fixture(
+            r#"{"hooks":{"after_implement":[{"argv":["sh","-c","echo stamped > hook.txt"]}]}}"#,
+            r#"echo made > worker.txt
+printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"phase":"completed"}'"#,
+        );
+        let (_, result) = run_worker_inner(
+            &hooked_task(),
+            0,
+            "hook-run-needs-input",
+            home.path(),
+            repo.path(),
+            Some(repo.path()),
+            None,
+            Some(&worker),
+            None,
+            "implementor",
+            None,
+            None,
+            PermissionMode::Default,
+            None,
+            &Mutex::new(Vec::new()),
+        );
+        assert_eq!(result.status, "needs_input", "{:?}", result.error);
+        let commit = result.commit.expect("a commit with the hook output");
+        let worktree = result.worktree.expect("worktree");
+        let files = Command::new("git")
+            .args(["show", "--name-only", "--format=", &commit])
+            .current_dir(&worktree.path)
+            .output()
+            .unwrap();
+        assert!(files.status.success());
+        let listed = String::from_utf8_lossy(&files.stdout);
+        assert!(listed.contains("hook.txt"), "{listed}");
+        assert!(listed.contains("worker.txt"), "{listed}");
     }
 
     #[cfg(unix)]
@@ -7278,14 +7423,21 @@ printf worker > worker.txt"#,
                 current_model: None,
             })
             .unwrap();
-        let outcome =
-            record_worker_followup(&store, &thread.id, true, None, TurnPhase::Completed).unwrap();
+        let outcome = record_worker_followup(
+            &store,
+            std::path::Path::new("/tmp"),
+            &thread.id,
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap();
         assert!(outcome.is_none());
     }
 
     #[test]
     fn followup_question_without_new_work_keeps_merge_markers() {
-        let (_repo, _home, store, thread, _worktree) = followup_fixture(
+        let (_repo, home, store, thread, _worktree) = followup_fixture(
             "run-question",
             "needs_input",
             Some("old-commit"),
@@ -7293,6 +7445,7 @@ printf worker > worker.txt"#,
         );
         let outcome = record_worker_followup(
             &store,
+            home.path(),
             &thread.id,
             true,
             None,
@@ -7317,7 +7470,7 @@ printf worker > worker.txt"#,
 
     #[test]
     fn followup_with_new_work_commits_and_completes_the_task() {
-        let (_repo, _home, store, thread, worktree) = followup_fixture(
+        let (_repo, home, store, thread, worktree) = followup_fixture(
             "run-complete",
             "needs_input",
             Some("old-commit"),
@@ -7326,6 +7479,7 @@ printf worker > worker.txt"#,
         std::fs::write(worktree.path.join("answer.txt"), "green\n").unwrap();
         let outcome = record_worker_followup(
             &store,
+            home.path(),
             &thread.id,
             true,
             None,
@@ -7351,9 +7505,87 @@ printf worker > worker.txt"#,
         assert_eq!(run_status(&store, "run-complete"), "needs_review");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_followup_runs_after_implement_before_the_commit() {
+        let (_repo, home, store, thread, worktree) = followup_fixture(
+            "run-hook-pass",
+            "needs_input",
+            Some("old-commit"),
+            "used green",
+        );
+        std::fs::write(
+            home.path().join("roles.json"),
+            r#"{"hooks":{"after_implement":[{"argv":["sh","-c","echo stamped > hook.txt"]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(worktree.path.join("answer.txt"), "green\n").unwrap();
+        let outcome = record_worker_followup(
+            &store,
+            home.path(),
+            &thread.id,
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.status, "completed", "{:?}", outcome.error);
+        let commit = outcome.commit.expect("a commit with the hook output");
+        let files = Command::new("git")
+            .args(["show", "--name-only", "--format=", &commit])
+            .current_dir(&worktree.path)
+            .output()
+            .unwrap();
+        assert!(files.status.success());
+        let listed = String::from_utf8_lossy(&files.stdout);
+        assert!(listed.contains("hook.txt"), "{listed}");
+        assert!(listed.contains("answer.txt"), "{listed}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_followup_after_implement_hook_fails_the_task() {
+        let (_repo, home, store, thread, worktree) = followup_fixture(
+            "run-hook-fail",
+            "needs_input",
+            Some("old-commit"),
+            "used green",
+        );
+        std::fs::write(
+            home.path().join("roles.json"),
+            r#"{"hooks":{"after_implement":[{"argv":["sh","-c","echo blocked >&2; exit 5"]}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(worktree.path.join("answer.txt"), "green\n").unwrap();
+        let outcome = record_worker_followup(
+            &store,
+            home.path(),
+            &thread.id,
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.commit.is_none());
+        assert!(
+            outcome
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("after_implement"),
+            "{:?}",
+            outcome.error
+        );
+        let task = task_row(&store, "run-hook-fail");
+        assert_eq!(task.status, "failed");
+    }
+
     #[test]
     fn followup_failure_after_a_commit_does_not_roll_the_task_back() {
-        let (_repo, _home, store, thread, _worktree) = followup_fixture(
+        let (_repo, home, store, thread, _worktree) = followup_fixture(
             "run-committed",
             "completed",
             Some("old-commit"),
@@ -7361,6 +7593,7 @@ printf worker > worker.txt"#,
         );
         let outcome = record_worker_followup(
             &store,
+            home.path(),
             &thread.id,
             false,
             Some("follow-up failed"),
@@ -7381,7 +7614,7 @@ printf worker > worker.txt"#,
 
     #[test]
     fn followup_failure_without_a_commit_marks_the_task_failed() {
-        let (_repo, _home, store, thread, _worktree) = followup_fixture(
+        let (_repo, home, store, thread, _worktree) = followup_fixture(
             "run-failed",
             "running",
             None,
@@ -7389,6 +7622,7 @@ printf worker > worker.txt"#,
         );
         let outcome = record_worker_followup(
             &store,
+            home.path(),
             &thread.id,
             false,
             Some("provider crashed"),
@@ -8401,10 +8635,22 @@ printf 'worker\n' > worker.txt",
         );
         assert_eq!(report.tasks.len(), 2);
         let events = events.into_inner().unwrap();
-        match &events[0] {
+        let plan_ready = events
+            .iter()
+            .position(|event| matches!(event, OrchestrationProgress::PlanReady { .. }))
+            .expect("a plan-ready event");
+        match &events[plan_ready] {
             OrchestrationProgress::PlanReady { tasks, .. } => assert_eq!(tasks.len(), 2),
-            other => panic!("first progress event was {other:?}"),
+            other => panic!("the plan-ready event was {other:?}"),
         }
+        let first_worker = events
+            .iter()
+            .position(|event| matches!(event, OrchestrationProgress::WorkerStarted { .. }))
+            .expect("a worker-started event");
+        assert!(
+            plan_ready < first_worker,
+            "the plan must be ready before a worker starts"
+        );
         let started: Vec<usize> = events
             .iter()
             .filter_map(|event| match event {
@@ -9448,10 +9694,16 @@ printf 'worker\n' > worker.txt",
         let (repo, home, store, report) = review_fixture(None, "APPROVE", false);
         let worktree = report.tasks[0].worktree.clone().expect("worktree");
         std::fs::write(worktree.path.join("followup.txt"), "new work\n").unwrap();
-        let outcome =
-            record_worker_followup(&store, "worker-thread", true, None, TurnPhase::Completed)
-                .unwrap()
-                .expect("a follow-up for the worker thread");
+        let outcome = record_worker_followup(
+            &store,
+            home.path(),
+            "worker-thread",
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap()
+        .expect("a follow-up for the worker thread");
         assert_eq!(outcome.status, "completed");
         let rows = store.list_orchestration_tasks(&report.run_id).unwrap();
         assert_eq!(rows[0].review_status.as_deref(), Some(REVIEW_PENDING));
@@ -9486,10 +9738,16 @@ printf 'worker\n' > worker.txt",
         let (repo, home, store, report) = review_fixture(None, "APPROVE", false);
         let worktree = report.tasks[0].worktree.clone().expect("worktree");
         std::fs::write(worktree.path.join("followup.txt"), "new work\n").unwrap();
-        let outcome =
-            record_worker_followup(&store, "worker-thread", true, None, TurnPhase::Completed)
-                .unwrap()
-                .expect("follow-up outcome");
+        let outcome = record_worker_followup(
+            &store,
+            home.path(),
+            "worker-thread",
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap()
+        .expect("follow-up outcome");
         let harness = home.path().join("review-harness");
         let review = auto_review_followup_with_bin(
             &store,
@@ -9528,10 +9786,16 @@ printf 'worker\n' > worker.txt",
             review_fixture(Some(r#"{"review":false}"#), "APPROVE", false);
         let worktree = report.tasks[0].worktree.clone().expect("worktree");
         std::fs::write(worktree.path.join("followup.txt"), "new work\n").unwrap();
-        let outcome =
-            record_worker_followup(&store, "worker-thread", true, None, TurnPhase::Completed)
-                .unwrap()
-                .expect("follow-up outcome");
+        let outcome = record_worker_followup(
+            &store,
+            home.path(),
+            "worker-thread",
+            true,
+            None,
+            TurnPhase::Completed,
+        )
+        .unwrap()
+        .expect("follow-up outcome");
         let harness = home.path().join("review-harness");
         let none = auto_review_followup_with_bin(
             &store,

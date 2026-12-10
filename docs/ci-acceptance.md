@@ -1,3 +1,20 @@
+## 2026-12-10 v0.4.174 release and installed verification
+
+Pull request 1104 lets `baton attach --submit` answer a single pending
+free-text question, with the approve scope and a `question.answer` audit row.
+CI run [48513930339](https://github.com/billy-enrizky/baton/actions/runs/48513930339)
+completed in 1 minute 22 seconds; `Test (lib-4)` was the tail at 1 minute
+3 seconds. All library and integration shards passed.
+
+Release run [48514818602](https://github.com/billy-enrizky/baton/actions/runs/48514818602)
+published v0.4.174 in 9 minutes 7 seconds. The tap commit is `c39a82e`. The
+curl installer and Homebrew both report
+`baton 0.4.174 (d6751039999bbe17a7bc8b0df325e7fa5362971b)`, and the two
+installed binaries have the same SHA-256,
+`fc222966a191a1db8dc9376b6e280b1641d56b6d515e9351407fea6c21f03c58`;
+`brew test baton` passed. The docs deployment succeeded with the
+submit-answer wording.
+
 ## 2026-12-10 v0.4.173 release and installed verification
 
 Pull request 1101 adds the finite USD spend warning at 70 and 85 percent, and

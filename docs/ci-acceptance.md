@@ -4,6 +4,66 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.185 release and installed verification
+
+`record_worker_followup` returned early when the finished turn belonged to a
+background tab. The commit and pending review were recorded, but no reviewer
+started. A single reviewing boolean also meant a second follow-up could not
+queue behind a running review.
+
+The TUI now keeps one `ReviewRequest` in flight and a FIFO `review_queue`.
+`start_review_run` starts when idle, queues once when busy, and ignores a
+duplicate with the same run, thread, selection, and commit. `complete_review`
+starts the next request after both success and failure. Background follow-ups
+call `maybe_auto_review`, resolve the source root through
+`project_identity_root`, and record the result in the worker's thread. The
+report is updated only when it already shows that run.
+
+Six TUI tests cover FIFO queueing, duplicate suppression, a new commit behind
+an old review, background targeting, background result routing, and failure
+draining. `review-queue-state-machine` passes 78 distinct states and catches
+both the drop-queued and clear-all mutants with `NoLostRequest`.
+
+`background_review_probe.py` drove the real TUI: it ran an orchestration, opened
+the worker tab, sent `say ok again`, switched to the orchestrator with Alt+1,
+and waited for the worker's review status. The installed probe approved the
+background review in 8.8 seconds at `background-review-probe-1796936368` with
+the orchestrator active and the review-done message in the worker thread.
+
+Pull request 1141 merged as `1e38c3e9`; CI run
+[48643312027](https://github.com/billy-enrizky/baton/actions/runs/48643312027)
+passed with lib-3 the tail at 1 minute 8 seconds. Release bump pull request 1142
+merged as `f1cd65b6`; CI run
+[48643865050](https://github.com/billy-enrizky/baton/actions/runs/48643865050)
+passed with lib-4 the tail at 1 minute 13 seconds.
+
+The local library suite passed 2,197 tests. Serve passed 19 tests. Format debt
+was 487, Clippy debt 57, the review queue model passed 78 distinct states, and
+the orchestration state machine passed 6,140. Doc links, 480 parity paths, and
+the 22-page docs build passed.
+
+Release run [48644279110](https://github.com/billy-enrizky/baton/actions/runs/48644279110)
+published v0.4.185 in 8 minutes 21 seconds. macOS x86 took 6 minutes 46 seconds,
+macOS arm64 took 6 minutes 10 seconds, Linux x86 took 4 minutes 15 seconds, Linux
+arm64 took 4 minutes 18 seconds, and Windows took 7 minutes 45 seconds. The tap
+commit is `0952fa0`.
+
+The curl installer and Homebrew both report
+`baton 0.4.185 (f1cd65b606690906633468c4cf15fb3b9eee7fb4)`. Both installed
+binaries have SHA-256
+`9b1c08c63cb389483580daec43e0709f7aece767b2f617f6364fce06cf1e9b59`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `background-review-probe-1796936368`: the background review approved in 8.8 seconds with the orchestrator active and the review-done message in the worker thread.
+- `role-pin-probe-1796936372`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+- `orchestrate-worker-probe-1796936397`: coordinator, three workers, picker, and deep dive passed; Tab and Shift+Tab stayed within 0 to 8 ms and Alt+number within 0 to 64 ms.
+
+The docs deployment succeeded with deployment
+`https://a6a03b31.baton-aux.pages.dev`. The cache-busted roles page returns 200
+with the background review wording.
+
 ## 2026-12-10 v0.4.184 release and installed verification
 
 `review_diff` ran `git show <commit>`, so a follow-up review saw only the newest

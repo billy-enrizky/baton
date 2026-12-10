@@ -16635,7 +16635,9 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
         },
         RemoteEvent::SubmitDone { result } => match result {
             Ok(accepted) => {
-                let verb = if accepted.accepted {
+                let verb = if accepted.answered {
+                    "answered a question"
+                } else if accepted.accepted {
                     "accepted the prompt"
                 } else {
                     "refused the prompt"
@@ -44696,6 +44698,8 @@ mod tests {
                     thread_id: "11111111-2222-4333-8444-555555555555".into(),
                     accepted: true,
                     replayed: false,
+                    answered: false,
+                    request_id: None,
                 }),
             },
         );

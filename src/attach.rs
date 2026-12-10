@@ -176,6 +176,8 @@ pub struct AttachSubmit {
     pub thread_id: String,
     pub accepted: bool,
     pub replayed: bool,
+    pub answered: bool,
+    pub request_id: Option<String>,
 }
 
 impl AttachSubmit {
@@ -197,10 +199,20 @@ impl AttachSubmit {
             .get("replayed")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let answered = result
+            .get("answered")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let request_id = result
+            .get("request_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         Ok(AttachSubmit {
             thread_id,
             accepted,
             replayed,
+            answered,
+            request_id,
         })
     }
 
@@ -210,6 +222,8 @@ impl AttachSubmit {
             "thread_id": self.thread_id,
             "accepted": self.accepted,
             "replayed": self.replayed,
+            "answered": self.answered,
+            "request_id": self.request_id,
         })
     }
 }
@@ -1568,7 +1582,25 @@ mod tests {
         assert_eq!(accepted.thread_id, "thread");
         assert!(accepted.accepted);
         assert!(!accepted.replayed);
+        assert!(!accepted.answered);
+        assert!(accepted.request_id.is_none());
         assert_eq!(accepted.json()["accepted"], true);
+        let answered = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": SUBMIT_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "thread_id": "thread",
+                "accepted": true,
+                "answered": true,
+                "request_id": "q-1"
+            }
+        });
+        let answered = AttachSubmit::from_response(&answered).unwrap();
+        assert!(answered.answered);
+        assert_eq!(answered.request_id.as_deref(), Some("q-1"));
+        assert_eq!(answered.json()["answered"], true);
         let missing = json!({
             "v": crate::serve::PROTOCOL_VERSION,
             "kind": "response",

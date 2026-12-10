@@ -815,8 +815,38 @@ pub fn teardown_before_remove(
     actor: &str,
     entry: &ManagedWorktree,
 ) -> Result<Vec<String>> {
-    if entry.task_folder.is_some() {
-        return Ok(Vec::new());
+    if let Some(record) = &entry.task_folder {
+        let mut warnings = Vec::new();
+        for repository in &record.repositories {
+            let root = Path::new(&repository.source);
+            let checkout = Path::new(&repository.path);
+            if !checkout.is_dir() {
+                continue;
+            }
+            let Some(teardown) = crate::project_setup::trusted_teardown(store, root)? else {
+                continue;
+            };
+            let shell = crate::shell::default_shell();
+            let report = crate::project_setup::run_teardown(&shell, checkout, &teardown, |_| {});
+            if let Some(warning) = crate::project_setup::write_teardown_audit(
+                store,
+                home,
+                actor,
+                root,
+                &report,
+                Some(checkout),
+            ) {
+                warnings.push(warning);
+            }
+            if report.status != "completed" {
+                anyhow::bail!(
+                    "task folder repository {}: {}",
+                    repository.source,
+                    teardown_failure_detail(&report)
+                );
+            }
+        }
+        return Ok(warnings);
     }
     let Some(root) = entry.repo_root.as_ref() else {
         return Ok(Vec::new());
@@ -835,18 +865,21 @@ pub fn teardown_before_remove(
         Some(&entry.path),
     );
     if report.status != "completed" {
-        let detail = report
-            .commands
-            .iter()
-            .find(|command| command.exit_code != Some(0))
-            .map(|command| match command.exit_code {
-                Some(code) => format!("command {} exited {code}", command.index + 1),
-                None => format!("command {} did not exit", command.index + 1),
-            })
-            .unwrap_or_else(|| format!("status {}", report.status));
-        anyhow::bail!("{detail}");
+        anyhow::bail!("{}", teardown_failure_detail(&report));
     }
     Ok(warning.into_iter().collect())
+}
+
+fn teardown_failure_detail(report: &crate::project_setup::SetupReport) -> String {
+    report
+        .commands
+        .iter()
+        .find(|command| command.exit_code != Some(0))
+        .map(|command| match command.exit_code {
+            Some(code) => format!("command {} exited {code}", command.index + 1),
+            None => format!("command {} did not exit", command.index + 1),
+        })
+        .unwrap_or_else(|| format!("status {}", report.status))
 }
 
 /// Like `clean_managed_entry`, but runs the trusted teardown first. Warnings
@@ -2343,6 +2376,154 @@ mod tests {
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(!created.path.exists());
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cleaned");
+    }
+
+    fn trust_repo_teardown(
+        store: &crate::store::BatonStore,
+        repo: &Path,
+        marker: &Path,
+        command: &str,
+    ) {
+        std::fs::write(
+            repo.join("baton.json"),
+            serde_json::json!({ "worktree": { "teardown": [format!("{command} > {}", marker.display())] } })
+                .to_string(),
+        )
+        .unwrap();
+        git(repo, &["add", "baton.json"]).unwrap();
+        git(repo, &["commit", "-q", "-m", "teardown"]).unwrap();
+        let teardown = crate::project_config::read_teardown(repo)
+            .unwrap()
+            .expect("teardown config");
+        let root = repo_root(repo).unwrap().to_string_lossy().to_string();
+        let event = crate::audit::event(
+            "test",
+            "test-install",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": teardown.sha256 }),
+        )
+        .unwrap();
+        store
+            .set_project_trust(
+                &root,
+                Some(&teardown.sha256),
+                "2026-12-10T00:00:00Z",
+                &event,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_task_folder_teardown_runs_in_every_checkout() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let first_marker = home.path().join("first.txt");
+        let second_marker = home.path().join("second.txt");
+        let store = crate::store::BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        trust_repo_teardown(&store, first.path(), &first_marker, "printf first");
+        trust_repo_teardown(&store, second.path(), &second_marker, "printf second");
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-teardown",
+            "Task teardown",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let entry = list_managed(home.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.task_folder.is_some())
+            .expect("task folder entry");
+
+        let cleanup = clean_managed_entry_with_teardown(
+            &store,
+            home.path(),
+            crate::audit::TUI_ACTOR,
+            &entry,
+            true,
+            &[],
+        );
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
+        assert_eq!(std::fs::read_to_string(&first_marker).unwrap(), "first");
+        assert_eq!(std::fs::read_to_string(&second_marker).unwrap(), "second");
+    }
+
+    #[test]
+    fn a_failed_task_folder_teardown_keeps_every_checkout() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let first_marker = home.path().join("first.txt");
+        let second_marker = home.path().join("second.txt");
+        let store = crate::store::BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        trust_repo_teardown(&store, first.path(), &first_marker, "printf first");
+        std::fs::write(
+            second.path().join("baton.json"),
+            serde_json::json!({ "worktree": { "teardown": ["exit 7"] } }).to_string(),
+        )
+        .unwrap();
+        git(second.path(), &["add", "baton.json"]).unwrap();
+        git(second.path(), &["commit", "-q", "-m", "fail teardown"]).unwrap();
+        let teardown = crate::project_config::read_teardown(second.path())
+            .unwrap()
+            .unwrap();
+        let root = repo_root(second.path())
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let event = crate::audit::event(
+            "test",
+            "test-install",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": teardown.sha256 }),
+        )
+        .unwrap();
+        store
+            .set_project_trust(
+                &root,
+                Some(&teardown.sha256),
+                "2026-12-10T00:00:00Z",
+                &event,
+            )
+            .unwrap();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-task-fail",
+            "Task failure",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let entry = list_managed(home.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.task_folder.is_some())
+            .expect("task folder entry");
+
+        let cleanup = clean_managed_entry_with_teardown(
+            &store,
+            home.path(),
+            crate::audit::TUI_ACTOR,
+            &entry,
+            true,
+            &[],
+        );
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(Path::new(&record.path).is_dir());
+        let reason = &cleanup.skipped[0].reason;
+        assert!(reason.contains("task folder repository"), "{reason}");
+        assert!(reason.contains("command 1 exited 7"), "{reason}");
+        assert_eq!(std::fs::read_to_string(&first_marker).unwrap(), "first");
+        assert!(!second_marker.exists());
     }
 
     #[test]

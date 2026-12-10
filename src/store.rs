@@ -514,7 +514,7 @@ pub struct QueuedMessage {
 pub enum QueueDeleteOutcome {
     Deleted {
         message: QueuedMessage,
-        event: AuditEventRow,
+        event: Box<AuditEventRow>,
     },
     Replayed(String),
     Missing,
@@ -4937,7 +4937,7 @@ impl BatonStore {
         write.commit()?;
         Ok(QueueDeleteOutcome::Deleted {
             message: QueuedMessage { id, text },
-            event: Self::audit_event_row(audit_id, created_at, event),
+            event: Box::new(Self::audit_event_row(audit_id, created_at, event)),
         })
     }
 

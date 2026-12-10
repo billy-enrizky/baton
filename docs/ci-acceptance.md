@@ -15,6 +15,21 @@ installed binaries have the same SHA-256,
 `brew test baton` passed. The docs deployment succeeded with the
 submit-answer wording.
 
+### Installed 0.4.174 probes
+
+The installed 0.4.174 binary passed the 67-command slash sweep with no missing
+or forbidden entries, and the deep slash probe reported no missing or rejected
+commands. Provenance is false only because the binary was built at `d6751039`
+while main advanced to the docs-only `f2ee497e`.
+
+The scripted harness reply matrix passed all four adapter families (Codex,
+Claude, ACP, and OpenCode), covering the six built-in harnesses. Submit-to-screen
+was 464 to 667 ms, emit-to-screen 98 to 101 ms, spinner 107 to 119 ms, and tool
+emit-to-screen 83 to 133 ms, all under the 500 and 1,000 ms budgets. The
+orchestration dispatch probe measured Orchestrating at 181 ms, the coordinator
+row at 240 ms, all worker rows at 345 ms, the picker at 71 ms, all thread rows
+at 625 ms, and the opened worker at 114 ms.
+
 ## 2026-12-10 v0.4.173 release and installed verification
 
 Pull request 1101 adds the finite USD spend warning at 70 and 85 percent, and

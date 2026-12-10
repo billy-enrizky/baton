@@ -1,3 +1,26 @@
+## 2026-12-10 v0.4.171 release and installed verification
+
+Pull request 1092 runs each repository's trusted teardown before a
+multi-repository task folder is removed. CI run
+[48492880472](https://github.com/billy-enrizky/baton/actions/runs/48492880472)
+completed in 1 minute 28 seconds; `Test (lib-4)` was the tail at 1 minute
+12 seconds. The four library shards passed the full 2156-test suite and both
+integration shards passed.
+
+Release run [48494478958](https://github.com/billy-enrizky/baton/actions/runs/48494478958)
+published v0.4.171 in 8 minutes 8 seconds. The tap commit is `50ac86b`. The
+curl installer and Homebrew both report
+`baton 0.4.171 (dc2b35e49ad81e1179105ca05535e20afdae3dbc)`, and the two
+installed binaries have the same SHA-256,
+`c2f4b24efe460280ac3e122793b08997c129f8744ffa527f7a3069e21c93bd37`;
+`brew test baton` passed.
+
+The installed task-folder probe trusted two source repositories, created one
+task folder, ran both teardowns in their checkouts, removed the folder, and
+found both markers plus two `project.teardown` audit rows. The docs deployment
+succeeded, and cache-busted requests return 200 with the task-folder teardown
+wording.
+
 ## 2026-12-10 v0.4.170 release and installed verification
 
 Pull request 1089 moved the TUI `/worktrees` cleanup to a background job and

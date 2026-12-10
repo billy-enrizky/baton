@@ -2656,42 +2656,13 @@ fn main_result(started: Instant) -> Result<()> {
                         // a command the repository asked for.
                         Err(error) => anyhow::bail!("teardown trust unavailable: {error}"),
                     };
-                    // Task folders carry several repositories; their
-                    // per-repository teardown is a later slice.
-                    if entry.task_folder.is_some() {
-                        return Ok(());
-                    }
-                    let Some(root) = entry.repo_root.as_ref() else {
-                        return Ok(());
-                    };
-                    let Some(teardown) = baton::project_setup::trusted_teardown(store, root)?
-                    else {
-                        return Ok(());
-                    };
-                    let shell = baton::shell::default_shell();
-                    let report =
-                        baton::project_setup::run_teardown(&shell, &entry.path, &teardown, |_| {});
-                    if let Some(warning) = baton::project_setup::write_teardown_audit(
+                    for warning in worktree::teardown_before_remove(
                         store,
                         &home,
                         baton::audit::LOCAL_CLI_ACTOR,
-                        root,
-                        &report,
-                        Some(&entry.path),
-                    ) {
+                        entry,
+                    )? {
                         eprintln!("teardown audit warning: {warning}");
-                    }
-                    if report.status != "completed" {
-                        let detail = report
-                            .commands
-                            .iter()
-                            .find(|command| command.exit_code != Some(0))
-                            .map(|command| match command.exit_code {
-                                Some(code) => format!("command {} exited {code}", command.index + 1),
-                                None => format!("command {} did not exit", command.index + 1),
-                            })
-                            .unwrap_or_else(|| format!("status {}", report.status));
-                        anyhow::bail!("{detail}");
                     }
                     Ok(())
                 };

@@ -577,7 +577,7 @@ The four roles are orchestrator, planner, implementor, and reviewer. Each has a 
 
 For a single-harness conversation, `/role <name>` pins one role to an empty thread, switches it to single mode, and applies its harness, model, effort, and prompt to each turn. This is separate from an orchestration run, which still splits the goal across planner, implementor, and reviewer turns.
 
-Declared hooks run with a timeout: `before_plan`, `after_plan`, `before_implement`, `after_implement`, `before_review`, and `after_review`. A failing plan hook aborts the run. A failing implement hook fails the task before the commit. A failing review hook marks the review failed.
+Declared hooks run with a timeout: `before_plan`, `after_plan`, `before_implement`, `after_implement`, `before_review`, and `after_review`. A failing plan hook aborts the run. A plan-file run runs the same planning hooks around the loaded plan. `after_implement` runs before the commit for a completed worker, a worker that asks a question, and a follow-up commit. A failing implement hook fails the task before the commit. A failing review hook marks the review failed.
 
 See [Set up Baton](setup.md) for defaults and complete `roles.json` examples.
 

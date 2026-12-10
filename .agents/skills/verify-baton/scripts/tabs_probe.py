@@ -137,6 +137,52 @@ def main() -> int:
             screen_text(args.width, args.height, transcript) + "\n"
         )
 
+        # Ten tabs do not fit in one row. The strip must slide to keep the
+        # active tab visible while Tab still walks every position.
+        for index in range(3, 11):
+            os.write(master, f"/new tab{index}\r".encode())
+            if not wait_for_screen(
+                master,
+                f"{index}:tab{index}",
+                args.timeout,
+                args.width,
+                args.height,
+                transcript,
+            ):
+                raise RuntimeError(
+                    f"/new tab{index} did not keep the active tab visible"
+                )
+        if "..." not in screen_text(args.width, args.height, transcript):
+            raise RuntimeError("the ten-tab strip did not show an overflow mark")
+        (evidence / "ten-tabs-active-screen.txt").write_text(
+            screen_text(args.width, args.height, transcript) + "\n"
+        )
+
+        os.write(master, b"\t")
+        if not wait_for_screen(
+            master,
+            "opened New thread",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("Tab did not wrap from tab 10 to tab 1")
+        os.write(master, b"\x1b[Z")
+        if not wait_for_screen(
+            master,
+            "opened tab10",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("Shift+Tab did not return from tab 1 to tab 10")
+        text = screen_text(args.width, args.height, transcript)
+        if "10:tab10" not in text:
+            raise RuntimeError("the active tab 10 disappeared after Shift+Tab")
+        (evidence / "ten-tabs-tab-cycle-screen.txt").write_text(text + "\n")
+
         os.write(master, b"/quit\r")
         pump(master, 0.5, transcript)
         exit_code = reap(pid, 5)

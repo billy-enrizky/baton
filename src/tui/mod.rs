@@ -23932,11 +23932,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_project_trust_confirm(
                 frame,
                 chunks[2],
-                root,
-                name,
-                commands,
-                teardown,
-                sha256,
+                TrustPrompt {
+                    root,
+                    name,
+                    commands,
+                    teardown,
+                    sha256,
+                },
                 error.as_deref(),
             ),
             Overlay::ProjectSetupConfirm {
@@ -32191,16 +32193,28 @@ fn refresh_projects_overlay(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>
     }
 }
 
+/// The confirmed bytes and both command sections for one project prompt.
+struct TrustPrompt<'a> {
+    root: &'a str,
+    name: &'a str,
+    commands: &'a [String],
+    teardown: &'a [String],
+    sha256: &'a str,
+}
+
 fn draw_project_trust_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
-    root: &str,
-    name: &str,
-    commands: &[String],
-    teardown: &[String],
-    sha256: &str,
+    prompt: TrustPrompt<'_>,
     error: Option<&str>,
 ) {
+    let TrustPrompt {
+        root,
+        name,
+        commands,
+        teardown,
+        sha256,
+    } = prompt;
     let mut lines: Vec<Line> = vec![
         Line::styled(
             format!(

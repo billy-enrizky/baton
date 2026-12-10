@@ -73,7 +73,8 @@ The probe starts a scripted Codex app-server that holds the turn for ten
 seconds, types `hi`, and measures the submitted row, a spinner frame, and the
 delayed `LATE_REPLY`. Exit 0 requires the row within 300 ms, a spinner within
 300 ms, and the reply after the hold. The installed 0.4.169 build measured
-25 ms and 120 ms in single mode and 23 ms and 117 ms in orchestrate mode.
+80 to 89 ms for the submitted row and 101 to 120 ms for a spinner frame across
+single and orchestrate mode.
 
 ## Same-harness submit after a lost session
 

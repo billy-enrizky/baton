@@ -136,7 +136,7 @@ def main() -> int:
             pump(master, 0.005, transcript)
         os.write(master, b"\r")
         sent = time.time()
-        echoed = wait(lambda text: "hi" in text and "Ask anything" not in text, args.max_echo_ms / 1000 + 2)
+        echoed = wait(lambda text: "› hi" in text, args.max_echo_ms / 1000 + 2)
         spinner_mark = wait(
             lambda text: any(frame in text for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"), args.max_spinner_ms / 1000 + 2
         )

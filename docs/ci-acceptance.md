@@ -4,6 +4,58 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.187 release and installed verification
+
+Three hook paths disagreed with the documented contract. A plan-file run loaded
+the plan directly, so `before_plan` and `after_plan` never ran.
+`run_worker_inner` ran `after_implement` only for `completed`, so a worker that
+asked a question skipped the pre-commit hook. `record_worker_followup`
+committed a follow-up without running `after_implement` at all.
+
+`plan_with_progress` now runs the planning hooks around a loaded plan file.
+`run_worker_inner` runs `after_implement` for `completed` and `needs_input`
+before the commit. `record_worker_followup` takes the Baton home, runs the hook
+in the worker worktree before `commit_changes`, and marks the task failed with
+the hook error when the hook fails. The TUI and `baton exec -t` pass the home
+directory through.
+
+Five focused tests cover the plan-file order, a failing plan-file hook, a
+`needs_input` commit, a follow-up commit, and a failing follow-up hook.
+`emits_plan_started_and_finished_progress` allows the new planning phase and
+still proves the plan is ready before any worker starts.
+
+Pull request 1147 merged as `ac27cae9`; CI run
+[48655780181](https://github.com/billy-enrizky/baton/actions/runs/48655780181)
+passed with lib-2 the tail at 1 minute 13 seconds. Release bump pull request 1148
+merged as `c7b12fda`; CI run
+[48656183542](https://github.com/billy-enrizky/baton/actions/runs/48656183542)
+passed with lib-4 the tail at 1 minute 11 seconds.
+
+The local library suite passed 2,203 tests. Serve passed 19 tests. Format debt
+was 485, Clippy debt 57, and doc links, 480 parity paths, and the 22-page docs
+build passed.
+
+Release run [48656560694](https://github.com/billy-enrizky/baton/actions/runs/48656560694)
+published v0.4.187 in 7 minutes 18 seconds. macOS x86 took 6 minutes 29 seconds,
+macOS arm64 took 6 minutes 43 seconds, Linux x86 took 3 minutes 58 seconds, Linux
+arm64 took 2 minutes 52 seconds, and Windows took 5 minutes 36 seconds. The tap
+commit is `3d6d581`.
+
+The curl installer and Homebrew both report
+`baton 0.4.187 (c7b12fda68dbbee881a27edf50ae4189b8096fb4)`. Both installed
+binaries have SHA-256
+`e07112fbae3da4967bf2d0a761e6c3a91658d53887488eadb38af13eddd7f488`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `background-review-probe-1796940215`: the background review approved in 6.9 seconds with the orchestrator active.
+- `role-pin-probe-1796940219`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://6b6cf610.baton-aux.pages.dev`. The cache-busted roles page returns 200
+with the plan-file hook wording.
+
 ## 2026-12-10 v0.4.186 release and installed verification
 
 `set_goal_for_project` compared `ThreadRow.cwd` exactly. A linked worktree has a

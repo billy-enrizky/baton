@@ -1,3 +1,22 @@
+## 2026-12-10 v0.4.172 release and installed verification
+
+Pull request 1097 runs trusted setup and teardown in a non-login shell so the
+hooks inherit the terminal's PATH. CI run
+[48504585155](https://github.com/billy-enrizky/baton/actions/runs/48504585155)
+completed in 1 minute 29 seconds; `Test (lib-4)` was the tail at 1 minute
+13 seconds. All four library shards and both integration shards passed.
+
+Release run [48505524403](https://github.com/billy-enrizky/baton/actions/runs/48505524403)
+published v0.4.172 in 7 minutes 40 seconds. The tap commit is `bec7f1d`. The
+curl installer and Homebrew both report
+`baton 0.4.172 (02042f207aa984aff485aedd795ebd6bb9441d13)`, and the two
+installed binaries have the same SHA-256,
+`bd5dcd6b67298616d573278b0898df6ced8687f3369f6a925f46f515d98dd8bb`;
+`brew test baton` passed. The installed task-folder probe still ran both
+teardowns, removed the folder, and wrote two `project.teardown` rows. The docs
+deployment succeeded, and the live data-and-privacy page shows the non-login
+shell wording.
+
 # Baton CI acceptance record
 
 Status of record: 2026-12-08. Sections dated before this status are historical.

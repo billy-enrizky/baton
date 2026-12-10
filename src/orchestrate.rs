@@ -3378,6 +3378,19 @@ fn ensure_reviews_clear(tasks: &[OrchestrationTaskRow]) -> Result<()> {
     Ok(())
 }
 
+fn moved_branch_reason(root: &Path, branch: &str, reviewed: &str) -> Result<Option<String>> {
+    let reference = format!("refs/heads/{branch}");
+    let head = git_stdout(root, &["rev-parse", "--verify", &reference])?;
+    if head == reviewed {
+        return Ok(None);
+    }
+    let reviewed = &reviewed[..12.min(reviewed.len())];
+    let head = &head[..12.min(head.len())];
+    Ok(Some(format!(
+        "branch {branch} moved after its commit was recorded: recorded {reviewed}, branch head {head}; review the new head before integrating or shipping"
+    )))
+}
+
 fn branch_exists(root: &Path, branch: &str) -> bool {
     Command::new("git")
         .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
@@ -3582,6 +3595,15 @@ pub fn integrate(
                 index,
                 title: task.title.clone(),
                 reason: format!("branch {branch} no longer exists"),
+            });
+            continue;
+        }
+        let reviewed = task.commit_sha.as_deref().unwrap_or_default();
+        if let Some(reason) = moved_branch_reason(&repo_root, branch, reviewed)? {
+            report.skipped.push(SkippedTask {
+                index,
+                title: task.title.clone(),
+                reason,
             });
             continue;
         }
@@ -3811,6 +3833,14 @@ fn open_prs_with_binaries(
                 index,
                 title: task.title.clone(),
                 reason: format!("branch {branch} no longer exists"),
+            });
+            continue;
+        }
+        if let Some(reason) = moved_branch_reason(&repo_root, branch, commit)? {
+            report.skipped.push(SkippedTask {
+                index,
+                title: task.title.clone(),
+                reason,
             });
             continue;
         }
@@ -8336,6 +8366,73 @@ printf 'worker\n' > worker.txt",
         let again = integrate(&store, repo.path(), &report.run_id, &[]).unwrap();
         assert!(again.merged.is_empty());
         assert_eq!(again.skipped.len(), 2);
+    }
+
+    #[test]
+    fn a_moved_worker_branch_is_not_integrated_or_shipped() {
+        let plan = r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"codex","prompt":"do one"}]}"#;
+        let (repo, home, store, report) = run_fixture(plan, "printf 'one\n' > one.txt");
+        let task = store
+            .list_orchestration_tasks(&report.run_id)
+            .unwrap()
+            .remove(0);
+        let worktree = PathBuf::from(task.worktree_path.clone().expect("worktree"));
+        let branch = task.branch.clone().expect("branch");
+        std::fs::write(worktree.join("after-review.txt"), "unreviewed\n").unwrap();
+        git_at(&worktree, &["add", "after-review.txt"]);
+        git_at(&worktree, &["commit", "-qm", "unreviewed change"]);
+        let moved = git_at(&worktree, &["rev-parse", "HEAD"]);
+        assert_ne!(Some(moved.as_str()), task.commit_sha.as_deref());
+
+        let integrated = integrate(&store, repo.path(), &report.run_id, &[]).unwrap();
+        assert!(integrated.merged.is_empty());
+        assert_eq!(integrated.skipped.len(), 1);
+        assert!(
+            integrated.skipped[0]
+                .reason
+                .contains("moved after its commit was recorded"),
+            "{:?}",
+            integrated.skipped
+        );
+
+        let remote = home.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        git_at(
+            repo.path(),
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
+        let gh = fake_gh(home.path());
+        let shipped =
+            open_prs_with_gh(&store, repo.path(), &report.run_id, &[], Some(&gh)).unwrap();
+        assert!(shipped.opened.is_empty());
+        assert_eq!(shipped.skipped.len(), 1);
+        assert!(
+            shipped.skipped[0]
+                .reason
+                .contains("moved after its commit was recorded"),
+            "{:?}",
+            shipped.skipped
+        );
+        assert!(
+            !home.path().join("gh.log").exists()
+                || !std::fs::read_to_string(home.path().join("gh.log"))
+                    .unwrap()
+                    .contains("pr create"),
+            "a moved branch must not reach the forge"
+        );
+        assert!(
+            git_at(
+                repo.path(),
+                &["ls-remote", "--heads", &remote.to_string_lossy(), &branch]
+            )
+            .is_empty(),
+            "a moved branch must not be pushed"
+        );
     }
 
     #[test]

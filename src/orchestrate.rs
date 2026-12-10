@@ -5,6 +5,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -1571,6 +1572,67 @@ fn apply_host_identity(command: &mut Command, host_id: Option<&str>) {
     }
 }
 
+/// A TUI can outlive the install that started it. Its `current_exe` then
+/// names an older binary than the `baton` now on PATH, and every worker or
+/// planner it launches inherits that older behavior. Prefer a newer installed
+/// copy so a live upgrade takes effect at the next orchestration step.
+fn baton_binary() -> PathBuf {
+    let current = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH").and_then(|path| find_baton_in(&path));
+    select_baton_binary(current, path)
+}
+
+fn select_baton_binary(current: Option<PathBuf>, path_candidate: Option<PathBuf>) -> PathBuf {
+    match (current, path_candidate) {
+        (Some(current), Some(candidate)) => {
+            if candidate != current && candidate_is_newer(&candidate, &current) {
+                candidate
+            } else {
+                current
+            }
+        }
+        (Some(current), None) => current,
+        (None, Some(candidate)) => candidate,
+        (None, None) => PathBuf::from("baton"),
+    }
+}
+
+fn candidate_is_newer(candidate: &Path, current: &Path) -> bool {
+    let Ok(candidate_modified) = std::fs::metadata(candidate).and_then(|meta| meta.modified())
+    else {
+        return false;
+    };
+    match std::fs::metadata(current).and_then(|meta| meta.modified()) {
+        Ok(current_modified) => candidate_modified > current_modified,
+        Err(_) => true,
+    }
+}
+
+fn find_baton_in(path: &OsStr) -> Option<PathBuf> {
+    let name = format!("baton{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(path)
+        .map(|directory| directory.join(&name))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn run_coordinator(
     prompt: &str,
     cwd: &Path,
@@ -1587,7 +1649,7 @@ fn run_coordinator(
     }
     let temp_home = std::env::temp_dir().join(format!("baton-planner-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_home)?;
-    let binary = std::env::current_exe()?;
+    let binary = baton_binary();
     let mut command = coordinator_command(&binary, cwd, provider, model, effort, permission_mode);
     command.arg(prompt).env("BATON_HOME", &temp_home);
     let relay = |line: &str| {
@@ -2580,8 +2642,7 @@ fn run_worker_inner(
     }
     let binary = worker_bin
         .map(Path::to_path_buf)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("baton"));
+        .unwrap_or_else(baton_binary);
     let effective_prompt = worker_prompt(implementor_prompt, &task.prompt);
     emit(
         progress,
@@ -3038,7 +3099,7 @@ pub fn review_run(
     selection: &[usize],
     permission_override: Option<PermissionMode>,
 ) -> Result<RunReport> {
-    let binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("baton"));
+    let binary = baton_binary();
     review_run_with_bin(
         store,
         home,
@@ -3085,10 +3146,7 @@ fn review_run_with_bin(
             );
         }
     }
-    let binary = binary
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("baton"));
+    let binary = binary.map(Path::to_path_buf).unwrap_or_else(baton_binary);
     let host_id = store.host_id();
     let mut reviewed = 0usize;
     for (offset, task) in report.tasks.iter().enumerate() {
@@ -3143,7 +3201,7 @@ pub fn auto_review_followup(
     outcome: &WorkerFollowupOutcome,
     permission_override: Option<PermissionMode>,
 ) -> Result<Option<FollowupReview>> {
-    let binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("baton"));
+    let binary = baton_binary();
     auto_review_followup_with_bin(
         store,
         home,
@@ -4524,8 +4582,7 @@ fn run_with_worker_bin_and_progress(
     let review_enabled = registry.review;
     let reviewer_bin = worker_bin
         .map(Path::to_path_buf)
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("baton"));
+        .unwrap_or_else(baton_binary);
     let mut tasks = Vec::new();
     for (position, (_, mut task)) in results.into_iter().enumerate() {
         if let Some(warnings) = setup_warnings.remove(&position) {
@@ -9293,5 +9350,51 @@ printf 'worker\n' > worker.txt",
             !marker.exists(),
             "a cancelled command must not start a child"
         );
+    }
+
+    #[test]
+    fn a_stale_running_copy_uses_the_newer_installed_baton() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("old-baton");
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let candidate = bin.join(format!("baton{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&current, b"old").unwrap();
+        std::fs::write(&candidate, b"new").unwrap();
+        set_modified(&current, 1);
+        set_modified(&candidate, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&candidate).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&candidate, permissions).unwrap();
+        }
+
+        assert_eq!(
+            select_baton_binary(Some(current), Some(candidate.clone())),
+            candidate
+        );
+        let path = std::env::join_paths([bin.as_os_str()]).unwrap();
+        assert_eq!(find_baton_in(&path), Some(candidate));
+    }
+
+    #[test]
+    fn a_removed_running_copy_falls_back_to_the_installed_baton() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("removed-baton");
+        let candidate = root.path().join("baton");
+        std::fs::write(&candidate, b"new").unwrap();
+
+        assert_eq!(
+            select_baton_binary(Some(missing), Some(candidate.clone())),
+            candidate
+        );
+    }
+
+    fn set_modified(path: &Path, seconds: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
     }
 }

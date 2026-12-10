@@ -1532,5 +1532,8 @@ v0.4.163 took 22 minutes 37 seconds. The next tag, v0.4.166 in run 48428065888,
 took 9 minutes 8 seconds. The x86_64 macOS cross job warmed to 5 minutes 28
 seconds; Windows took 7 minutes 51 seconds and macOS arm64 took 8 minutes 23
 seconds, so runner variance moved the tail but the former 12 to 20 minute Intel
-job is gone. The temporary experiment branch is deleted; `macos-15-intel`
-remains the rollback.
+job is gone. The next tag, v0.4.167 in run 48434184000, took 8 minutes 22
+seconds: x86_64 macOS 7 minutes 27 seconds, Windows 7 minutes 38 seconds, and
+macOS arm64 7 minutes 26 seconds. The cross job now behaves like the other
+macOS and Windows jobs under runner variance. The temporary experiment branch
+is deleted; `macos-15-intel` remains the rollback.

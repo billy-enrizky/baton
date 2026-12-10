@@ -441,6 +441,10 @@ The pinned Rust toolchain uses two shared caches: `rustup-min-1.100.0-<os>-<arch
 
 Merge-candidate proof without a merge queue: when branch protection requires branches to be up to date, the PR's tree is the tree that lands, so the full-suite `verify` run on that head is a proof of the merge candidate. The `push` run on `main` re-runs every gate on the merged commit and is the final record. A PR that bypasses "up to date" invalidates the proof, which is why that setting is part of the branch-protection owner action.
 
+## Rejected experiments
+
+- **Six lib shards lost.** PR 1136 moved the lib matrix from four shards to six. The two new shards had no cargo cache, so `lib-5` took 1m42s and `lib-6` took 1m56s, and the existing four ranged from 56s to 1m13s. Four shards remain the better layout. The added runner minutes did not buy a lower critical path, and the PR was closed without merging.
+
 ## Open decisions
 
 - **The Debt ratchet merge into Check landed.** The separate job was the critical path at 48 seconds on run 45599904468; after the merge, Check carried the ratchets at 38 seconds and the whole run was 60 seconds. The latest main pushes on 2026-11-25 completed in 56 and 64 seconds, so the one-minute target is met on some runs but is not yet proven at p50.

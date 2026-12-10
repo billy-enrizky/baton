@@ -4,6 +4,64 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.181 release and installed verification
+
+The reviewer parser returned the first verdict line, so a contradictory answer
+such as `APPROVE` followed by `REQUEST_CHANGES` could approve a commit. The
+reviewer prompt also omitted the task instructions, and the reviewer and
+`/role` used the shipped role model directly, bypassing `defaultModels` for the
+provider. Pull request 1127 requires exactly one verdict occurrence, includes
+the bounded task prompt in the reviewer prompt, and resolves both execution
+paths through `role_model`. A missing, repeated, or conflicting verdict now
+fails closed as `request_changes`.
+
+The tests `review_verdicts_fail_closed` and
+`a_repeated_review_verdict_fails_closed` prove the parser and the blocked
+integration path. `reviewer_prompt_carries_the_task_instructions`,
+`reviewer_uses_the_provider_default_model`, and
+`role_command_uses_the_provider_default_model` prove the prompt and model
+resolution. The extended `role_pin_probe.py` sets `defaultModels.codex`, captures
+`thread/start`, and asserts the effective model in the real TUI.
+
+CI run [48610140637](https://github.com/billy-enrizky/baton/actions/runs/48610140637)
+passed in 1 minute 30 seconds with `Test (lib-3)` the tail at 1 minute 9
+seconds. Pull request 1127 merged as `9d3cb45a`. Pull request 1128 bumped the
+package and CI run
+[48610747541](https://github.com/billy-enrizky/baton/actions/runs/48610747541)
+passed in 1 minute 28 seconds with `Test (lib-2)` the tail at 1 minute 12
+seconds. Both runs remain above the one-minute median target.
+
+The local library suite passed 2184 tests and all 19 `tests/serve.rs`
+integration tests. Local format debt was 487 and local Clippy debt was 57.
+Doc links, parity paths with 480 Baton paths, and the 22-page docs build passed.
+The `orchestration-state-machine` gate passed, including the blocked-review
+mutant.
+
+Release run [48611192139](https://github.com/billy-enrizky/baton/actions/runs/48611192139)
+published v0.4.181 in 7 minutes 4 seconds. macOS x86 took 6 minutes 29 seconds,
+macOS arm64 took 6 minutes 16 seconds, Windows took 6 minutes 18 seconds, and
+the Linux targets took 4 minutes 6 seconds and 4 minutes 50 seconds. The tap
+commit is `6d58263`.
+
+The curl installer and Homebrew both report
+`baton 0.4.181 (f9bfffb348efa176d0281b4f65e9dd3726d49c4e)`. Both installed
+binaries have SHA-256
+`7306573e1e2478ac67d1eb77dc5d1baadae2c0ec65d8b01bd9821a2aa92fe552`;
+the release archive SHA-256 values are recorded in `SHA256SUMS`, and
+`brew test baton` passed.
+
+The installed role-pin probe passed at `role-pin-probe-1796926195` with the role
+prompt before the user text, `role pin used the provider default model: true`,
+and a clean exit.
+
+The docs deployment succeeded with deployment
+`https://4bd8f900.baton-aux.pages.dev`. This cache-busted page returns 200 with
+the reviewer wording:
+
+```sh
+curl -fsS "https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=$RANDOM" | grep -q 'exactly one'
+```
+
 ## 2026-12-10 v0.4.180 release and installed verification
 
 The tab strip drew only the first nine labels. Tab and Shift+Tab still cycled

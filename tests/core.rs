@@ -76,6 +76,260 @@ fn default_provider_refuses_a_malformed_config_without_rewriting_it() {
     assert_eq!(std::fs::read_to_string(&config).unwrap(), "{not json");
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_followup_runs_the_auto_review() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let repo = root.path().join("repo");
+    let worktree = root.path().join("worker");
+    let fake_bin = root.path().join("bin");
+    for directory in [&home, &repo, &fake_bin] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    let git = |cwd: &Path, args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["config", "user.email", "test@test"]);
+    git(&repo, &["config", "user.name", "test"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("README.md"), "base\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-qm", "init"]);
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "baton/test/worker",
+            &worktree.to_string_lossy(),
+            "HEAD",
+        ],
+    );
+
+    let fake = fake_bin.join("codex");
+    std::fs::write(
+        &fake,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+if "app-server" not in sys.argv:
+    print("codex 0.0.0")
+    sys.exit(0)
+
+
+def send(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+
+
+native_id = f"fake-native-{os.getpid()}"
+turns = 0
+for line in sys.stdin:
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    request_id = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "thread/start":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": native_id, "path": None}}})
+    elif method == "thread/resume":
+        native_id = frame.get("params", {}).get("threadId", native_id)
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "model/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
+    elif method == "turn/start":
+        params = frame.get("params", {})
+        native_id = params.get("threadId", native_id)
+        cwd = params.get("cwd")
+        if cwd:
+            os.chdir(cwd)
+        turns += 1
+        reviewer = os.environ.get("BATON_ROLE") == "reviewer"
+        text = "APPROVE" if reviewer else "WORKER_DONE"
+        if not reviewer:
+            Path("worker.txt").write_text(f"turn {turns} at {os.getpid()}\n")
+        turn_id = f"fake-turn-{turns}"
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": native_id, "turnId": turn_id, "itemId": f"m-{turns}", "delta": text}})
+        send({"jsonrpc": "2.0", "method": "item/completed", "params": {"threadId": native_id, "turnId": turn_id, "item": {"type": "agentMessage", "id": f"m-{turns}", "text": text}}})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": native_id, "turn": {"id": turn_id, "status": "completed", "items": [{"type": "agentMessage", "id": f"m-{turns}", "text": text}]}}})
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.join("roles.json"),
+        r#"{"schema_version":1,"review":true,"roles":{"orchestrator":{"provider":"codex","model":"fake-model"},"planner":{"provider":"codex","model":"fake-model"},"implementor":{"provider":"codex","model":"fake-model"},"reviewer":{"provider":"codex","model":"fake-model"}}}"#,
+    )
+    .unwrap();
+
+    let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+    store
+        .create_thread_with_id(
+            NewThread {
+                title: "worker".to_string(),
+                cwd: worktree.to_string_lossy().to_string(),
+                provider_key: Some(ProviderId::Codex.into()),
+                current_provider: ProviderId::Codex,
+                current_model: Some("fake-model".to_string()),
+            },
+            "worker-thread".to_string(),
+        )
+        .unwrap();
+    let worktree_text = worktree.to_string_lossy().to_string();
+    store
+        .create_orchestration_run(
+            "run-12345678",
+            "goal",
+            ProviderId::Codex,
+            "fake-model",
+            None,
+            r#"{"tasks":[]}"#,
+            false,
+        )
+        .unwrap();
+    store
+        .add_orchestration_task(
+            "task-1",
+            "run-12345678",
+            1,
+            "worker",
+            &ProviderId::Codex.into(),
+            "fake-model",
+            "prompt",
+            Some(&worktree_text),
+            Some("baton/test/worker"),
+            Some("old-commit"),
+            Some("worker-thread"),
+            "completed",
+            Some("old answer"),
+            None,
+            "2026-12-10T00:00:00Z",
+            Some("2026-12-10T00:00:01Z"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .set_orchestration_task_review(
+            "run-12345678",
+            "task-1",
+            "approve",
+            Some("APPROVE"),
+            "2026-12-10T00:00:02Z",
+        )
+        .unwrap();
+    store
+        .finish_orchestration_run("run-12345678", "completed")
+        .unwrap();
+    drop(store);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "exec",
+            "-t",
+            "worker-thread",
+            "-p",
+            "codex",
+            "--json",
+            "say ok again",
+        ])
+        .current_dir(&repo)
+        .env("BATON_HOME", &home)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["worker_followup"]["status"], "completed", "{value}");
+    assert_eq!(value["review"]["status"], "approve", "{value}");
+
+    let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+    let task = store
+        .list_orchestration_tasks("run-12345678")
+        .unwrap()
+        .remove(0);
+    assert_eq!(task.review_status.as_deref(), Some("approve"));
+    assert_ne!(task.commit_sha.as_deref(), Some("old-commit"));
+    drop(store);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "exec",
+            "-t",
+            "worker-thread",
+            "-p",
+            "codex",
+            "--json",
+            "--no-review",
+            "say ok once more",
+        ])
+        .current_dir(&repo)
+        .env("BATON_HOME", &home)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(value["worker_followup"]["status"], "completed", "{value}");
+    assert!(value["review"].is_null(), "{value}");
+
+    let store = BatonStore::open(&home.join("baton.sqlite")).unwrap();
+    let task = store
+        .list_orchestration_tasks("run-12345678")
+        .unwrap()
+        .remove(0);
+    assert_eq!(task.review_status.as_deref(), Some("pending"));
+}
+
 #[test]
 fn cli_reference_lists_exactly_the_registered_subcommands() {
     use clap::CommandFactory;

@@ -253,6 +253,83 @@ fn orchestrate_plan_only_uses_the_orchestrator_role_for_greetings() {
     assert!(String::from_utf8_lossy(&non_git.stderr).contains("requires a git repository"));
 }
 
+#[cfg(unix)]
+#[test]
+fn orchestration_uses_a_newer_baton_from_path() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@test"]);
+    git(&["config", "user.name", "test"]);
+    std::fs::write(repo.path().join("README.md"), "path worker\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    std::fs::write(home.path().join("roles.json"), r#"{"review":false}"#).unwrap();
+    let plan = home.path().join("plan.json");
+    std::fs::write(
+        &plan,
+        r#"{"tasks":[{"title":"path worker","provider":"codex","prompt":"do it"}]}"#,
+    )
+    .unwrap();
+    let fake = bin.path().join("baton");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"result\",\"thread_id\":\"path-worker\",\"ok\":true,\"phase\":\"completed\",\"text\":\"NEWER_BATON_FROM_PATH\"}'\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&fake, permissions).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&fake)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+        .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "-C",
+            repo.path().to_str().unwrap(),
+            "orchestrate",
+            "--plan-file",
+            plan.to_str().unwrap(),
+            "--json",
+            "run the path worker",
+        ])
+        .env("BATON_HOME", home.path())
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("NEWER_BATON_FROM_PATH"), "{text}");
+}
+
 #[test]
 fn shipped_worktree_branches_are_only_the_ones_with_pr_urls() {
     let store = BatonStore::memory().unwrap();

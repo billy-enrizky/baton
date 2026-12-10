@@ -1,11 +1,17 @@
+# Baton CI acceptance record
+
+Status of record: 2026-12-08. Sections dated before this status are historical.
+Where a historical section conflicts with this status, this status wins. Do not
+infer a current number from a historical table.
+
 ## 2026-12-10 v0.4.171 release and installed verification
 
 Pull request 1092 runs each repository's trusted teardown before a
 multi-repository task folder is removed. CI run
 [48492880472](https://github.com/billy-enrizky/baton/actions/runs/48492880472)
 completed in 1 minute 28 seconds; `Test (lib-4)` was the tail at 1 minute
-12 seconds. The four library shards passed the full 2156-test suite and both
-integration shards passed.
+12 seconds. The four library shards passed the full 2157-test suite (539, 540, 540,
+and 538 per shard) and both integration shards passed.
 
 Release run [48494478958](https://github.com/billy-enrizky/baton/actions/runs/48494478958)
 published v0.4.171 in 8 minutes 8 seconds. The tap commit is `50ac86b`. The
@@ -17,9 +23,15 @@ installed binaries have the same SHA-256,
 
 The installed task-folder probe trusted two source repositories, created one
 task folder, ran both teardowns in their checkouts, removed the folder, and
-found both markers plus two `project.teardown` audit rows. The docs deployment
-succeeded, and cache-busted requests return 200 with the task-folder teardown
-wording.
+found both markers plus two `project.teardown` audit rows. Evidence:
+`local_docs/verification/evidence/worker-binary-current/task-folder-teardown-1796887671/summary.json`.
+The docs deployment succeeded. These commands return 200 after the trailing
+slash redirect and contain the task-folder teardown wording:
+
+```sh
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/worktrees-and-checkpoints/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/reference/cli/?cb=<value>'
+```
 
 ## 2026-12-10 v0.4.170 release and installed verification
 
@@ -181,12 +193,6 @@ seconds of job overhead, about 23 seconds of changed-crate test codegen, about
 a maintainer-approved CI command change, a crate split that reduces per-shard
 codegen, or a larger hosted runner, which stays a spend item and is not
 enabled. No retry, skipped gate, or weakened check was added.
-
-# Baton CI acceptance record
-
-Status of record: 2026-12-08. Sections dated before this status are historical.
-Where a historical section conflicts with this status, this status wins. Do not
-infer a current number from a historical table.
 
 ## 2026-12-08 PR 935, PR 936, and release 0.4.120 timing
 

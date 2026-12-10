@@ -54,6 +54,7 @@ pub enum AuditAction {
     TurnSubmitRequest,
     QueueAdd,
     QueueClear,
+    QueueDelete,
     ThreadFork,
     ScheduleAdd,
     ScheduleRemove,
@@ -97,6 +98,7 @@ impl AuditAction {
             AuditAction::TurnSubmitRequest => "turn.submit_request",
             AuditAction::QueueAdd => "queue.add",
             AuditAction::QueueClear => "queue.clear",
+            AuditAction::QueueDelete => "queue.delete",
             AuditAction::ThreadFork => "thread.fork",
             AuditAction::ScheduleAdd => "schedule.add",
             AuditAction::ScheduleRemove => "schedule.remove",
@@ -155,7 +157,9 @@ impl AuditAction {
             | AuditAction::MemoryRemove
             | AuditAction::MemoryClear
             | AuditAction::SkillToggle => SETTINGS_SCOPE,
-            AuditAction::TurnSubmitRequest | AuditAction::QueueAdd => OPERATE_SCOPE,
+            AuditAction::TurnSubmitRequest | AuditAction::QueueAdd | AuditAction::QueueDelete => {
+                OPERATE_SCOPE
+            }
         }
     }
 }
@@ -408,6 +412,8 @@ mod tests {
         assert_eq!(AuditAction::ScheduleSkip.as_str(), "schedule.skip");
         assert_eq!(AuditAction::QueueAdd.scope(), OPERATE_SCOPE);
         assert_eq!(AuditAction::QueueAdd.as_str(), "queue.add");
+        assert_eq!(AuditAction::QueueDelete.scope(), OPERATE_SCOPE);
+        assert_eq!(AuditAction::QueueDelete.as_str(), "queue.delete");
         assert_eq!(AuditAction::SkillToggle.scope(), SETTINGS_SCOPE);
         assert_eq!(AuditAction::SkillToggle.as_str(), "skill.toggle");
         assert_eq!(AuditAction::ScheduleAdd.scope(), ADMIN_SCOPE);

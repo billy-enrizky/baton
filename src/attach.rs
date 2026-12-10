@@ -23,6 +23,8 @@ const QUESTIONS_REQUEST_ID: u64 = 6;
 const ANSWER_REQUEST_ID: u64 = 7;
 const THREADS_REQUEST_ID: u64 = 8;
 const RETRY_REQUEST_ID: u64 = 9;
+const QUEUE_REQUEST_ID: u64 = 10;
+const QUEUE_DELETE_REQUEST_ID: u64 = 11;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingCredential {
@@ -879,6 +881,137 @@ pub fn parse_pairing_url(value: &str) -> Result<PairingCredential> {
     Ok(PairingCredential { grant_id, secret })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachQueueEntry {
+    pub id: i64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachQueue {
+    pub thread_id: String,
+    pub entries: Vec<AttachQueueEntry>,
+}
+
+impl AttachQueue {
+    pub fn from_response(value: &Value) -> Result<AttachQueue> {
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("host response has no result object"))?;
+        let thread_id = result
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("host response has no thread id"))?
+            .to_string();
+        let raw = result
+            .get("queue")
+            .and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("host response has no queue array"))?;
+        let mut entries = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let object = entry
+                .as_object()
+                .ok_or_else(|| anyhow::anyhow!("host response has a malformed queue entry"))?;
+            let id = object
+                .get("id")
+                .and_then(Value::as_i64)
+                .filter(|id| *id > 0)
+                .ok_or_else(|| anyhow::anyhow!("host queue entry has no positive id"))?;
+            let text = object
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("host queue entry has no text"))?
+                .to_string();
+            entries.push(AttachQueueEntry { id, text });
+        }
+        Ok(AttachQueue { thread_id, entries })
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "schema_version": crate::status::SCHEMA_VERSION,
+            "thread_id": self.thread_id,
+            "count": self.entries.len(),
+            "queue": self.entries.iter().map(|entry| json!({
+                "id": entry.id,
+                "text": entry.text,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn text(&self) -> String {
+        if self.entries.is_empty() {
+            return format!(
+                "no queued follow-ups for {}\n",
+                crate::sanitize::sanitize_single_line(&self.thread_id)
+            );
+        }
+        let mut out = format!("{} queued follow-up(s)\n", self.entries.len());
+        for entry in &self.entries {
+            out.push_str(&format!(
+                "  {}  {}\n",
+                entry.id,
+                crate::sanitize::sanitize_single_line(&entry.text),
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachQueueDelete {
+    pub thread_id: String,
+    pub queue_id: i64,
+    pub deleted: bool,
+    pub replayed: bool,
+}
+
+impl AttachQueueDelete {
+    pub fn from_response(value: &Value) -> Result<AttachQueueDelete> {
+        let result = value
+            .get("result")
+            .and_then(Value::as_object)
+            .ok_or_else(|| anyhow::anyhow!("host response has no result object"))?;
+        let thread_id = result
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("host response has no thread id"))?
+            .to_string();
+        let queue_id = result
+            .get("queue_id")
+            .and_then(Value::as_i64)
+            .filter(|id| *id > 0)
+            .ok_or_else(|| anyhow::anyhow!("host response has no positive queue id"))?;
+        let deleted = result
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| anyhow::anyhow!("host response has no deleted flag"))?;
+        if !deleted {
+            anyhow::bail!("host did not delete the queued follow-up");
+        }
+        Ok(AttachQueueDelete {
+            thread_id,
+            queue_id,
+            deleted,
+            replayed: result
+                .get("replayed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        })
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "schema_version": crate::status::SCHEMA_VERSION,
+            "thread_id": self.thread_id,
+            "queue_id": self.queue_id,
+            "deleted": self.deleted,
+            "replayed": self.replayed,
+        })
+    }
+}
+
 #[cfg(unix)]
 fn request(
     home: &Path,
@@ -1056,6 +1189,48 @@ pub fn query_questions(
 }
 
 #[cfg(unix)]
+pub fn query_queue(
+    home: &Path,
+    credential: &PairingCredential,
+    thread: &str,
+    timeout: Duration,
+) -> Result<AttachQueue> {
+    let response = request(
+        home,
+        credential,
+        "queue",
+        json!({ "thread": thread }),
+        QUEUE_REQUEST_ID,
+        timeout,
+    )?;
+    AttachQueue::from_response(&response)
+}
+
+#[cfg(unix)]
+pub fn delete_queued_message(
+    home: &Path,
+    credential: &PairingCredential,
+    thread: &str,
+    queue_id: i64,
+    idempotency_key: &str,
+    timeout: Duration,
+) -> Result<AttachQueueDelete> {
+    let response = request(
+        home,
+        credential,
+        "queue-delete",
+        json!({
+            "thread": thread,
+            "id": queue_id,
+            "idempotency_key": idempotency_key,
+        }),
+        QUEUE_DELETE_REQUEST_ID,
+        timeout,
+    )?;
+    AttachQueueDelete::from_response(&response)
+}
+
+#[cfg(unix)]
 pub fn answer_questions(
     home: &Path,
     credential: &PairingCredential,
@@ -1190,6 +1365,28 @@ pub fn query_questions(
     _thread: Option<&str>,
     _timeout: Duration,
 ) -> Result<AttachQuestions> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
+pub fn query_queue(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _thread: &str,
+    _timeout: Duration,
+) -> Result<AttachQueue> {
+    anyhow::bail!("attach is supported only on Unix")
+}
+
+#[cfg(not(unix))]
+pub fn delete_queued_message(
+    _home: &Path,
+    _credential: &PairingCredential,
+    _thread: &str,
+    _queue_id: i64,
+    _idempotency_key: &str,
+    _timeout: Duration,
+) -> Result<AttachQueueDelete> {
     anyhow::bail!("attach is supported only on Unix")
 }
 
@@ -1494,6 +1691,61 @@ mod tests {
         let mut refused = response.clone();
         refused["result"]["answered"] = json!(false);
         assert!(AttachQuestionAnswer::from_response(&refused).is_err());
+    }
+
+    #[test]
+    fn queue_response_is_typed_and_text_is_sanitized() {
+        let response = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": QUEUE_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "thread_id": "thread",
+                "count": 2,
+                "queue": [
+                    {"id": 7, "text": "first\u{1b}[31m"},
+                    {"id": 9, "text": "second"}
+                ]
+            }
+        });
+        let queue = AttachQueue::from_response(&response).unwrap();
+        assert_eq!(queue.thread_id, "thread");
+        assert_eq!(queue.entries[0].id, 7);
+        assert_eq!(queue.entries[1].text, "second");
+        let text = queue.text();
+        assert!(text.contains("7"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert_eq!(queue.json()["count"], 2);
+        let mut refused = response;
+        refused["result"]["queue"][0]["id"] = json!(0);
+        assert!(AttachQueue::from_response(&refused).is_err());
+    }
+
+    #[test]
+    fn queue_delete_response_is_typed_and_requires_deleted() {
+        let response = json!({
+            "v": crate::serve::PROTOCOL_VERSION,
+            "kind": "response",
+            "id": QUEUE_DELETE_REQUEST_ID,
+            "ok": true,
+            "result": {
+                "thread_id": "thread",
+                "queue_id": 7,
+                "deleted": true,
+                "replayed": false
+            }
+        });
+        let deleted = AttachQueueDelete::from_response(&response).unwrap();
+        assert_eq!(deleted.queue_id, 7);
+        assert!(deleted.deleted);
+        assert!(!deleted.replayed);
+        let mut refused = response.clone();
+        refused["result"]["deleted"] = json!(false);
+        assert!(AttachQueueDelete::from_response(&refused).is_err());
+        let mut replay = response;
+        replay["result"]["replayed"] = json!(true);
+        assert!(AttachQueueDelete::from_response(&replay).unwrap().replayed);
     }
 
     #[test]

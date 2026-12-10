@@ -4,6 +4,55 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.186 release and installed verification
+
+`set_goal_for_project` compared `ThreadRow.cwd` exactly. A linked worktree has a
+different cwd from its main checkout, so `/goal` did not reach an open worker or
+worktree thread even though both belong to the same project.
+
+`thread_project_root` now returns the stored `project_root` when present,
+otherwise `worktree::project_identity_root(cwd)`, otherwise the cwd.
+`skills_project_root` uses the same helper, and `set_goal_for_project` compares
+project identity for each open tab instead of the raw path.
+
+`goal_reaches_a_linked_worktree_thread` creates a real repository, adds a linked
+worktree, opens a thread in each, sets `/goal` from the main thread, and asserts
+both stored rows receive it and resolve to the same project root. The existing
+project-scope, clear, new-thread inheritance, and other-project isolation tests
+still pass.
+
+Pull request 1144 merged as `e79fe226`; CI run
+[48648701632](https://github.com/billy-enrizky/baton/actions/runs/48648701632)
+passed with lib-1 the tail at 1 minute 10 seconds. Release bump pull request 1145
+merged as `4e99281c`; CI run
+[48649130345](https://github.com/billy-enrizky/baton/actions/runs/48649130345)
+passed with lib-4 the tail at 1 minute 12 seconds.
+
+The local library suite passed 2,198 tests. Serve passed 19 tests. Format debt
+was 487, Clippy debt 57, and doc links, 480 parity paths, and the 22-page docs
+build passed.
+
+Release run [48649626752](https://github.com/billy-enrizky/baton/actions/runs/48649626752)
+published v0.4.186 in 9 minutes 1 second. macOS x86 took 4 minutes 53 seconds,
+macOS arm64 took 7 minutes 17 seconds, Linux x86 took 4 minutes 37 seconds, Linux
+arm64 took 4 minutes 6 seconds, and Windows took 8 minutes 32 seconds. The tap
+commit is `b96d766`.
+
+The curl installer and Homebrew both report
+`baton 0.4.186 (4e99281c5b92440e593f98b8e347d50d595db086)`. Both installed
+binaries have SHA-256
+`1c02411844ba5879fa9e01356b3bb360bbe3af293e7617b088df4be6e4cd44ee`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `background-review-probe-1796938094`: the background review approved in 6.6 seconds with the orchestrator active.
+- `slash-probe-1796938120`: every advertised command surface passed with no missing or rejected commands, including `/goal`.
+
+The docs deployment succeeded with deployment
+`https://736a7aaa.baton-aux.pages.dev`. The cache-busted threads page returns 200
+with the linked worktree goal wording.
+
 ## 2026-12-10 v0.4.185 release and installed verification
 
 `record_worker_followup` returned early when the finished turn belonged to a

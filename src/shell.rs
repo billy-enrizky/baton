@@ -48,6 +48,15 @@ pub fn run_with_shell(
     run_with_shell_cancel(shell, cwd, command, timeout, None)
 }
 
+/// How the shell should be invoked. A login shell re-reads the user's login
+/// profiles; a non-login shell preserves the environment and PATH the process
+/// already inherited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    Login,
+    NonLogin,
+}
+
 pub fn run_with_shell_cancel(
     shell: &Path,
     cwd: &Path,
@@ -55,15 +64,36 @@ pub fn run_with_shell_cancel(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<ShellResult> {
+    run_with_shell_cancel_mode(shell, cwd, command, timeout, cancel, ShellMode::Login)
+}
+
+pub fn run_with_shell_cancel_mode(
+    shell: &Path,
+    cwd: &Path,
+    command: &str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    mode: ShellMode,
+) -> Result<ShellResult> {
     let command = command.trim();
     if command.is_empty() {
         bail!("usage: !<terminal command>");
     }
     let mut cmd = Command::new(shell);
     #[cfg(windows)]
-    cmd.arg("/C").arg(command);
+    {
+        let _ = mode;
+        cmd.arg("/C").arg(command);
+    }
     #[cfg(not(windows))]
-    cmd.arg("-lc").arg(command);
+    match mode {
+        ShellMode::Login => {
+            cmd.arg("-lc").arg(command);
+        }
+        ShellMode::NonLogin => {
+            cmd.arg("-c").arg(command);
+        }
+    }
     cmd.current_dir(cwd);
     let output = crate::git_workflow::run_command_with_timeout_cancel(
         cmd,
@@ -148,6 +178,37 @@ mod tests {
         assert!(result.truncated);
         assert!(result.output.len() <= MAX_OUTPUT_BYTES + 32);
         assert!(result.output.ends_with("[output truncated]"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_hooks_can_use_a_non_login_shell() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("fake-shell");
+        std::fs::write(&shell, "#!/bin/sh\nprintf '%s' \"$*\"\n").unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = std::env::temp_dir();
+        let non_login = run_with_shell_cancel_mode(
+            &shell,
+            &cwd,
+            "printf hi",
+            Duration::from_secs(5),
+            None,
+            ShellMode::NonLogin,
+        )
+        .unwrap();
+        assert_eq!(non_login.output, "-c printf hi");
+        let login = run_with_shell_cancel_mode(
+            &shell,
+            &cwd,
+            "printf hi",
+            Duration::from_secs(5),
+            None,
+            ShellMode::Login,
+        )
+        .unwrap();
+        assert_eq!(login.output, "-lc printf hi");
     }
 
     #[cfg(unix)]

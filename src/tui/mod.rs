@@ -1971,6 +1971,17 @@ const PROVIDERS: [ProviderId; 6] = [
 #[derive(Clone, Debug)]
 struct OpenThreadTab {
     thread: ThreadRow,
+    /// The run generation, orchestration source, and plan position when this
+    /// tab is a worker. The orchestrator, side chats, and ordinary threads
+    /// leave it empty.
+    worker_slot: Option<WorkerTabSlot>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkerTabSlot {
+    generation: u64,
+    source: String,
+    index: usize,
 }
 
 /// One clickable tab label from the last frame.
@@ -2280,6 +2291,11 @@ pub struct TuiState {
     model_request_id: u64,
     banner_cache: std::cell::RefCell<Option<(String, Vec<Line<'static>>)>>,
     orchestration_pending: bool,
+    /// The thread that started the current orchestration and the run
+    /// generation. Worker tabs are inserted next to it in plan order, and a
+    /// later run never adopts an earlier run's worker tabs.
+    orchestration_source: Option<String>,
+    orchestration_generation: u64,
     orchestration_cancel: Arc<crate::orchestrate::OrchestrationCancel>,
     orchestration_cancelling: bool,
     orchestration_workers: Vec<OrchestrationWorkerView>,
@@ -2447,6 +2463,7 @@ pub fn run_tui(
         .map(|source| source.title);
     let open_tabs = vec![OpenThreadTab {
         thread: thread.clone(),
+        worker_slot: None,
     }];
     let mut state = TuiState {
         bell_enabled,
@@ -2566,6 +2583,8 @@ pub fn run_tui(
         model_request_id: 0,
         banner_cache: std::cell::RefCell::new(None),
         orchestration_pending: false,
+        orchestration_source: None,
+        orchestration_generation: 0,
         orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
         orchestration_cancelling: false,
         orchestration_workers: Vec::new(),
@@ -4071,6 +4090,7 @@ fn apply_orchestration_event(
     match event {
         OrchestrationEvent::Preview(preview) => {
             state.orchestration_pending = false;
+            state.orchestration_source = None;
             state.orchestration_cancelling = false;
             state.orchestration_planner = None;
             state.orchestration_workers.clear();
@@ -4086,6 +4106,7 @@ fn apply_orchestration_event(
         }
         OrchestrationEvent::PreviewFailed(error) => {
             state.orchestration_pending = false;
+            state.orchestration_source = None;
             state.orchestration_cancelling = false;
             state.orchestration_planner = None;
             if error == orchestrate::CANCELLED_ERROR {
@@ -4095,6 +4116,7 @@ fn apply_orchestration_event(
             }
         }
         OrchestrationEvent::Done(report) => {
+            state.orchestration_source = None;
             let viewing_worker = report
                 .tasks
                 .iter()
@@ -4105,6 +4127,7 @@ fn apply_orchestration_event(
             state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_scroll = 0;
+            state.orchestration_source = None;
             state.orchestration_confirm_ship = false;
             state.orchestration_ship_report = None;
             state.orchestration_settle = None;
@@ -4154,6 +4177,7 @@ fn apply_orchestration_event(
         }
         OrchestrationEvent::Failed(error) => {
             state.orchestration_pending = false;
+            state.orchestration_source = None;
             state.orchestration_cancelling = false;
             state.orchestration_planner = None;
             state.orchestration_workers.clear();
@@ -4252,6 +4276,7 @@ fn apply_orchestration_event(
                 view.last_activity = Some(std::time::Instant::now());
                 if let Ok(Some(thread)) = store.lock().unwrap().get_thread(&thread_id) {
                     remember_open_thread(state, &thread);
+                    assign_worker_tab(state, &thread_id, index);
                 }
                 if state.thread.id == thread_id {
                     state.running = true;
@@ -5089,6 +5114,8 @@ fn start_orchestration_preview(
         activity: Vec::new(),
         started: std::time::Instant::now(),
     });
+    state.orchestration_source = Some(state.thread.id.clone());
+    state.orchestration_generation = state.orchestration_generation.wrapping_add(1);
     let cancel = Arc::new(crate::orchestrate::OrchestrationCancel::new());
     state.orchestration_cancel = cancel.clone();
     state.notice = Some("planning preview...".into());
@@ -5246,6 +5273,8 @@ fn start_orchestration(
         let _ = guard.record_prompt(&state.thread.cwd, &effective_goal);
     }
     record_user_message(state, effective_goal.clone());
+    state.orchestration_source = Some(state.thread.id.clone());
+    state.orchestration_generation = state.orchestration_generation.wrapping_add(1);
     state.orchestration_pending = true;
     state.orchestration_cancelling = false;
     state.orchestration_planner = Some(OrchestrationPlannerView {
@@ -5943,9 +5972,92 @@ fn remember_open_thread(state: &mut TuiState, thread: &ThreadRow) {
         tab.thread = thread.clone();
         return;
     }
+    let worker_slot = state.orchestration_source.as_ref().and_then(|source| {
+        state
+            .orchestration_workers
+            .iter()
+            .find(|worker| worker.thread_id.as_deref() == Some(thread.id.as_str()))
+            .map(|worker| WorkerTabSlot {
+                generation: state.orchestration_generation,
+                source: source.clone(),
+                index: worker.index,
+            })
+    });
     state.open_tabs.push(OpenThreadTab {
         thread: thread.clone(),
+        worker_slot,
     });
+    order_worker_tabs(state);
+}
+
+/// A worker tab keeps its plan position even when a later worker's worktree
+/// finishes first. The orchestrator stays first, the worker tabs follow in
+/// plan order, and every one-key cycle walks the same order the plan shows.
+fn assign_worker_tab(state: &mut TuiState, thread_id: &str, index: usize) {
+    let Some(source) = state.orchestration_source.clone() else {
+        return;
+    };
+    let generation = state.orchestration_generation;
+    let Some(tab) = state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id) else {
+        return;
+    };
+    if tab
+        .worker_slot
+        .as_ref()
+        .is_some_and(|slot| slot.generation != generation || slot.source != source)
+    {
+        return;
+    }
+    tab.worker_slot = Some(WorkerTabSlot {
+        generation,
+        source,
+        index,
+    });
+    order_worker_tabs(state);
+}
+
+fn order_worker_tabs(state: &mut TuiState) {
+    let Some(source) = state.orchestration_source.clone() else {
+        return;
+    };
+    let generation = state.orchestration_generation;
+    let current_worker = |tab: &OpenThreadTab| {
+        tab.worker_slot
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation && slot.source == source)
+    };
+    let tabs = std::mem::take(&mut state.open_tabs);
+    let mut workers = Vec::new();
+    let mut rest = Vec::new();
+    let mut worker_positions = Vec::new();
+    for (position, tab) in tabs.into_iter().enumerate() {
+        if current_worker(&tab) {
+            worker_positions.push(position);
+            workers.push(tab);
+        } else {
+            rest.push(tab);
+        }
+    }
+    if workers.is_empty() {
+        state.open_tabs = rest;
+        return;
+    }
+    workers.sort_by_key(|tab| {
+        tab.worker_slot
+            .as_ref()
+            .map(|slot| slot.index)
+            .unwrap_or(usize::MAX)
+    });
+    if let Some(source_position) = rest.iter().position(|tab| tab.id() == source) {
+        rest.splice(source_position + 1..source_position + 1, workers);
+    } else {
+        // The source tab is closed. Keep the worker tabs where they were and
+        // only repair their relative order.
+        for (worker, position) in workers.into_iter().zip(worker_positions) {
+            rest.insert(position.min(rest.len()), worker);
+        }
+    }
+    state.open_tabs = rest;
 }
 
 fn forget_open_tab(state: &mut TuiState, thread_id: &str) {
@@ -36484,6 +36596,7 @@ mod tests {
         let pending_resumes = hydrated_pending_resumes(store);
         let open_tabs = vec![OpenThreadTab {
             thread: thread.clone(),
+            worker_slot: None,
         }];
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
@@ -36607,6 +36720,8 @@ mod tests {
             model_request_id: 0,
             banner_cache: std::cell::RefCell::new(None),
             orchestration_pending: false,
+            orchestration_source: None,
+            orchestration_generation: 0,
             orchestration_cancel: Arc::new(crate::orchestrate::OrchestrationCancel::new()),
             orchestration_cancelling: false,
             orchestration_workers: Vec::new(),
@@ -42452,7 +42567,10 @@ mod tests {
         let mut second = state.thread.clone();
         second.id = "second-tab".into();
         second.title = "second".into();
-        state.open_tabs.push(OpenThreadTab { thread: second });
+        state.open_tabs.push(OpenThreadTab {
+            thread: second,
+            worker_slot: None,
+        });
         state.background_tasks = vec![background_task("bg-1", "Sign in", true)];
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("1:test ?"), "{text}");
@@ -50487,6 +50605,7 @@ exit 1
             .unwrap();
         state.open_tabs.push(OpenThreadTab {
             thread: second.clone(),
+            worker_slot: None,
         });
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/pane");
@@ -68680,6 +68799,7 @@ exit 1
             .unwrap();
         state.open_tabs.push(OpenThreadTab {
             thread: background.clone(),
+            worker_slot: None,
         });
         let run = state
             .background_runs
@@ -69109,6 +69229,318 @@ exit 1
     }
 
     #[test]
+    fn worker_tabs_keep_plan_order_when_workers_start_out_of_order() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.sync_active_tab();
+        let orchestrator = state.thread.id.clone();
+        state.orchestration_source = Some(orchestrator.clone());
+        let workers: Vec<_> = (1..=3)
+            .map(|index| {
+                store
+                    .lock()
+                    .unwrap()
+                    .create_thread(NewThread {
+                        title: format!("worker {index}"),
+                        cwd: state.thread.cwd.clone(),
+                        provider_key: None,
+                        current_provider: ProviderId::Codex,
+                        current_model: None,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        state.orchestration_pending = true;
+        for index in [2, 3, 1] {
+            apply_orchestration_event(
+                &mut state,
+                &store,
+                OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                    index,
+                    title: format!("worker {index}"),
+                    thread_id: workers[index - 1].id.clone(),
+                }),
+            );
+        }
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                orchestrator.as_str(),
+                workers[0].id.as_str(),
+                workers[1].id.as_str(),
+                workers[2].id.as_str()
+            ]
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for expected in [
+            workers[0].id.as_str(),
+            workers[1].id.as_str(),
+            workers[2].id.as_str(),
+            orchestrator.as_str(),
+        ] {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+            assert_eq!(state.thread.id, expected);
+        }
+        state.open_tabs.retain(|tab| tab.id() != workers[1].id);
+        remember_open_thread(&mut state, &workers[1]);
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                orchestrator.as_str(),
+                workers[0].id.as_str(),
+                workers[1].id.as_str(),
+                workers[2].id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_tabs_stay_with_their_orchestration_source() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_a = state.thread.id.clone();
+        state.orchestration_source = Some(source_a.clone());
+        let worker_a = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "run a worker".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "run a worker".into(),
+                thread_id: worker_a.id.clone(),
+            }),
+        );
+        let source_b = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "second orchestration".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.open_tabs.push(OpenThreadTab {
+            thread: source_b.clone(),
+            worker_slot: None,
+        });
+        state.orchestration_source = Some(source_b.id.clone());
+        let worker_b = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "run b worker".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "run b worker".into(),
+                thread_id: worker_b.id.clone(),
+            }),
+        );
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                source_a.as_str(),
+                worker_a.id.as_str(),
+                source_b.id.as_str(),
+                worker_b.id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_run_does_not_adopt_the_previous_runs_worker_tabs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.sync_active_tab();
+        let source = state.thread.id.clone();
+        state.orchestration_source = Some(source.clone());
+        state.orchestration_generation = 1;
+        let old_worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "old worker".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "old worker".into(),
+                thread_id: old_worker.id.clone(),
+            }),
+        );
+        state.orchestration_source = None;
+        state.orchestration_workers.clear();
+        state.orchestration_generation = 2;
+        state.orchestration_source = Some(source.clone());
+        let new_worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "new worker".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "new worker".into(),
+                thread_id: new_worker.id.clone(),
+            }),
+        );
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                source.as_str(),
+                new_worker.id.as_str(),
+                old_worker.id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn worker_tabs_keep_order_when_the_source_tab_is_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.sync_active_tab();
+        let source_thread = state.thread.clone();
+        state.orchestration_source = Some(source_thread.id.clone());
+        state.orchestration_generation = 1;
+        let workers: Vec<_> = (1..=3)
+            .map(|index| {
+                store
+                    .lock()
+                    .unwrap()
+                    .create_thread(NewThread {
+                        title: format!("worker {index}"),
+                        cwd: state.thread.cwd.clone(),
+                        provider_key: None,
+                        current_provider: ProviderId::Codex,
+                        current_model: None,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for index in [2, 1, 3] {
+            apply_orchestration_event(
+                &mut state,
+                &store,
+                OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                    index,
+                    title: format!("worker {index}"),
+                    thread_id: workers[index - 1].id.clone(),
+                }),
+            );
+        }
+        state.open_tabs.retain(|tab| tab.id() != source_thread.id);
+        state.open_tabs.retain(|tab| tab.id() != workers[1].id);
+        remember_open_thread(&mut state, &workers[1]);
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                workers[0].id.as_str(),
+                workers[1].id.as_str(),
+                workers[2].id.as_str()
+            ]
+        );
+        remember_open_thread(&mut state, &source_thread);
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                source_thread.id.as_str(),
+                workers[0].id.as_str(),
+                workers[1].id.as_str(),
+                workers[2].id.as_str()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stale_worker_event_does_not_retag_another_runs_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_source = Some(state.thread.id.clone());
+        state.orchestration_generation = 1;
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "old worker".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "old worker".into(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        state.orchestration_source = Some("another-source".into());
+        state.orchestration_generation = 2;
+        assign_worker_tab(&mut state, &worker.id, 2);
+        let tab = state
+            .open_tabs
+            .iter()
+            .find(|tab| tab.id() == worker.id)
+            .unwrap();
+        let slot = tab.worker_slot.as_ref().unwrap();
+        assert_eq!(slot.generation, 1);
+        assert_eq!(slot.index, 1);
+        assert_ne!(slot.source, "another-source");
+    }
+
+    #[test]
     fn planner_progress_rows_update_live() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -69351,6 +69783,7 @@ exit 1
         worker_thread.title = "worker one".to_string();
         state.open_tabs.push(OpenThreadTab {
             thread: worker_thread,
+            worker_slot: None,
         });
         state.background_runs.insert(
             "worker-thread".to_string(),

@@ -180,6 +180,12 @@ def main() -> int:
     parser.add_argument("--max-dispatch-ms", type=int, default=1000)
     parser.add_argument("--max-deep-dive-ms", type=int, default=1000)
     parser.add_argument(
+        "--max-tab-ms",
+        type=int,
+        default=100,
+        help="budget for a Tab or Shift+Tab thread switch to show the target",
+    )
+    parser.add_argument(
         "--long-worker-title",
         action="store_true",
         help="give the second fake worker a title that must wrap, then check its tail",
@@ -265,6 +271,17 @@ def main() -> int:
 
     def wait_for(needle: str, timeout: float, key: str) -> bool:
         return wait_until(lambda text: needle in text, timeout, key)
+
+    def wait_for_keystroke(needle: str, timeout: float, key: str) -> bool:
+        """Polls at 5 ms so a measured key-to-screen time is not rounded up
+        by the 50 ms interval used for slower state waits."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pump(master, 0.005, transcript)
+            if needle in read_screen():
+                marks[key] = time.time()
+                return True
+        return False
 
     selected_worker: int | None = None
 
@@ -372,23 +389,25 @@ def main() -> int:
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
         orchestrator_tab_seen = wait_for(
-            ">_ baton", args.max_dispatch_ms / 1000, "orchestrator_tab"
+            "coordinator |", args.max_dispatch_ms / 1000, "orchestrator_tab"
         )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # An empty composer makes Tab cycle to the next open thread and
         # Shift+Tab return. This is the one-key path through an orchestrator
         # and its workers.
         os.write(master, b"\t")
-        tab_key_worker_seen = wait_for(
+        tab_worker_sent = time.time()
+        tab_key_worker_seen = wait_for_keystroke(
             "You are a worker in an isolated git worktree.",
-            args.max_dispatch_ms / 1000,
+            args.max_tab_ms / 1000,
             "tab_key_worker",
         )
         (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
         os.write(master, b"\x1b[Z")
-        backtab_orchestrator_seen = wait_for(
-            ">_ baton",
-            args.max_dispatch_ms / 1000,
+        tab_back_sent = time.time()
+        backtab_orchestrator_seen = wait_for_keystroke(
+            "coordinator |",
+            args.max_tab_ms / 1000,
             "backtab_orchestrator",
         )
         (evidence / "screen-tab-key-orchestrator.txt").write_text(read_screen())
@@ -484,6 +503,15 @@ def main() -> int:
             if "worker_tool" in marks
             else None,
             "tool_seen": tool_seen if args.fake_codex else None,
+            "tab_key_worker_ms": int((marks["tab_key_worker"] - tab_worker_sent) * 1000)
+            if "tab_key_worker" in marks
+            else None,
+            "backtab_orchestrator_ms": int(
+                (marks["backtab_orchestrator"] - tab_back_sent) * 1000
+            )
+            if "backtab_orchestrator" in marks
+            else None,
+            "max_tab_ms": args.max_tab_ms,
             "worker_tab_seen": worker_tab_seen,
             "orchestrator_tab_seen": orchestrator_tab_seen,
             "tab_key_worker_seen": tab_key_worker_seen,
@@ -541,6 +569,10 @@ def main() -> int:
         and metrics.get("opened") is True
         and metrics.get("worker_tab_seen") is True
         and metrics.get("orchestrator_tab_seen") is True
+        and metrics.get("tab_key_worker_ms") is not None
+        and metrics["tab_key_worker_ms"] <= args.max_tab_ms
+        and metrics.get("backtab_orchestrator_ms") is not None
+        and metrics["backtab_orchestrator_ms"] <= args.max_tab_ms
         and metrics.get("tab_key_worker_seen") is True
         and metrics.get("backtab_orchestrator_seen") is True
         and metrics.get("final_seen") is True

@@ -2021,6 +2021,42 @@ impl PaneDivider {
     }
 }
 
+/// Caches the git branch label per working directory. Cycling between
+/// orchestration tabs in different worktrees would otherwise spawn one `git`
+/// process on every key press.
+struct BranchLabelCache {
+    ttl: std::time::Duration,
+    entries: std::collections::HashMap<std::path::PathBuf, (Instant, Option<String>)>,
+}
+
+impl BranchLabelCache {
+    fn new() -> Self {
+        Self {
+            ttl: std::time::Duration::from_secs(2),
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn remember(&mut self, cwd: &std::path::Path, label: Option<String>) {
+        if self.entries.len() >= 64 {
+            self.entries.clear();
+        }
+        self.entries
+            .insert(cwd.to_path_buf(), (Instant::now(), label));
+    }
+
+    fn label(&mut self, cwd: &std::path::Path) -> Option<String> {
+        if let Some((at, label)) = self.entries.get(cwd) {
+            if at.elapsed() < self.ttl {
+                return label.clone();
+            }
+        }
+        let label = git_branch_label(cwd);
+        self.remember(cwd, label.clone());
+        label
+    }
+}
+
 pub struct TuiState {
     /// Terminal bell on turn end, opt-in through config.json.
     bell_enabled: bool,
@@ -2166,6 +2202,7 @@ pub struct TuiState {
     esc_primed: bool,
     exit_armed: Option<Instant>,
     branch_label: Option<String>,
+    branch_label_cache: BranchLabelCache,
     quit: bool,
     suggestion_index: usize,
     selection_anchor: Option<usize>,
@@ -2294,6 +2331,8 @@ pub fn run_tui(
         .recent_slash_commands()
         .unwrap_or_default();
     let branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
+    let mut branch_label_cache = BranchLabelCache::new();
+    branch_label_cache.remember(std::path::Path::new(&thread.cwd), branch_label.clone());
     let requested_mode = permission_override.unwrap_or(thread.permission_mode);
     let policy_clamped = policy
         .as_ref()
@@ -2445,6 +2484,7 @@ pub fn run_tui(
         esc_primed: false,
         exit_armed: None,
         branch_label,
+        branch_label_cache,
         quit: false,
         suggestion_index: 0,
         selection_anchor: None,
@@ -6197,11 +6237,14 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
     let read_error = guard.mark_notifications_read(&thread.id).err();
-    state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;
     state.scroll_offset = 0;
     drop(guard);
+    let branch_label = state
+        .branch_label_cache
+        .label(std::path::Path::new(&thread.cwd));
+    state.branch_label = branch_label;
     state.restore_composer();
     state.restore_run_state();
     state.restore_pane_layout(store);
@@ -9514,7 +9557,6 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.history = guard.list_messages(&thread.id).unwrap_or_default();
     state.queued_messages = guard.list_queued_messages(&thread.id).unwrap_or_default();
     let read_error = guard.mark_notifications_read(&thread.id).err();
-    state.branch_label = git_branch_label(std::path::Path::new(&thread.cwd));
     clear_diff_views(state);
     state.shell_output = None;
     state.scroll_offset = 0;
@@ -9530,6 +9572,10 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         }
     }
     drop(guard);
+    let branch_label = state
+        .branch_label_cache
+        .label(std::path::Path::new(&thread.cwd));
+    state.branch_label = branch_label;
     state.overlay = Overlay::None;
     state.restore_composer();
     state.restore_run_state();
@@ -19290,7 +19336,7 @@ fn switch_thread_worktree(
             .map_err(|error| format!("cannot switch worktree: {error}"))?;
     }
     state.thread.cwd = cwd.clone();
-    state.branch_label = crate::handoff::git_branch_label(&entry.path);
+    state.branch_label = state.branch_label_cache.label(&entry.path);
     clear_diff_views(state);
     state.shell_output = None;
     state.scroll_offset = 0;
@@ -24235,7 +24281,7 @@ fn apply_thread_move(
         std::path::Path::new(&previous_cwd),
         std::path::Path::new(&cwd),
     ));
-    state.branch_label = crate::handoff::git_branch_label(std::path::Path::new(&cwd));
+    state.branch_label = state.branch_label_cache.label(std::path::Path::new(&cwd));
     clear_diff_views(state);
     state.shell_output = None;
     state.scroll_offset = 0;
@@ -36288,6 +36334,7 @@ mod tests {
             esc_primed: false,
             exit_armed: None,
             branch_label: None,
+            branch_label_cache: BranchLabelCache::new(),
             quit: false,
             suggestion_index: 0,
             selection_anchor: None,
@@ -68493,6 +68540,36 @@ exit 1
             },
         );
         assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn a_branch_label_cache_reuses_fresh_entries_and_refreshes_expired_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "probe@example.com"]);
+        git(&["config", "user.name", "probe"]);
+        std::fs::write(repo.join("README.md"), "cache\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-qm", "init"]);
+        git(&["checkout", "-qb", "one"]);
+        let mut cache = BranchLabelCache::new();
+        assert_eq!(cache.label(repo).as_deref(), Some("one"));
+        git(&["checkout", "-qb", "two"]);
+        assert_eq!(
+            cache.label(repo).as_deref(),
+            Some("one"),
+            "a fresh entry is reused"
+        );
+        cache.ttl = std::time::Duration::ZERO;
+        assert_eq!(cache.label(repo).as_deref(), Some("two"));
     }
 
     #[test]

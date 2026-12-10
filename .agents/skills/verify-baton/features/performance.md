@@ -160,7 +160,8 @@ uv run --no-project python .agents/skills/verify-baton/scripts/tui_agent_provide
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
-  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000
+  --binary target/debug/baton --fake-codex --max-dispatch-ms 1000 \
+  --max-tab-ms 100 --max-click-ms 100
 uv run --no-project python .agents/skills/verify-baton/scripts/harness_reply_sync_probe.py \
   --binary target/debug/baton --max-sync-ms 1000 --max-spinner-ms 500
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_harnesses_probe.py \

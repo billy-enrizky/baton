@@ -1,3 +1,47 @@
+## 2026-12-10 v0.4.176 release and installed verification
+
+Pull request 1111 adds per-follow-up remote queue listing and delete. The first
+CI run [48535828615](https://github.com/billy-enrizky/baton/actions/runs/48535828615)
+failed `Check` because the new `QueueDeleteOutcome` enum grew Clippy debt to 60.
+Commit `4f142bee` boxed the audit result; rerun
+[48536409816](https://github.com/billy-enrizky/baton/actions/runs/48536409816)
+passed every job in 1 minute 20 seconds, with `Test (lib-4)` at 1 minute
+4 seconds. The pull request merged as `c9b136c3`.
+
+The library suite passed 2167 tests, all 19 `tests/serve.rs` integration tests
+passed, and the queue-focused library filter passed 49 tests. Format debt was
+487, Clippy debt 58 locally, and the docs build, document links, and parity
+paths passed. The new `remote-queue-delete-state-machine` TLA+ gate passed with
+five mutants covering another entry deleted, replay deleting, read scope
+deleting, missing-id auditing, and missing-id key claims.
+
+Pull request 1112 bumped the package to 0.4.176 and merged as `55cab0f2`. Its
+CI run [48536947494](https://github.com/billy-enrizky/baton/actions/runs/48536947494)
+passed in 1 minute 25 seconds; `Test (lib-4)` was the tail at 52 seconds. Release run
+[48537274985](https://github.com/billy-enrizky/baton/actions/runs/48537274985)
+published v0.4.176 in 7 minutes 50 seconds. The macOS x86 build took 6 minutes
+42 seconds, macOS arm64 7 minutes 20 seconds, and Windows 6 minutes 35 seconds.
+The tap commit is `d48b56b`.
+
+The curl installer and Homebrew both report
+`baton 0.4.176 (55cab0f2ca42c115f83ef7b48674cef384aafbaa)`, and the two
+installed binaries have the same SHA-256,
+`9931b4aea826e2f7e809a3b9332dae65d3581cf52824c0db6418768604a75f55`;
+`brew test baton` passed.
+
+The installed `remote_queue_delete_probe.py` run
+`remote-queue-delete-1796903285` listed two durable follow-ups, deleted the
+first with one `queue.delete` audit row, replayed the same idempotency key with
+`replayed: true`, and listed the remaining follow-up. The host exited cleanly
+with status 0.
+
+The docs deployment succeeded. This cache-busted page returns 200 and contains
+the queue delete wording:
+
+```sh
+curl -sSL 'https://baton.openbrowser.me/docs/reference/cli/?cb=<value>'
+```
+
 ## 2026-12-10 v0.4.175 release and installed verification
 
 Pull request 1108 makes a tab click use the same switch path as Tab and

@@ -64,6 +64,8 @@ baton attach --url <url> [--json] [--threads]  # read a paired host's status or 
 baton attach --url <url> --thread <id> [--messages] [--after N] [--limit N] [--follow] [--json]
 baton attach --url <url> --thread <id> --submit <text> [--idempotency-key <key>] [--json]
 baton attach --url <url> --thread <id> --retry <turn> [--idempotency-key <key>] [--json]
+baton attach --url <url> --thread <id> --queue [--json]
+baton attach --url <url> --thread <id> --delete-queue <queue-id> [--idempotency-key <key>] [--json]
 baton attach --url <url> --approvals [--thread <id>] [--json]
 baton attach --url <url> --respond <request> --choice <choice> [--idempotency-key <key>] [--json]
 baton attach --url <url> --questions [--thread <id>] [--json]
@@ -221,6 +223,8 @@ The socket request writes a `turn.submit_request` audit row named by the grant b
 #### Answer approvals and questions
 
 `--approvals` lists pending approval requests. Add `--thread <id>` to filter the list. `--respond <request> --choice <choice>` answers one with the `approve` scope and writes an `approval.decide` row named by the grant. A wrong or already answered request answers `not_found`. A repeated key returns the stored answer with `replayed` set.
+
+`--queue` lists one thread's durable queued follow-ups with a stable id for each. `--delete-queue <queue-id>` removes exactly that row with the `operate` scope, writes a `queue.delete` audit row in the same transaction, and returns the stored result on an idempotency-key retry. A read grant can list the queue but cannot delete from it.
 
 `--questions` lists pending question requests. `--answer <request> --answers <json|@file>` answers one with the `approve` scope. A `@file` may be UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM. The JSON object maps each prompt id to a string or an array of strings. The `question.answer` row records option labels and counts only.
 

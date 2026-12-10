@@ -757,6 +757,23 @@ pub fn clean_managed(
     force: bool,
     shipped_branches: &[String],
 ) -> Result<WorktreeCleanup> {
+    clean_managed_with_hook(home, run_filter, force, shipped_branches, &|_| Ok(()))
+}
+
+/// Called after an entry passes every state check and before its files are
+/// deleted. The alias keeps the public cleanup signatures readable.
+pub type WorktreeBeforeRemove<'a> = &'a dyn Fn(&ManagedWorktree) -> Result<()>;
+
+/// Like `clean_managed`, but calls `before_remove` after an entry passes every
+/// state check and just before its files are deleted. A hook error keeps the
+/// entry and records the reason, so a failed teardown never loses work.
+pub fn clean_managed_with_hook(
+    home: &Path,
+    run_filter: Option<&str>,
+    force: bool,
+    shipped_branches: &[String],
+    before_remove: WorktreeBeforeRemove<'_>,
+) -> Result<WorktreeCleanup> {
     let mut cleanup = WorktreeCleanup {
         removed: Vec::new(),
         skipped: Vec::new(),
@@ -768,7 +785,8 @@ pub fn clean_managed(
                 continue;
             }
         }
-        let one = clean_managed_entry(&entry, force, shipped_branches);
+        let one =
+            clean_managed_entry_with_hook(&entry, force, shipped_branches, Some(before_remove));
         cleanup.removed.extend(one.removed);
         cleanup.skipped.extend(one.skipped);
         cleanup.warnings.extend(one.warnings);
@@ -783,6 +801,15 @@ pub fn clean_managed_entry(
     entry: &ManagedWorktree,
     force: bool,
     shipped_branches: &[String],
+) -> WorktreeCleanup {
+    clean_managed_entry_with_hook(entry, force, shipped_branches, None)
+}
+
+pub fn clean_managed_entry_with_hook(
+    entry: &ManagedWorktree,
+    force: bool,
+    shipped_branches: &[String],
+    before_remove: Option<WorktreeBeforeRemove<'_>>,
 ) -> WorktreeCleanup {
     let mut cleanup = WorktreeCleanup {
         removed: Vec::new(),
@@ -816,6 +843,9 @@ pub fn clean_managed_entry(
             });
             return cleanup;
         }
+        if !run_before_remove(&mut cleanup, entry, before_remove) {
+            return cleanup;
+        }
         match remove_task_folder(&entry.path, &record, force) {
             Ok(removal) => {
                 cleanup.warnings.extend(removal.warnings);
@@ -836,6 +866,9 @@ pub fn clean_managed_entry(
                 branch: entry.branch.clone(),
                 reason: format!("not a valid worktree: {error}"),
             });
+            return cleanup;
+        }
+        if !run_before_remove(&mut cleanup, entry, before_remove) {
             return cleanup;
         }
         match std::fs::remove_dir_all(&entry.path) {
@@ -882,6 +915,9 @@ pub fn clean_managed_entry(
         });
         return cleanup;
     };
+    if !run_before_remove(&mut cleanup, entry, before_remove) {
+        return cleanup;
+    }
     let path_text = entry.path.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -907,6 +943,27 @@ pub fn clean_managed_entry(
     }
     cleanup.removed.push(entry.clone());
     cleanup
+}
+
+fn run_before_remove(
+    cleanup: &mut WorktreeCleanup,
+    entry: &ManagedWorktree,
+    before_remove: Option<WorktreeBeforeRemove<'_>>,
+) -> bool {
+    let Some(hook) = before_remove else {
+        return true;
+    };
+    match hook(entry) {
+        Ok(()) => true,
+        Err(error) => {
+            cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("teardown failed: {error:#}"),
+            });
+            false
+        }
+    }
 }
 
 /// Removes the worktree directory and its branch. The caller should keep the
@@ -2140,6 +2197,33 @@ mod tests {
             assert!(worktree.path.is_dir());
             remove(worktree).unwrap();
         }
+    }
+
+    #[test]
+    fn a_before_remove_hook_can_keep_or_release_a_worktree() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let created = create(home.path(), &repo_root, "run-hook", "Hook test").unwrap();
+
+        let cleanup = clean_managed_with_hook(
+            home.path(),
+            None,
+            true,
+            &[],
+            &|_: &ManagedWorktree| -> Result<()> { anyhow::bail!("cleanup refused") },
+        )
+        .unwrap();
+        assert_eq!(cleanup.removed.len(), 0, "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("teardown failed"),
+            "{cleanup:?}"
+        );
+        assert!(created.path.is_dir());
+
+        let cleanup = clean_managed_with_hook(home.path(), None, true, &[], &|_| Ok(())).unwrap();
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!created.path.exists());
     }
 
     #[test]

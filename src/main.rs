@@ -1555,17 +1555,25 @@ fn main_result(started: Instant) -> Result<()> {
                 let values = projects
                     .iter()
                     .map(|project| {
-                        let (config, setup_commands, config_sha256) = match &project.config {
-                            baton::projects::ProjectConfigSummary::Ready { commands, sha256 } => {
-                                ("ready", Some(*commands), Some(sha256.clone()))
-                            }
-                            baton::projects::ProjectConfigSummary::Missing => {
-                                ("missing", None, None)
-                            }
-                            baton::projects::ProjectConfigSummary::Invalid => {
-                                ("invalid", None, None)
-                            }
-                        };
+                        let (config, setup_commands, teardown_commands, config_sha256) =
+                            match &project.config {
+                                baton::projects::ProjectConfigSummary::Ready {
+                                    commands,
+                                    teardown,
+                                    sha256,
+                                } => (
+                                    "ready",
+                                    Some(*commands),
+                                    Some(*teardown),
+                                    Some(sha256.clone()),
+                                ),
+                                baton::projects::ProjectConfigSummary::Missing => {
+                                    ("missing", None, None, None)
+                                }
+                                baton::projects::ProjectConfigSummary::Invalid => {
+                                    ("invalid", None, None, None)
+                                }
+                            };
                         serde_json::json!({
                             "path": project.root,
                             "name": project.name,
@@ -1576,6 +1584,7 @@ fn main_result(started: Instant) -> Result<()> {
                             "config": config,
                             "trusted": project.trusted,
                             "setup_commands": setup_commands,
+                            "teardown_commands": teardown_commands,
                             "config_sha256": config_sha256,
                         })
                     })
@@ -2638,11 +2647,60 @@ fn main_result(started: Instant) -> Result<()> {
                     .collect::<Vec<_>>()
             };
             if clean {
-                let mut cleanup = worktree::clean_managed(
+                let teardown_store = open_store(None).map_err(|error| format!("{error:#}"));
+                let before_remove = |entry: &worktree::ManagedWorktree| -> anyhow::Result<()> {
+                    let store = match teardown_store.as_ref() {
+                        Ok(store) => store,
+                        // Without the trust store Baton cannot tell whether a
+                        // teardown exists, so removing the checkout would skip
+                        // a command the repository asked for.
+                        Err(error) => anyhow::bail!("teardown trust unavailable: {error}"),
+                    };
+                    // Task folders carry several repositories; their
+                    // per-repository teardown is a later slice.
+                    if entry.task_folder.is_some() {
+                        return Ok(());
+                    }
+                    let Some(root) = entry.repo_root.as_ref() else {
+                        return Ok(());
+                    };
+                    let Some(teardown) = baton::project_setup::trusted_teardown(store, root)?
+                    else {
+                        return Ok(());
+                    };
+                    let shell = baton::shell::default_shell();
+                    let report =
+                        baton::project_setup::run_teardown(&shell, &entry.path, &teardown, |_| {});
+                    if let Some(warning) = baton::project_setup::write_teardown_audit(
+                        store,
+                        &home,
+                        baton::audit::LOCAL_CLI_ACTOR,
+                        root,
+                        &report,
+                        Some(&entry.path),
+                    ) {
+                        eprintln!("teardown audit warning: {warning}");
+                    }
+                    if report.status != "completed" {
+                        let detail = report
+                            .commands
+                            .iter()
+                            .find(|command| command.exit_code != Some(0))
+                            .map(|command| match command.exit_code {
+                                Some(code) => format!("command {} exited {code}", command.index + 1),
+                                None => format!("command {} did not exit", command.index + 1),
+                            })
+                            .unwrap_or_else(|| format!("status {}", report.status));
+                        anyhow::bail!("{detail}");
+                    }
+                    Ok(())
+                };
+                let mut cleanup = worktree::clean_managed_with_hook(
                     &home,
                     run.as_deref(),
                     force,
                     &shipped_branches,
+                    &before_remove,
                 )?;
                 if let Some(warning) = store_warning {
                     cleanup.warnings.push(warning);
@@ -5577,16 +5635,22 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<
             let root = project_root_for_add(path, cwd)?;
             let root_text = root.to_string_lossy().to_string();
             let name = baton::projects::project_name(&root_text);
-            let setup = project_config::read(&root)?;
+            let Some(trust) = project_config::read_trust(&root)? else {
+                anyhow::bail!(
+                    "no {} at {}",
+                    project_config::CONFIG_FILE,
+                    project_config::config_path(&root).display()
+                );
+            };
             let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
             let store = open_store(None)?;
             let event = project_audit(
                 home,
                 &root_text,
                 audit::AuditAction::ProjectTrust,
-                serde_json::json!({ "config_sha256": setup.sha256 }),
+                serde_json::json!({ "config_sha256": trust.sha256 }),
             )?;
-            store.set_project_trust(&root_text, Some(&setup.sha256), &now, &event)?;
+            store.set_project_trust(&root_text, Some(&trust.sha256), &now, &event)?;
             if json {
                 println!(
                     "{}",
@@ -5595,8 +5659,9 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<
                         "trusted": true,
                         "path": root_text,
                         "name": name,
-                        "config_sha256": setup.sha256,
-                        "setup": setup.commands,
+                        "config_sha256": trust.sha256,
+                        "setup": trust.setup,
+                        "teardown": trust.teardown,
                     }))?
                 );
             } else {
@@ -5604,10 +5669,19 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<
                     "trusted {} | {} | config {}",
                     sanitize::sanitize_single_line(&name),
                     sanitize::sanitize_single_line(&root_text),
-                    &setup.sha256[..12]
+                    &trust.sha256[..12]
                 );
-                for command in &setup.commands {
-                    println!("  $ {}", sanitize::sanitize_single_line(command));
+                if !trust.setup.is_empty() {
+                    println!("setup runs when a worktree is created:");
+                    for command in &trust.setup {
+                        println!("  $ {}", sanitize::sanitize_single_line(command));
+                    }
+                }
+                if !trust.teardown.is_empty() {
+                    println!("teardown runs when a worktree is cleaned:");
+                    for command in &trust.teardown {
+                        println!("  $ {}", sanitize::sanitize_single_line(command));
+                    }
                 }
             }
         }

@@ -57,6 +57,20 @@ pub fn trusted_setup(store: &BatonStore, source_root: &Path) -> Result<SetupDeci
     }
 }
 
+/// Reads the optional teardown config and returns it only when its exact
+/// digest matches the project trust row. A missing section returns None.
+pub fn trusted_teardown(
+    store: &BatonStore,
+    source_root: &Path,
+) -> Result<Option<crate::project_config::ProjectTeardown>> {
+    let Some(teardown) = crate::project_config::read_teardown(source_root)? else {
+        return Ok(None);
+    };
+    let root = source_root.to_string_lossy().to_string();
+    let trusted = store.project_trust_digest(&root)?;
+    Ok((trusted.as_deref() == Some(teardown.sha256.as_str())).then_some(teardown))
+}
+
 /// Runs a trusted setup record. The caller must obtain the record from
 /// `trusted_setup` or from an explicit trust confirmation for the same digest.
 /// The first failure or cancellation stops the sequence.
@@ -78,14 +92,69 @@ pub fn run_with_cancel<F>(
     run_dir: &Path,
     setup: &ProjectSetup,
     cancel: Option<&AtomicBool>,
+    progress: F,
+) -> SetupReport
+where
+    F: FnMut(SetupProgress),
+{
+    run_commands_with_cancel(
+        shell_bin,
+        run_dir,
+        &setup.commands,
+        &setup.sha256,
+        cancel,
+        progress,
+    )
+}
+
+/// Runs a trusted teardown record in a worktree. The caller must obtain the
+/// record from `trusted_teardown` for the same digest.
+pub fn run_teardown<F>(
+    shell_bin: &Path,
+    run_dir: &Path,
+    teardown: &crate::project_config::ProjectTeardown,
+    progress: F,
+) -> SetupReport
+where
+    F: FnMut(SetupProgress),
+{
+    run_teardown_with_cancel(shell_bin, run_dir, teardown, None, progress)
+}
+
+pub fn run_teardown_with_cancel<F>(
+    shell_bin: &Path,
+    run_dir: &Path,
+    teardown: &crate::project_config::ProjectTeardown,
+    cancel: Option<&AtomicBool>,
+    progress: F,
+) -> SetupReport
+where
+    F: FnMut(SetupProgress),
+{
+    run_commands_with_cancel(
+        shell_bin,
+        run_dir,
+        &teardown.commands,
+        &teardown.sha256,
+        cancel,
+        progress,
+    )
+}
+
+fn run_commands_with_cancel<F>(
+    shell_bin: &Path,
+    run_dir: &Path,
+    commands: &[String],
+    sha256: &str,
+    cancel: Option<&AtomicBool>,
     mut progress: F,
 ) -> SetupReport
 where
     F: FnMut(SetupProgress),
 {
-    let mut commands = Vec::new();
+    let mut ran = Vec::new();
     let mut was_cancelled = false;
-    for (index, command) in setup.commands.iter().enumerate() {
+    for (index, command) in commands.iter().enumerate() {
         if cancelled(cancel) {
             was_cancelled = true;
             break;
@@ -109,7 +178,7 @@ where
         });
         let failed = result.exit_code != Some(0);
         was_cancelled = cancelled(cancel);
-        commands.push(SetupCommand {
+        ran.push(SetupCommand {
             index,
             exit_code: result.exit_code,
             truncated: result.truncated,
@@ -122,13 +191,13 @@ where
     SetupReport {
         status: if was_cancelled {
             "cancelled"
-        } else if commands.iter().any(|command| command.exit_code != Some(0)) {
+        } else if ran.iter().any(|command| command.exit_code != Some(0)) {
             "failed"
         } else {
             "completed"
         },
-        sha256: setup.sha256.clone(),
-        commands,
+        sha256: sha256.to_string(),
+        commands: ran,
     }
 }
 
@@ -257,6 +326,47 @@ pub fn write_audit(
     report: &SetupReport,
     worktree: Option<&Path>,
 ) -> Option<String> {
+    write_audit_action(
+        store,
+        home,
+        actor,
+        project_root,
+        report,
+        worktree,
+        crate::audit::AuditAction::ProjectSetup,
+    )
+}
+
+/// Writes one `project.teardown` audit row with the same payload shape as
+/// setup. An audit failure is a warning because the teardown already ran.
+pub fn write_teardown_audit(
+    store: &BatonStore,
+    home: &Path,
+    actor: &str,
+    project_root: &Path,
+    report: &SetupReport,
+    worktree: Option<&Path>,
+) -> Option<String> {
+    write_audit_action(
+        store,
+        home,
+        actor,
+        project_root,
+        report,
+        worktree,
+        crate::audit::AuditAction::ProjectTeardown,
+    )
+}
+
+fn write_audit_action(
+    store: &BatonStore,
+    home: &Path,
+    actor: &str,
+    project_root: &Path,
+    report: &SetupReport,
+    worktree: Option<&Path>,
+    action: crate::audit::AuditAction,
+) -> Option<String> {
     let root = project_root.to_string_lossy().to_string();
     let payload = json!({
         "config_sha256": report.sha256,
@@ -273,7 +383,7 @@ pub fn write_audit(
         &crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into()),
         Some(&root),
         None,
-        crate::audit::AuditAction::ProjectSetup,
+        action,
         &payload,
     ) {
         Ok(event) => event,
@@ -375,6 +485,80 @@ mod tests {
         let root = project.path().to_string_lossy().to_string();
         assert!(audit.iter().any(|event| {
             event.action == "project.setup"
+                && event.actor == crate::audit::TUI_ACTOR
+                && event.result == "completed"
+                && event.target.as_deref() == Some(root.as_str())
+        }));
+    }
+
+    #[test]
+    fn teardown_is_optional_and_requires_the_trusted_digest() {
+        let project = tempfile::tempdir().unwrap();
+        let config = project.path().join(crate::project_config::CONFIG_FILE);
+        std::fs::write(&config, r#"{"worktree":{"setup":["echo setup"]}}"#).unwrap();
+        let store = BatonStore::memory().unwrap();
+        assert!(trusted_teardown(&store, project.path()).unwrap().is_none());
+
+        std::fs::write(
+            &config,
+            r#"{"worktree":{"setup":["echo setup"],"teardown":["echo cleanup"]}}"#,
+        )
+        .unwrap();
+        let setup = crate::project_config::read(project.path()).unwrap();
+        let teardown = crate::project_config::read_teardown(project.path())
+            .unwrap()
+            .unwrap();
+        assert!(trusted_teardown(&store, project.path()).unwrap().is_none());
+        trust(&store, project.path(), &setup);
+        assert_eq!(
+            trusted_teardown(&store, project.path()).unwrap(),
+            Some(teardown)
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"worktree":{"setup":["echo setup"],"teardown":["echo changed"]}}"#,
+        )
+        .unwrap();
+        assert!(trusted_teardown(&store, project.path()).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_trusted_teardown_runs_in_the_worktree_and_writes_one_audit_row() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"worktree":{"setup":["echo setup"],"teardown":["printf cleaned > cleanup.txt"]}}"#,
+        )
+        .unwrap();
+        let setup = crate::project_config::read(project.path()).unwrap();
+        let teardown = crate::project_config::read_teardown(project.path())
+            .unwrap()
+            .unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust(&store, project.path(), &setup);
+        let worktree = tempfile::tempdir().unwrap();
+        let report = run_teardown(Path::new("/bin/sh"), worktree.path(), &teardown, |_| {});
+        assert_eq!(report.status, "completed");
+        assert_eq!(report.commands.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("cleanup.txt")).unwrap(),
+            "cleaned"
+        );
+        assert!(write_teardown_audit(
+            &store,
+            project.path(),
+            crate::audit::TUI_ACTOR,
+            project.path(),
+            &report,
+            Some(worktree.path()),
+        )
+        .is_none());
+        let audit = store.list_audit_events(10).unwrap();
+        let root = project.path().to_string_lossy().to_string();
+        assert!(audit.iter().any(|event| {
+            event.action == "project.teardown"
                 && event.actor == crate::audit::TUI_ACTOR
                 && event.result == "completed"
                 && event.target.as_deref() == Some(root.as_str())

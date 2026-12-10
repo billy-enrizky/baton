@@ -67,6 +67,7 @@ pub enum AuditAction {
     ProjectTerminalTrust,
     ProjectTerminalUntrust,
     ProjectSetup,
+    ProjectTeardown,
     SkillToggle,
 }
 
@@ -109,6 +110,7 @@ impl AuditAction {
             AuditAction::ProjectTerminalTrust => "project.terminal_trust",
             AuditAction::ProjectTerminalUntrust => "project.terminal_untrust",
             AuditAction::ProjectSetup => "project.setup",
+            AuditAction::ProjectTeardown => "project.teardown",
             AuditAction::SkillToggle => "skill.toggle",
         }
     }
@@ -133,7 +135,8 @@ impl AuditAction {
             | AuditAction::ProjectUntrust
             | AuditAction::ProjectTerminalTrust
             | AuditAction::ProjectTerminalUntrust
-            | AuditAction::ProjectSetup => ADMIN_SCOPE,
+            | AuditAction::ProjectSetup
+            | AuditAction::ProjectTeardown => ADMIN_SCOPE,
             AuditAction::TurnSubmit
             | AuditAction::ScheduleTrigger
             | AuditAction::LimitResume => OPERATE_SCOPE,

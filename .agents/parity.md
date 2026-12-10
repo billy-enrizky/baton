@@ -49,10 +49,10 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `8429b8d370a4f62a8a0269d38237148b717358d3` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `458e451da40e900738b85de16dd85a0efe5f4dd9` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `5e9ddf4a6a1ae632655ad8ea50880295e08f85bf` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `ba0b52a29a5fcdc7c747029495af1f6cd6070660` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `001eb03d611d067bc8bd923d210f9f93ec5bb8e5` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `45e25aede63744cede4cf866b8708e91de4a7400` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `d808db4dc8aa7223321d545ae6286dedd4f78273` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `79b1a55a0790e10a603cc093ac4aea88f60b497c` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-08. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 
@@ -117,6 +117,28 @@ GUI, mobile, browser, WSL, and release work. The terminal-relevant dispositions:
 | Codex `c717c518c5`: streamline consecutive Dot replies | Not applicable: Baton has no Dot room. |
 | Codex `fc25227dff`: resume a parent-owned sub-agent through its root session | Not applicable: Baton has no embedded server or directly resumed child session. |
 | Codex `44bad110a3b971f06f9e133e81f6cd6af0986770`: allow Cloud CLI connections with local execution requirements | Not applicable: Baton has no Cloud CLI transport. |
+
+The 2026-12-09 refresh moved T3 from `8429b8d370` to `001eb03d61`, Orca
+from `458e451da4` to `45e25aede6`, and Codex from `5e9ddf4a6a` to
+`d808db4dc8`: 57 T3 commits, 103 Orca commits, and 38 Codex commits. Most of
+the window is web, mobile, desktop, voice, WSL, and release work. The
+terminal-relevant dispositions:
+
+| Upstream change | Disposition |
+|---|---|
+| T3 `967296b304`: thread send answers a pending question, and the thread list shows it | Recorded. Baton exposes `attach --respond` and `--answer` with the approve scope and lists pending questions; a plain `attach --submit` still starts a turn instead of answering. |
+| T3 `5a366da720`: cancelling an older queued remote follow-up stops only that run | Recorded for the remote queue review. The TUI `/queue` `d` action removes one stored follow-up without cancelling the active turn; the remote attach surface still clears the queue or cancels the active turn. |
+| T3 `edc1b8e482`: preserve citation and question voice input across thread switches | Covered by per-thread composer drafts; voice input is not a Baton surface. |
+| T3 `591c753776`: deleting a worktree no longer stalls server file I/O | Recorded: the `/worktrees` picker `c` action removes the checkout inline in the TUI process, and `baton worktrees --clean` removes synchronously in its own process; a large checkout can block the caller. |
+| Orca `633011e304`: wait for startup output before inferring TUI idle | Not applicable: Baton reads ACP and app-server frames rather than inferring idleness from terminal silence. |
+| Orca `446e91819b`: keep Kimi replies together across empty thought updates | Not applicable: Baton ignores `agent_thought_chunk`, so an empty thought cannot split a reply. |
+| Orca `8042797d3e`: unify model picker legacy folding and search tags | Recorded for the model picker review; Baton filters model names and descriptions but has no legacy alias folding. |
+| Orca `aa5b98a79a`: run tracked setup with the terminal's PATH | Covered: trusted setup and teardown run with the user's environment. |
+| Codex `524f768e23`: preserve subagent and side-chat views across TUI thread switches | Covered in another form: `save_run_state` keeps live subagents with each tab, composer drafts are per thread, and a side chat is its own tab. A live-subagent switch test is the next review item. |
+| Codex `e8a06835b6`: warn about approaching monthly provider spend limits in the TUI | Recorded: `/limits` reports spend and rate limits but has no approaching-limit warning. |
+| Codex `9c98a710f5`: share resolved TUI keymaps across the composer and editor | Covered: one keymap resolves the global bindings and the `/keymap` picker. |
+| Codex `c673918d11`: trim tool completion payloads when parsing model context | Covered: tool rows and model context are capped before rendering. |
+| Codex `2a1af1dd3c`: version the TUI rendering contract for UI extensions | Not applicable: Baton has no UI extension host. |
 
 The installed 0.4.113 harness matrix at
 `harness-matrix-1796710946-e9a1b616` passed Codex, Grok, OpenCode, and

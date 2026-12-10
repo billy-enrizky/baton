@@ -56,6 +56,26 @@ uv run --no-project python scripts/rss_probe.py \
 
 `rss_probe.py` also runs a fake Codex turn that streams deltas, so a pass proves background turn events still reach the screen.
 
+## Submit echo and spinner
+
+Press Enter on a prompt while the harness takes ten seconds to answer. The
+user row and the live spinner must reach the screen immediately; only the
+answer waits.
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/submit_echo_probe.py \
+  --binary target/debug/baton --mode single --max-echo-ms 300 --max-spinner-ms 300
+uv run --no-project python .agents/skills/verify-baton/scripts/submit_echo_probe.py \
+  --binary target/debug/baton --mode orchestrate --max-echo-ms 300 --max-spinner-ms 300
+```
+
+The probe starts a scripted Codex app-server that holds the turn for ten
+seconds, types `hi`, and measures the submitted row, a spinner frame, and the
+delayed `LATE_REPLY`. Exit 0 requires the row within 300 ms, a spinner within
+300 ms, and the reply after the hold. The installed 0.4.169 build measured
+80 to 89 ms for the submitted row and 101 to 120 ms for a spinner frame across
+single and orchestrate mode.
+
 ## Same-harness submit after a lost session
 
 ```sh

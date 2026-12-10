@@ -1,3 +1,48 @@
+## 2026-12-10 v0.4.175 release and installed verification
+
+Pull request 1108 makes a tab click use the same switch path as Tab and
+Shift+Tab. `src/handoff.rs` reads the checkout `HEAD` directly, including a
+linked worktree's `gitdir` pointer, so the first visit to a worker starts no
+`git` process. `src/tui/mod.rs` keeps up to eight inactive rendered transcripts
+and reuses the matching entry on return. The first CI run,
+[48525688346](https://github.com/billy-enrizky/baton/actions/runs/48525688346),
+failed `Check` because Clippy debt grew from 59 to 60. The follow-up commit
+`7c0a5d7c` used the cached transcript directly in `transcript_view_message`;
+rerun [48526126729](https://github.com/billy-enrizky/baton/actions/runs/48526126729)
+passed every job in 1 minute 30 seconds, with `Test (lib-4)` the tail at
+1 minute 11 seconds. The pull request merged as `968f5058`.
+
+Pull request 1109 bumped the package to 0.4.175 and merged as `e5729e07`. CI
+run [48526747673](https://github.com/billy-enrizky/baton/actions/runs/48526747673)
+passed in 1 minute 36 seconds; `Test (lib-4)` was the tail at 1 minute
+20 seconds. Release run
+[48527123519](https://github.com/billy-enrizky/baton/actions/runs/48527123519)
+published v0.4.175 in 8 minutes 23 seconds. The Windows build took 7 minutes
+5 seconds and the macOS arm64 build took 7 minutes 37 seconds under the
+capacity annotation. The tap commit is `f3a5623`.
+
+The curl installer and Homebrew both report
+`baton 0.4.175 (e5729e0790badda17d6985fc2d63cce7e87de952)`, and the two
+installed binaries have the same SHA-256,
+`7b98634390cfa84add07c1fb6a209e41a28df5cc28def15050be18f07e520445`;
+`brew test baton` passed.
+
+Three installed 0.4.175 orchestrate-worker probes measured first click at
+6 ms and every later click, Tab, and Shift+Tab at 0 ms:
+`orchestrate-worker-probe-1796899746`, `-1796899761`, and `-1796899777`.
+The same probe on installed 0.4.174 measured first click at 72, 66, and 63 ms.
+The installed `/tab` probe passed all eight checks, including close and both
+moves, at `tab-command-1796899948`.
+
+The docs deployment succeeded. These cache-busted pages return 200 and contain
+the new click and Tab wording:
+
+```sh
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/reference/keyboard/?cb=<value>'
+```
+
 ## 2026-12-10 v0.4.174 release and installed verification
 
 Pull request 1104 lets `baton attach --submit` answer a single pending

@@ -543,7 +543,7 @@ If the source checkout is dirty, Baton asks first. Enter snapshots tracked and u
 
 ### 8.3 Reviewer
 
-After each completed worker with a commit, the reviewer reads the task instructions, the commit diff, and the worker report, then answers with exactly one `APPROVE` or `REQUEST_CHANGES` verdict line. A worker with no commit has no review to run. A missing or repeated verdict fails closed as `request_changes`. A blocked task makes the run `needs_review`, and integration or shipping names the task and refuses. Integration and shipping also require the worker branch head to equal the commit recorded when the worker finished; a branch that moved after that commit is skipped and must be reviewed again.
+After each completed worker with a commit, the reviewer reads the task instructions, the full worker branch diff since its fork point, and the worker report, then answers with exactly one `APPROVE` or `REQUEST_CHANGES` verdict line. A worker with no commit has no review to run. A missing or repeated verdict fails closed as `request_changes`. A blocked task makes the run `needs_review`, and integration or shipping names the task and refuses. Integration and shipping also require the worker branch head to equal the commit recorded when the worker finished; a branch that moved after that commit is skipped and must be reviewed again. A re-review also reads the previous reviewer findings, so follow-up commits are judged against the earlier problems.
 
 Set `"review": false` in `roles.json` to skip the reviewer. The `before_review` and `after_review` hooks run around the turn.
 

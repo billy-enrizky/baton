@@ -567,7 +567,7 @@ Shipping pushes each approved worker branch and opens one pull request or merge 
 
 ### 8.6 Follow-ups
 
-Open a worker from the run report and send a follow-up. A turn that changes files commits that worktree and refreshes the run. A new commit clears the merge and PR markers and marks the review `pending`. In the TUI, a completed follow-up with a new commit starts the reviewer automatically when the reviewer role is enabled. `baton exec -t` does the same for a worker answer and accepts `--no-review` to skip it. Press `r` in the report or run `baton orchestrate --review <run-id>` to re-review manually.
+Open a worker from the run report and send a follow-up. A turn that changes files commits that worktree and refreshes the run. A new commit clears the merge and PR markers and marks the review `pending`. In the TUI, a completed follow-up with a new commit starts the reviewer automatically when the reviewer role is enabled. A background worker follow-up starts it too; when another review is already running, the new request waits in a FIFO queue and starts when that review finishes. The result is recorded in the worker's thread, and the open report is updated only when it already shows that run. `baton exec -t` does the same for a worker answer and accepts `--no-review` to skip it. Press `r` in the report or run `baton orchestrate --review <run-id>` to re-review manually.
 
 If a worker ends with `BATON_QUESTION: <question>`, the task and run become `needs_input`. Integration and shipping are refused until the worker thread is answered.
 

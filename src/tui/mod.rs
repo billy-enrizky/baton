@@ -1023,6 +1023,14 @@ struct TranscriptViewport {
     static_plain: std::rc::Rc<Vec<String>>,
     static_len: usize,
     live_plain: Vec<String>,
+    worker_rows: Vec<WorkerRowHit>,
+}
+
+#[derive(Clone, Debug)]
+struct WorkerRowHit {
+    start: usize,
+    end: usize,
+    thread_id: String,
 }
 
 impl TranscriptViewport {
@@ -3209,6 +3217,29 @@ fn handle_mouse_with_store(
                 return;
             }
             switch_open_tab(state, store, index);
+            return;
+        }
+        let worker_hit = transcript_line_at(state, mouse.column, mouse.row).and_then(|line| {
+            state.transcript_view.borrow().as_ref().and_then(|view| {
+                view.worker_rows
+                    .iter()
+                    .find(|hit| line >= hit.start && line < hit.end)
+                    .cloned()
+            })
+        });
+        if let Some(hit) = worker_hit {
+            if pane_switch_blocked_notice(state).is_some() {
+                return;
+            }
+            if let Some(index) = state
+                .open_tabs
+                .iter()
+                .position(|tab| tab.id() == hit.thread_id)
+            {
+                switch_open_tab(state, store, index);
+            } else {
+                open_thread_by_id(state, store, &hit.thread_id);
+            }
             return;
         }
     }
@@ -33250,6 +33281,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // Live turn activity flows right after the newest message, in the
     // transcript itself rather than a separate panel above the composer.
     let mut live: Vec<Line<'static>> = Vec::new();
+    let mut worker_line_hits: Vec<(usize, usize, String)> = Vec::new();
     if state.running
         && !state.provider_finished
         && state.tool_lines.is_empty()
@@ -33394,6 +33426,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             }
         }
         for worker in &state.orchestration_workers {
+            let row_start = live.len();
             let (marker, color) = if worker.status.starts_with("completed") {
                 ("✓", COLORS.success)
             } else if worker.status == "needs_input" {
@@ -33444,6 +33477,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                     width.max(1),
                     8,
                 ));
+            }
+            if let Some(thread_id) = &worker.thread_id {
+                worker_line_hits.push((row_start, live.len(), thread_id.clone()));
             }
         }
     }
@@ -33556,6 +33592,14 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
 
     let live_plain: Vec<String> = live.iter().map(line_plain_text).collect();
     let content_rows = visible.len();
+    let worker_rows = worker_line_hits
+        .into_iter()
+        .map(|(start, end, thread_id)| WorkerRowHit {
+            start: static_len + start,
+            end: static_len + end,
+            thread_id,
+        })
+        .collect();
     *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
         area,
         content_top: if scroll_offset > 0 {
@@ -33569,6 +33613,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         static_plain,
         static_len,
         live_plain,
+        worker_rows,
     });
 
     let render_lines = if scroll_offset > 0 {
@@ -41420,6 +41465,7 @@ mod tests {
             ]),
             static_len: 2,
             live_plain: Vec::new(),
+            worker_rows: Vec::new(),
         });
         state.transcript_selection.set(Some((
             TranscriptPoint { line: 0, column: 2 },
@@ -69096,6 +69142,79 @@ exit 1
             },
         );
         assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn clicking_a_worker_row_switches_to_that_worker() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        let first = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 1".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 2".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for (index, worker) in [&first, &second].into_iter().enumerate() {
+            apply_orchestration_event(
+                &mut state,
+                &store,
+                OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                    index: index + 1,
+                    title: worker.title.clone(),
+                    thread_id: worker.id.clone(),
+                }),
+            );
+        }
+        let _ = render_state(&state, 120, 40);
+        let (column, row) = {
+            let view = state.transcript_view.borrow();
+            let view = view.as_ref().expect("the transcript was rendered");
+            let hit = view
+                .worker_rows
+                .iter()
+                .find(|hit| hit.thread_id == second.id)
+                .expect("the second worker row is a click target");
+            let offset = hit
+                .start
+                .checked_sub(view.content_start)
+                .expect("the second worker row is below the viewport start");
+            assert!(
+                offset < view.content_rows,
+                "the second worker row is visible: {offset} of {}",
+                view.content_rows
+            );
+            (view.area.x + 2, view.content_top + offset as u16)
+        };
+        handle_mouse_with_store(
+            &mut state,
+            Some(&store),
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.thread.id, second.id);
     }
 
     #[test]

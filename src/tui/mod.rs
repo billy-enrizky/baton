@@ -18176,6 +18176,21 @@ fn handle_orchestration_key(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>
         return;
     }
     match key.code {
+        KeyCode::Tab | KeyCode::BackTab => {
+            if state.open_tabs.len() < 2 {
+                state.notice = Some("open another thread to switch tabs".into());
+            } else {
+                state.orchestration_report = None;
+                state.orchestration_scroll = 0;
+                state.orchestration_selected = 0;
+                state.orchestration_confirm_integrate = false;
+                state.orchestration_confirm_ship = false;
+                state.orchestration_confirm_review = false;
+                let backwards =
+                    key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                cycle_open_tab(state, store, if backwards { -1 } else { 1 });
+            }
+        }
         KeyCode::Esc | KeyCode::Char('q') => {
             state.orchestration_report = None;
             state.orchestration_scroll = 0;
@@ -66775,6 +66790,55 @@ exit 1
         assert_eq!(state.thread.id, threads[11].id);
         handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
         assert_eq!(state.thread.id, threads[0].id);
+    }
+
+    #[test]
+    fn tab_from_the_orchestration_report_opens_the_next_worker_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let threads = open_many_tabs(&mut state, &store, 3);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.orchestration_report = Some(sample_report(None));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert!(
+            state.orchestration_report.is_none(),
+            "Tab leaves the report"
+        );
+        assert_eq!(state.thread.id, threads[1].id, "Tab opens worker 1");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, threads[2].id, "Tab opens worker 2");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()),
+        );
+        assert_eq!(state.thread.id, threads[1].id, "Shift+Tab walks back");
+    }
+
+    #[test]
+    fn tab_with_one_open_tab_keeps_the_orchestration_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.orchestration_report = Some(sample_report(None));
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert!(state.orchestration_report.is_some());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("another thread"),
+            "notice: {:?}",
+            state.notice
+        );
     }
 
     #[test]

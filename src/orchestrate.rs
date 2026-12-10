@@ -3525,6 +3525,7 @@ pub fn integrate(
     selection: &[usize],
 ) -> Result<IntegrateReport> {
     let run_id = resolve_run_id(store, run_id)?;
+    ensure_run_ready_for_git(store, &run_id)?;
     let repo_root = worktree::repo_root(cwd)?;
     if worktree::is_dirty(&repo_root)? {
         anyhow::bail!(
@@ -3685,6 +3686,27 @@ pub fn archive(store: &BatonStore, run_id: &str) -> Result<String> {
     Ok(run_id)
 }
 
+/// A run that is still producing workers, or one the user cancelled, cannot
+/// merge or ship. The model already restricts those actions to settled
+/// verdicts; this keeps the code at the same boundary.
+fn ensure_run_ready_for_git(store: &BatonStore, run_id: &str) -> Result<()> {
+    let run = store
+        .find_orchestration_runs(run_id)?
+        .into_iter()
+        .find(|run| run.id == run_id)
+        .ok_or_else(|| anyhow::anyhow!("no orchestration run matches {run_id}"))?;
+    let short = &run_id[..8.min(run_id.len())];
+    match run.status.as_str() {
+        "planning" | "running" => anyhow::bail!(
+            "run {short} is still running; wait for it to finish before integrating or shipping"
+        ),
+        "cancelled" => {
+            anyhow::bail!("run {short} is cancelled; a cancelled run does not merge or ship")
+        }
+        _ => Ok(()),
+    }
+}
+
 fn current_branch(root: &Path) -> Result<String> {
     let branch = git_stdout(root, &["branch", "--show-current"])?;
     if branch.is_empty() {
@@ -3742,6 +3764,7 @@ fn open_prs_with_binaries(
     forge_override: Option<Forge>,
 ) -> Result<ShipReport> {
     let run_id = resolve_run_id(store, run_id)?;
+    ensure_run_ready_for_git(store, &run_id)?;
     let repo_root = worktree::repo_root(cwd)?;
     let tasks = store.list_orchestration_tasks(&run_id)?;
     if tasks.is_empty() {
@@ -8432,6 +8455,76 @@ printf 'worker\n' > worker.txt",
             )
             .is_empty(),
             "a moved branch must not be pushed"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_or_running_run_is_not_integrated_or_shipped() {
+        let plan = r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"codex","prompt":"do one"}]}"#;
+        let (repo, home, store, report) = run_fixture(plan, "printf 'one\n' > one.txt");
+        let remote = home.path().join("remote.git");
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
+        git_at(
+            repo.path(),
+            &["remote", "add", "origin", &remote.to_string_lossy()],
+        );
+        let gh = fake_gh(home.path());
+        let branch = store
+            .list_orchestration_tasks(&report.run_id)
+            .unwrap()
+            .remove(0)
+            .branch
+            .expect("branch");
+
+        store
+            .finish_orchestration_run(&report.run_id, "cancelled")
+            .unwrap();
+        let error = integrate(&store, repo.path(), &report.run_id, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is cancelled"), "{error}");
+        let error = open_prs_with_gh(&store, repo.path(), &report.run_id, &[], Some(&gh))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is cancelled"), "{error}");
+
+        store
+            .finish_orchestration_run(&report.run_id, "running")
+            .unwrap();
+        let error = integrate(&store, repo.path(), &report.run_id, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still running"), "{error}");
+        let error = open_prs_with_gh(&store, repo.path(), &report.run_id, &[], Some(&gh))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("still running"), "{error}");
+
+        let task = store
+            .list_orchestration_tasks(&report.run_id)
+            .unwrap()
+            .remove(0);
+        assert!(task.merged_at.is_none(), "no merge may be recorded");
+        assert!(task.pr_url.is_none(), "no pull request may be recorded");
+        assert!(
+            !home.path().join("gh.log").exists()
+                || !std::fs::read_to_string(home.path().join("gh.log"))
+                    .unwrap()
+                    .contains("pr create"),
+            "a refused run must not reach the forge"
+        );
+        assert!(
+            git_at(
+                repo.path(),
+                &["ls-remote", "--heads", &remote.to_string_lossy(), &branch]
+            )
+            .is_empty(),
+            "a refused run must not push"
         );
     }
 

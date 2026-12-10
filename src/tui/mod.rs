@@ -8,6 +8,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Wrap};
 use ratatui::Terminal;
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1974,6 +1975,21 @@ const PROVIDERS: [ProviderId; 6] = [
     ProviderId::Antigravity,
 ];
 
+/// One reviewer request waiting for the single review worker. A background
+/// follow-up can finish while another review runs, so the request keeps its
+/// run, source root, selection, and the thread that should receive the result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReviewRequest {
+    run_id: String,
+    cwd: std::path::PathBuf,
+    selection: Vec<usize>,
+    thread_id: String,
+    /// The auto-review commit that prompted this request. A second follow-up
+    /// with a new commit must queue even when the run, thread, and selection
+    /// match a review that is already running.
+    commit: Option<String>,
+}
+
 /// A thread kept open in the tab strip. The row is stored so an unsaved
 /// draft survives switching away before its first message persists it.
 #[derive(Clone, Debug)]
@@ -2320,7 +2336,8 @@ pub struct TuiState {
     orchestration_shipping: bool,
     orchestration_confirm_ship: bool,
     orchestration_ship_report: Option<ShipReport>,
-    orchestration_reviewing: bool,
+    review_in_flight: Option<ReviewRequest>,
+    review_queue: VecDeque<ReviewRequest>,
     orchestration_confirm_review: bool,
     orchestration_settle: Option<usize>,
     auto_review: bool,
@@ -2607,7 +2624,8 @@ pub fn run_tui(
         orchestration_shipping: false,
         orchestration_confirm_ship: false,
         orchestration_ship_report: None,
-        orchestration_reviewing: false,
+        review_in_flight: None,
+        review_queue: VecDeque::new(),
         orchestration_confirm_review: false,
         orchestration_settle: None,
         auto_review: true,
@@ -4566,8 +4584,11 @@ fn apply_orchestration_event(
             state.notice = Some(format!("ship failed: {error}"));
         }
         OrchestrationEvent::Reviewed(report) => {
-            state.orchestration_reviewing = false;
-            state.orchestration_confirm_review = false;
+            let finished = complete_review(state);
+            let target_thread = finished
+                .as_ref()
+                .map(|request| request.thread_id.clone())
+                .unwrap_or_else(|| state.thread.id.clone());
             let approved = report
                 .tasks
                 .iter()
@@ -4585,9 +4606,19 @@ fn apply_orchestration_event(
                     )
                 })
                 .count();
+            let next_running = state.review_in_flight.is_some();
             let notice = format!("review done: {approved} approved, {blocked} blocked");
-            record_orchestration_message(state, format!("review | {notice}"));
-            state.notice = Some(notice);
+            record_orchestration_message_for(state, &target_thread, format!("review | {notice}"));
+            let notice = if next_running {
+                format!("{notice} | next review running")
+            } else {
+                notice
+            };
+            state.notice = Some(if target_thread == state.thread.id {
+                notice
+            } else {
+                format!("background review done: {notice}")
+            });
             let same_run = state
                 .orchestration_report
                 .as_ref()
@@ -4598,9 +4629,27 @@ fn apply_orchestration_event(
             }
         }
         OrchestrationEvent::ReviewFailed(error) => {
-            state.orchestration_reviewing = false;
-            record_orchestration_message(state, format!("review failed | {error}"));
-            state.notice = Some(format!("review failed: {error}"));
+            let finished = complete_review(state);
+            let target_thread = finished
+                .as_ref()
+                .map(|request| request.thread_id.clone())
+                .unwrap_or_else(|| state.thread.id.clone());
+            record_orchestration_message_for(
+                state,
+                &target_thread,
+                format!("review failed | {error}"),
+            );
+            let next_running = state.review_in_flight.is_some();
+            let notice = if next_running {
+                format!("review failed: {error} | next review running")
+            } else {
+                format!("review failed: {error}")
+            };
+            state.notice = Some(if target_thread == state.thread.id {
+                notice
+            } else {
+                format!("background {notice}")
+            });
         }
     }
 }
@@ -4701,36 +4750,86 @@ fn start_review(state: &mut TuiState) {
         .repo_root
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from(&state.thread.cwd));
-    start_review_run(state, run_id, cwd, Vec::new());
+    start_review_run(
+        state,
+        run_id,
+        cwd,
+        Vec::new(),
+        state.thread.id.clone(),
+        None,
+    );
 }
 
+fn same_review(left: &ReviewRequest, right: &ReviewRequest) -> bool {
+    left.run_id == right.run_id
+        && left.thread_id == right.thread_id
+        && left.selection == right.selection
+        && left.commit == right.commit
+}
+
+/// Starts the request when the reviewer is idle, otherwise appends it once.
+/// A follow-up can finish for several workers while one review is running, so
+/// the queue is FIFO and duplicate requests are ignored.
 fn start_review_run(
     state: &mut TuiState,
     run_id: String,
     cwd: std::path::PathBuf,
     selection: Vec<usize>,
+    thread_id: String,
+    commit: Option<String>,
 ) {
-    if state.orchestration_reviewing {
+    let request = ReviewRequest {
+        run_id,
+        cwd,
+        selection,
+        thread_id,
+        commit,
+    };
+    if state
+        .review_in_flight
+        .as_ref()
+        .is_some_and(|active| same_review(active, &request))
+        || state
+            .review_queue
+            .iter()
+            .any(|queued| same_review(queued, &request))
+    {
         return;
     }
+    if state.review_in_flight.is_some() {
+        if request.thread_id == state.thread.id {
+            state.notice = Some(format!(
+                "review queued behind the current review ({} waiting)",
+                state.review_queue.len() + 1
+            ));
+        }
+        state.review_queue.push_back(request);
+        return;
+    }
+    start_review_request(state, request);
+}
+
+fn start_review_request(state: &mut TuiState, request: ReviewRequest) {
+    if request.thread_id == state.thread.id {
+        state.notice = Some(if request.selection.is_empty() {
+            "reviewing completed worker commits...".into()
+        } else {
+            "auto-reviewing the follow-up commit...".into()
+        });
+    }
+    state.orchestration_confirm_review = false;
+    state.review_in_flight = Some(request.clone());
     let home = state.home.clone();
     let permission_override = Some(state.permission_mode);
-    state.orchestration_reviewing = true;
-    state.orchestration_confirm_review = false;
-    state.notice = Some(if selection.is_empty() {
-        "reviewing completed worker commits...".into()
-    } else {
-        "auto-reviewing the follow-up commit...".into()
-    });
     let sender = state.orchestration_sender.clone();
     std::thread::spawn(move || {
         let result = BatonStore::open(&home.join("baton.sqlite")).and_then(|store| {
             orchestrate::review_run(
                 &store,
                 &home,
-                &cwd,
-                &run_id,
-                &selection,
+                &request.cwd,
+                &request.run_id,
+                &request.selection,
                 permission_override,
             )
         });
@@ -4740,6 +4839,17 @@ fn start_review_run(
         };
         let _ = sender.send(event);
     });
+}
+
+/// Removes the finished request and starts the next queued one. The caller
+/// uses the returned request to name the thread that receives the result.
+fn complete_review(state: &mut TuiState) -> Option<ReviewRequest> {
+    let finished = state.review_in_flight.take();
+    state.orchestration_confirm_review = false;
+    if let Some(next) = state.review_queue.pop_front() {
+        start_review_request(state, next);
+    }
+    finished
 }
 
 const ORCHESTRATE_USAGE: &str =
@@ -4949,25 +5059,30 @@ fn last_orchestration_context(history: &[MessageRow]) -> Option<String> {
 }
 
 fn record_orchestration_message(state: &mut TuiState, text: String) {
-    let result = state.store.lock().unwrap().add_message(
-        &state.thread.id,
-        0,
-        "orchestration",
-        None,
-        None,
-        &text,
-    );
+    let thread_id = state.thread.id.clone();
+    record_orchestration_message_for(state, &thread_id, text);
+}
+
+fn record_orchestration_message_for(state: &mut TuiState, thread_id: &str, text: String) {
+    let result =
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_message(thread_id, 0, "orchestration", None, None, &text);
     if let Ok(id) = result {
-        state.history.push(MessageRow {
-            id,
-            thread_id: state.thread.id.clone(),
-            turn: 0,
-            role: "orchestration".to_string(),
-            provider: None,
-            model: None,
-            text,
-            created_at: String::new(),
-        });
+        if thread_id == state.thread.id {
+            state.history.push(MessageRow {
+                id,
+                thread_id: thread_id.to_string(),
+                turn: 0,
+                role: "orchestration".to_string(),
+                provider: None,
+                model: None,
+                text,
+                created_at: String::new(),
+            });
+        }
     }
 }
 
@@ -4980,7 +5095,12 @@ fn orchestration_task_position(store: &BatonStore, run_id: &str, task_id: &str) 
         .map(|index| index + 1)
 }
 
-fn maybe_auto_review(state: &mut TuiState, outcome: &orchestrate::WorkerFollowupOutcome) {
+fn maybe_auto_review(
+    state: &mut TuiState,
+    outcome: &orchestrate::WorkerFollowupOutcome,
+    thread_id: &str,
+    cwd: &str,
+) {
     if !state.auto_review
         || outcome.status != "completed"
         || outcome.commit.is_none()
@@ -5000,11 +5120,15 @@ fn maybe_auto_review(state: &mut TuiState, outcome: &orchestrate::WorkerFollowup
     let Some(position) = position else {
         return;
     };
+    let source_root = crate::worktree::project_identity_root(std::path::Path::new(cwd))
+        .unwrap_or_else(|| std::path::PathBuf::from(cwd));
     start_review_run(
         state,
         outcome.run_id.clone(),
-        std::path::PathBuf::from(&state.thread.cwd),
+        source_root,
         vec![position],
+        thread_id.to_string(),
+        outcome.commit.clone(),
     );
 }
 
@@ -5016,16 +5140,39 @@ fn record_worker_followup(
     error: Option<&str>,
     phase: TurnPhase,
 ) {
-    let outcome = {
+    let (outcome, cwd) = {
         let guard = store.lock().unwrap();
-        orchestrate::record_worker_followup(&guard, thread_id, ok, error, phase)
+        let outcome = orchestrate::record_worker_followup(&guard, thread_id, ok, error, phase);
+        let cwd = guard
+            .get_thread(thread_id)
+            .ok()
+            .flatten()
+            .map(|thread| thread.cwd);
+        (outcome, cwd)
     };
-    if thread_id != state.thread.id {
-        return;
-    }
+    let active = thread_id == state.thread.id;
+    let cwd = cwd.unwrap_or_else(|| state.thread.cwd.clone());
     match outcome {
         Ok(Some(outcome)) => {
             let run = &outcome.run_id[..8.min(outcome.run_id.len())];
+            if !active {
+                maybe_auto_review(state, &outcome, thread_id, &cwd);
+                if let Some(error) = &outcome.error {
+                    if outcome.commit.is_none() {
+                        let label = if outcome.status == "cancelled" {
+                            "cancellation"
+                        } else {
+                            "failure"
+                        };
+                        record_orchestration_message_for(
+                            state,
+                            thread_id,
+                            format!("worker {label} recorded in run {run} | {error}"),
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(error) = &outcome.error {
                 // A failure after a prior commit does not roll the task back.
                 if outcome.commit.is_none() {
@@ -5053,7 +5200,7 @@ fn record_worker_followup(
                     None => format!("worker follow-up recorded in run {run} | no file changes"),
                 });
             }
-            maybe_auto_review(state, &outcome);
+            maybe_auto_review(state, &outcome, thread_id, &cwd);
         }
         Ok(None) => {}
         Err(error) => state.notice = Some(error.to_string()),
@@ -18120,7 +18267,7 @@ fn handle_orchestration_key(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>
     };
     if state.orchestration_integrating
         || state.orchestration_shipping
-        || state.orchestration_reviewing
+        || state.review_in_flight.is_some()
     {
         return;
     }
@@ -35650,7 +35797,7 @@ impl TuiState {
             || self.orchestration_pending
             || self.orchestration_integrating
             || self.orchestration_shipping
-            || self.orchestration_reviewing
+            || self.review_in_flight.is_some()
             || !self.parallel_turns.is_empty()
             || !self.background_runs.is_empty()
             || self.native_rewind_running
@@ -36885,7 +37032,8 @@ mod tests {
             orchestration_shipping: false,
             orchestration_confirm_ship: false,
             orchestration_ship_report: None,
-            orchestration_reviewing: false,
+            review_in_flight: None,
+            review_queue: VecDeque::new(),
             orchestration_confirm_review: false,
             orchestration_settle: None,
             auto_review: false,
@@ -66790,6 +66938,354 @@ exit 1
         assert_eq!(state.thread.id, threads[11].id);
         handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
         assert_eq!(state.thread.id, threads[0].id);
+    }
+
+    #[test]
+    fn a_review_request_runs_then_queues_the_next() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let cwd = std::path::PathBuf::from("/tmp/review");
+        let active = state.thread.id.clone();
+        start_review_run(
+            &mut state,
+            "run-a".to_string(),
+            cwd.clone(),
+            vec![1],
+            active.clone(),
+            Some("a".to_string()),
+        );
+        assert_eq!(
+            state
+                .review_in_flight
+                .as_ref()
+                .map(|request| request.run_id.as_str()),
+            Some("run-a")
+        );
+        assert!(state.review_queue.is_empty());
+
+        start_review_run(
+            &mut state,
+            "run-b".to_string(),
+            cwd,
+            vec![2],
+            active.clone(),
+            Some("b".to_string()),
+        );
+        assert_eq!(
+            state
+                .review_in_flight
+                .as_ref()
+                .map(|request| request.run_id.as_str()),
+            Some("run-a")
+        );
+        assert_eq!(
+            state
+                .review_queue
+                .front()
+                .map(|request| request.run_id.as_str()),
+            Some("run-b")
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("review queued"),
+            "notice: {:?}",
+            state.notice
+        );
+
+        let finished = complete_review(&mut state).expect("the running request");
+        assert_eq!(finished.run_id, "run-a");
+        assert_eq!(
+            state
+                .review_in_flight
+                .as_ref()
+                .map(|request| request.run_id.as_str()),
+            Some("run-b")
+        );
+        assert!(state.review_queue.is_empty());
+    }
+
+    #[test]
+    fn a_duplicate_review_request_is_ignored() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let cwd = std::path::PathBuf::from("/tmp/review");
+        let active = state.thread.id.clone();
+        start_review_run(
+            &mut state,
+            "run-a".to_string(),
+            cwd.clone(),
+            vec![1],
+            active.clone(),
+            Some("a".to_string()),
+        );
+        start_review_run(
+            &mut state,
+            "run-a".to_string(),
+            cwd.clone(),
+            vec![1],
+            active.clone(),
+            Some("a".to_string()),
+        );
+        assert!(state.review_queue.is_empty());
+        start_review_run(
+            &mut state,
+            "run-b".to_string(),
+            cwd.clone(),
+            vec![2],
+            active.clone(),
+            Some("b".to_string()),
+        );
+        start_review_run(
+            &mut state,
+            "run-b".to_string(),
+            cwd,
+            vec![2],
+            active.clone(),
+            Some("b".to_string()),
+        );
+        assert_eq!(state.review_queue.len(), 1);
+    }
+
+    #[test]
+    fn a_new_commit_queues_behind_a_review_of_the_old_commit() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let active = state.thread.id.clone();
+        let cwd = std::path::PathBuf::from("/tmp/review");
+        start_review_run(
+            &mut state,
+            "run-a".to_string(),
+            cwd.clone(),
+            vec![1],
+            active.clone(),
+            Some("commit-a".to_string()),
+        );
+        start_review_run(
+            &mut state,
+            "run-a".to_string(),
+            cwd,
+            vec![1],
+            active,
+            Some("commit-b".to_string()),
+        );
+        assert_eq!(
+            state
+                .review_queue
+                .front()
+                .and_then(|request| request.commit.as_deref()),
+            Some("commit-b"),
+            "a new commit must not be deduplicated against the old review"
+        );
+    }
+
+    #[test]
+    fn a_background_followup_queues_a_review_for_its_own_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.auto_review = true;
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker".to_string(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let now = "2026-12-10T00:00:00Z".to_string();
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .create_orchestration_run(
+                    "run-12345678",
+                    "goal",
+                    ProviderId::Codex,
+                    "model",
+                    None,
+                    r#"{"tasks":[]}"#,
+                    false,
+                )
+                .unwrap();
+            guard
+                .add_orchestration_task(
+                    "task-1",
+                    "run-12345678",
+                    1,
+                    "worker",
+                    &ProviderId::Codex.into(),
+                    "model",
+                    "prompt",
+                    None,
+                    None,
+                    Some(&worker.id),
+                    None,
+                    "completed",
+                    Some("done"),
+                    None,
+                    &now,
+                    Some(&now),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let outcome = orchestrate::WorkerFollowupOutcome {
+            run_id: "run-12345678".to_string(),
+            task_id: "task-1".to_string(),
+            title: "worker".to_string(),
+            status: "completed".to_string(),
+            commit: Some("abcdef".to_string()),
+            question: None,
+            error: None,
+        };
+        let cwd = state.thread.cwd.clone();
+        maybe_auto_review(&mut state, &outcome, &worker.id, &cwd);
+        let request = state.review_in_flight.as_ref().expect("review started");
+        assert_eq!(request.run_id, "run-12345678");
+        assert_eq!(request.thread_id, worker.id);
+        assert_eq!(request.selection, vec![1]);
+        assert_ne!(worker.id, state.thread.id, "the worker is a background tab");
+    }
+
+    #[test]
+    fn a_background_review_result_is_recorded_in_the_worker_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker".to_string(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.review_in_flight = Some(ReviewRequest {
+            run_id: "abcdef1234567890".to_string(),
+            cwd: std::path::PathBuf::from("/tmp/review"),
+            selection: vec![1],
+            thread_id: worker.id.clone(),
+            commit: Some("abcdef".to_string()),
+        });
+        let report = sample_report(Some(worker.id.clone()));
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Reviewed(Box::new(report)),
+        );
+        assert!(state.review_in_flight.is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("background review done"),
+            "notice: {:?}",
+            state.notice
+        );
+        let stored = store.lock().unwrap().list_messages(&worker.id).unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|message| message.role == "orchestration"
+                    && message.text.contains("review done")),
+            "{stored:?}"
+        );
+        assert!(
+            !state
+                .history
+                .iter()
+                .any(|message| message.text.contains("review done")),
+            "the active thread must not receive the background review row"
+        );
+    }
+
+    #[test]
+    fn a_failed_background_review_starts_the_next_queued_review() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let first = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker one".to_string(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let second = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker two".to_string(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.review_in_flight = Some(ReviewRequest {
+            run_id: "run-a".to_string(),
+            cwd: std::path::PathBuf::from("/tmp/review"),
+            selection: vec![1],
+            thread_id: first.id.clone(),
+            commit: Some("a".to_string()),
+        });
+        state.review_queue.push_back(ReviewRequest {
+            run_id: "run-b".to_string(),
+            cwd: std::path::PathBuf::from("/tmp/review"),
+            selection: vec![2],
+            thread_id: second.id.clone(),
+            commit: Some("b".to_string()),
+        });
+
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::ReviewFailed("reviewer exited 1".to_string()),
+        );
+
+        assert_eq!(
+            state
+                .review_in_flight
+                .as_ref()
+                .map(|request| request.run_id.as_str()),
+            Some("run-b"),
+            "the queued review must start after the failure"
+        );
+        let stored = store.lock().unwrap().list_messages(&first.id).unwrap();
+        assert!(
+            stored
+                .iter()
+                .any(|message| message.role == "orchestration"
+                    && message.text.contains("review failed")),
+            "{stored:?}"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("next review running"),
+            "notice: {:?}",
+            state.notice
+        );
     }
 
     #[test]

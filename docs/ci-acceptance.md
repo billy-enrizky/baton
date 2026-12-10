@@ -1,8 +1,74 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-08. Sections dated before this status are historical.
+Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-10 v0.4.180 release and installed verification
+
+The tab strip drew only the first nine labels. Tab and Shift+Tab still cycled
+every open thread, so a cycle past position nine selected a thread with no
+label, no click target, and no active indicator. Pull request 1124 adds a
+bounded nine-tab window around the active index. The window keeps absolute
+position numbers, draws `...` markers for hidden tabs on either side, and
+records click ranges for every visible label. It drops labels from the side
+farther from the active tab when the terminal is narrow. Labels are built only
+for the window, so a frame does not allocate one label per open thread.
+
+The tests `the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs`,
+`tab_cycles_through_more_than_nine_open_worker_tabs`, and
+`clicking_a_worker_tab_in_the_overflow_window_switches_to_it` cover wide and
+narrow rendering, key cycling, and click mapping past nine. The extended
+`tabs_probe.py` opens ten tabs, proves the active label stays visible, and
+proves Tab wraps from tab 10 to tab 1 and Shift+Tab returns.
+
+CI run [48599426922](https://github.com/billy-enrizky/baton/actions/runs/48599426922)
+passed in 1 minute 30 seconds with `Test (lib-4)` the tail at 1 minute 10
+seconds. Pull request 1124 merged as `b66395b3`. Pull request 1125 bumped the
+package and CI run
+[48600619014](https://github.com/billy-enrizky/baton/actions/runs/48600619014)
+passed in 1 minute 26 seconds with `Test (lib-1)` the tail at 1 minute 12
+seconds. The GitHub merge mutation returned HTTP 500 repeatedly for the green
+release PR, so the exact PR head was fast-forwarded to `main` as
+`1c26a6af`; GitHub marked pull request 1125 merged at 17:16:49 UTC. Both PR
+runs remain above the one-minute median target.
+
+The local library suite passed 2180 tests and all 19 `tests/serve.rs`
+integration tests. Local format debt was 487 and local Clippy debt was 57.
+Doc links, parity paths with 480 Baton paths, and the 22-page docs build passed.
+The `thread-tabs-state-machine` and `worker-tab-order-state-machine` gates
+passed.
+
+Release run [48601901103](https://github.com/billy-enrizky/baton/actions/runs/48601901103)
+published v0.4.180 in 10 minutes 17 seconds. The Linux targets took 3 minutes
+56 seconds and 4 minutes 14 seconds, macOS x86 took 5 minutes 33 seconds, macOS
+arm64 took 8 minutes 56 seconds, and Windows took 7 minutes 50 seconds. The tap
+commit is `ee2c357`.
+
+The curl installer and Homebrew both report
+`baton 0.4.180 (1c26a6af61dcbd01de60750aa2c3b0b4ee1710ed)`. Both installed
+binaries have SHA-256
+`9846d78b2a0a0a815cd17afed6f951eba025ddbbd0a08b3e4ffc94d086db83c8`;
+the release archive SHA-256 values are recorded in `SHA256SUMS`, and
+`brew test baton` passed.
+
+The installed ten-tab probe passed at `tabs-probe-1796923784`: the first row
+was `...  2:second   3:tab3 ... 10:tab10`, Tab wrapped to tab 1, and Shift+Tab
+returned to visible tab 10. The installed three-worker probe at
+`orchestrate-worker-probe-1796923800` measured worker row click 0 ms, tab click
+max 7 ms, Tab max 7 ms, Alt max 5 ms, and one Shift+Tab sample at 59 ms; every
+switch stayed under the 100 ms budget. The installed `/tab` probe passed all
+eight checks at `tab-command-1796923823`.
+
+The docs deployment succeeded with deployment
+`https://8ecd4285.baton-aux.pages.dev`. These cache-busted pages return 200 with
+the sliding-window wording:
+
+```sh
+curl -fsS "https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=$RANDOM" | grep -q 'keeps the active tab visible'
+curl -fsS "https://baton.openbrowser.me/docs/reference/keyboard/?cb=$RANDOM" | grep -q 'slides to keep the active tab visible'
+curl -fsS "https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=$RANDOM" | grep -q 'strip slides to keep the active worker visible'
+```
 
 ## 2026-12-10 v0.4.179 release and installed verification
 

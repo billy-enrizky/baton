@@ -2873,6 +2873,7 @@ pub const REVIEW_SKIPPED: &str = "skipped";
 pub const REVIEW_PENDING: &str = "pending";
 const MAX_REVIEW_DIFF_CHARS: usize = 12_000;
 const MAX_REVIEW_EVIDENCE_CHARS: usize = 4_000;
+const MAX_REVIEW_TASK_CHARS: usize = 4_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewOutcome {
@@ -2880,9 +2881,9 @@ pub struct ReviewOutcome {
     pub text: String,
 }
 
-/// The reviewer is asked for a line that is exactly `APPROVE` or
-/// `REQUEST_CHANGES`. A missing verdict fails closed, because an unreadable
-/// review must not read as approval.
+/// The reviewer is asked for one line that is exactly `APPROVE` or
+/// `REQUEST_CHANGES`. A missing or repeated verdict fails closed, because an
+/// ambiguous review must not read as approval.
 pub fn parse_review_verdict(text: &str) -> &'static str {
     fn verdict(line: &str) -> Option<&'static str> {
         let line = line
@@ -2905,24 +2906,30 @@ pub fn parse_review_verdict(text: &str) -> &'static str {
         }
         None
     }
+    let mut found = None;
     for line in text.lines() {
         let line = line.trim();
-        if let Some(found) = verdict(line) {
-            return found;
-        }
-        // A label such as `Verdict: APPROVE` keeps the verdict after the
-        // colon. Only the tail is read when the label itself has no verdict.
-        if let Some((label, tail)) = line.rsplit_once(':') {
-            if !label.to_ascii_uppercase().contains("APPROVE")
-                && !label.to_ascii_uppercase().contains("REQUEST")
-            {
-                if let Some(found) = verdict(tail) {
-                    return found;
+        let candidate = verdict(line).or_else(|| {
+            // A label such as `Verdict: APPROVE` keeps the verdict after the
+            // colon. Only the tail is read when the label itself has no verdict.
+            line.rsplit_once(':').and_then(|(label, tail)| {
+                if label.to_ascii_uppercase().contains("APPROVE")
+                    || label.to_ascii_uppercase().contains("REQUEST")
+                {
+                    None
+                } else {
+                    verdict(tail)
                 }
+            })
+        });
+        if let Some(candidate) = candidate {
+            if found.is_some() {
+                return REVIEW_REQUEST_CHANGES;
             }
+            found = Some(candidate);
         }
     }
-    REVIEW_REQUEST_CHANGES
+    found.unwrap_or(REVIEW_REQUEST_CHANGES)
 }
 
 fn bounded_review_text(text: &str, max: usize, marker: &str) -> String {
@@ -2964,8 +2971,10 @@ fn reviewer_prompt(reviewer: &RoleSpec, task: &WorkerResult, diff: &str) -> Stri
         MAX_REVIEW_EVIDENCE_CHARS,
         "\n[...worker report truncated]",
     );
+    let task_prompt =
+        bounded_review_text(&task.prompt, MAX_REVIEW_TASK_CHARS, "\n[...task truncated]");
     format!(
-        "{prompt}\n\nTask: {title}\nWorker: {provider}/{model}\nCommit: {commit}\n\nWorker report:\n{evidence}\n\nDiff:\n{diff}\n\nCheck the diff against the task and the worker's claims. End with a line that is exactly APPROVE or REQUEST_CHANGES.",
+        "{prompt}\n\nTask: {title}\nTask instructions:\n{task_prompt}\n\nWorker: {provider}/{model}\nCommit: {commit}\n\nWorker report:\n{evidence}\n\nDiff:\n{diff}\n\nCheck the diff against the task instructions and the worker's claims. End with exactly one line that is exactly APPROVE or REQUEST_CHANGES.",
         prompt = reviewer.prompt,
         title = task.title,
         provider = task.provider,
@@ -3020,6 +3029,7 @@ fn review_task(
             };
         }
     };
+    let reviewer_model = role_model(reviewer, home);
     let mut command = Command::new(binary);
     apply_host_identity(&mut command, host_id);
     command
@@ -3029,7 +3039,7 @@ fn review_task(
         .arg("-p")
         .arg(reviewer.provider.as_str())
         .arg("-m")
-        .arg(&reviewer.model)
+        .arg(&reviewer_model)
         .arg("--json");
     if let Some(effort) = reviewer.effort.as_deref() {
         command.arg("--effort").arg(effort);
@@ -8763,6 +8773,13 @@ printf 'worker\n' > worker.txt",
                 REVIEW_REQUEST_CHANGES,
             ),
             ("Looks good overall\nAPPROVE\n", REVIEW_APPROVE),
+            ("APPROVE\nREQUEST_CHANGES", REVIEW_REQUEST_CHANGES),
+            ("REQUEST_CHANGES\nAPPROVE", REVIEW_REQUEST_CHANGES),
+            (
+                "Verdict: APPROVE\nVerdict: REQUEST_CHANGES",
+                REVIEW_REQUEST_CHANGES,
+            ),
+            ("APPROVE\nAPPROVE", REVIEW_REQUEST_CHANGES),
             ("I cannot approve this diff", REVIEW_REQUEST_CHANGES),
             ("APPROVES nothing", REVIEW_REQUEST_CHANGES),
             ("", REVIEW_REQUEST_CHANGES),
@@ -8770,6 +8787,28 @@ printf 'worker\n' > worker.txt",
         for (text, expected) in cases {
             assert_eq!(parse_review_verdict(text), expected, "{text:?}");
         }
+    }
+
+    #[test]
+    fn reviewer_prompt_carries_the_task_instructions() {
+        let home = tempfile::tempdir().unwrap();
+        let reviewer = crate::roles::load(home.path())
+            .unwrap()
+            .get(RoleId::Reviewer)
+            .clone();
+        let mut task = answer_task("first task", "completed");
+        task.prompt = "change the parser and add a regression test".to_string();
+        task.text = Some("worker report".to_string());
+        task.commit = Some("abcdef123456".to_string());
+        let prompt = reviewer_prompt(&reviewer, &task, "diff --git a/src/parser.rs");
+        assert!(
+            prompt.contains("Task instructions:\nchange the parser and add a regression test"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Check the diff against the task instructions"),
+            "{prompt}"
+        );
     }
 
     #[cfg(unix)]
@@ -8832,7 +8871,7 @@ printf 'worker\n' > worker.txt",
             ""
         };
         let script = format!(
-            "#!/bin/sh\nset -eu\ncd \"$2\" || exit 1\nif [ \"${{BATON_ROLE:-}}\" = reviewer ]; then\n{marker}  printf '%s\\n' '{review_json}'\nelse\n  printf 'work\\n' > worker.txt\n  printf '%s\\n' '{worker_json}'\nfi\n"
+            "#!/bin/sh\nset -eu\ncd \"$2\" || exit 1\nif [ \"${{BATON_ROLE:-}}\" = reviewer ]; then\n  printf '%s\\n' \"$@\" > \"$BATON_HOME/reviewer-args.txt\"\n{marker}  printf '%s\\n' '{review_json}'\nelse\n  printf 'work\\n' > worker.txt\n  printf '%s\\n' '{worker_json}'\nfi\n"
         );
         let worker = home.path().join("review-harness");
         std::fs::write(&worker, script).unwrap();
@@ -8886,6 +8925,56 @@ printf 'worker\n' > worker.txt",
         let gh = fake_gh(home.path());
         let error =
             open_prs_with_gh(&store, repo.path(), &report.run_id, &[], Some(&gh)).unwrap_err();
+        assert!(
+            error.to_string().contains("review did not approve"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reviewer_uses_the_provider_default_model() {
+        let (repo, home, store, report) = review_fixture(None, "APPROVE", false);
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"codex":"gateway/review-model"}}"#,
+        )
+        .unwrap();
+        let harness = home.path().join("review-harness");
+        let refreshed = review_run_with_bin(
+            &store,
+            home.path(),
+            repo.path(),
+            &report.run_id,
+            &[],
+            None,
+            Some(&harness),
+        )
+        .unwrap();
+        assert_eq!(
+            refreshed.tasks[0].review_status.as_deref(),
+            Some(REVIEW_APPROVE)
+        );
+        let args = std::fs::read_to_string(home.path().join("reviewer-args.txt")).unwrap();
+        let lines: Vec<&str> = args.lines().collect();
+        let model = lines
+            .iter()
+            .position(|line| *line == "-m")
+            .and_then(|index| lines.get(index + 1))
+            .copied();
+        assert_eq!(model, Some("gateway/review-model"), "{args}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repeated_review_verdict_fails_closed() {
+        let (repo, _home, store, report) = review_fixture(None, "APPROVE\nREQUEST_CHANGES", false);
+        assert_eq!(report.status, "needs_review");
+        assert_eq!(
+            report.tasks[0].review_status.as_deref(),
+            Some(REVIEW_REQUEST_CHANGES)
+        );
+        let error = integrate(&store, repo.path(), &report.run_id, &[]).unwrap_err();
         assert!(
             error.to_string().contains("review did not approve"),
             "{error}"

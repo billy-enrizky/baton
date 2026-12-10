@@ -43,6 +43,9 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
     elif method == "thread/start":
+        home = os.environ.get("BATON_HOME", ".")
+        with open(os.path.join(home, "captured-thread-start.json"), "w") as file:
+            json.dump(frame, file)
         send({"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": "native-role", "path": None}}})
     elif method == "thread/resume":
         send({"jsonrpc": "2.0", "id": request_id, "result": {}})
@@ -111,6 +114,9 @@ def main() -> int:
     fake = bin_dir / "codex"
     fake.write_text(FAKE_CODEX)
     fake.chmod(0o755)
+    (home / "config.json").write_text(
+        json.dumps({"defaultModels": {"codex": "gateway/role-default"}}) + "\n"
+    )
     env = {
         **os.environ,
         "BATON_HOME": str(home),
@@ -160,6 +166,14 @@ def main() -> int:
             )
         else:
             checks["role prompt reached the harness"] = False
+        thread_start_path = home / "captured-thread-start.json"
+        if thread_start_path.exists():
+            frame = json.loads(thread_start_path.read_text())
+            checks["role pin used the provider default model"] = (
+                frame.get("params", {}).get("model") == "gateway/role-default"
+            )
+        else:
+            checks["role pin used the provider default model"] = False
         for ch in "/quit":
             os.write(master, ch.encode())
             pump(master, 0.02, transcript)

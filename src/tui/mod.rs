@@ -35029,15 +35029,80 @@ fn draw_composer(
     frame.render_widget(Paragraph::new(rows).block(block), composer_area);
 }
 
+const MAX_VISIBLE_TABS: usize = 9;
+const TAB_OVERFLOW: &str = "...";
+
+/// Fits the bounded tab slice to the row while keeping the active label. The
+/// slice already holds at most nine tabs around the active index, so a frame
+/// never allocates a label for every open thread.
+fn tab_window(
+    widths: &[usize],
+    active: usize,
+    local_start: usize,
+    total: usize,
+    max_width: usize,
+) -> (usize, usize) {
+    let count = widths.len();
+    if count == 0 || max_width == 0 {
+        return (0, 0);
+    }
+    let active = active.min(count - 1);
+    let mut start = 0;
+    let mut end = count;
+    let overflow_width = text_width(TAB_OVERFLOW);
+    let width = |start: usize, end: usize| {
+        let labels: usize = widths[start..end].iter().sum();
+        let separators = end.saturating_sub(start).saturating_sub(1);
+        let left = if local_start + start > 0 {
+            overflow_width + 1
+        } else {
+            0
+        };
+        let right = if local_start + end < total {
+            overflow_width + 1
+        } else {
+            0
+        };
+        labels + separators + left + right
+    };
+    while width(start, end) > max_width && end.saturating_sub(start) > 1 {
+        let left = active.saturating_sub(start);
+        let right = end.saturating_sub(active + 1);
+        if left >= right && start < active {
+            start += 1;
+        } else if end > active + 1 {
+            end -= 1;
+        } else if start < active {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
 fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     state.tab_hits.borrow_mut().clear();
-    if area.height == 0 {
+    if area.height == 0 || area.width == 0 {
         return;
     }
-    let mut spans = Vec::new();
-    let mut used = 0usize;
-    let width = area.width as usize;
-    for (index, tab) in state.open_tabs.iter().take(9).enumerate() {
+    let total = state.open_tabs.len();
+    if total == 0 {
+        return;
+    }
+    let active = state
+        .open_tabs
+        .iter()
+        .position(|tab| tab.id() == state.thread.id)
+        .unwrap_or(0);
+    let span = MAX_VISIBLE_TABS.min(total).max(1);
+    let local_start = active
+        .saturating_sub(span.saturating_sub(1))
+        .min(total - span);
+    let local_end = (local_start + span).min(total);
+    let mut labels = Vec::with_capacity(local_end - local_start);
+    for (offset, tab) in state.open_tabs[local_start..local_end].iter().enumerate() {
+        let index = local_start + offset;
         let title = crate::sanitize::sanitize_terminal_text(tab.title());
         let running = if tab.id() == state.thread.id {
             state.running
@@ -35070,39 +35135,60 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
             ""
         };
         let label = format!(" {}:{}{} ", index + 1, truncate_chars(&title, 18), marker);
-        let length = label.chars().count();
-        if !spans.is_empty() && used + length + 1 > width {
-            break;
-        }
+        let width = text_width(&label);
+        labels.push((index, label, width, active == index));
+    }
+    let widths: Vec<usize> = labels.iter().map(|(_, _, width, _)| *width).collect();
+    let (first, last) = tab_window(
+        &widths,
+        active - local_start,
+        local_start,
+        total,
+        area.width as usize,
+    );
+    let mut spans = Vec::new();
+    let mut used = 0usize;
+    if local_start + first > 0 {
+        spans.push(Span::styled(
+            TAB_OVERFLOW,
+            Style::default().fg(COLORS.muted),
+        ));
+        used += text_width(TAB_OVERFLOW);
+    }
+    for (index, label, width, active) in &labels[first..last] {
         if !spans.is_empty() {
+            spans.push(Span::raw(" "));
             used += 1;
         }
         let start = area.x + used as u16;
-        let end = start.saturating_add(length as u16);
+        let end = start.saturating_add(*width as u16);
         state.tab_hits.borrow_mut().push(TabHit {
             row: area.y,
             start,
             end,
-            index,
+            index: *index,
         });
-        let active = tab.id() == state.thread.id;
-        let style = if active && state.monochrome {
+        let style = if *active && state.monochrome {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-        } else if active {
+        } else if *active {
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(COLORS.muted)
         };
-        if !spans.is_empty() {
-            spans.push(Span::raw(" "));
-        }
-        spans.push(Span::styled(label, style));
-        used += length;
+        spans.push(Span::styled(label.clone(), style));
+        used += *width;
     }
-    if state.open_tabs.len() > 9 && used + 4 <= width {
-        spans.push(Span::styled(" ...", Style::default().fg(COLORS.muted)));
+    if local_start + last < total {
+        spans.push(Span::raw(" "));
+        used += 1;
+        if used + text_width(TAB_OVERFLOW) <= area.width as usize {
+            spans.push(Span::styled(
+                TAB_OVERFLOW,
+                Style::default().fg(COLORS.muted),
+            ));
+        }
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -66577,6 +66663,109 @@ exit 1
             moves,
             vec!["/tab move left".to_string(), "/tab move right".to_string()]
         );
+    }
+
+    fn open_many_tabs(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        count: usize,
+    ) -> Vec<ThreadRow> {
+        let mut threads = vec![state.open_tabs[0].thread.clone()];
+        for index in 2..=count {
+            let thread = store
+                .lock()
+                .unwrap()
+                .create_thread(NewThread {
+                    title: format!("worker {index}"),
+                    cwd: state.thread.cwd.clone(),
+                    provider_key: None,
+                    current_provider: ProviderId::Codex,
+                    current_model: None,
+                })
+                .unwrap();
+            remember_open_thread(state, &thread);
+            threads.push(thread);
+        }
+        threads
+    }
+
+    #[test]
+    fn the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let threads = open_many_tabs(&mut state, &store, 12);
+        load_thread_state(&mut state, &store, threads[10].clone());
+
+        for width in [120u16, 44u16] {
+            let text = buffer_lines(&render_state(&state, width, 30)).join("\n");
+            assert!(text.contains("11:worker 11"), "{width}: {text}");
+            assert!(
+                text.contains("..."),
+                "{width}: the window needs overflow marks"
+            );
+            let hits = state.tab_hits.borrow().clone();
+            assert!(
+                hits.iter().any(|hit| hit.index == 10),
+                "{width}: the active tab has no click target: {hits:?}"
+            );
+            assert!(
+                hits.iter().all(|hit| hit.end <= width),
+                "{width}: a tab target runs past the strip: {hits:?}"
+            );
+            assert!(
+                hits.iter().all(|hit| hit.start <= hit.end),
+                "{width}: a tab target is inverted: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_cycles_through_more_than_nine_open_worker_tabs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let threads = open_many_tabs(&mut state, &store, 12);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for expected in threads.iter().skip(1).take(10) {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+            assert_eq!(state.thread.id, expected.id);
+        }
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("11:worker 11"), "{text}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, threads[11].id);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, threads[0].id);
+    }
+
+    #[test]
+    fn clicking_a_worker_tab_in_the_overflow_window_switches_to_it() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let threads = open_many_tabs(&mut state, &store, 12);
+        load_thread_state(&mut state, &store, threads[10].clone());
+        let _ = render_state(&state, 120, 30);
+        let hit = state
+            .tab_hits
+            .borrow()
+            .iter()
+            .find(|hit| hit.index == 10)
+            .cloned()
+            .expect("the active tab is visible");
+        handle_mouse_with_store(
+            &mut state,
+            Some(&store),
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: hit.start + 1,
+                row: hit.row,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(state.thread.id, threads[10].id);
     }
 
     fn two_thread_state(

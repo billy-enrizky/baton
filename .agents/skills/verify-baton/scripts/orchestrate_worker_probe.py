@@ -439,6 +439,56 @@ def main() -> int:
                 }
             )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
+        # Click the first worker's row in the live orchestration panel. The
+        # row uses the same switch path as a tab and returns through tab 1.
+        lines = read_screen().splitlines()
+        row, row_line = next(
+            (index, line)
+            for index, line in enumerate(lines)
+            if f"[1] {titles[0]}" in line
+        )
+        row_column = row_line.find("[1]")
+        row_click_sent = time.time()
+        os.write(master, sgr_mouse(0, row_column + 1, row, True))
+        os.write(master, sgr_mouse(0, row_column + 1, row, False))
+        row_seen = wait_for_keystroke(
+            banner_title_needle(titles[0]),
+            args.max_click_ms / 1000,
+            "click_worker_row",
+        )
+        worker_row_click_ms: list[dict[str, object]] = [
+            {
+                "worker": 1,
+                "ms": int((marks["click_worker_row"] - row_click_sent) * 1000)
+                if "click_worker_row" in marks
+                else None,
+                "seen": row_seen,
+            }
+        ]
+        (evidence / "screen-worker-row.txt").write_text(read_screen())
+        lines = read_screen().splitlines()
+        tab_row, tab_line = next(
+            (index, line) for index, line in enumerate(lines) if "1:" in line
+        )
+        row_back_column = tab_line.find("1:")
+        row_back_sent = time.time()
+        os.write(master, sgr_mouse(0, row_back_column + 1, tab_row, True))
+        os.write(master, sgr_mouse(0, row_back_column + 1, tab_row, False))
+        row_back_seen = wait_for_keystroke(
+            "coordinator |",
+            args.max_click_ms / 1000,
+            "click_worker_row_orchestrator",
+        )
+        orchestrator_tab_seen = orchestrator_tab_seen and row_back_seen
+        worker_row_click_ms.append(
+            {
+                "worker": 1,
+                "ms": int((marks["click_worker_row_orchestrator"] - row_back_sent) * 1000)
+                if "click_worker_row_orchestrator" in marks
+                else None,
+                "seen": row_back_seen,
+            }
+        )
         # An empty composer makes Tab cycle to the next open thread and
         # Shift+Tab walk the same ring backwards.
         tab_cycle_ms: list[dict[str, object]] = []
@@ -591,6 +641,7 @@ def main() -> int:
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         switch_groups = {
             "click": click_workers_ms + click_orchestrators_ms,
+            "row_click": worker_row_click_ms,
             "tab": tab_cycle_ms,
             "backtab": backtab_cycle_ms,
             "alt": alt_cycle_ms,
@@ -717,7 +768,11 @@ def main() -> int:
             and group["seen"] == group["attempts"]
             and group["max_ms"] is not None
             and group["max_ms"]
-            <= (args.max_click_ms if name == "click" else args.max_tab_ms)
+            <= (
+                args.max_click_ms
+                if name in ("click", "row_click")
+                else args.max_tab_ms
+            )
             for name, group in metrics["switches"].items()
         )
         and metrics.get("tab_key_worker_seen") is True

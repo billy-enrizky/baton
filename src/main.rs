@@ -668,13 +668,6 @@ fn main_result(started: Instant) -> Result<()> {
                 }
             }
             let is_new = cli.thread.is_none();
-            if !is_new {
-                if let Some(agent) = requested_agent.as_ref() {
-                    anyhow::bail!(
-                        "agent {agent} cannot switch an existing thread yet; start a new thread with -p {agent}"
-                    );
-                }
-            }
             let mut thread = if let Some(thread_id) = cli.thread.as_deref() {
                 let guard = store.lock().unwrap();
                 resolve_thread(&guard, thread_id)?
@@ -700,6 +693,15 @@ fn main_result(started: Instant) -> Result<()> {
                 thread.reasoning_effort = requested_effort.clone();
                 thread
             };
+            if !is_new {
+                if let Some(agent) = requested_agent.as_ref() {
+                    if thread.provider_key != *agent {
+                        anyhow::bail!(
+                            "agent {agent} cannot switch an existing thread yet; start a new thread with -p {agent}"
+                        );
+                    }
+                }
+            }
             if requested_effort.is_some() {
                 let target = requested_provider
                     .map(ProviderKey::from)

@@ -5756,6 +5756,95 @@ for line in sys.stdin:
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn exec_attaches_a_configured_agent_thread() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let server = cwd.path().join("fake-acp.py");
+    std::fs::write(
+        &server,
+        r#"#!/usr/bin/env python3
+import json, sys
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    ident = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": 2, "authMethods": []}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": ident, "result": {"sessionId": "fake-session"}})
+    elif method in ("session/resume", "session/load", "session/set_model", "session/set_mode", "session/set_config_option"):
+        send({"jsonrpc": "2.0", "id": ident, "result": {}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "fake-session",
+            "update": {"sessionUpdate": "agent_message_chunk",
+                       "content": {"type": "text", "text": "fake agent says hi"}}}})
+        send({"jsonrpc": "2.0", "id": ident, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        home.path().join("config.json"),
+        format!(
+            r#"{{"agents":{{"my-agent":{{"command":"{}","model":"fake-1"}}}}}}"#,
+            server.display()
+        ),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+            .args(args)
+            .env("BATON_HOME", home.path())
+            .current_dir(cwd.path())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .expect("exec should exit")
+    };
+
+    let first = run(&["exec", "-p", "my-agent", "first", "--json"]);
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    let first_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&first.stdout).trim()).unwrap();
+    let thread_id = first_json["thread_id"].as_str().expect("thread id").to_string();
+
+    let second = run(&[
+        "exec",
+        "-t",
+        &thread_id,
+        "-p",
+        "my-agent",
+        "second",
+        "--json",
+    ]);
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("cannot switch an existing thread"),
+        "{stderr}"
+    );
+    let second_json: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&second.stdout).trim()).unwrap();
+    assert_eq!(second_json["thread_id"], thread_id);
+    assert_eq!(second_json["text"], "fake agent says hi");
+}
+
 #[test]
 fn exec_refuses_a_provider_name_it_cannot_resolve() {
     let home = tempfile::tempdir().unwrap();

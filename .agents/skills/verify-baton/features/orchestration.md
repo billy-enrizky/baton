@@ -14,7 +14,7 @@
 - Push worker branches and open PRs with `--open-prs` or `p` in the report
 - Live per-worker progress in the TUI and with `--progress`
 - A `/workers` deep dive that streams the selected worker's reply while it runs
-- Tab and Shift+Tab switch between the orchestrator and worker threads when the composer is empty; the probe polls at 5 ms and holds each switch to 100 ms, and `BranchLabelCache` keeps the git branch lookup off the store lock
+- Tab and Shift+Tab switch between the orchestrator and worker threads when the composer is empty; a tab click uses the same switch path. The probe reads the PTY immediately and polls at 2 ms, and holds both click and key switches to 100 ms. `git_branch_label` reads the repository `HEAD` without starting a process, `BranchLabelCache` keeps the branch lookup off the store lock, and `TranscriptCache` retains up to eight inactive threads so returning to a worker reuses its rendered transcript
 - JSONL progress with `--stream-json`, ending in the full report
 - Worker questions, `needs_input`, and integration/PR decision gates
 - Reviewer verdict per completed worker, with the `needs_review` run verdict
@@ -98,7 +98,7 @@ In live mode the probe writes `answer.txt` into the source repo and asks the wor
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worker_probe.py \
   --binary target/debug/baton --fake-codex --max-dispatch-ms 1000 --max-deep-dive-ms 1000 \
-  --max-tab-ms 100
+  --max-tab-ms 100 --max-click-ms 100
 ```
 
 For the full multi-harness coordinator path, omit `--plan-file` and ask for explicit harnesses, for example:

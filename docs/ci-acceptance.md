@@ -1,3 +1,24 @@
+## 2026-12-10 v0.4.170 release and installed verification
+
+Pull request 1089 moved the TUI `/worktrees` cleanup to a background job and
+reused the trusted teardown. CI run
+[48486869387](https://github.com/billy-enrizky/baton/actions/runs/48486869387)
+completed in 1 minute 23 seconds; `Test (lib-3)` was the tail at 1 minute
+5 seconds. The library suite passed 2154 tests and core integration passed 107.
+
+Release run [48487501794](https://github.com/billy-enrizky/baton/actions/runs/48487501794)
+published v0.4.170 in 7 minutes 21 seconds. The tap commit is `015aa89`. The
+curl installer and Homebrew both report
+`baton 0.4.170 (32e7cf23f0abc31f0956d6896b38d4a16fe0face)`, and the two
+installed binaries have the same SHA-256,
+`98b042e007f73230a18a5d7407c343f2113dc125ef629ed4b565b44b959ef387`;
+`brew test baton` passed.
+
+The installed worktree cleanup probe measured `cleaning` at 117 ms, answered a
+project-filter toggle at 243 ms while the background job ran, painted
+`removed` at 844 ms, and found the worktree gone with the trusted teardown
+marker present. No public docs changed in this release.
+
 ## 2026-12-09 v0.4.169 release and installed verification
 
 Pull request 1083 added the per-directory branch cache and moved the git

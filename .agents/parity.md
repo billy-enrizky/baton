@@ -134,7 +134,7 @@ terminal-relevant dispositions:
 | Orca `446e91819b`: keep Kimi replies together across empty thought updates | Not applicable: Baton ignores `agent_thought_chunk`, so an empty thought cannot split a reply. |
 | Orca `8042797d3e`: unify model picker legacy folding and search tags | Recorded for the model picker review; Baton filters model names and descriptions but has no legacy alias folding. |
 | Orca `aa5b98a79a`: run tracked setup with the terminal's PATH | Covered: trusted setup and teardown run with the user's environment. |
-| Codex `524f768e23`: preserve subagent and side-chat views across TUI thread switches | Covered in another form: `save_run_state` keeps live subagents with each tab, composer drafts are per thread, and a side chat is its own tab. A live-subagent switch test is the next review item. |
+| Codex `524f768e23`: preserve subagent and side-chat views across TUI thread switches | Covered in another form: `save_run_state` keeps live subagents with each tab, composer drafts are per thread, and a side chat is its own tab. Proven by `a_live_subagent_survives_a_tab_switch`, which switches away from a running subagent and back. |
 | Codex `e8a06835b6`: warn about approaching monthly provider spend limits in the TUI | Recorded: `/limits` reports spend and rate limits but has no approaching-limit warning. |
 | Codex `9c98a710f5`: share resolved TUI keymaps across the composer and editor | Covered: one keymap resolves the global bindings and the `/keymap` picker. |
 | Codex `c673918d11`: trim tool completion payloads when parsing model context | Covered: tool rows and model context are capped before rendering. |

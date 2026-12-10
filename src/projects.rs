@@ -12,7 +12,11 @@ pub const MAX_LIMIT: usize = 200;
 pub enum ProjectConfigSummary {
     Missing,
     Invalid,
-    Ready { commands: usize, sha256: String },
+    Ready {
+        commands: usize,
+        teardown: usize,
+        sha256: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,14 +119,18 @@ pub fn list(store: &BatonStore, limit: usize) -> Result<Vec<ProjectRow>> {
     rows.truncate(limit);
     for row in &mut rows {
         let path = crate::project_config::config_path(std::path::Path::new(&row.root));
-        match crate::project_config::read(std::path::Path::new(&row.root)) {
-            Ok(setup) => {
+        match crate::project_config::read_trust(std::path::Path::new(&row.root)) {
+            Ok(Some(trust)) => {
                 row.trusted = store.project_trust_digest(&row.root)?.as_deref()
-                    == Some(setup.sha256.as_str());
+                    == Some(trust.sha256.as_str());
                 row.config = ProjectConfigSummary::Ready {
-                    commands: setup.commands.len(),
-                    sha256: setup.sha256,
+                    commands: trust.setup.len(),
+                    teardown: trust.teardown.len(),
+                    sha256: trust.sha256,
                 };
+            }
+            Ok(None) => {
+                row.config = ProjectConfigSummary::Missing;
             }
             Err(_) => {
                 row.config = match std::fs::symlink_metadata(&path) {

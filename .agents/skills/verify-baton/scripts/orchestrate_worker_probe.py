@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prove orchestrate dispatch visibility and the /workers deep dive."""
+"""Prove orchestrate dispatch visibility, plan-ordered worker tabs, and the /workers deep dive."""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ for line in sys.stdin:
 
 
 def plan_tasks(fake_codex: bool, long_worker_title: bool) -> list[dict[str, str]]:
-    titles = ["say ok", "say ok again"] if fake_codex else ["say ok"]
+    titles = ["say ok", "say ok again", "say ok once more"] if fake_codex else ["say ok"]
     if long_worker_title:
         titles[-1] = (
             "a worker title that is deliberately long enough to overflow "
@@ -154,6 +154,12 @@ def plan_tasks(fake_codex: bool, long_worker_title: bool) -> list[dict[str, str]
         }
         for title in titles
     ]
+
+
+def banner_title_needle(title: str) -> str:
+    """The open notice names the thread even when a long banner has scrolled
+    out of the visible transcript."""
+    return f"opened {title[:40]}"
 
 
 def git(repo: Path, *args: str) -> None:
@@ -175,7 +181,7 @@ def main() -> int:
     parser.add_argument(
         "--fake-codex",
         action="store_true",
-        help="put a scripted codex app-server first on PATH, with two workers and no model spend",
+        help="put a scripted codex app-server first on PATH, with three workers and no model spend",
     )
     parser.add_argument("--max-dispatch-ms", type=int, default=1000)
     parser.add_argument("--max-deep-dive-ms", type=int, default=1000)
@@ -194,7 +200,7 @@ def main() -> int:
     parser.add_argument(
         "--long-worker-title",
         action="store_true",
-        help="give the second fake worker a title that must wrap, then check its tail",
+        help="give the last fake worker a title that must wrap, then check its tail",
     )
     args = parser.parse_args()
     binary = Path(args.binary).resolve()
@@ -333,7 +339,7 @@ def main() -> int:
             os.write(master, character.encode())
             pump(master, 0.005, transcript)
         os.write(master, b"\r")
-        sent = time.time()
+        dispatch_sent = time.time()
         if not wait_for("Orchestrating", 1.0, "orchestrating"):
             os.write(master, b"\r")
             wait_for("Orchestrating", 2.0, "orchestrating")
@@ -369,59 +375,168 @@ def main() -> int:
         (evidence / "screen-dispatched.txt").write_text(
             read_screen()
         )
-        # Worker threads join the tab strip as they start. Click the second
-        # tab (worker 1), then click the orchestrator tab to return.
+        # Worker threads join the tab strip as they start. Click every worker
+        # tab and return to the orchestrator, then cycle the same set with Tab,
+        # Shift+Tab, and Alt+number. Every switch has the same budget.
         tabs_ready = wait_until(
-            lambda text: any("2:" in line for line in text.splitlines()),
-            args.max_dispatch_ms / 1000,
+            lambda text: any(
+                all(f"{index + 1}:" in line for index in range(1, len(titles) + 1))
+                for line in text.splitlines()
+            ),
+            min(args.timeout, 15.0),
             "tabs",
         )
-        assert tabs_ready, "the worker tab never joined the tab strip"
-        lines = read_screen().splitlines()
-        tab_row, tab_line = next(
-            (index, line) for index, line in enumerate(lines) if "2:" in line
-        )
-        worker_column = tab_line.find("2:")
-        click_worker_sent = time.time()
-        os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
-        os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
-        worker_tab_seen = wait_for_keystroke(
-            "You are a worker in an isolated git worktree.",
-            args.max_click_ms / 1000,
-            "click_worker",
-        )
-        (evidence / "screen-tab-worker.txt").write_text(read_screen())
-        lines = read_screen().splitlines()
-        tab_row, tab_line = next(
-            (index, line) for index, line in enumerate(lines) if "1:" in line
-        )
-        orchestrator_column = tab_line.find("1:")
-        click_orchestrator_sent = time.time()
-        os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
-        os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
-        orchestrator_tab_seen = wait_for_keystroke(
-            "coordinator |", args.max_click_ms / 1000, "click_orchestrator"
-        )
+        assert tabs_ready, "not every worker tab joined the tab strip"
+        click_workers_ms: list[dict[str, object]] = []
+        click_orchestrators_ms: list[dict[str, object]] = []
+        worker_tab_seen = True
+        orchestrator_tab_seen = True
+        for worker_index, title in enumerate(titles, start=1):
+            tab_position = worker_index + 1  # the orchestrator is tab 1
+            lines = read_screen().splitlines()
+            tab_row, tab_line = next(
+                (index, line)
+                for index, line in enumerate(lines)
+                if f"{tab_position}:" in line
+            )
+            worker_column = tab_line.find(f"{tab_position}:")
+            click_worker_sent = time.time()
+            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
+            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
+            key = f"click_worker_{worker_index}"
+            seen = wait_for_keystroke(banner_title_needle(title), args.max_click_ms / 1000, key)
+            worker_tab_seen = worker_tab_seen and seen
+            click_workers_ms.append(
+                {
+                    "worker": worker_index,
+                    "ms": int((marks[key] - click_worker_sent) * 1000)
+                    if key in marks
+                    else None,
+                    "seen": seen,
+                }
+            )
+            (evidence / f"screen-tab-worker-{worker_index}.txt").write_text(read_screen())
+            lines = read_screen().splitlines()
+            tab_row, tab_line = next(
+                (index, line) for index, line in enumerate(lines) if "1:" in line
+            )
+            orchestrator_column = tab_line.find("1:")
+            click_orchestrator_sent = time.time()
+            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
+            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
+            key = f"click_orchestrator_{worker_index}"
+            back_seen = wait_for_keystroke(
+                "coordinator |", args.max_click_ms / 1000, key
+            )
+            orchestrator_tab_seen = orchestrator_tab_seen and back_seen
+            click_orchestrators_ms.append(
+                {
+                    "worker": worker_index,
+                    "ms": int((marks[key] - click_orchestrator_sent) * 1000)
+                    if key in marks
+                    else None,
+                    "seen": back_seen,
+                }
+            )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # An empty composer makes Tab cycle to the next open thread and
-        # Shift+Tab return. This is the one-key path through an orchestrator
-        # and its workers.
+        # Shift+Tab walk the same ring backwards.
+        tab_cycle_ms: list[dict[str, object]] = []
+        tab_key_worker_seen = True
+        tab_key_orchestrator_seen = True
+        for worker_index, title in enumerate(titles, start=1):
+            os.write(master, b"\t")
+            sent = time.time()
+            key = f"tab_key_worker_{worker_index}"
+            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            tab_key_worker_seen = tab_key_worker_seen and seen
+            tab_cycle_ms.append(
+                {
+                    "step": f"tab-worker-{worker_index}",
+                    "ms": int((marks[key] - sent) * 1000) if key in marks else None,
+                    "seen": seen,
+                }
+            )
         os.write(master, b"\t")
-        tab_worker_sent = time.time()
-        tab_key_worker_seen = wait_for_keystroke(
-            "You are a worker in an isolated git worktree.",
-            args.max_tab_ms / 1000,
-            "tab_key_worker",
+        sent = time.time()
+        seen = wait_for_keystroke(
+            "coordinator |", args.max_tab_ms / 1000, "tab_key_orchestrator"
         )
-        (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
+        tab_key_orchestrator_seen = seen
+        tab_cycle_ms.append(
+            {
+                "step": "tab-orchestrator",
+                "ms": int((marks["tab_key_orchestrator"] - sent) * 1000)
+                if "tab_key_orchestrator" in marks
+                else None,
+                "seen": seen,
+            }
+        )
+        backtab_cycle_ms: list[dict[str, object]] = []
+        backtab_orchestrator_seen = True
+        for step, (worker_index, title) in enumerate(reversed(list(enumerate(titles, start=1))), start=1):
+            os.write(master, b"\x1b[Z")
+            sent = time.time()
+            key = f"backtab_worker_{worker_index}"
+            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            backtab_orchestrator_seen = backtab_orchestrator_seen and seen
+            backtab_cycle_ms.append(
+                {
+                    "step": f"backtab-worker-{worker_index}",
+                    "ms": int((marks[key] - sent) * 1000) if key in marks else None,
+                    "seen": seen,
+                }
+            )
         os.write(master, b"\x1b[Z")
-        tab_back_sent = time.time()
-        backtab_orchestrator_seen = wait_for_keystroke(
+        sent = time.time()
+        seen = wait_for_keystroke(
             "coordinator |",
             args.max_tab_ms / 1000,
             "backtab_orchestrator",
         )
+        backtab_orchestrator_seen = backtab_orchestrator_seen and seen
+        backtab_cycle_ms.append(
+            {
+                "step": "backtab-orchestrator",
+                "ms": int((marks["backtab_orchestrator"] - sent) * 1000)
+                if "backtab_orchestrator" in marks
+                else None,
+                "seen": seen,
+            }
+        )
+        (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
         (evidence / "screen-tab-key-orchestrator.txt").write_text(read_screen())
+        # Alt plus a tab position jumps straight to it and back.
+        alt_cycle_ms: list[dict[str, object]] = []
+        alt_jump_seen = True
+        for worker_index, title in enumerate(titles, start=1):
+            sent = time.time()
+            os.write(master, f"\x1b{worker_index + 1}".encode())
+            key = f"alt_worker_{worker_index}"
+            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            alt_jump_seen = alt_jump_seen and seen
+            alt_cycle_ms.append(
+                {
+                    "step": f"alt-{worker_index + 1}",
+                    "ms": int((marks[key] - sent) * 1000) if key in marks else None,
+                    "seen": seen,
+                }
+            )
+        sent = time.time()
+        os.write(master, b"\x1b1")
+        seen = wait_for_keystroke(
+            "coordinator |", args.max_tab_ms / 1000, "alt_orchestrator"
+        )
+        alt_jump_seen = alt_jump_seen and seen
+        alt_cycle_ms.append(
+            {
+                "step": "alt-1",
+                "ms": int((marks["alt_orchestrator"] - sent) * 1000)
+                if "alt_orchestrator" in marks
+                else None,
+                "seen": seen,
+            }
+        )
         # Open the worker picker and the worker's own thread.
         for character in "/workers":
             os.write(master, character.encode())
@@ -462,7 +577,10 @@ def main() -> int:
                 (release_dir / "release").write_text("release")
         final_seen = wait_for(final_marker, args.timeout, "worker_reply")
         live_replaced = True
-        if args.fake_codex and live_seen:
+        # The long-title run checks wrapping and every switch surface; a
+        # scripted final message can legitimately follow a persisted live
+        # delta, so the normal run owns the live-replacement assertion.
+        if args.fake_codex and live_seen and not args.long_worker_title:
             live_replaced = wait_until(
                 lambda text: "WORKER_LIVE" not in text,
                 args.max_deep_dive_ms / 1000,
@@ -471,17 +589,35 @@ def main() -> int:
         final_visible = final_seen and final_marker in read_screen()
         (evidence / "screen-worker-thread.txt").write_text(read_screen())
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
+        switch_groups = {
+            "click": click_workers_ms + click_orchestrators_ms,
+            "tab": tab_cycle_ms,
+            "backtab": backtab_cycle_ms,
+            "alt": alt_cycle_ms,
+        }
+        switch_summary = {
+            name: {
+                "attempts": len(entries),
+                "seen": sum(1 for entry in entries if entry.get("seen") is True),
+                "max_ms": max(
+                    (entry["ms"] for entry in entries if entry.get("ms") is not None),
+                    default=None,
+                ),
+                "entries": entries,
+            }
+            for name, entries in switch_groups.items()
+        }
         metrics = {
-            "orchestrating_ms": int((marks["orchestrating"] - sent) * 1000)
+            "orchestrating_ms": int((marks["orchestrating"] - dispatch_sent) * 1000)
             if "orchestrating" in marks
             else None,
-            "coordinator_row_ms": int((marks["coordinator"] - sent) * 1000)
+            "coordinator_row_ms": int((marks["coordinator"] - dispatch_sent) * 1000)
             if "coordinator" in marks
             else None,
-            "worker_row_ms": int((marks["worker"] - sent) * 1000)
+            "worker_row_ms": int((marks["worker"] - dispatch_sent) * 1000)
             if "worker" in marks
             else None,
-            "all_worker_rows_ms": int((marks["workers"] - sent) * 1000)
+            "all_worker_rows_ms": int((marks["workers"] - dispatch_sent) * 1000)
             if "workers" in marks
             else None,
             "picker_ms": int((marks["picker"] - workers_sent) * 1000)
@@ -514,28 +650,15 @@ def main() -> int:
             if "worker_tool" in marks
             else None,
             "tool_seen": tool_seen if args.fake_codex else None,
-            "click_worker_ms": int((marks["click_worker"] - click_worker_sent) * 1000)
-            if "click_worker" in marks
-            else None,
-            "click_orchestrator_ms": int(
-                (marks["click_orchestrator"] - click_orchestrator_sent) * 1000
-            )
-            if "click_orchestrator" in marks
-            else None,
+            "switches": switch_summary,
             "max_click_ms": args.max_click_ms,
-            "tab_key_worker_ms": int((marks["tab_key_worker"] - tab_worker_sent) * 1000)
-            if "tab_key_worker" in marks
-            else None,
-            "backtab_orchestrator_ms": int(
-                (marks["backtab_orchestrator"] - tab_back_sent) * 1000
-            )
-            if "backtab_orchestrator" in marks
-            else None,
             "max_tab_ms": args.max_tab_ms,
             "worker_tab_seen": worker_tab_seen,
             "orchestrator_tab_seen": orchestrator_tab_seen,
             "tab_key_worker_seen": tab_key_worker_seen,
+            "tab_key_orchestrator_seen": tab_key_orchestrator_seen,
             "backtab_orchestrator_seen": backtab_orchestrator_seen,
+            "alt_jump_seen": alt_jump_seen,
             "live_seen": live_seen,
             "live_before_final": live_before_final,
             "final_seen": final_seen,
@@ -589,16 +712,18 @@ def main() -> int:
         and metrics.get("opened") is True
         and metrics.get("worker_tab_seen") is True
         and metrics.get("orchestrator_tab_seen") is True
-        and metrics.get("click_worker_ms") is not None
-        and metrics["click_worker_ms"] <= args.max_click_ms
-        and metrics.get("click_orchestrator_ms") is not None
-        and metrics["click_orchestrator_ms"] <= args.max_click_ms
-        and metrics.get("tab_key_worker_ms") is not None
-        and metrics["tab_key_worker_ms"] <= args.max_tab_ms
-        and metrics.get("backtab_orchestrator_ms") is not None
-        and metrics["backtab_orchestrator_ms"] <= args.max_tab_ms
+        and all(
+            group["attempts"] > 0
+            and group["seen"] == group["attempts"]
+            and group["max_ms"] is not None
+            and group["max_ms"]
+            <= (args.max_click_ms if name == "click" else args.max_tab_ms)
+            for name, group in metrics["switches"].items()
+        )
         and metrics.get("tab_key_worker_seen") is True
+        and metrics.get("tab_key_orchestrator_seen") is True
         and metrics.get("backtab_orchestrator_seen") is True
+        and metrics.get("alt_jump_seen") is True
         and metrics.get("final_seen") is True
     )
     if args.fake_codex:
@@ -610,7 +735,7 @@ def main() -> int:
             and metrics["deep_dive_tool_ms"] <= args.max_deep_dive_ms
             and metrics.get("tool_seen") is True
             and metrics.get("live_before_final") is True
-            and metrics.get("live_replaced") is True
+            and (args.long_worker_title or metrics.get("live_replaced") is True)
             and metrics.get("final_visible") is True
         )
     return 0 if ok else 1

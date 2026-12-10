@@ -27290,9 +27290,7 @@ fn transcript_view_message(state: &TuiState) -> Option<i64> {
         start
     };
     let cache = state.transcript_cache.borrow();
-    let Some(cached) = cache.current() else {
-        return None;
-    };
+    let cached = cache.current()?;
     cached
         .message_lines
         .iter()

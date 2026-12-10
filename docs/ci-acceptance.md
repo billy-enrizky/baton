@@ -1,3 +1,33 @@
+## 2026-12-09 v0.4.168 release and installed verification
+
+Pull request 1078 added the orchestration worker freshness fix and Tab thread
+cycling. CI run [48445483713](https://github.com/billy-enrizky/baton/actions/runs/48445483713)
+completed in 1 minute 27 seconds after its first job: `Verify` finished at
+1 minute 26 seconds, and `Test (lib-3)` was the tail at 1 minute 7 seconds.
+The library suite passed 2146 tests in the local run and core integration
+passed 104 tests. The new core integration test
+`orchestration_uses_a_newer_baton_from_path` proves that a newer `baton` on
+PATH is used instead of a stale running copy.
+
+Release run [48446280891](https://github.com/billy-enrizky/baton/actions/runs/48446280891)
+published v0.4.168 in 8 minutes 59 seconds: x86_64 macOS 6 minutes 51 seconds,
+Windows 5 minutes 7 seconds, arm64 macOS 4 minutes 33 seconds, and both Linux
+targets 3 minutes 52 to 53 seconds. The tap commit is `a13befb`.
+
+The curl installer and Homebrew both report
+`baton 0.4.168 (76744810deb1e21b95cf1745af4707ae96a40750)`, and the two
+installed binaries have the same SHA-256,
+`6a87e0e7bb11287c2d8888364d2041ff71b7475772e727bbf29ee539fa212e8e`.
+`brew test baton` passed. The installed PTY worker probe passed all four tab
+checks: mouse to the worker, mouse back to the orchestrator, Tab to the next
+worker, and Shift+Tab back to the orchestrator. The installed slash sweep
+passed all 67 commands with 0 missing and provenance true. The installed
+`/auth` API probe passed its picker, direct key, Vercel, Bedrock, Azure,
+third-party, and profile steps; the Codex subscription `/auth` probe ran
+`codex login` and wrote subscription mode. The docs build produced 22 pages,
+the Cloudflare deployment succeeded, and the live keyboard page returns 200
+with the Tab and Shift+Tab rows.
+
 ## 2026-12-09 trusted base fetch measurement
 
 The second `actions/checkout` for the trusted base tree is gone from Check,

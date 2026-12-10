@@ -4,6 +4,74 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.182 release and installed verification
+
+The settled orchestration report consumed every key, so Tab did nothing while the
+worker tabs already existed. `handle_orchestration_key` now handles Tab and
+BackTab before the close key: with two or more open tabs it clears the report and
+cycles the strip, and with one tab it keeps the report and names the missing
+second thread. The new `report_tab_probe.py` starts the real TUI with a scripted
+worker, runs `/orchestrate say ok`, waits for the settled report, and presses
+Tab. The installed v0.4.182 binary reached the worker in 110 ms, closed the
+report, and returned with Shift+Tab in 55 ms at
+`report-tab-probe-1796929224`. The three-worker probe at
+`orchestrate-worker-probe-1796929251` measured every Tab and Shift+Tab at 0 to
+5 ms and every tab click at 0 to 7 ms.
+
+Integration and shipping accepted a worker branch whose head had moved after
+the recorded worker commit. `moved_branch_reason` now resolves
+`refs/heads/<branch>` and compares it with the recorded commit. Both paths skip
+a moved task before any merge, push, or forge call. The test
+`a_moved_worker_branch_is_not_integrated_or_shipped` commits an extra change
+after the recorded review, proves integration merges nothing, and proves
+shipping neither pushes the branch nor calls the forge. The orchestration model
+adds `head_moved`, `MoveHead`, `MovedHeadNeverMerged`, and
+`MovedHeadNeverShipped`; the new unguarded variant fails the moved-head
+invariants.
+
+Pull request 1131 merged as `b22e4b6e`; CI run
+[48618773535](https://github.com/billy-enrizky/baton/actions/runs/48618773535)
+passed with lib-1 the tail at 1 minute 1 second. Pull request 1130 merged as
+`7ea20890`; CI run
+[48619589250](https://github.com/billy-enrizky/baton/actions/runs/48619589250)
+passed with lib-3 the tail at 1 minute 4 seconds. Release bump pull request 1132
+merged as `68d80138`; CI run
+[48620259266](https://github.com/billy-enrizky/baton/actions/runs/48620259266)
+passed with lib-3 and lib-4 the tail at 1 minute 9 seconds. The one-minute
+median target is still unmet.
+
+The local library suite passed 2,185 tests with four test threads. A first
+eight-thread run hit one unrelated TLS handshake failure; that test passed
+alone, and the four-thread rerun passed everything. Serve passed 19 tests.
+Format debt was 487, Clippy debt 57, and the orchestration-state machine passed
+6,140 distinct states with the moved-head mutant failing as intended. Doc
+links, 480 parity paths, the 22-page docs build, `thread-tabs-state-machine`,
+and `worker-tab-order-state-machine` passed.
+
+Release run [48620782859](https://github.com/billy-enrizky/baton/actions/runs/48620782859)
+published v0.4.182 in 9 minutes 10 seconds. macOS x86 took 5 minutes 48
+seconds, macOS arm64 took 6 minutes 56 seconds, Linux arm64 took 3 minutes 59
+seconds, Linux x86 took 4 minutes 42 seconds, and Windows took 8 minutes 20
+seconds. The tap commit is `d157b9c`.
+
+The curl installer and Homebrew both report
+`baton 0.4.182 (68d80138582977745d3374d7f8443c73107d7000)`. Both installed
+binaries have SHA-256
+`a013cd7e51febe1701a487d9e0ae31dbc1a968ce9f0587d1ed5805f51aade3bb`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `report-tab-probe-1796929224`: report seen, Tab reached the worker in 110 ms, the report closed, Shift+Tab returned in 55 ms.
+- `orchestrate-worker-probe-1796929251`: coordinator, three workers, picker, and deep dive passed; every Tab and Shift+Tab took 0 to 5 ms.
+- `tabs-probe-1796929224` and `tab-command-1796929251` passed every tab-strip and `/tab` check.
+- `role-pin-probe-1796929288`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://6e8688d5.baton-aux.pages.dev`. The cache-busted roles page returns 200
+with the moved-head wording, and the threads page returns 200 with the
+report-Tab wording.
+
 ## 2026-12-10 v0.4.181 release and installed verification
 
 The reviewer parser returned the first verdict line, so a contradictory answer

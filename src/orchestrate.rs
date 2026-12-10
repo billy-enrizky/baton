@@ -2656,14 +2656,11 @@ fn run_worker_inner(
     );
     // Give the parent the deep-dive handle before the worker process starts.
     // The child attaches to this thread with `-t`, so the id cannot change
-    // after a failure to start the harness.
-    // `exec -t` refuses an agent name, so an agent worker creates its own
-    // thread and the relay reports it as a WorkerThread row.
-    let precreated_thread_id = if builtin.is_some() {
-        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd)
-    } else {
-        None
-    };
+    // after a failure to start the harness. Configured agents use the same
+    // precreated thread; `exec -t` accepts an agent when the thread is already
+    // pinned to that agent.
+    let precreated_thread_id =
+        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd);
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         emit(
             progress,
@@ -7214,10 +7211,12 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(lines.get(provider_index + 1), Some(&"my-agent"));
         let model_index = lines.iter().position(|line| *line == "-m").unwrap();
         assert_eq!(lines.get(model_index + 1), Some(&"agent-model"));
-        assert!(
-            !lines.contains(&"-t"),
-            "an agent worker must not pre-create a thread: {args}"
-        );
+        let thread_index = lines
+            .iter()
+            .position(|line| *line == "-t")
+            .expect("an agent worker gets a pre-created thread");
+        let reserved = lines.get(thread_index + 1).expect("a thread id");
+        assert_eq!(report.tasks[0].thread_id.as_deref(), Some(*reserved));
     }
 
     #[test]
@@ -7987,8 +7986,8 @@ exit 1
                 format!("{{\"agents\": {agents}}}"),
             )
             .unwrap();
-            // A file store would let a builtin worker pre-create its thread;
-            // an agent worker must skip that and let exec create its own.
+            // A file store lets any worker pre-create its thread, including a
+            // configured agent that `exec -t` can now attach to.
             let _ = BatonStore::open(&home.path().join("baton.sqlite"));
         }
         let worker = worker_script(home.path(), "fake-worker", worker_body);

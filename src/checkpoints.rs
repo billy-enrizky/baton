@@ -17,9 +17,13 @@ pub fn checkpoint_start_ref(thread_id: &str, turn: i64) -> String {
     format!("refs/baton/checkpoints/{thread_id}/{turn}.start")
 }
 
+// Compare the objects Baton wrote, not a repository's replacement refs.
 fn git(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
     let mut command = Command::new("git");
-    command.args(args).current_dir(cwd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -35,7 +39,10 @@ fn git(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
 
 fn git_bytes(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
-    command.args(args).current_dir(cwd);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -54,6 +61,7 @@ fn git_with_input(cwd: &Path, args: &[&str], env: &[(&str, &str)], input: &[u8])
     command
         .args(args)
         .current_dir(cwd)
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -540,6 +548,37 @@ mod tests {
         .unwrap();
         let head_tree = git(root.path(), &["rev-parse", "HEAD^{tree}"], &[]).unwrap();
         assert_eq!(checkpoint_tree, head_tree);
+    }
+
+    #[test]
+    fn checkpoints_ignore_replacement_refs() {
+        let root = repo();
+        std::fs::write(root.path().join("app.txt"), "original\n").unwrap();
+        git(root.path(), &["add", "app.txt"], &[]).unwrap();
+        git(root.path(), &["commit", "-qm", "original"], &[]).unwrap();
+        let head = head(root.path());
+        let tree = git(root.path(), &["rev-parse", "HEAD^{tree}"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        let blob = git(root.path(), &["rev-parse", "HEAD:app.txt"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git(root.path(), &["replace", "-f", &tree, &blob], &[]).unwrap();
+
+        let state = worktree_state(root.path()).unwrap();
+        assert!(
+            state.clean,
+            "a replacement ref is not a working-tree change"
+        );
+        assert_eq!(state.head.as_deref(), Some(head.as_str()));
+
+        std::fs::write(root.path().join("app.txt"), "agent changed\n").unwrap();
+        let reference = capture_checkpoint(root.path(), "replacement", 1).unwrap();
+        let diff = diff_checkpoints(root.path(), &head, &reference).unwrap();
+        assert!(diff.contains("-original"), "{diff}");
+        assert!(diff.contains("+agent changed"), "{diff}");
     }
 
     #[test]

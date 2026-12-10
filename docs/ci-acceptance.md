@@ -1,11 +1,20 @@
+# Baton CI acceptance record
+
+Status of record: 2026-12-08. Sections dated before this status are historical.
+Where a historical section conflicts with this status, this status wins. Do not
+infer a current number from a historical table.
+
 ## 2026-12-10 v0.4.178 release and installed verification
 
 Clicking a worker row in the live orchestration panel now opens that worker.
-Pull request 1118 records each rendered worker row's line range and thread id,
+Pull request 1118 records each started worker row's line range and thread id,
 offsets it by the cached transcript length, and resolves a click through the
-same switch path as a tab. A closed worker tab falls back to
-`open_thread_by_id`. The new test
-`clicking_a_worker_row_switches_to_that_worker` covers the second row.
+same switch path as a tab. A queued worker has no thread id, so its row stays a
+status row and is not a click target. A closed worker tab falls back to
+`open_thread_by_id`. The tests
+`clicking_a_worker_row_switches_to_that_worker`,
+`a_queued_worker_row_is_not_a_click_target`, and
+`clicking_a_worker_row_reopens_a_closed_worker_tab` cover those paths.
 
 CI run [48566004758](https://github.com/billy-enrizky/baton/actions/runs/48566004758)
 passed in 1 minute 32 seconds with `Test (lib-1)` the tail at 1 minute 13
@@ -16,14 +25,17 @@ passed in 1 minute 19 seconds with `Test (lib-2)` the tail at 1 minute and
 `Test (lib-3)` at 57 seconds. Both runs are still above the one-minute median
 target.
 
-The library suite passed 2173 tests, all 19 `tests/serve.rs` integration tests
-passed, format debt was 487, Clippy debt 57, and doc links, parity paths, the
-22-page docs build, and both tab state gates passed.
+The local library suite passed 2173 tests. The four CI library shards
+reported 543, 544, 544, and 543 passing tests. All 19 `tests/serve.rs`
+integration tests passed locally. Local format debt was 487 and local Clippy
+debt was 57; the CI Check job reported Clippy debt 59 against its 59 ceiling.
+The `thread-tabs-state-machine` and `worker-tab-order-state-machine` gates
+passed, and local doc links, parity paths, and the 22-page docs build passed.
 
 Release run [48569705930](https://github.com/billy-enrizky/baton/actions/runs/48569705930)
 published v0.4.178 in 8 minutes 13 seconds. Windows took 7 minutes 46 seconds,
 macOS x86 6 minutes 42 seconds, macOS arm64 5 minutes 43 seconds, and the Linux
-targets 3 minutes 50 seconds to 4 minutes 4 seconds. The tap commit is
+targets 3 minutes 50 seconds to 4 minutes 6 seconds. The tap commit is
 `c01f219`.
 
 The curl installer and Homebrew both report
@@ -43,9 +55,9 @@ The docs deployment succeeded, and these cache-busted pages return 200 with the
 worker-row wording:
 
 ```sh
-curl -sSL 'https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=<value>'
-curl -sSL 'https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=<value>'
-curl -sSL 'https://baton.openbrowser.me/docs/reference/keyboard/?cb=<value>'
+for page in concepts/threads-and-turns concepts/roles-and-orchestration reference/keyboard; do
+  curl -fsS "https://baton.openbrowser.me/docs/$page/?cb=$RANDOM" | grep -q 'worker row'
+done
 ```
 
 ## 2026-12-10 v0.4.177 release and installed verification
@@ -272,12 +284,6 @@ installed binaries have the same SHA-256,
 teardowns, removed the folder, and wrote two `project.teardown` rows. The docs
 deployment succeeded, and the live data-and-privacy page shows the non-login
 shell wording.
-
-# Baton CI acceptance record
-
-Status of record: 2026-12-08. Sections dated before this status are historical.
-Where a historical section conflicts with this status, this status wins. Do not
-infer a current number from a historical table.
 
 ## 2026-12-10 v0.4.171 release and installed verification
 

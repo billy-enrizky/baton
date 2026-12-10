@@ -4,6 +4,58 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.190 release and installed verification
+
+Tab and Shift+Tab only cycled open thread tabs when the composer was empty, so a
+typed draft blocked the one-key switch from the orchestrator to worker 1, worker
+2, or worker 3. Plain Tab now cycles whenever the completion list is empty,
+Ctrl+Tab and Ctrl+Shift+Tab cycle while a completion list is open, and the
+running and orchestration hints name `tab switches threads`. Each draft stays
+with its own thread, so switching back restores the text.
+
+`tab_with_a_plain_draft_switches_tabs_and_keeps_it` proves the draft round trip,
+`control_tab_switches_even_while_a_suggestion_is_open` proves the completion
+path, and `composer_hint_names_tab_switching_when_a_second_tab_is_open` proves
+both hints. The new `.agents/skills/verify-baton/scripts/tab_draft_probe.py`
+drives the real TUI with a scripted harness, types a draft, switches to worker 1,
+and returns with Shift+Tab.
+
+Pull request 1158 merged as `88dfd5ec`; CI run
+[48673095370](https://github.com/billy-enrizky/baton/actions/runs/48673095370)
+passed with lib-1 the tail at 1 minute 20 seconds. Release bump pull request
+1159 merged as `6e0276fa`; CI run
+[48673927246](https://github.com/billy-enrizky/baton/actions/runs/48673927246)
+passed with lib-4 the tail at 1 minute 10 seconds.
+
+The local library suite passed 2,206 tests. The core integration suite passed
+109 tests and serve passed 19. Format debt was 486, Clippy debt 57, and the
+thread-tab, worker-tab-order, and orchestration gates passed. Doc links checked
+16 local links, parity paths checked 174 upstream paths and 481 Baton paths, and
+the docs build produced 22 pages.
+
+Release run [48674236328](https://github.com/billy-enrizky/baton/actions/runs/48674236328)
+published v0.4.190 in 8 minutes. macOS x86 took 6 minutes 19 seconds, macOS arm64
+took 6 minutes 28 seconds, Linux x86 took 4 minutes 3 seconds, Linux arm64 took
+2 minutes 58 seconds, and Windows took 8 minutes 3 seconds. The tap commit is
+`5f93f87`.
+
+The curl installer and Homebrew both report
+`baton 0.4.190 (6e0276faade5ee965dfaf53eb3a06101e4ea62ee)`. Both installed
+binaries have SHA-256
+`9d4ec80cd811953e60abf0ce62e94c39d94240479875a6cdcab830e35ded0282`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `tab-draft-probe-1796946456`: the installed binary typed a draft, reached worker 1 in 10 ms, returned with Shift+Tab in 0 ms, and restored the draft.
+- `orchestrate-worker-probe-1796946458`: three workers stayed in plan order, tab click max was 10 ms, Tab, Shift+Tab, and Alt max were 5 ms, and every switch stayed under the 100 ms budget.
+- `slash-probe-1796946458`: every slash command opened its picker or usage path and no command was rejected.
+
+The docs deployment succeeded with deployment
+`https://34b50ef0.baton-aux.pages.dev`. The cache-busted keyboard page returns
+200 and serves `a plain draft does not block the switch` and `Ctrl+Tab`; the
+landing page and the `/docs` redirect both return 200.
+
 ## 2026-12-10 v0.4.189 release and installed verification
 
 `baton exec -t <thread> -p <configured-agent>` was refused before the thread was

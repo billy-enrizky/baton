@@ -163,12 +163,13 @@ where
             index,
             command: command.clone(),
         });
-        let result = shell::run_with_shell_cancel(
+        let result = shell::run_with_shell_cancel_mode(
             shell_bin,
             run_dir,
             command,
             std::time::Duration::from_secs(crate::project_config::SETUP_TIMEOUT_SECS),
             cancel,
+            shell::ShellMode::NonLogin,
         )
         .unwrap_or_else(|error| ShellResult {
             command: crate::sanitize::sanitize_terminal_text(command).into_owned(),

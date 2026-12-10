@@ -15,7 +15,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `~/.baton/roles.json` and `~/.baton/roles/<role>.md` | Role models, hooks, and prompts |
 | `~/.baton/worktrees/` | Orchestration and thread worktrees |
 | `~/.baton/model-cache/` | The last full model list for each harness and named profile |
-| `baton.json` in a repository root | Shared worktree directories |
+| `baton.json` in a repository root | Worktree setup and teardown commands, and terminal defaults |
 
 `config.json` is written with owner-only permissions on Unix. `/auth` and `/settings` refuse a malformed file instead of replacing it, so a hand-edit error never deletes your keys.
 

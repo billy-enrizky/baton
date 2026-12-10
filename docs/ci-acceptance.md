@@ -4,6 +4,58 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.189 release and installed verification
+
+`baton exec -t <thread> -p <configured-agent>` was refused before the thread was
+resolved, with `agent <name> cannot switch an existing thread yet`. The refusal
+did not check that the existing thread was already pinned to that agent.
+Configured agent workers therefore skipped thread pre-creation and created a
+second thread later.
+
+The exec path now resolves the thread first and refuses an agent name only when
+`thread.provider_key` differs from the requested agent. `run_worker_inner`
+pre-creates the reserved thread for every provider, and the worker command still
+uses `-t <reserved-thread> -p <agent>`.
+
+`exec_attaches_a_configured_agent_thread` runs the real binary against a fake ACP
+server, runs an agent thread twice with `-t`, and asserts the same thread id and
+answer with no switch refusal.
+`a_configured_agent_runs_the_worker_command_under_its_own_name` now asserts
+`-t <reserved-thread>` and that the report records the reserved id.
+
+Pull request 1154 merged as `d89d7593`; CI run
+[48665619692](https://github.com/billy-enrizky/baton/actions/runs/48665619692)
+passed with lib-2 the tail at 1 minute 15 seconds. Release bump pull request 1155
+merged as `00a4fb27`; CI run
+[48666106324](https://github.com/billy-enrizky/baton/actions/runs/48666106324)
+passed with lib-4 the tail at 1 minute 18 seconds.
+
+The local library suite passed 2,203 tests. The core integration suite passed
+109 tests and serve passed 19. Format debt was 486, Clippy debt 57, and doc
+links, 480 parity paths, and the 22-page docs build passed.
+
+Release run [48666545586](https://github.com/billy-enrizky/baton/actions/runs/48666545586)
+published v0.4.189 in 9 minutes. macOS x86 took 3 minutes 52 seconds, macOS arm64
+took 6 minutes 17 seconds, Linux x86 took 4 minutes 7 seconds, Linux arm64 took
+2 minutes 52 seconds, and Windows took 8 minutes 20 seconds. The tap commit is
+`ff3bfe3`.
+
+The curl installer and Homebrew both report
+`baton 0.4.189 (00a4fb27f52f26080836d019b2b11c4d9eea682b)`. Both installed
+binaries have SHA-256
+`86720335abd1488a5a79edf7a22542a8d80803f1b4fc696d1a0bf7e7eabcce1f`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `agent-attach-1796943702`: the installed binary ran `my-agent` twice, the second with `-t`, and returned the same thread id and answer.
+- `background-review-probe-1796943710`: the background review approved in 6.6 seconds with the orchestrator active.
+- `role-pin-probe-1796943714`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://18d94b1d.baton-aux.pages.dev`. The cache-busted configuration page
+returns 200 with the configured-agent attach wording.
+
 ## 2026-12-10 v0.4.188 release and installed verification
 
 The parity ledger claimed that `baton exec -t` auto-reviews a worker follow-up

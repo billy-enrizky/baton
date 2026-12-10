@@ -325,7 +325,7 @@ fn help_all_text() -> String {
         .collect::<Vec<_>>()
         .join("\n");
     help.push_str(
-        "\n\nalt+1..alt+9: switch open thread tabs | shift+enter or alt+enter: newline | left/right/home/end: edit | up/down: history or scroll | esc: clear | drag transcript to copy",
+        "\n\ntab/shift+tab: cycle thread tabs | alt+1..alt+9: jump to a tab | shift+enter or alt+enter: newline | left/right/home/end: edit | up/down: history or scroll | esc: clear | drag transcript to copy",
     );
     help.push_str(
         "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
@@ -6094,6 +6094,29 @@ fn switch_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, index: 
     } else {
         load_thread_state(state, store, tab.thread);
     }
+}
+
+/// Moves to the next or previous open tab. The empty composer is the
+/// supervising surface, so Tab cycles there without taking a key away from
+/// slash or file completion. Drafts are stashed by the normal tab switch.
+fn cycle_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, offset: isize) {
+    let count = state.open_tabs.len();
+    if count < 2 {
+        return;
+    }
+    let Some(active) = state
+        .open_tabs
+        .iter()
+        .position(|tab| tab.id() == state.thread.id)
+    else {
+        return;
+    };
+    let target = if offset < 0 {
+        (active + count - 1) % count
+    } else {
+        (active + 1) % count
+    };
+    switch_open_tab(state, store, target);
 }
 
 fn persist_thread_context(state: &mut TuiState, thread_id: &str) {
@@ -18305,6 +18328,16 @@ fn handle_composer_key(
                 state.prompt_history_index = None;
                 state.notice = Some("composer cleared".into());
             }
+        }
+        KeyCode::Tab | KeyCode::BackTab
+            if state.input.is_empty()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            let backwards =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            cycle_open_tab(state, store, if backwards { -1 } else { 1 });
         }
         KeyCode::Char(character) => {
             if !key
@@ -68489,6 +68522,48 @@ exit 1
             }),
         );
         assert!(state.open_tabs.iter().any(|tab| tab.id() == worker.id));
+    }
+
+    #[test]
+    fn tab_cycles_between_the_orchestrator_and_worker_threads() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let orchestrator = state.thread.id.clone();
+        let worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 1".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        state.orchestration_pending = true;
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 1,
+                title: "worker 1".into(),
+                thread_id: worker.id.clone(),
+            }),
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, worker.id);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, orchestrator);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()),
+        );
+        assert_eq!(state.thread.id, worker.id);
     }
 
     #[test]

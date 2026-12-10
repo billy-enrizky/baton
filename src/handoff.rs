@@ -269,21 +269,44 @@ pub fn derive_title(text: &str) -> String {
     }
 }
 
+/// Reads the checked-out branch from the repository's `HEAD` file. Git writes
+/// either a direct `HEAD` for a normal checkout or a `.git` gitdir pointer for
+/// a linked worktree, so both forms resolve in one or two file reads without
+/// starting a process on the tab-switch path.
 pub fn git_branch_label(cwd: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(cwd)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    let git_dir = find_git_dir(cwd)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        let name = reference
+            .strip_prefix("refs/heads/")
+            .or_else(|| reference.strip_prefix("refs/"))
+            .unwrap_or(reference);
+        return (!name.is_empty()).then(|| name.to_string());
     }
-    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if branch.is_empty() {
-        None
-    } else {
-        Some(branch)
+    (!head.is_empty()).then(|| "HEAD".to_string())
+}
+
+fn find_git_dir(cwd: &Path) -> Option<std::path::PathBuf> {
+    for ancestor in cwd.ancestors() {
+        let marker = ancestor.join(".git");
+        match std::fs::metadata(&marker) {
+            Ok(metadata) if metadata.is_dir() => return Some(marker),
+            Ok(metadata) if metadata.is_file() => {
+                let contents = std::fs::read_to_string(&marker).ok()?;
+                let target = contents.trim().strip_prefix("gitdir:")?.trim();
+                let path = Path::new(target);
+                return Some(if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    ancestor.join(path)
+                });
+            }
+            _ => {}
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -371,6 +394,41 @@ mod tests {
             "{}",
             preview.payload
         );
+    }
+
+    #[test]
+    fn a_branch_label_comes_from_the_head_file() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/direct-read\n").unwrap();
+        assert_eq!(git_branch_label(&repo).as_deref(), Some("direct-read"));
+        let nested = repo.join("a/b");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert_eq!(git_branch_label(&nested).as_deref(), Some("direct-read"));
+        std::fs::write(
+            repo.join(".git/HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(git_branch_label(&repo).as_deref(), Some("HEAD"));
+        assert!(git_branch_label(home.path()).is_none());
+    }
+
+    #[test]
+    fn a_linked_worktree_branch_label_comes_from_its_gitdir_pointer() {
+        let home = tempfile::tempdir().unwrap();
+        let git_dir = home.path().join("main/.git/worktrees/one");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let worktree = home.path().join("one");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/one\n").unwrap();
+        assert_eq!(git_branch_label(&worktree).as_deref(), Some("feature/one"));
     }
 
     #[test]

@@ -1732,19 +1732,70 @@ struct CustomCommand {
     label: Option<String>,
 }
 
-/// The banner plus the stored history, rebuilt only when an input changes.
-/// History is append-only in the product, so its length and last id identify
-/// the content without scanning every message each frame.
-#[derive(Default)]
-struct TranscriptCache {
-    key: Option<TranscriptCacheKey>,
+/// One thread's rendered banner and stored history. History is append-only in
+/// the product, so its length and last id identify the content without scanning
+/// every message each frame.
+struct CachedTranscript {
+    key: TranscriptCacheKey,
     static_len: usize,
     lines: Vec<Line<'static>>,
     /// Message id to the first rendered line of that message in `lines`.
     message_lines: Vec<(i64, usize)>,
     plain: std::rc::Rc<Vec<String>>,
+}
+
+/// The active transcript plus a small set of inactive threads. Alternating
+/// between an orchestrator and its workers must not rebuild every transcript
+/// on every switch.
+#[derive(Default)]
+struct TranscriptCache {
+    current: Option<CachedTranscript>,
+    inactive: Vec<CachedTranscript>,
     #[cfg(test)]
     rebuilds: u32,
+}
+
+const MAX_INACTIVE_TRANSCRIPTS: usize = 8;
+
+impl TranscriptCache {
+    fn activate(&mut self, key: &TranscriptCacheKey) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|cached| &cached.key == key)
+        {
+            return true;
+        }
+        let Some(index) = self.inactive.iter().position(|cached| &cached.key == key) else {
+            return false;
+        };
+        let cached = self.inactive.remove(index);
+        if let Some(previous) = self.current.replace(cached) {
+            self.remember(previous);
+        }
+        true
+    }
+
+    fn replace_current(&mut self, cached: CachedTranscript) {
+        self.inactive
+            .retain(|entry| entry.key.thread_id != cached.key.thread_id);
+        if let Some(previous) = self.current.replace(cached) {
+            self.remember(previous);
+        }
+    }
+
+    fn remember(&mut self, cached: CachedTranscript) {
+        self.inactive
+            .retain(|entry| entry.key.thread_id != cached.key.thread_id);
+        self.inactive.push(cached);
+        if self.inactive.len() > MAX_INACTIVE_TRANSCRIPTS {
+            self.inactive.remove(0);
+        }
+    }
+
+    fn current(&self) -> Option<&CachedTranscript> {
+        self.current.as_ref()
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -27193,11 +27244,13 @@ fn draw_find_picker(
 fn scroll_offset_for_message(state: &TuiState, message_id: i64) -> usize {
     let line = {
         let cache = state.transcript_cache.borrow();
-        cache
-            .message_lines
-            .iter()
-            .find(|(id, _)| *id == message_id)
-            .map(|(_, line)| *line)
+        cache.current().and_then(|cached| {
+            cached
+                .message_lines
+                .iter()
+                .find(|(id, _)| *id == message_id)
+                .map(|(_, line)| *line)
+        })
     };
     let Some(line) = line else {
         return state.scroll_offset;
@@ -27237,13 +27290,16 @@ fn transcript_view_message(state: &TuiState) -> Option<i64> {
         start
     };
     let cache = state.transcript_cache.borrow();
-    cache
+    let Some(cached) = cache.current() else {
+        return None;
+    };
+    cached
         .message_lines
         .iter()
         .rev()
         .find(|(_, line)| *line <= content_start)
         .map(|(id, _)| *id)
-        .or_else(|| cache.message_lines.first().map(|(id, _)| *id))
+        .or_else(|| cached.message_lines.first().map(|(id, _)| *id))
 }
 
 fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
@@ -33287,19 +33343,27 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
 
     let (static_plain, static_len, total, visible, content_start, scroll_offset) = {
         let mut cache = state.transcript_cache.borrow_mut();
-        if cache.key.as_ref() != Some(&key) {
+        if !cache.activate(&key) {
             let (lines, message_lines) = state.transcript_static_lines(&banner, width);
-            cache.lines = lines;
-            cache.message_lines = message_lines;
-            cache.static_len = cache.lines.len();
-            cache.plain = std::rc::Rc::new(cache.lines.iter().map(line_plain_text).collect());
-            cache.key = Some(key);
+            let plain = std::rc::Rc::new(lines.iter().map(line_plain_text).collect());
+            let static_len = lines.len();
+            cache.replace_current(CachedTranscript {
+                key,
+                static_len,
+                lines,
+                message_lines,
+                plain,
+            });
             #[cfg(test)]
             {
                 cache.rebuilds = cache.rebuilds.wrapping_add(1);
             }
         }
-        let static_len = cache.static_len;
+        let cached = cache
+            .current()
+            .expect("the active transcript was just checked or built");
+        let static_plain = cached.plain.clone();
+        let static_len = cached.static_len;
         let total = static_len + live.len();
         let viewport = area.height as usize;
         state.transcript_viewport.set(viewport);
@@ -33330,7 +33394,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         };
         let line_at = |index: usize| -> &Line<'static> {
             if index < static_len {
-                &cache.lines[index]
+                &cached.lines[index]
             } else {
                 &live[index - static_len]
             }
@@ -33371,7 +33435,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             }
         }
         (
-            std::rc::Rc::clone(&cache.plain),
+            static_plain,
             static_len,
             total,
             visible,
@@ -38985,6 +39049,44 @@ mod tests {
             state.transcript_cache.borrow().rebuilds,
             builds + 3,
             "a banner change rebuilt the cache"
+        );
+    }
+
+    #[test]
+    fn switching_back_to_a_thread_reuses_its_rendered_transcript() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        store
+            .lock()
+            .unwrap()
+            .add_message(&first, 1, "user", None, None, "first message")
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .add_message(&second, 1, "user", None, None, "second message")
+            .unwrap();
+
+        open_thread_by_id(&mut state, &store, &first);
+        let _ = render_state(&state, 100, 30);
+        let builds = state.transcript_cache.borrow().rebuilds;
+        assert_eq!(builds, 1, "the first thread was rendered once");
+
+        open_thread_by_id(&mut state, &store, &second);
+        let _ = render_state(&state, 100, 30);
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds + 1,
+            "the second thread was rendered once"
+        );
+
+        open_thread_by_id(&mut state, &store, &first);
+        let _ = render_state(&state, 100, 30);
+        assert_eq!(
+            state.transcript_cache.borrow().rebuilds,
+            builds + 1,
+            "returning to the first thread reused its rendered transcript"
         );
     }
 
@@ -68954,6 +69056,17 @@ exit 1
                 current_model: None,
             })
             .unwrap();
+        let second_worker = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker 2".into(),
+                cwd: state.thread.cwd.clone(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
         state.orchestration_pending = true;
         apply_orchestration_event(
             &mut state,
@@ -68964,12 +69077,30 @@ exit 1
                 thread_id: worker.id.clone(),
             }),
         );
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::WorkerThread {
+                index: 2,
+                title: "worker 2".into(),
+                thread_id: second_worker.id.clone(),
+            }),
+        );
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
         assert_eq!(state.thread.id, worker.id);
         handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, second_worker.id);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
         assert_eq!(state.thread.id, orchestrator);
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::empty()),
+        );
+        assert_eq!(state.thread.id, second_worker.id);
         handle_key(
             &mut state,
             &store,

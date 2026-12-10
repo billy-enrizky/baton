@@ -4,6 +4,57 @@ Status of record: 2026-12-08. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.179 release and installed verification
+
+A Goldfish review of the tab surface found that `/tab close` removed the tab
+but left its id in stashed pane layouts. A later switch could restore a closed
+thread as a secondary pane and leave a blank split. Pull request 1121 adds
+`forget_tab_layout`, which removes the tab, clears every layout reference, and
+clears the active pair when the closed thread is active or is the active
+secondary. The new test `closing_a_tab_clears_a_secondary_pane_that_named_it`
+covers the `/tab` path. The review also added queued-worker-row,
+closed-worker-tab, other-directory terminal, and two close-guard tests, and
+corrected the tab parity and v0.4.178 acceptance text.
+
+CI run [48581409700](https://github.com/billy-enrizky/baton/actions/runs/48581409700)
+passed in 1 minute 30 seconds with `Test (lib-2)` the tail at 1 minute 13
+seconds. Pull request 1121 merged as `cd0936c5`. Pull request 1122 bumped the
+package and merged as `68989ba4`; CI run
+[48581938194](https://github.com/billy-enrizky/baton/actions/runs/48581938194)
+passed in 1 minute 33 seconds with `Test (lib-1)` the tail at 1 minute 16
+seconds. Both runs remain above the one-minute median target.
+
+The local library suite passed 2177 tests and all 19 `tests/serve.rs`
+integration tests. Local format debt was 487 and local Clippy debt was 57.
+Doc links, parity paths with 480 Baton paths, and the 22-page docs build passed.
+The `pane-focus-state-machine`, `thread-tabs-state-machine`, and
+`worker-tab-order-state-machine` gates passed.
+
+Release run [48582395663](https://github.com/billy-enrizky/baton/actions/runs/48582395663)
+published v0.4.179 in 8 minutes 26 seconds. Windows took 7 minutes 59 seconds,
+macOS x86 5 minutes 22 seconds, macOS arm64 6 minutes 40 seconds, and the Linux
+targets 4 minutes 4 seconds and 4 minutes 7 seconds. The tap commit is
+`2416caa`.
+
+The curl installer and Homebrew both report
+`baton 0.4.179 (68989ba4764f3c586cc9dba11861c024c7a96668)`, and the three
+binaries have the same SHA-256,
+`1e3f5d129c6c289a7fb392846d68982f09690570c96672fcd68a77174bb13d0c`;
+`brew test baton` passed.
+
+The installed extended `pane_probe.py` passed at
+`pane-probe-1796917681`; it closes two tabs with panes and confirms the
+remaining thread returns without a self-pair. The installed `/tab` probe passed
+all eight checks at `tab-command-1796917767`, and the installed slash probe
+passed with provenance true at `slash-probe-1796917816`.
+
+The docs deployment succeeded, and the cache-busted threads page returns 200
+with the closed-tab pane wording:
+
+```sh
+curl -fsS "https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=$RANDOM" | grep -q 'Closing a tab drops it'
+```
+
 ## 2026-12-10 v0.4.178 release and installed verification
 
 Clicking a worker row in the live orchestration panel now opens that worker.

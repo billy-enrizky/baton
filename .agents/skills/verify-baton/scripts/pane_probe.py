@@ -444,6 +444,36 @@ def main() -> int:
         ):
             raise RuntimeError("ctrl+g did not close the nested terminal")
 
+        # Close the third tab while its pane names the first thread. The next
+        # tab restores its own pane. Close that tab too: the first thread
+        # becomes active and must not inherit itself as a secondary pane.
+        os.write(master, b"/tab close\r")
+        if not wait_for_screen(
+            master, "closed third", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("/tab close did not close the third tab")
+        if not wait_for_screen(
+            master,
+            "pane 1alpha prompt",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("the second tab did not restore its own pane")
+        os.write(master, b"/tab close\r")
+        if not wait_for_screen(
+            master, "closed second", args.timeout, args.width, args.height, transcript
+        ):
+            raise RuntimeError("/tab close did not close the second tab")
+        pump(master, 0.5, transcript)
+        closed_text = screen_text(args.width, args.height, transcript)
+        if "pane 1alpha prompt" in closed_text:
+            raise RuntimeError("closing the second tab left a self-pair pane")
+        if "reply one" not in closed_text:
+            raise RuntimeError("the first tab did not come back after both closes")
+        (evidence / "close-pair-screen.txt").write_text(closed_text + "\n")
+
         os.write(master, b"\x03")
         pump(master, 0.2, transcript)
         os.write(master, b"\x03")

@@ -329,6 +329,9 @@ fn help_all_text() -> String {
         "\n\ntab/shift+tab: cycle thread tabs | alt+1..alt+9: jump to a tab | shift+enter or alt+enter: newline | left/right/home/end: edit | up/down: history or scroll | esc: clear | drag transcript to copy",
     );
     help.push_str(
+        "\nctrl+tab / ctrl+shift+tab: cycle tabs while a completion list is open | tab also cycles from a draft",
+    );
+    help.push_str(
         "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
     );
     help
@@ -18616,6 +18619,15 @@ fn handle_composer_key(
             _ => {}
         }
     }
+    if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if state.open_tabs.len() < 2 {
+            state.notice = Some("open another thread to switch tabs".into());
+        } else {
+            let backwards = key.modifiers.contains(KeyModifiers::SHIFT);
+            cycle_open_tab(state, store, if backwards { -1 } else { 1 });
+        }
+        return;
+    }
     let suggestions = suggestions_for(state);
     let clamped = state
         .suggestion_index
@@ -18817,10 +18829,9 @@ fn handle_composer_key(
             }
         }
         KeyCode::Tab | KeyCode::BackTab
-            if state.input.is_empty()
-                && !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
         {
             let backwards =
                 key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
@@ -34788,6 +34799,15 @@ fn draw_code_confirm(frame: &mut ratatui::Frame, area: Rect, turn: i64) {
 /// answer is not the default submit, so the composer stays quiet when idle.
 const CONTEXT_WARN_PERCENT: f64 = 80.0;
 
+/// A one-key shortcut is only worth advertising when there is a second tab.
+fn tab_switch_hint(state: &TuiState) -> &'static str {
+    if state.open_tabs.len() > 1 {
+        " | tab switches threads"
+    } else {
+        ""
+    }
+}
+
 fn context_warning(state: &TuiState) -> Option<String> {
     let window = *state.context_windows.get(&state.thread.id)?;
     if window <= 0 {
@@ -34815,14 +34835,20 @@ fn composer_hint(state: &TuiState) -> Option<String> {
     if background_needs_input(&state.background_tasks) {
         Some("a background task needs you | /status for details".to_string())
     } else if state.running {
-        Some("enter steers the live turn | esc interrupts | shift+enter adds a newline".to_string())
+        Some(format!(
+            "enter steers the live turn | esc interrupts{} | shift+enter adds a newline",
+            tab_switch_hint(state)
+        ))
     } else if !state.background_tasks.is_empty() {
         Some(format!(
             "{} background task(s) running | /status for details",
             state.background_tasks.len()
         ))
     } else if state.orchestration_pending {
-        Some("orchestration running | enter queues your message for after the run".to_string())
+        Some(format!(
+            "orchestration running | enter queues your message for after the run{}",
+            tab_switch_hint(state)
+        ))
     } else if !state.queued_messages.is_empty() {
         Some(format!(
             "enter sends the next queued message ({} waiting) | shift+enter adds a newline",
@@ -62091,6 +62117,7 @@ exit 1
         for (name, _) in SLASH_COMMANDS {
             assert!(text.contains(name), "missing {name} from /help all");
         }
+        assert!(text.contains("ctrl+tab"), "{text}");
         assert!(text.contains("paste a multi-line prompt"), "{text}");
         assert!(text.contains("typing during a turn steers it"), "{text}");
         assert!(
@@ -66721,6 +66748,56 @@ exit 1
         );
         assert_eq!(state.thread.id, second);
         assert_eq!(state.input, "draft two");
+    }
+
+    #[test]
+    fn tab_with_a_plain_draft_switches_tabs_and_keeps_it() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.set_input("draft one".into());
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, second, "a draft must not block a switch");
+        assert_eq!(state.input, "");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.input, "draft one", "the draft follows its tab");
+    }
+
+    #[test]
+    fn control_tab_switches_even_while_a_suggestion_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/".to_string();
+        assert!(!suggestions_for(&state).is_empty());
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Tab, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.thread.id, second);
+    }
+
+    #[test]
+    fn composer_hint_names_tab_switching_when_a_second_tab_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, _first, _second) = two_thread_state(home.path(), &store);
+        state.running = true;
+        assert!(composer_hint(&state)
+            .unwrap_or_default()
+            .contains("tab switches threads"));
+        state.running = false;
+        state.orchestration_pending = true;
+        assert!(composer_hint(&state)
+            .unwrap_or_default()
+            .contains("tab switches threads"));
     }
 
     #[test]

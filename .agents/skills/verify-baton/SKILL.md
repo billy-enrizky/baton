@@ -115,6 +115,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Codex plan and `/plan` overlay | `scripts/plan_probe.py` | zero, fake Codex app-server |
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
 | Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py` | zero, fake hosts and temporary sockets |
+| Remote queue list and single-item delete | `scripts/remote_queue_delete_probe.py` | zero, real `baton serve`, real `baton attach`, isolated home and SQLite seed |
 | MCP keychain token | `scripts/mcp_keychain_probe.py` | zero, fake `security` command; starts `baton mcp --http --token-keychain`, checks readiness, initialize with the stored token, 401 with a wrong token, and a clean exit |
 | MCP HTTPS, scopes, and token reload | `scripts/mcp_https_probe.py`, `scripts/mcp_scope_probe.py`, `scripts/mcp_token_reload_probe.py`, `scripts/scoped_read_probe.py` | zero, local TLS server and temporary tokens; the HTTPS probe also opens `GET /mcp` and checks the SSE status, content type, and connected frame |
 | MCP orchestration start | `scripts/mcp_orchestration_start_probe.py` | one small Codex ICA turn with `--require-live` |

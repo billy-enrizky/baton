@@ -47,3 +47,4 @@ A second action picker per item would add a level for four actions that fit in t
 - `tests/serve.rs::attach_deletes_a_queued_follow_up_over_the_socket`
 - `tests/serve.rs::serve_stdin_pair_and_attach_use_the_socket`
 - `remote-queue-delete-state-machine` with five mutants
+- `remote_queue_delete_probe.py` against the installed binary

@@ -654,15 +654,19 @@ struct SkillChoice {
     global_root: Option<std::path::PathBuf>,
 }
 
-fn skills_project_root(state: &TuiState) -> String {
-    if let Some(root) = &state.thread.project_root {
+fn thread_project_root(thread: &ThreadRow) -> String {
+    if let Some(root) = &thread.project_root {
         return root.clone();
     }
-    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let cwd = std::path::PathBuf::from(&thread.cwd);
     crate::worktree::project_identity_root(&cwd)
         .unwrap_or(cwd)
         .to_string_lossy()
         .to_string()
+}
+
+fn skills_project_root(state: &TuiState) -> String {
+    thread_project_root(&state.thread)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36332,11 +36336,11 @@ impl TuiState {
         goal: Option<String>,
         paused: bool,
     ) {
-        let cwd = self.thread.cwd.clone();
+        let project = thread_project_root(&self.thread);
         self.set_goal_state(store, goal.clone(), paused);
         let guard = store.lock().unwrap();
         for tab in &mut self.open_tabs {
-            if tab.thread.id == self.thread.id || tab.thread.cwd != cwd {
+            if tab.thread.id == self.thread.id || thread_project_root(&tab.thread) != project {
                 continue;
             }
             tab.thread.goal = goal.clone();
@@ -48736,6 +48740,94 @@ JSON
             assert_eq!(tab.thread.goal.as_deref(), Some("ship the project"));
             assert!(!tab.thread.goal_paused);
         }
+    }
+
+    #[test]
+    fn goal_reaches_a_linked_worktree_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.email", "test@test"]);
+        git(repo.path(), &["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("README.md"), "base\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+        let worktree = repo.path().join("worker");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "worker",
+                &worktree.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let main_thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "main".into(),
+                cwd: repo.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let worker_thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "worker".into(),
+                cwd: worktree.to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        open_thread_by_id(&mut state, &store, &main_thread.id);
+        open_thread_by_id(&mut state, &store, &worker_thread.id);
+        open_thread_by_id(&mut state, &store, &main_thread.id);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/goal ship across worktrees");
+        for id in [&main_thread.id, &worker_thread.id] {
+            let row = store.lock().unwrap().get_thread(id).unwrap().unwrap();
+            assert_eq!(row.goal.as_deref(), Some("ship across worktrees"), "{id}");
+        }
+        let main_row = store
+            .lock()
+            .unwrap()
+            .get_thread(&main_thread.id)
+            .unwrap()
+            .unwrap();
+        let worker_row = store
+            .lock()
+            .unwrap()
+            .get_thread(&worker_thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            thread_project_root(&main_row),
+            thread_project_root(&worker_row)
+        );
     }
 
     #[test]

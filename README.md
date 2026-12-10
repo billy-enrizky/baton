@@ -846,6 +846,8 @@ The socket request writes a `turn.submit_request` audit row named by the grant b
 
 `--approvals` lists pending approval requests. Add `--thread <id>` to filter the list. `--respond <request> --choice <choice>` answers one with the `approve` scope and writes an `approval.decide` row named by the grant. A wrong or already answered request answers `not_found`. A repeated key returns the stored answer with `replayed` set.
 
+`--queue` lists one thread's durable queued follow-ups with a stable id for each. `--delete-queue <queue-id>` removes exactly that row with the `operate` scope, writes a `queue.delete` audit row in the same transaction, and returns the stored result on an idempotency-key retry. A read grant can list the queue but cannot delete from it.
+
 `--questions` lists pending question requests. `--answer <request> --answers '<json>'` answers one with the `approve` scope. Prefix a value with `@` to read a file. A file may be UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM, so a PowerShell 5.1 export works without conversion. The JSON object maps each prompt id to a string or an array of strings. A question answer writes a `question.answer` row named by the grant and records option labels and counts only, never custom text.
 
 The local socket and attach are available on macOS and Linux. Windows uses `baton serve --stdio`.
@@ -905,6 +907,8 @@ baton ps [--json]
 baton serve [--stdio | --socket <path>]  # claim the store and serve the pipe or socket
 # in the host terminal: pair [--label <name>] [--scope <s>]... [--ceiling <mode>] [--project <path>]... [--expires-days N]
 baton attach --url <url> [--json] [--threads]  # read a paired host's status or thread list
+baton attach --url <url> --thread <id> --queue [--json]
+baton attach --url <url> --thread <id> --delete-queue <id> [--idempotency-key <key>] [--json]
 baton host start [--json]           # detached host that survives the terminal
 baton host status [--json]          # verified claim, pid, socket, and log
 baton host stop [--json]            # signal the verified host and wait

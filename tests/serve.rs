@@ -1464,6 +1464,95 @@ fn attach_lists_pending_questions_over_the_socket() {
 
 #[cfg(unix)]
 #[test]
+fn attach_lists_a_queue_over_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let url = format!(
+        "baton://local#grant=00000000-0000-4000-8000-000000000000&secret={}",
+        "a".repeat(64)
+    );
+    let response = serde_json::json!({
+        "v": baton::serve::PROTOCOL_VERSION,
+        "kind": "response",
+        "id": 10,
+        "ok": true,
+        "result": {
+            "thread_id": "thread",
+            "count": 2,
+            "queue": [
+                {"id": 7, "text": "first"},
+                {"id": 9, "text": "second"}
+            ]
+        }
+    });
+    let host = fake_attach_host(home.path(), response);
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach", "--url", &url, "--thread", "thread", "--queue", "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let request = host.join().unwrap();
+    assert_eq!(request["command"], "queue");
+    assert_eq!(request["args"]["thread"], "thread");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["count"], 2);
+    assert_eq!(value["queue"][1]["id"], 9);
+    assert_eq!(value["queue"][1]["text"], "second");
+}
+
+#[cfg(unix)]
+#[test]
+fn attach_deletes_a_queued_follow_up_over_the_socket() {
+    let home = tempfile::tempdir().unwrap();
+    let url = format!(
+        "baton://local#grant=00000000-0000-4000-8000-000000000000&secret={}",
+        "a".repeat(64)
+    );
+    let response = serde_json::json!({
+        "v": baton::serve::PROTOCOL_VERSION,
+        "kind": "response",
+        "id": 11,
+        "ok": true,
+        "result": {
+            "thread_id": "thread",
+            "queue_id": 7,
+            "deleted": true,
+            "replayed": false
+        }
+    });
+    let host = fake_attach_host(home.path(), response);
+    let output = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach",
+            "--url",
+            &url,
+            "--thread",
+            "thread",
+            "--delete-queue",
+            "7",
+            "--idempotency-key",
+            "queue-delete-1",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let request = host.join().unwrap();
+    assert_eq!(request["command"], "queue-delete");
+    assert_eq!(request["args"]["thread"], "thread");
+    assert_eq!(request["args"]["id"], 7);
+    assert_eq!(request["args"]["idempotency_key"], "queue-delete-1");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["queue_id"], 7);
+    assert_eq!(value["deleted"], true);
+    assert_eq!(value["replayed"], false);
+}
+
+#[cfg(unix)]
+#[test]
 fn attach_answers_a_question_over_the_socket() {
     let home = tempfile::tempdir().unwrap();
     let url = format!(
@@ -1680,6 +1769,8 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
                 "second message",
             )
             .unwrap();
+        store.enqueue_message(&thread.id, "queued first").unwrap();
+        store.enqueue_message(&thread.id, "queued second").unwrap();
         (thread.id, first, second)
     };
     let mut child = ChildGuard(
@@ -1731,7 +1822,11 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
     }
     assert!(ready, "serve did not report readiness: {output}");
 
-    writeln!(stdin, "pair --label test-socket --scope read").unwrap();
+    writeln!(
+        stdin,
+        "pair --label test-socket --scope read --scope operate"
+    )
+    .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut url = String::new();
     while Instant::now() < deadline {
@@ -1815,6 +1910,107 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
         attached_text_out.contains("threads: 1"),
         "{attached_text_out}"
     );
+
+    let queue = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach",
+            "--url",
+            &url,
+            "--thread",
+            &seeded_thread,
+            "--queue",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(queue.status.success(), "{queue:?}");
+    let queue: serde_json::Value = serde_json::from_slice(&queue.stdout).unwrap();
+    assert_eq!(queue["count"], 2);
+    assert_eq!(queue["queue"][1]["text"], "queued second");
+    let queue_id = queue["queue"][1]["id"].as_i64().expect("queue id");
+
+    let deleted = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach",
+            "--url",
+            &url,
+            "--thread",
+            &seeded_thread,
+            "--delete-queue",
+            &queue_id.to_string(),
+            "--idempotency-key",
+            "remote-queue-delete-1",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(deleted.status.success(), "{deleted:?}");
+    let deleted: serde_json::Value = serde_json::from_slice(&deleted.stdout).unwrap();
+    assert_eq!(deleted["queue_id"], queue_id);
+    assert_eq!(deleted["deleted"], true);
+    assert_eq!(deleted["replayed"], false);
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach",
+            "--url",
+            &url,
+            "--thread",
+            &seeded_thread,
+            "--delete-queue",
+            &queue_id.to_string(),
+            "--idempotency-key",
+            "remote-queue-delete-1",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let replay: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_eq!(replay["replayed"], true);
+
+    let queue = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "attach",
+            "--url",
+            &url,
+            "--thread",
+            &seeded_thread,
+            "--queue",
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(queue.status.success(), "{queue:?}");
+    let queue: serde_json::Value = serde_json::from_slice(&queue.stdout).unwrap();
+    assert_eq!(queue["count"], 1);
+    assert_eq!(queue["queue"][0]["text"], "queued first");
+    let audit = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["audit", "list", "--json", "--limit", "20"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(audit.status.success(), "{audit:?}");
+    let audit: serde_json::Value = serde_json::from_slice(&audit.stdout).unwrap();
+    let events = audit["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["action"] == "queue.delete")
+            .count(),
+        1,
+        "the replay writes no second queue.delete row"
+    );
+    assert!(events.iter().any(|event| {
+        event["action"] == "queue.delete"
+            && event["actor"] == grant_id
+            && event["target"] == seeded_thread
+            && event["scope"] == "operate"
+    }));
 
     let page = Command::new(env!("CARGO_BIN_EXE_baton"))
         .args([
@@ -2003,8 +2199,9 @@ fn serve_stdin_pair_and_attach_use_the_socket() {
         "{expiry}"
     );
     let events = store.list_audit_events(10).unwrap();
-    assert_eq!(events.len(), 3, "{events:?}");
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(events[0].action, "grant.renew");
     assert_eq!(events[1].action, "grant.renew");
-    assert_eq!(events[2].action, "grant.mint");
+    assert_eq!(events[2].action, "queue.delete");
+    assert_eq!(events[3].action, "grant.mint");
 }

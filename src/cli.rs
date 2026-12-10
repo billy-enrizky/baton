@@ -171,7 +171,7 @@ pub enum Commands {
     /// Connect to a paired host and print its status
     #[command(group(
         clap::ArgGroup::new("mutation")
-            .args(["submit", "respond", "answer"])
+            .args(["submit", "respond", "answer", "delete_queue"])
             .multiple(true)
     ))]
     Attach {
@@ -249,6 +249,43 @@ pub enum Commands {
         /// JSON object mapping prompt ids to a string or array of strings
         #[arg(long, value_name = "JSON", requires = "answer")]
         answers: Option<String>,
+        /// List the thread's durable queued follow-ups
+        #[arg(
+            long,
+            requires = "thread",
+            conflicts_with_all = [
+                "threads",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "delete_queue",
+                "after"
+            ]
+        )]
+        queue: bool,
+        /// Delete one queued follow-up by its stable id
+        #[arg(
+            long,
+            value_name = "ID",
+            requires = "thread",
+            conflicts_with_all = [
+                "threads",
+                "submit",
+                "messages",
+                "follow",
+                "approvals",
+                "respond",
+                "questions",
+                "answer",
+                "queue",
+                "after"
+            ]
+        )]
+        delete_queue: Option<i64>,
         /// Retry one failed or unverified turn through the host engine
         #[arg(
             long,
@@ -2089,6 +2126,8 @@ mod tests {
                 questions: false,
                 answer: None,
                 answers: None,
+                queue: false,
+                delete_queue: None,
                 idempotency_key: None,
             }) => assert!(url.starts_with("baton://local#")),
             _ => panic!("expected attach"),
@@ -2247,6 +2286,76 @@ mod tests {
             "question-1",
         ]);
         assert!(missing_answers.is_err(), "--answer needs --answers");
+        let cli = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--thread",
+            "thread",
+            "--queue",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Attach {
+                queue: true,
+                delete_queue: None,
+                thread: Some(thread),
+                ..
+            }) => assert_eq!(thread, "thread"),
+            _ => panic!("expected a queue listing"),
+        }
+        let cli = Cli::try_parse_from([
+            "baton",
+            "attach",
+            "--url",
+            "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+            "--thread",
+            "thread",
+            "--delete-queue",
+            "7",
+            "--idempotency-key",
+            "queue-key",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Attach {
+                queue: false,
+                delete_queue: Some(queue_id),
+                idempotency_key: Some(key),
+                ..
+            }) => {
+                assert_eq!(queue_id, 7);
+                assert_eq!(key, "queue-key");
+            }
+            _ => panic!("expected a queue delete"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "baton",
+                "attach",
+                "--url",
+                "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+                "--queue",
+            ])
+            .is_err(),
+            "--queue needs --thread"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "baton",
+                "attach",
+                "--url",
+                "baton://local#grant=00000000-0000-4000-8000-000000000000&secret=secret",
+                "--thread",
+                "thread",
+                "--queue",
+                "--delete-queue",
+                "7",
+            ])
+            .is_err(),
+            "a queue listing and delete cannot mix"
+        );
         let key_without_mutation = Cli::try_parse_from([
             "baton",
             "attach",

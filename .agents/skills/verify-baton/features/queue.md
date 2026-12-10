@@ -6,6 +6,7 @@
 - Enter sends the selected item now, `e` hands an `/queue edit <n> ` command to the composer, `d` deletes the selected item, and `c` twice clears the queue.
 - Ctrl+Up and Ctrl+Down reorder the selected item and persist the new order.
 - `/queue send <n>`, `/queue edit <n> <text>`, `/queue move <from> <to>`, and `/queue clear` remain for scripts and exact commands.
+- A paired client with the read scope lists the same queue with `baton attach --queue`; the operate scope deletes one stable id with `--delete-queue <id>`.
 
 ## How to get to it (user POV)
 
@@ -14,6 +15,10 @@ While a turn runs, send a second message. On Codex, Claude, and OpenCode it is s
 ## Approach
 
 `TuiState.queued_messages` mirrors the durable `queued_messages` table. The picker reads that list and writes through `replace_queued_messages`, `take_queued_message`, and `clear_queued_messages`, so a delete, move, send, or clear survives a restart. Sending removes the row before dispatching, which keeps a failed dispatch from duplicating the message. The picker closes when the last item is deleted.
+
+## Remote queue
+
+`baton attach --url <url> --thread <id> --queue [--json]` lists each queued follow-up with its stable database id. `--delete-queue <queue-id>` removes exactly that row with the operate scope, writes a `queue.delete` audit row in the same transaction, and returns the stored success on an idempotency-key replay. A read grant can list but not delete. A missing id or another key after a successful delete answers `not_found`; a read-scope delete answers `not_permitted`.
 
 ## Alternatives considered
 
@@ -34,3 +39,11 @@ A second action picker per item would add a level for four actions that fit in t
 - `queue_send_edit_and_move_control_the_durable_queue`
 - `queue_rejects_out_of_range_positions_and_keeps_the_queue`
 - `a_successful_turn_pops_the_persisted_queue`
+- `serve::tests::queue_list_and_delete_require_scope_and_audit_once`
+- `store::tests::queue_entries_keep_stable_ids_and_delete_by_id`
+- `attach::tests::queue_response_is_typed_and_text_is_sanitized`
+- `attach::tests::queue_delete_response_is_typed_and_requires_deleted`
+- `tests/serve.rs::attach_lists_a_queue_over_the_socket`
+- `tests/serve.rs::attach_deletes_a_queued_follow_up_over_the_socket`
+- `tests/serve.rs::serve_stdin_pair_and_attach_use_the_socket`
+- `remote-queue-delete-state-machine` with five mutants

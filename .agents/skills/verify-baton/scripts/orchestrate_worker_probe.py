@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, pump, reap, set_size  # noqa: E402
+from tui_probe import Screen, pump, read_available, reap, set_size  # noqa: E402
 
 DEFAULT_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 FAKE_PROMPT = "Reply with a short confirmation. Do not use tools."
@@ -186,6 +186,12 @@ def main() -> int:
         help="budget for a Tab or Shift+Tab thread switch to show the target",
     )
     parser.add_argument(
+        "--max-click-ms",
+        type=int,
+        default=100,
+        help="budget for a tab click to show the target",
+    )
+    parser.add_argument(
         "--long-worker-title",
         action="store_true",
         help="give the second fake worker a title that must wrap, then check its tail",
@@ -273,14 +279,17 @@ def main() -> int:
         return wait_until(lambda text: needle in text, timeout, key)
 
     def wait_for_keystroke(needle: str, timeout: float, key: str) -> bool:
-        """Polls at 5 ms so a measured key-to-screen time is not rounded up
-        by the 50 ms interval used for slower state waits."""
+        """Reads the PTY immediately and polls at 2 ms so a key-to-screen
+        measurement is not rounded up by the slower state wait interval."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            pump(master, 0.005, transcript)
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
             if needle in read_screen():
                 marks[key] = time.time()
                 return True
+            time.sleep(0.002)
         return False
 
     selected_worker: int | None = None
@@ -373,12 +382,13 @@ def main() -> int:
             (index, line) for index, line in enumerate(lines) if "2:" in line
         )
         worker_column = tab_line.find("2:")
+        click_worker_sent = time.time()
         os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
-        worker_tab_seen = wait_for(
+        worker_tab_seen = wait_for_keystroke(
             "You are a worker in an isolated git worktree.",
-            args.max_dispatch_ms / 1000,
-            "worker_tab",
+            args.max_click_ms / 1000,
+            "click_worker",
         )
         (evidence / "screen-tab-worker.txt").write_text(read_screen())
         lines = read_screen().splitlines()
@@ -386,10 +396,11 @@ def main() -> int:
             (index, line) for index, line in enumerate(lines) if "1:" in line
         )
         orchestrator_column = tab_line.find("1:")
+        click_orchestrator_sent = time.time()
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
-        orchestrator_tab_seen = wait_for(
-            "coordinator |", args.max_dispatch_ms / 1000, "orchestrator_tab"
+        orchestrator_tab_seen = wait_for_keystroke(
+            "coordinator |", args.max_click_ms / 1000, "click_orchestrator"
         )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # An empty composer makes Tab cycle to the next open thread and
@@ -503,6 +514,15 @@ def main() -> int:
             if "worker_tool" in marks
             else None,
             "tool_seen": tool_seen if args.fake_codex else None,
+            "click_worker_ms": int((marks["click_worker"] - click_worker_sent) * 1000)
+            if "click_worker" in marks
+            else None,
+            "click_orchestrator_ms": int(
+                (marks["click_orchestrator"] - click_orchestrator_sent) * 1000
+            )
+            if "click_orchestrator" in marks
+            else None,
+            "max_click_ms": args.max_click_ms,
             "tab_key_worker_ms": int((marks["tab_key_worker"] - tab_worker_sent) * 1000)
             if "tab_key_worker" in marks
             else None,
@@ -569,6 +589,10 @@ def main() -> int:
         and metrics.get("opened") is True
         and metrics.get("worker_tab_seen") is True
         and metrics.get("orchestrator_tab_seen") is True
+        and metrics.get("click_worker_ms") is not None
+        and metrics["click_worker_ms"] <= args.max_click_ms
+        and metrics.get("click_orchestrator_ms") is not None
+        and metrics["click_orchestrator_ms"] <= args.max_click_ms
         and metrics.get("tab_key_worker_ms") is not None
         and metrics["tab_key_worker_ms"] <= args.max_tab_ms
         and metrics.get("backtab_orchestrator_ms") is not None

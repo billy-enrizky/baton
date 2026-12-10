@@ -4,6 +4,56 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.183 release and installed verification
+
+Integration and shipping read worker rows but never the run status, so a
+completed worker from a cancelled run could still merge or ship, and a live run
+could be integrated while later workers were still writing. `ensure_run_ready_for_git`
+now refuses `planning` and `running` with `still running`, and `cancelled` with
+`is cancelled`, before the dirty-source check, merge, push, or forge command.
+The test `a_cancelled_or_running_run_is_not_integrated_or_shipped` covers both
+statuses and both paths. It asserts no merge marker, no pull request URL, no
+`gh pr create`, and no branch on the remote.
+
+Pull request 1134 merged as `d45c7915`; CI run
+[48625770396](https://github.com/billy-enrizky/baton/actions/runs/48625770396)
+passed with lib-4 the tail at 1 minute 10 seconds. Release bump pull request
+1135 merged as `c0e48d56`; CI run
+[48626244182](https://github.com/billy-enrizky/baton/actions/runs/48626244182)
+passed with lib-2 the tail at 1 minute 9 seconds.
+
+The local library suite passed 2,188 tests. Serve passed 19 tests. Format debt
+was 487, Clippy debt 57, and the orchestration state machine passed 6,140
+distinct states with every mutant failing as intended. Doc links, 480 parity
+paths, and the 22-page docs build passed.
+
+A six-shard lib experiment in closed pull request 1136 lost. The two new shards
+had no cargo cache: lib-5 took 1 minute 42 seconds and lib-6 took 1 minute 56
+seconds, while the four existing shards ranged from 56 seconds to 1 minute 13
+seconds. Four shards remain the better layout, and the negative result is
+recorded in `docs/ci.md`.
+
+Release run [48626702108](https://github.com/billy-enrizky/baton/actions/runs/48626702108)
+published v0.4.183 in 7 minutes 52 seconds. macOS x86 took 7 minutes 15 seconds,
+macOS arm64 took 4 minutes 50 seconds, Linux x86 took 4 minutes 3 seconds, Linux
+arm64 took 2 minutes 45 seconds, and Windows took 6 minutes 51 seconds. The tap
+commit is `96f60b2`.
+
+The curl installer and Homebrew both report
+`baton 0.4.183 (c0e48d56d867b98960613f06fce71b68a04c65e3)`. Both installed
+binaries have SHA-256
+`29aa1762b4e42e499e75b387af22ba0c3b3f913b0c761428303badaaf41b30d9`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `orchestrate-worker-probe-1796930987`: coordinator, three workers, picker, and deep dive passed; Tab and Shift+Tab stayed within 0 to 60 ms.
+- `role-pin-probe-1796930990`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://da5e852e.baton-aux.pages.dev`. The cache-busted roles page returns 200
+with the cancelled and running run wording.
+
 ## 2026-12-10 v0.4.182 release and installed verification
 
 The settled orchestration report consumed every key, so Tab did nothing while the

@@ -1556,6 +1556,7 @@ enum Overlay {
         root: String,
         name: String,
         commands: Vec<String>,
+        teardown: Vec<String>,
         sha256: String,
         error: Option<String>,
     },
@@ -14820,18 +14821,23 @@ fn handle_key(
             KeyCode::Char('t') => {
                 if let Some(project) = projects.get(selected) {
                     let root = project.root.clone();
-                    match crate::project_config::read(std::path::Path::new(&root)) {
-                        Ok(setup) => {
+                    match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                        Ok(Some(trust)) => {
                             state.overlay = Overlay::ProjectTrustConfirm {
                                 root,
                                 name: project.name.clone(),
-                                commands: setup.commands,
-                                sha256: setup.sha256,
+                                commands: trust.setup,
+                                teardown: trust.teardown,
+                                sha256: trust.sha256,
                                 error: None,
                             };
                         }
+                        Ok(None) => {
+                            state.notice = Some("no baton.json found for this project".into());
+                            state.overlay = Overlay::ProjectsPicker { selected, projects };
+                        }
                         Err(error) => {
-                            state.notice = Some(format!("cannot read setup config: {error}"));
+                            state.notice = Some(format!("cannot read project config: {error}"));
                             state.overlay = Overlay::ProjectsPicker { selected, projects };
                         }
                     }
@@ -14887,13 +14893,14 @@ fn handle_key(
             root,
             name,
             commands,
+            teardown,
             sha256,
             error,
         } => match key.code {
             KeyCode::Esc => refresh_projects_overlay(state, store, &root),
             KeyCode::Enter | KeyCode::Char('t') => {
-                match crate::project_config::read(std::path::Path::new(&root)) {
-                    Ok(fresh) if fresh.sha256 == sha256 => {
+                match crate::project_config::read_trust(std::path::Path::new(&root)) {
+                    Ok(Some(fresh)) if fresh.sha256 == sha256 => {
                         match confirm_project_trust(state, store, &root, &name, &sha256) {
                             Ok(notice) => {
                                 state.notice = Some(notice);
@@ -14904,6 +14911,7 @@ fn handle_key(
                                     root,
                                     name,
                                     commands,
+                                    teardown,
                                     sha256,
                                     error: Some(message),
                                 };
@@ -14911,12 +14919,11 @@ fn handle_key(
                         }
                     }
                     Ok(_) => {
-                        state.notice =
-                            Some("setup config changed; press t to review the new commands".into());
+                        state.notice = Some("project config changed; press t to review it".into());
                         refresh_projects_overlay(state, store, &root);
                     }
                     Err(error) => {
-                        state.notice = Some(format!("cannot read setup config: {error}"));
+                        state.notice = Some(format!("cannot read project config: {error}"));
                         refresh_projects_overlay(state, store, &root);
                     }
                 }
@@ -14926,6 +14933,7 @@ fn handle_key(
                     root,
                     name,
                     commands,
+                    teardown,
                     sha256,
                     error,
                 };
@@ -23445,7 +23453,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
             Overlay::RemoteView { .. } => 14,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
-            Overlay::ProjectTrustConfirm { commands, .. } => commands.len().min(12) + 6,
+            Overlay::ProjectTrustConfirm {
+                commands, teardown, ..
+            } => (commands.len() + teardown.len()).min(12) + 8,
             Overlay::ProjectSetupConfirm { commands, .. } => commands.len().min(12) + 6,
             Overlay::ProjectTerminalTrust {
                 program,
@@ -23916,6 +23926,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 root,
                 name,
                 commands,
+                teardown,
                 sha256,
                 error,
             } => draw_project_trust_confirm(
@@ -23924,6 +23935,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 root,
                 name,
                 commands,
+                teardown,
                 sha256,
                 error.as_deref(),
             ),
@@ -32185,13 +32197,14 @@ fn draw_project_trust_confirm(
     root: &str,
     name: &str,
     commands: &[String],
+    teardown: &[String],
     sha256: &str,
     error: Option<&str>,
 ) {
     let mut lines: Vec<Line> = vec![
         Line::styled(
             format!(
-                "trust setup | {} | config {}",
+                "trust project | {} | config {}",
                 crate::sanitize::sanitize_single_line(name),
                 &sha256[..12]
             ),
@@ -32204,10 +32217,37 @@ fn draw_project_trust_confirm(
             Style::default().fg(COLORS.muted),
         ),
     ];
-    for command in commands.iter().take(12) {
+    let mut shown = 0usize;
+    if !commands.is_empty() {
         lines.push(Line::styled(
-            format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
-            Style::default().fg(COLORS.text),
+            "setup runs when a worktree is created",
+            Style::default().fg(COLORS.muted),
+        ));
+        for command in commands.iter().take(12 - shown.min(12)) {
+            shown += 1;
+            lines.push(Line::styled(
+                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                Style::default().fg(COLORS.text),
+            ));
+        }
+    }
+    if !teardown.is_empty() && shown < 12 {
+        lines.push(Line::styled(
+            "teardown runs when a worktree is cleaned",
+            Style::default().fg(COLORS.muted),
+        ));
+        for command in teardown.iter().take(12 - shown) {
+            shown += 1;
+            lines.push(Line::styled(
+                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                Style::default().fg(COLORS.text),
+            ));
+        }
+    }
+    if commands.is_empty() && teardown.is_empty() {
+        lines.push(Line::styled(
+            "no setup or teardown commands",
+            Style::default().fg(COLORS.muted),
         ));
     }
     lines.push(Line::styled(
@@ -32389,14 +32429,17 @@ fn draw_projects_picker(
             Style::default().fg(COLORS.muted),
         ));
         let trust = match &project.config {
-            crate::projects::ProjectConfigSummary::Ready { commands, .. } => format!(
-                "{} | {commands} setup command{}",
+            crate::projects::ProjectConfigSummary::Ready {
+                commands, teardown, ..
+            } => format!(
+                "{} | {commands} setup command{}, {teardown} teardown command{}",
                 if project.trusted {
                     "trusted"
                 } else {
                     "untrusted"
                 },
-                if *commands == 1 { "" } else { "s" }
+                if *commands == 1 { "" } else { "s" },
+                if *teardown == 1 { "" } else { "s" }
             ),
             crate::projects::ProjectConfigSummary::Missing => "no setup config".to_string(),
             crate::projects::ProjectConfigSummary::Invalid => "invalid setup config".to_string(),
@@ -63588,7 +63631,7 @@ exit 1
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join("baton.json"),
-            r#"{"worktree":{"setup":["echo setup"]}}"#,
+            r#"{"worktree":{"setup":["echo setup"],"teardown":["echo teardown"]}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -63639,6 +63682,11 @@ exit 1
         assert!(matches!(state.overlay, Overlay::ProjectTrustConfirm { .. }));
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
         assert!(screen.contains("$ echo setup"), "{screen}");
+        assert!(
+            screen.contains("teardown runs when a worktree is cleaned"),
+            "{screen}"
+        );
+        assert!(screen.contains("$ echo teardown"), "{screen}");
         assert!(screen.contains("enter trust | esc cancel"), "{screen}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(state.notice.as_deref().unwrap_or("").contains("trusted"));
@@ -63719,7 +63767,7 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("no setup config"));
+            .contains("no baton.json found"));
     }
 
     #[test]
@@ -63816,7 +63864,7 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("setup config changed"));
+            .contains("project config changed"));
         assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
         assert_eq!(
             store.lock().unwrap().project_trust_digest(&root).unwrap(),

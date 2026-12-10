@@ -25,7 +25,7 @@ The branch is `baton/<short-run>/<task-slug>`. Two workers can edit the same fil
 
 `/task <number>` creates a worktree for a GitHub issue. Without a number it loads open issues, and it prints a clear notice when it cannot read them. `baton task <number>` creates the same checkout from a shell. A trusted `baton.json` setup runs in the new task worktree; an untrusted or changed config is skipped. Orchestration workers, including `/multi --worktrees` and `baton spawn`, run the same trusted setup in each worker checkout. A failed setup command stops only that worker, keeps its worktree for inspection, and records the failure. Cancelling the run kills a running setup command, marks that worker cancelled, and leaves its worktree for inspection.
 
-A repository can list teardown commands under `worktree.teardown` in the same file. The trust digest covers both sections. `baton worktrees --clean` runs the trusted teardown in the checkout before removal; a failed teardown keeps the checkout and reports the failure as the skip reason.
+A repository can list teardown commands under `worktree.teardown` in the same file. The trust digest covers both sections, and the trust prompt lists each section with when it runs. `baton worktrees --clean` runs the trusted teardown in the checkout before removal; a failed teardown keeps the checkout and reports the failure as the skip reason. Any edit to `baton.json`, including an edit outside both sections, changes the digest, so cleanup treats the file as untrusted and runs no teardown until you review it and trust it again. Teardown applies to single-repository worktrees; a multi-repository task folder is removed as a unit without per-repository teardown.
 
 ## Multi-repository task folders
 

@@ -1288,6 +1288,125 @@ fn worktrees_clean_runs_a_trusted_teardown_before_removal() {
 }
 
 #[test]
+fn project_trust_accepts_a_teardown_only_config() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(
+        repo.path().join("baton.json"),
+        r#"{"worktree":{"teardown":["echo clean"]}}"#,
+    )
+    .unwrap();
+
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.path().to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+    let text = String::from_utf8_lossy(&trust.stdout);
+    assert!(
+        text.contains("teardown runs when a worktree is cleaned"),
+        "{text}"
+    );
+    assert!(text.contains("$ echo clean"), "{text}");
+    assert!(
+        !text.contains("setup runs when a worktree is created"),
+        "{text}"
+    );
+
+    let json = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.path().to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        json.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["setup"].as_array().unwrap().len(), 0, "{value}");
+    assert_eq!(value["teardown"][0], "echo clean", "{value}");
+}
+
+#[test]
+fn worktrees_clean_keeps_a_worktree_when_the_trust_store_cannot_open() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "teardown@example.com"]);
+    git(&["config", "user.name", "teardown"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("README.md"), "# teardown\n").unwrap();
+    std::fs::write(
+        repo.path().join("baton.json"),
+        r#"{"worktree":{"setup":["printf setup"],"teardown":["printf clean"]}}"#,
+    )
+    .unwrap();
+    git(&["add", "README.md", "baton.json"]);
+    git(&["commit", "-qm", "init"]);
+
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.path().to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+
+    let repo_root = baton::worktree::repo_root(repo.path()).unwrap();
+    let created =
+        baton::worktree::create(home.path(), &repo_root, "run-store", "Store check").unwrap();
+    let db = rusqlite::Connection::open(home.path().join("baton.sqlite")).unwrap();
+    db.pragma_update(None, "user_version", baton::store::SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(db);
+
+    let clean = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "--clean", "--force", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(value["removed"].as_array().unwrap().len(), 0, "{value}");
+    assert!(
+        value["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("teardown trust unavailable"),
+        "{value}"
+    );
+    assert!(
+        created.path.exists(),
+        "an unreadable trust store keeps the worktree"
+    );
+}
+
+#[test]
 fn project_setup_reports_a_failed_command_and_audits_it() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

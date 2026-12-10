@@ -67,6 +67,16 @@ pub struct ProjectTeardown {
     pub sha256: String,
 }
 
+/// Both command sections, read for a trust prompt. Either section may be
+/// empty: a config that only cleans up, or only sets up, is still trustable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTrust {
+    pub path: PathBuf,
+    pub setup: Vec<String>,
+    pub teardown: Vec<String>,
+    pub sha256: String,
+}
+
 pub fn config_path(project_dir: &Path) -> PathBuf {
     project_dir.join(CONFIG_FILE)
 }
@@ -108,6 +118,32 @@ pub fn read_teardown(project_dir: &Path) -> Result<Option<ProjectTeardown>> {
         path,
         commands,
         sha256,
+    }))
+}
+
+/// Reads both command sections for a trust prompt. A missing file returns
+/// None; an empty section stays empty instead of failing the other section.
+pub fn read_trust(project_dir: &Path) -> Result<Option<ProjectTrust>> {
+    let Some((path, bytes)) = read_config_bytes(project_dir)? else {
+        return Ok(None);
+    };
+    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    let setup = if file.worktree.setup.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.worktree.setup, "setup")?
+    };
+    let teardown = if file.worktree.teardown.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.worktree.teardown, "teardown")?
+    };
+    Ok(Some(ProjectTrust {
+        path,
+        setup,
+        teardown,
+        sha256: config_digest(&bytes),
     }))
 }
 
@@ -292,6 +328,23 @@ mod tests {
         assert_eq!(setup.commands, vec!["cargo fetch", "cargo test"]);
         assert_eq!(setup.sha256.len(), 64);
         assert!(setup.path.ends_with("baton.json"));
+    }
+
+    #[test]
+    fn read_trust_accepts_a_teardown_only_file() {
+        let project = tempfile::tempdir().unwrap();
+        write(
+            project.path(),
+            r#"{"worktree":{"teardown":["echo clean"]}}"#,
+        );
+        assert!(
+            read(project.path()).is_err(),
+            "setup still requires at least one command"
+        );
+        let trust = read_trust(project.path()).unwrap().unwrap();
+        assert!(trust.setup.is_empty());
+        assert_eq!(trust.teardown, vec!["echo clean"]);
+        assert_eq!(trust.sha256.len(), 64);
     }
 
     #[test]

@@ -44,6 +44,14 @@ Shift+Tab, and Alt max 6 ms. The installed real one-worker probe at
 later switch at 0 ms. The installed slash sweep passed 67 of 67 commands with
 provenance true at `slash-sweep-1796907550`.
 
+The installed slash probe, `/model` picker probe, `/auth` API probe, and
+`/keymap` policy probe also passed on 0.4.177. The installed harness matrix at
+`harness-matrix-1796909001-89fb853e` passed Codex, Grok, OpenCode, and
+Antigravity with their OK markers through the ICA endpoint. Claude was blocked
+by its own `Credit balance is too low`. Cursor was blocked because
+`cursor-agent` is not logged in and Baton rejects a custom Cursor endpoint.
+Both blocks are explicit, and no account or key was bypassed.
+
 The docs deployment succeeded, and these cache-busted pages return 200 with the
 plan-order wording:
 

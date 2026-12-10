@@ -359,7 +359,9 @@ def main() -> int:
         os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
         worker_tab_seen = wait_for(
-            "worktrees/", args.max_dispatch_ms / 1000, "worker_tab"
+            "You are a worker in an isolated git worktree.",
+            args.max_dispatch_ms / 1000,
+            "worker_tab",
         )
         (evidence / "screen-tab-worker.txt").write_text(read_screen())
         lines = read_screen().splitlines()
@@ -370,7 +372,7 @@ def main() -> int:
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
         orchestrator_tab_seen = wait_for(
-            "baton-orchestrate-repo", args.max_dispatch_ms / 1000, "orchestrator_tab"
+            ">_ baton", args.max_dispatch_ms / 1000, "orchestrator_tab"
         )
         (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # An empty composer makes Tab cycle to the next open thread and
@@ -378,12 +380,14 @@ def main() -> int:
         # and its workers.
         os.write(master, b"\t")
         tab_key_worker_seen = wait_for(
-            "worktrees/", args.max_dispatch_ms / 1000, "tab_key_worker"
+            "You are a worker in an isolated git worktree.",
+            args.max_dispatch_ms / 1000,
+            "tab_key_worker",
         )
         (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
         os.write(master, b"\x1b[Z")
         backtab_orchestrator_seen = wait_for(
-            "baton-orchestrate-repo",
+            ">_ baton",
             args.max_dispatch_ms / 1000,
             "backtab_orchestrator",
         )

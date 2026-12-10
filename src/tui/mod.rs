@@ -68505,6 +68505,39 @@ exit 1
     }
 
     #[test]
+    fn a_live_subagent_survives_a_tab_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::SubagentStarted {
+                id: Some("s1".into()),
+                name: "Explore".into(),
+                detail: Some("Find the parser".into()),
+            },
+        );
+        assert_eq!(state.live_subagents.len(), 1);
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, second);
+        assert!(
+            state.live_subagents.is_empty(),
+            "another tab must not inherit the subagent"
+        );
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, first);
+        assert_eq!(
+            state.live_subagents.len(),
+            1,
+            "the live subagent returns with its tab"
+        );
+        assert_eq!(state.live_subagents[0].label, "Explore | Find the parser");
+    }
+
+    #[test]
     fn a_finished_run_keeps_an_open_worker_thread() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

@@ -4,6 +4,51 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.188 release and installed verification
+
+The parity ledger claimed that `baton exec -t` auto-reviews a worker follow-up
+unless `--no-review` is set, but the cited tests only called helper functions.
+The CLI call site in `src/main.rs` was not covered.
+
+`tests/core.rs` now has `exec_followup_runs_the_auto_review`. It creates a real
+repository and linked worker worktree, runs the real `baton exec -t` binary with
+a fake Codex app-server, and asserts `worker_followup.status = completed` and
+`review.status = approve` in the JSON result and the stored task. A second run
+with `--no-review` asserts a null review and a `pending` task. No production code
+changed in this release.
+
+Pull request 1150 merged as `93222ac2`; CI run
+[48660115977](https://github.com/billy-enrizky/baton/actions/runs/48660115977)
+passed with lib-4 the tail at 1 minute 17 seconds. Release bump pull request 1151
+merged as `8025ec15`; CI run
+[48660631217](https://github.com/billy-enrizky/baton/actions/runs/48660631217)
+passed with lib-3 the tail at 1 minute 10 seconds.
+
+The local library suite passed 2,203 tests. The core integration suite passed
+108 tests and serve passed 19. Format debt was 485, Clippy debt 57, and doc
+links, 480 parity paths, and the 22-page docs build passed.
+
+Release run [48660968357](https://github.com/billy-enrizky/baton/actions/runs/48660968357)
+published v0.4.188 in 7 minutes 51 seconds. macOS x86 took 3 minutes 48 seconds,
+macOS arm64 took 5 minutes 33 seconds, Linux x86 took 3 minutes 54 seconds, Linux
+arm64 took 2 minutes 47 seconds, and Windows took 7 minutes 23 seconds. The tap
+commit is `d38c1b8`.
+
+The curl installer and Homebrew both report
+`baton 0.4.188 (8025ec15a753d640c7c60df6c800469ca8052740)`. Both installed
+binaries have SHA-256
+`b630977aa99d5df0b45be00bbb00d298876df0c33e319365d3e3de37d31c67c3`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `background-review-probe-1796941748`: the background review approved in 6.5 seconds with the orchestrator active.
+- `role-pin-probe-1796941752`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://a26939f2.baton-aux.pages.dev`. The cache-busted roles page still returns
+200 with the plan-file hook wording.
+
 ## 2026-12-10 v0.4.187 release and installed verification
 
 Three hook paths disagreed with the documented contract. A plan-file run loaded

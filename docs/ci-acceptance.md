@@ -1,3 +1,33 @@
+## 2026-12-09 v0.4.169 release and installed verification
+
+Pull request 1083 added the per-directory branch cache and moved the git
+lookup off the store lock on a thread switch. CI run
+[48461589519](https://github.com/billy-enrizky/baton/actions/runs/48461589519)
+completed in 1 minute 17 seconds; the longest shard was `Test (lib-1)` at
+1 minute 3 seconds. Pull request 1082 added the trusted teardown hook and the
+review fixes that show both trust sections and keep a worktree when the trust
+store cannot open. CI run
+[48462626040](https://github.com/billy-enrizky/baton/actions/runs/48462626040)
+completed in 1 minute 23 seconds. The library suite passed 2151 tests and core
+integration passed 107 tests on the teardown branch.
+
+Release run [48463338023](https://github.com/billy-enrizky/baton/actions/runs/48463338023)
+published v0.4.169 in 7 minutes 9 seconds. The tap commit is `1c48f76`. The
+curl installer and Homebrew both report
+`baton 0.4.169 (b438e820ae8601caa9f214bdeda24f70263bce32)`, and the two
+installed binaries have the same SHA-256,
+`828cc092a3bfac6e934347bfe68913cedb098fa46e6de90da336512f872fe5b8`;
+`brew test baton` passed.
+
+The installed teardown probe at `teardown-installed-1796873249` confirmed the
+trust output names setup and teardown, the setup marker exists in the worker
+worktree, cleanup removes exactly that worktree, the teardown marker exists,
+and the `project.teardown` audit row is completed. Three installed PTY worker
+probes (latest `orchestrate-worker-probe-1796873294`) measured Tab to the
+worker at 68, 25, and 20 ms and Shift+Tab back at 25, 25, and 22 ms, all under
+the 100 ms budget. The docs deployment succeeded, and cache-busted requests
+return 200 with the trust-section and task-folder wording.
+
 ## 2026-12-09 v0.4.168 release and installed verification
 
 Pull request 1078 added the orchestration worker freshness fix and Tab thread

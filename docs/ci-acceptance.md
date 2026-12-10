@@ -1,3 +1,53 @@
+## 2026-12-10 v0.4.178 release and installed verification
+
+Clicking a worker row in the live orchestration panel now opens that worker.
+Pull request 1118 records each rendered worker row's line range and thread id,
+offsets it by the cached transcript length, and resolves a click through the
+same switch path as a tab. A closed worker tab falls back to
+`open_thread_by_id`. The new test
+`clicking_a_worker_row_switches_to_that_worker` covers the second row.
+
+CI run [48566004758](https://github.com/billy-enrizky/baton/actions/runs/48566004758)
+passed in 1 minute 32 seconds with `Test (lib-1)` the tail at 1 minute 13
+seconds. The pull request merged as `04adcd97`. Pull request 1119 bumped the
+package and merged as `0cdaf098`; CI run
+[48569320928](https://github.com/billy-enrizky/baton/actions/runs/48569320928)
+passed in 1 minute 19 seconds with `Test (lib-2)` the tail at 1 minute and
+`Test (lib-3)` at 57 seconds. Both runs are still above the one-minute median
+target.
+
+The library suite passed 2173 tests, all 19 `tests/serve.rs` integration tests
+passed, format debt was 487, Clippy debt 57, and doc links, parity paths, the
+22-page docs build, and both tab state gates passed.
+
+Release run [48569705930](https://github.com/billy-enrizky/baton/actions/runs/48569705930)
+published v0.4.178 in 8 minutes 13 seconds. Windows took 7 minutes 46 seconds,
+macOS x86 6 minutes 42 seconds, macOS arm64 5 minutes 43 seconds, and the Linux
+targets 3 minutes 50 seconds to 4 minutes 4 seconds. The tap commit is
+`c01f219`.
+
+The curl installer and Homebrew both report
+`baton 0.4.178 (0cdaf098f394d4ba0250506d846c5b64c0f6cd75)`, and the three
+binaries have the same SHA-256,
+`e4c17d3ee2b5e5f938fd60c4d4177921eaa698abbb0a347f52b5a7b652f2423c`;
+`brew test baton` passed.
+
+The installed three-worker probe at
+`orchestrate-worker-probe-1796913977` passed with worker row click 0 ms, tab
+click max 7 ms, Tab max 60 ms, Shift+Tab 5 ms, and Alt 5 ms. The installed real
+one-worker probe at `orchestrate-worker-probe-1796914016` passed with row click
+0 ms, tab click 7 ms, and every later switch at 0 ms. The installed slash probe
+passed with provenance true at `slash-probe-1796914045`.
+
+The docs deployment succeeded, and these cache-busted pages return 200 with the
+worker-row wording:
+
+```sh
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/threads-and-turns/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/concepts/roles-and-orchestration/?cb=<value>'
+curl -sSL 'https://baton.openbrowser.me/docs/reference/keyboard/?cb=<value>'
+```
+
 ## 2026-12-10 v0.4.177 release and installed verification
 
 Worker tabs were appended in the order their worktrees finished, so the tab

@@ -2182,6 +2182,8 @@ pub struct TuiState {
     >,
     plan_scroll_max: std::cell::Cell<usize>,
     rate_limits: std::collections::HashMap<ProviderId, crate::types::RateLimitInfo>,
+    /// Highest spend warning level already shown per provider, limit, and period.
+    spend_warnings: std::collections::HashMap<String, i64>,
     /// Automatic retries waiting for a provider limit reset.
     pending_resumes: Vec<PendingResume>,
     /// Thread and reset pairs already auto-retried, so one window gets one attempt.
@@ -2476,6 +2478,7 @@ pub fn run_tui(
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
         rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+        spend_warnings: std::collections::HashMap::new(),
         pending_resumes,
         fired_resumes: Vec::new(),
         limits_request_id: 0,
@@ -5536,7 +5539,9 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             if let Ok(guard) = state.store.lock() {
                 let _ = guard.save_rate_limits(provider, &info);
             }
-            state.rate_limits.insert(provider, *info);
+            let info = *info;
+            note_spend_warning(state, provider, &info);
+            state.rate_limits.insert(provider, info);
             state.limits_error = None;
             if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
                 let lines = rate_limit_lines(state);
@@ -8021,6 +8026,58 @@ fn rate_limit_length(minutes: Option<i64>) -> String {
             }
         })
         .unwrap_or_else(|| "unknown".to_string())
+}
+
+/// Warns once when a finite USD spend limit crosses 70 percent used, and again
+/// at 85 percent. The key includes the provider, limit, and reset instant so a
+/// new billing period can warn again without repeating a crossed threshold.
+fn note_spend_warning(
+    state: &mut TuiState,
+    provider: ProviderId,
+    info: &crate::types::RateLimitInfo,
+) {
+    let Some(spend) = info.spend.as_ref() else {
+        return;
+    };
+    if spend.unit != "usd" || spend.limit == "unlimited" {
+        return;
+    }
+    let used = if spend.reached == Some(true) {
+        100
+    } else {
+        100 - spend.remaining_percent.clamp(0, 100)
+    };
+    let level = if used >= 85 {
+        85
+    } else if used >= 70 {
+        70
+    } else {
+        return;
+    };
+    let key = format!(
+        "{}|{}|{}",
+        provider.as_str(),
+        spend.limit,
+        spend.resets_at.unwrap_or(0)
+    );
+    let previous = state.spend_warnings.get(&key).copied().unwrap_or(0);
+    if level <= previous {
+        return;
+    }
+    state.spend_warnings.insert(key, level);
+    state.notice = Some(if used >= 100 {
+        format!(
+            "monthly spend limit reached for {} | {} {}",
+            provider.as_str(),
+            spend.used,
+            spend.limit
+        )
+    } else {
+        format!(
+            "monthly spend is at {used}% of the limit | {}% left",
+            spend.remaining_percent.clamp(0, 100)
+        )
+    });
 }
 
 fn rate_limit_spend_unit(unit: &str) -> &str {
@@ -36449,6 +36506,7 @@ mod tests {
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
             rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+            spend_warnings: std::collections::HashMap::new(),
             pending_resumes,
             fired_resumes: Vec::new(),
             limits_request_id: 0,
@@ -68620,6 +68678,68 @@ exit 1
             "{:?}",
             pending.notice
         );
+    }
+
+    #[test]
+    fn spend_warnings_cross_once_per_period() {
+        fn info(remaining: i64, reset: i64, limit: &str) -> crate::types::RateLimitInfo {
+            crate::types::RateLimitInfo {
+                plan_type: None,
+                primary: None,
+                secondary: None,
+                credits_balance: None,
+                credits_unlimited: false,
+                windows: Vec::new(),
+                spend: Some(crate::types::RateLimitSpend {
+                    unit: "usd".into(),
+                    limit: limit.into(),
+                    used: "7.10".into(),
+                    remaining_percent: remaining,
+                    resets_at: Some(reset),
+                    reached: Some(false),
+                }),
+                local_usage: None,
+                reported_at: "2026-12-10T00:00:00Z".into(),
+            }
+        }
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let send = |state: &mut TuiState, remaining: i64, reset: i64, limit: &str| {
+            apply_turn_event(
+                state,
+                TurnEvent::RateLimits {
+                    provider: ProviderId::Codex,
+                    info: Box::new(info(remaining, reset, limit)),
+                },
+            );
+        };
+        send(&mut state, 29, 1, "10.00");
+        assert!(
+            state.notice.as_deref().unwrap_or_default().contains("71%"),
+            "{:?}",
+            state.notice
+        );
+        state.notice = None;
+        send(&mut state, 25, 1, "10.00");
+        assert!(state.notice.is_none(), "the 70 percent notice repeats once");
+        send(&mut state, 14, 1, "10.00");
+        assert!(
+            state.notice.as_deref().unwrap_or_default().contains("86%"),
+            "{:?}",
+            state.notice
+        );
+        state.notice = None;
+        send(&mut state, 14, 1, "10.00");
+        assert!(state.notice.is_none(), "the 85 percent notice repeats once");
+        send(&mut state, 29, 2, "10.00");
+        assert!(
+            state.notice.as_deref().unwrap_or_default().contains("71%"),
+            "a new billing period warns again"
+        );
+        state.notice = None;
+        send(&mut state, 1, 2, "unlimited");
+        assert!(state.notice.is_none(), "an unlimited limit never warns");
     }
 
     #[test]

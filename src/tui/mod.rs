@@ -20850,13 +20850,14 @@ fn handle_command(
                     return;
                 }
             };
+            let model = crate::orchestrate::role_model(&spec, &state.home);
             let result = {
                 let guard = store.lock().unwrap();
                 ensure_persisted(&guard, &mut state.thread).and_then(|()| {
                     guard.set_thread_role_pin(
                         &state.thread.id,
                         spec.provider,
-                        &spec.model,
+                        &model,
                         spec.effort.as_deref(),
                         id.as_str(),
                     )
@@ -20867,14 +20868,14 @@ fn handle_command(
                     state.set_session_mode(store, SessionMode::Single);
                     state.thread.current_provider = spec.provider;
                     state.thread.provider_key = spec.provider.into();
-                    state.thread.current_model = Some(spec.model.clone());
+                    state.thread.current_model = Some(model.clone());
                     state.thread.reasoning_effort = spec.effort.clone();
                     state.thread.role = Some(id.as_str().to_string());
                     state.notice = Some(format!(
                         "role {} pinned to {}/{}; every turn starts with its prompt",
                         id.as_str(),
                         spec.provider,
-                        spec.model
+                        model
                     ));
                 }
                 Err(error) => state.notice = Some(format!("cannot pin role: {error}")),
@@ -48263,6 +48264,43 @@ JSON
             .unwrap()
             .unwrap();
         assert!(stored.role.is_none());
+    }
+
+    #[test]
+    fn role_command_uses_the_provider_default_model() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"defaultModels":{"claude":"gateway/claude-default"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/role orchestrator");
+        assert_eq!(
+            state.thread.current_model.as_deref(),
+            Some("gateway/claude-default")
+        );
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&state.thread.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.current_model.as_deref(),
+            Some("gateway/claude-default")
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("claude/gateway/claude-default"),
+            "{:?}",
+            state.notice
+        );
     }
 
     #[test]

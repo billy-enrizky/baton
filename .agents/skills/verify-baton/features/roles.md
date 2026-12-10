@@ -64,7 +64,7 @@ Type `/roles` in the TUI to open the picker. Enter on a row shows the resolved p
 
 The slash probe seeds an all-Codex role override, opens `/roles`, requires all four rows and the override model, and checks detail-only `config:` and `prompt:` fields after Enter.
 
-`.agents/skills/verify-baton/scripts/role_pin_probe.py` drives `/role implementor` in a real TUI, checks the pin notice, sends a turn through a fake Codex app server, and verifies that the role prompt precedes the user text in `turn/start`, and checks the TUI exits cleanly.
+`.agents/skills/verify-baton/scripts/role_pin_probe.py` drives `/role implementor` in a real TUI, checks the pin notice, sends a turn through a fake Codex app server, verifies that the role prompt precedes the user text in `turn/start`, checks that `thread/start` uses the provider default model, and checks the TUI exits cleanly.
 
 ### Unit and CLI
 
@@ -99,6 +99,11 @@ cargo test --locked tui::tests::orchestrate_command_routes_a_greeting_to_one_tur
 cargo test --locked tui::tests::greeting_in_orchestrate_mode_uses_a_single_turn
 cargo test --locked tui::tests::banner_shows_version_cwd_mode_and_permissions
 cargo test --locked tui::tests::orchestrate_banner_labels_the_visible_model_as_thread_harness
+cargo test --locked tui::tests::role_command_uses_the_provider_default_model
+cargo test --locked orchestrate::tests::reviewer_prompt_carries_the_task_instructions
+cargo test --locked orchestrate::tests::reviewer_uses_the_provider_default_model
+cargo test --locked orchestrate::tests::review_verdicts_fail_closed
+cargo test --locked orchestrate::tests::a_repeated_review_verdict_fails_closed
 BATON_HOME=$(mktemp -d) target/debug/baton roles --json
 BATON_HOME=$(mktemp -d) target/debug/baton orchestrate --plan-only --json hi
 ```
@@ -117,7 +122,7 @@ The 2026-11-23 acceptance run used `rits/deepseek-ai/DeepSeek-V4.1-Flash-1017` t
 A second live run exercised the real planner path with `planner.effort = high`, no plan file, and no greeting fallback. `orchestrate --plan-only --json` returned one model-written implementation task with a non-fallback summary. The prompt unit test proves role composition and the reviewer sentence, and the coordinator command unit test proves effort forwarding.
 
 ## Gotchas
-- The reviewer reads `git show --format= --patch <commit>` in the worker worktree, capped at 12,000 characters, plus up to 4,000 characters of the worker report. A reviewer answer without a line that starts with `APPROVE` or `REQUEST_CHANGES` is treated as `request_changes`, so an unreadable review never reads as approval. Old runs with no recorded review remain integrable, `skipped` covers a worker with no commit and a disabled reviewer, and `pending` marks a follow-up commit that has not been reviewed yet. `baton orchestrate --review <run-id>` re-runs the reviewer for a stored run. The TUI and `baton exec -t` start it automatically after a follow-up commit when the reviewer role is enabled; `--no-review` opts out.
+- The reviewer reads the task prompt, capped at 4,000 characters, plus `git show --format= --patch <commit>` in the worker worktree, capped at 12,000 characters, plus up to 4,000 characters of the worker report. It requires exactly one verdict line; a missing or repeated `APPROVE` or `REQUEST_CHANGES` verdict is treated as `request_changes`, so an ambiguous review never reads as approval. Old runs with no recorded review remain integrable, `skipped` covers a worker with no commit and a disabled reviewer, and `pending` marks a follow-up commit that has not been reviewed yet. `baton orchestrate --review <run-id>` re-runs the reviewer for a stored run. The TUI and `baton exec -t` start it automatically after a follow-up commit when the reviewer role is enabled; `--no-review` opts out.
 - Hooks are declared globally in `roles.json`; the `/roles` Enter detail and each `baton roles --json` role object repeat the same event names. Picker rows do not show them.
 - `~/.baton/roles.json` is read as strict JSON. A typo fails the command instead of using defaults.
 - A role markdown file overrides only that role's prompt; provider, model, and effort stay in JSON.

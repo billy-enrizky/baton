@@ -2942,15 +2942,57 @@ fn bounded_review_text(text: &str, max: usize, marker: &str) -> String {
     capped
 }
 
-fn review_diff(cwd: &Path, commit: &str) -> Result<String> {
-    let output = Command::new("git")
-        .args(["show", "--format=", "--patch", commit])
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("cannot read commit {commit} in {}", cwd.display()))?;
+/// The commit the worker branch forked from. A review must see every change
+/// the branch carries, not only its latest commit. The snapshot base is exact
+/// when the worker started from a dirty source snapshot; otherwise the merge
+/// base with the source branch, then the usual main or master refs, is the
+/// fork point.
+fn review_base(cwd: &Path, repo_root: &Path, task: &WorkerResult, commit: &str) -> Option<String> {
+    if let Some(snapshot) = &task.snapshot {
+        if !snapshot.base_ref.is_empty() {
+            return Some(snapshot.base_ref.clone());
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(branch) = current_branch(repo_root) {
+        candidates.push(branch);
+    }
+    for candidate in ["main", "master", "origin/HEAD"] {
+        if !candidates.iter().any(|known| known == candidate) {
+            candidates.push(candidate.to_string());
+        }
+    }
+    for candidate in candidates {
+        if let Ok(base) = git_stdout(cwd, &["merge-base", &candidate, commit]) {
+            if !base.is_empty() && base != commit {
+                return Some(base);
+            }
+        }
+    }
+    None
+}
+
+fn review_diff(cwd: &Path, commit: &str, base: Option<&str>) -> Result<String> {
+    let output = match base {
+        Some(base) => Command::new("git")
+            .args(["diff", "--patch", "--no-color", "--no-ext-diff"])
+            .arg(format!("{base}..{commit}"))
+            .current_dir(cwd)
+            .output(),
+        None => Command::new("git")
+            .args(["show", "--format=", "--patch", commit])
+            .current_dir(cwd)
+            .output(),
+    }
+    .with_context(|| format!("cannot read commit {commit} in {}", cwd.display()))?;
     if !output.status.success() {
+        let command = if base.is_some() {
+            "git diff"
+        } else {
+            "git show"
+        };
         anyhow::bail!(
-            "git show {commit} failed: {}",
+            "{command} {commit} failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -2961,7 +3003,12 @@ fn review_diff(cwd: &Path, commit: &str) -> Result<String> {
     ))
 }
 
-fn reviewer_prompt(reviewer: &RoleSpec, task: &WorkerResult, diff: &str) -> String {
+fn reviewer_prompt(
+    reviewer: &RoleSpec,
+    task: &WorkerResult,
+    diff: &str,
+    base: Option<&str>,
+) -> String {
     let reported = match task.text.as_deref() {
         Some(text) => text,
         None => "(the worker reported no text)",
@@ -2973,8 +3020,29 @@ fn reviewer_prompt(reviewer: &RoleSpec, task: &WorkerResult, diff: &str) -> Stri
     );
     let task_prompt =
         bounded_review_text(&task.prompt, MAX_REVIEW_TASK_CHARS, "\n[...task truncated]");
+    let changes = match base {
+        Some(base) => format!(
+            "Changes: the full worker branch since {}",
+            &base[..12.min(base.len())]
+        ),
+        None => "Changes: the latest commit only; no branch base was found".to_string(),
+    };
+    let previous = task
+        .review_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            bounded_review_text(
+                text,
+                MAX_REVIEW_EVIDENCE_CHARS,
+                "\n[...previous findings truncated]",
+            )
+        })
+        .map(|text| format!("\n\nPrevious reviewer findings:\n{text}"))
+        .unwrap_or_default();
     format!(
-        "{prompt}\n\nTask: {title}\nTask instructions:\n{task_prompt}\n\nWorker: {provider}/{model}\nCommit: {commit}\n\nWorker report:\n{evidence}\n\nDiff:\n{diff}\n\nCheck the diff against the task instructions and the worker's claims. End with exactly one line that is exactly APPROVE or REQUEST_CHANGES.",
+        "{prompt}\n\nTask: {title}\nTask instructions:\n{task_prompt}\n\nWorker: {provider}/{model}\nCommit: {commit}\n{changes}\n\nWorker report:\n{evidence}{previous}\n\nDiff:\n{diff}\n\nCheck the diff against the task instructions and the worker's claims. End with exactly one line that is exactly APPROVE or REQUEST_CHANGES.",
         prompt = reviewer.prompt,
         title = task.title,
         provider = task.provider,
@@ -3020,7 +3088,8 @@ fn review_task(
             text: format!("before_review hook failed: {error}"),
         };
     }
-    let diff = match review_diff(&cwd, commit) {
+    let base = review_base(&cwd, repo_root, task, commit);
+    let diff = match review_diff(&cwd, commit, base.as_deref()) {
         Ok(diff) => diff,
         Err(error) => {
             return ReviewOutcome {
@@ -3046,7 +3115,7 @@ fn review_task(
     }
     apply_permission_args(&mut command, permission_mode);
     command
-        .arg(reviewer_prompt(reviewer, task, &diff))
+        .arg(reviewer_prompt(reviewer, task, &diff, base.as_deref()))
         .env("BATON_HOME", home)
         .env("BATON_DISABLE_SKILL_DISPATCH", "1")
         .env("BATON_ROLE", "reviewer");
@@ -8990,7 +9059,12 @@ printf 'worker\n' > worker.txt",
         task.prompt = "change the parser and add a regression test".to_string();
         task.text = Some("worker report".to_string());
         task.commit = Some("abcdef123456".to_string());
-        let prompt = reviewer_prompt(&reviewer, &task, "diff --git a/src/parser.rs");
+        let prompt = reviewer_prompt(
+            &reviewer,
+            &task,
+            "diff --git a/src/parser.rs",
+            Some("abcdef1234567890"),
+        );
         assert!(
             prompt.contains("Task instructions:\nchange the parser and add a regression test"),
             "{prompt}"
@@ -8998,6 +9072,203 @@ printf 'worker\n' > worker.txt",
         assert!(
             prompt.contains("Check the diff against the task instructions"),
             "{prompt}"
+        );
+        assert!(
+            prompt.contains("Changes: the full worker branch since abcdef123456"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn reviewer_prompt_carries_previous_findings() {
+        let home = tempfile::tempdir().unwrap();
+        let reviewer = crate::roles::load(home.path())
+            .unwrap()
+            .get(RoleId::Reviewer)
+            .clone();
+        let mut task = answer_task("first task", "completed");
+        task.prompt = "fix the parser".to_string();
+        task.commit = Some("abcdef123456".to_string());
+        task.review_status = Some(REVIEW_PENDING.to_string());
+        task.review_text = Some("REQUEST_CHANGES\nThe error path is still untested.".to_string());
+        let prompt = reviewer_prompt(
+            &reviewer,
+            &task,
+            "diff --git a/src/parser.rs",
+            Some("abcdef1234567890"),
+        );
+        assert!(
+            prompt.contains("Previous reviewer findings:\nREQUEST_CHANGES"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("The error path is still untested."),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn review_diff_reads_the_whole_branch() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@test"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "-q", "-b", "worker"]);
+        std::fs::write(repo.path().join("first.txt"), "first\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(repo.path().join("second.txt"), "second\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "second"]);
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let diff = review_diff(repo.path(), &head, Some(&base)).unwrap();
+        assert!(diff.contains("first.txt"), "{diff}");
+        assert!(diff.contains("second.txt"), "{diff}");
+
+        let latest = review_diff(repo.path(), &head, None).unwrap();
+        assert!(latest.contains("second.txt"), "{latest}");
+        assert!(!latest.contains("first.txt"), "{latest}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_task_sends_the_full_branch_diff_and_prior_findings() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = tempfile::tempdir().unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        git(repo.path(), &["init", "-q"]);
+        git(repo.path(), &["config", "user.email", "test@test"]);
+        git(repo.path(), &["config", "user.name", "test"]);
+        std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
+        git(repo.path(), &["add", "."]);
+        git(repo.path(), &["commit", "-q", "-m", "init"]);
+        let base = git(repo.path(), &["rev-parse", "HEAD"]);
+        let worktree = repo.path().join("worker");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "baton/test/worker",
+                &worktree.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        std::fs::write(worktree.join("first.txt"), "first\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "first"]);
+        std::fs::write(worktree.join("second.txt"), "second\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "second"]);
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+
+        let home = tempfile::tempdir().unwrap();
+        let captured = home.path().join("reviewer-args.txt");
+        let harness = home.path().join("review-harness");
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "thread_id": "review-thread",
+            "ok": true,
+            "phase": "completed",
+            "error": null,
+            "text": "APPROVE",
+        });
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > {captured}\nprintf '%s\\n' '{json}'\n",
+            captured = captured.display()
+        );
+        std::fs::write(&harness, script).unwrap();
+        std::fs::set_permissions(&harness, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let reviewer = crate::roles::load(home.path())
+            .unwrap()
+            .get(RoleId::Reviewer)
+            .clone();
+        let task = WorkerResult {
+            id: "task-1".to_string(),
+            title: "first task".to_string(),
+            provider: ProviderId::Codex.into(),
+            model: "test-model".to_string(),
+            effort: None,
+            prompt: "change both files".to_string(),
+            worktree: Some(crate::worktree::WorktreeInfo {
+                repo_root: repo.path().to_path_buf(),
+                path: worktree.clone(),
+                branch: "baton/test/worker".to_string(),
+                base_ref: base.clone(),
+                shared_paths: Vec::new(),
+            }),
+            snapshot: None,
+            commit: Some(head.clone()),
+            thread_id: None,
+            status: "completed".to_string(),
+            text: Some("worker report".to_string()),
+            error: None,
+            review_status: Some(REVIEW_PENDING.to_string()),
+            review_text: Some("REQUEST_CHANGES\nfirst.txt was missing.".to_string()),
+            reviewed_at: None,
+            pr_url: None,
+            merged_at: None,
+            created_at: "2026-12-10T00:00:00Z".to_string(),
+            finished_at: "2026-12-10T00:00:01Z".to_string(),
+        };
+        let outcome = review_task(
+            &task,
+            home.path(),
+            repo.path(),
+            &reviewer,
+            &harness,
+            None,
+            PermissionMode::Default,
+            None,
+        );
+        assert_eq!(outcome.status, REVIEW_APPROVE, "{:?}", outcome);
+        let captured = std::fs::read_to_string(&captured).unwrap();
+        assert!(captured.contains("first.txt"), "{captured}");
+        assert!(captured.contains("second.txt"), "{captured}");
+        assert!(
+            captured.contains(&format!(
+                "Changes: the full worker branch since {}",
+                &base[..12.min(base.len())]
+            )),
+            "{captured}"
+        );
+        assert!(
+            captured.contains("Previous reviewer findings:\nREQUEST_CHANGES"),
+            "{captured}"
         );
     }
 

@@ -161,7 +161,7 @@ jobs:
           head_floor=$(number ci/test-inventory-floor.txt)
           base_floor=$(number base/ci/test-inventory-floor.txt)
           [ "$head_floor" -ge "$base_floor" ] || fail "test inventory floor fell from $base_floor to $head_floor"
-          for floor_file in test-inventory-floor-lib.txt test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-integration.txt; do
+          for floor_file in test-inventory-floor-lib.txt test-inventory-floor-lib-1.txt test-inventory-floor-lib-2.txt test-inventory-floor-lib-3.txt test-inventory-floor-lib-4.txt test-inventory-floor-lib-5.txt test-inventory-floor-lib-6.txt test-inventory-floor-integration.txt; do
             if [ -f "base/ci/$floor_file" ]; then
               head_shard_floor=$(number "ci/$floor_file")
               base_shard_floor=$(number "base/ci/$floor_file")
@@ -501,20 +501,28 @@ jobs:
         include:
           - shard: lib-1
             args: --lib
-            partition: 1/4
+            partition: 1/6
             floor: test-inventory-floor-lib-1.txt
           - shard: lib-2
             args: --lib
-            partition: 2/4
+            partition: 2/6
             floor: test-inventory-floor-lib-2.txt
           - shard: lib-3
             args: --lib
-            partition: 3/4
+            partition: 3/6
             floor: test-inventory-floor-lib-3.txt
           - shard: lib-4
             args: --lib
-            partition: 4/4
+            partition: 4/6
             floor: test-inventory-floor-lib-4.txt
+          - shard: lib-5
+            args: --lib
+            partition: 5/6
+            floor: test-inventory-floor-lib-5.txt
+          - shard: lib-6
+            args: --lib
+            partition: 6/6
+            floor: test-inventory-floor-lib-6.txt
           - shard: integration-1
             args: --test core --test claude_adapter --test harness --test claim --test registry_cli --test schedule_cli --test grep_cli --test runs_settle --test host --test logout_cli --test move_cli
             partition: ""

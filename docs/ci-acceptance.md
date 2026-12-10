@@ -1,3 +1,20 @@
+## 2026-12-10 v0.4.173 release and installed verification
+
+Pull request 1101 adds the finite USD spend warning at 70 and 85 percent, and
+pull request 1100 adds the Unix process-group kill proof. CI run
+[48508975951](https://github.com/billy-enrizky/baton/actions/runs/48508975951)
+completed in 1 minute 23 seconds; `Test (lib-3)` was the tail at 1 minute
+5 seconds. All library and integration shards passed.
+
+Release run [48509817536](https://github.com/billy-enrizky/baton/actions/runs/48509817536)
+published v0.4.173 in 7 minutes 48 seconds. The tap commit is `a048e96`. The
+curl installer and Homebrew both report
+`baton 0.4.173 (6b827dce25b4adcd0e23fa2fd0c0182f4daa919f)`, and the two
+installed binaries have the same SHA-256,
+`bce1a71f1012d7bf242b0a70cf4dc674746990327684b3c407a7b55c8587aa8d`;
+`brew test baton` passed. The docs deployment succeeded with the spend-warning
+wording.
+
 ## 2026-12-10 v0.4.172 release and installed verification
 
 Pull request 1097 runs trusted setup and teardown in a non-login shell so the

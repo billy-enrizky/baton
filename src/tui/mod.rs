@@ -5146,7 +5146,8 @@ fn record_worker_followup(
 ) {
     let (outcome, cwd) = {
         let guard = store.lock().unwrap();
-        let outcome = orchestrate::record_worker_followup(&guard, thread_id, ok, error, phase);
+        let outcome =
+            orchestrate::record_worker_followup(&guard, &state.home, thread_id, ok, error, phase);
         let cwd = guard
             .get_thread(thread_id)
             .ok()

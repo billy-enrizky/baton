@@ -45,7 +45,7 @@ Roles come from two places.
 - `~/.baton/roles.json` sets the harness, model, and effort for a role, and declares hooks.
 - `~/.baton/roles/<role>.md` replaces that role's prompt.
 
-A malformed roles file fails closed: Baton reports the error and does not fall back to a guess. Hooks are global declarations in `roles.json`.
+A malformed roles file fails closed: Baton reports the error and does not fall back to a guess. Hooks are global declarations in `roles.json`. Hooks run around planning, implementation, and review. A plan-file run runs the same planning hooks, and `after_implement` covers a completed worker, a worker that asks a question, and a follow-up commit.
 
 ## Ask the orchestrator
 

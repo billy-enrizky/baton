@@ -1025,6 +1025,7 @@ fn main_result(started: Instant) -> Result<()> {
                     let guard = store.lock().unwrap();
                     match orchestrate::record_worker_followup(
                         &guard,
+                        &home,
                         &thread.id,
                         result_ok.unwrap_or(false),
                         result_error.as_deref(),

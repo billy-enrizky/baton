@@ -555,7 +555,7 @@ After a coordinator-planned run settles, the orchestrator role gets one read-onl
 baton orchestrate --integrate <run-id>
 ```
 
-Integration merges approved worker branches in plan order into a clean source checkout. It refuses a dirty checkout, a worker waiting for input, an unapproved commit, or a conflict, and reports the affected files.
+Integration merges approved worker branches in plan order into a clean source checkout. It refuses a running or cancelled run, a dirty checkout, a worker waiting for input, an unapproved commit, or a conflict, and reports the affected files.
 
 ### 8.5 Ship
 
@@ -563,7 +563,7 @@ Integration merges approved worker branches in plan order into a clean source ch
 baton orchestrate --open-prs <run-id>
 ```
 
-Shipping pushes each approved worker branch and opens one pull request or merge request against the source checkout's current branch. Baton reads the forge from the origin URL: a GitHub origin uses `gh pr create`, and a GitLab origin uses `glab mr create`, with the worker branch as the source and the checked-out branch as the target. It is idempotent: merged tasks and recorded requests are skipped, and an existing request for the same branch is linked.
+Shipping pushes each approved worker branch and opens one pull request or merge request against the source checkout's current branch. A running or cancelled run is refused before any push. Baton reads the forge from the origin URL: a GitHub origin uses `gh pr create`, and a GitLab origin uses `glab mr create`, with the worker branch as the source and the checked-out branch as the target. It is idempotent: merged tasks and recorded requests are skipped, and an existing request for the same branch is linked.
 
 ### 8.6 Follow-ups
 

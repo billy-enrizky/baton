@@ -499,6 +499,28 @@ pub struct MessageSearchRow {
     pub created_at: String,
 }
 
+/// One durable queued follow-up. The id stays stable until the row is
+/// deleted or drained.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedMessage {
+    pub id: i64,
+    pub text: String,
+}
+
+/// The result of one remote per-follow-up delete. The delete, audit row, and
+/// idempotency claim commit together, so a retry can never delete twice or
+/// report success while the row is still present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueDeleteOutcome {
+    Deleted {
+        message: QueuedMessage,
+        event: AuditEventRow,
+    },
+    Replayed(String),
+    Missing,
+    Conflict(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct MessageRow {
     pub id: i64,
@@ -4842,6 +4864,83 @@ impl BatonStore {
         Ok(rows)
     }
 
+    pub fn list_queued_message_entries(&self, thread_id: &str) -> Result<Vec<QueuedMessage>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT id, text FROM queued_messages WHERE thread_id = ? ORDER BY id")?;
+        let rows = statement
+            .query_map(params![thread_id], |row| {
+                Ok(QueuedMessage {
+                    id: row.get(0)?,
+                    text: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Deletes one queued message by stable id, appends its audit event, and
+    /// claims the request key in one transaction. A missing id writes nothing.
+    /// A replay returns the stored success body even though the row is gone.
+    pub fn delete_queued_message_with_audit(
+        &self,
+        thread_id: &str,
+        id: i64,
+        key: &str,
+        operation: &str,
+        response: &str,
+        event: &NewAuditEvent,
+    ) -> Result<QueueDeleteOutcome> {
+        let created_at = now_iso();
+        let write = self.write()?;
+        write.execute(
+            "DELETE FROM idempotent_requests WHERE created_at < ?",
+            params![idempotency_cutoff()],
+        )?;
+        let stored: Option<(String, String)> = write
+            .query_row(
+                "SELECT operation, response FROM idempotent_requests WHERE key = ?",
+                params![key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_operation, stored_response)) = stored {
+            write.commit()?;
+            return if stored_operation == operation {
+                Ok(QueueDeleteOutcome::Replayed(stored_response))
+            } else {
+                Ok(QueueDeleteOutcome::Conflict(format!(
+                    "idempotency key was used for {stored_operation}, not {operation}"
+                )))
+            };
+        }
+        let text: Option<String> = write
+            .query_row(
+                "SELECT text FROM queued_messages WHERE id = ? AND thread_id = ?",
+                params![id, thread_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(text) = text else {
+            write.commit()?;
+            return Ok(QueueDeleteOutcome::Missing);
+        };
+        write.execute(
+            "DELETE FROM queued_messages WHERE id = ? AND thread_id = ?",
+            params![id, thread_id],
+        )?;
+        let audit_id = Self::insert_audit_event_in(&write, event, &created_at)?;
+        write.execute(
+            "INSERT INTO idempotent_requests (key, operation, thread_id, response, created_at) VALUES (?, ?, ?, ?, ?)",
+            params![key, operation, thread_id, response, created_at],
+        )?;
+        write.commit()?;
+        Ok(QueueDeleteOutcome::Deleted {
+            message: QueuedMessage { id, text },
+            event: Self::audit_event_row(audit_id, created_at, event),
+        })
+    }
+
     /// Removes and returns the oldest queued message for a thread.
     pub fn pop_queued_message(&self, thread_id: &str) -> Result<Option<String>> {
         let tx = self.write()?;
@@ -9092,6 +9191,130 @@ CREATE TABLE audit_events (
         assert!(
             refused.downcast_ref::<SubmitRefused>().is_some(),
             "{refused}"
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn queue_entries_keep_stable_ids_and_delete_by_id() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "queue".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for text in ["one", "two", "three"] {
+            store.enqueue_message(&thread.id, text).unwrap();
+        }
+        let entries = store.list_queued_message_entries(&thread.id).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["one", "two", "three"]
+        );
+        let mut event = sample_audit_event("queue.delete");
+        event.thread_id = Some(thread.id.clone());
+        event.scope = "operate".into();
+        let body = serde_json::json!({
+            "thread_id": thread.id,
+            "queue_id": entries[1].id,
+            "deleted": true,
+        })
+        .to_string();
+        let deleted = store
+            .delete_queued_message_with_audit(
+                &thread.id,
+                entries[1].id,
+                "delete-queue-1",
+                "queue-delete",
+                &body,
+                &event,
+            )
+            .unwrap();
+        let QueueDeleteOutcome::Deleted {
+            message,
+            event: audit,
+        } = deleted
+        else {
+            panic!("the entry should be deleted: {deleted:?}");
+        };
+        assert_eq!(message.text, "two");
+        assert_eq!(audit.action, "queue.delete");
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "three"]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .delete_queued_message_with_audit(
+                    &thread.id,
+                    entries[1].id,
+                    "delete-queue-1",
+                    "queue-delete",
+                    &body,
+                    &event,
+                )
+                .unwrap(),
+            QueueDeleteOutcome::Replayed(body.clone())
+        );
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "three"]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .delete_queued_message_with_audit(
+                    &thread.id,
+                    9999,
+                    "delete-queue-missing",
+                    "queue-delete",
+                    &body,
+                    &event,
+                )
+                .unwrap(),
+            QueueDeleteOutcome::Missing
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+        let conflict = store
+            .delete_queued_message_with_audit(
+                &thread.id,
+                entries[0].id,
+                "delete-queue-1",
+                "queue-other",
+                &body,
+                &event,
+            )
+            .unwrap();
+        assert!(matches!(conflict, QueueDeleteOutcome::Conflict(_)));
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "three"]
+        );
+        assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+
+        let mut invalid = event.clone();
+        invalid.payload_digest = "short".into();
+        assert!(store
+            .delete_queued_message_with_audit(
+                &thread.id,
+                entries[0].id,
+                "delete-queue-invalid",
+                "queue-delete",
+                &body,
+                &invalid,
+            )
+            .is_err());
+        assert_eq!(
+            store.list_queued_messages(&thread.id).unwrap(),
+            vec!["one", "three"]
         );
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
     }

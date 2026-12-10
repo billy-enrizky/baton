@@ -1437,6 +1437,8 @@ fn main_result(started: Instant) -> Result<()> {
             questions,
             answer,
             answers,
+            queue,
+            delete_queue,
             idempotency_key,
         } => run_attach(
             &home,
@@ -1456,6 +1458,8 @@ fn main_result(started: Instant) -> Result<()> {
             questions,
             answer,
             answers,
+            queue,
+            delete_queue,
             idempotency_key,
         ),
         cli::Commands::Host { command } => run_host(&home, command),
@@ -4807,6 +4811,8 @@ fn run_attach(
     questions: bool,
     answer: Option<String>,
     answers: Option<String>,
+    queue: bool,
+    delete_queue: Option<i64>,
     idempotency_key: Option<String>,
 ) -> Result<()> {
     let Some(url) = url else {
@@ -4828,8 +4834,11 @@ fn run_attach(
         && respond.is_none()
         && answer.is_none()
         && retry.is_none()
+        && delete_queue.is_none()
     {
-        anyhow::bail!("--idempotency-key needs --submit, --retry, --respond, or --answer");
+        anyhow::bail!(
+            "--idempotency-key needs --submit, --retry, --respond, --answer, or --delete-queue"
+        );
     }
     if threads {
         let listed = attach::query_threads(home, &credential, attach::ATTACH_TIMEOUT)?;
@@ -4873,6 +4882,56 @@ fn run_attach(
                     "refused"
                 },
                 if retried.replayed { " | replayed" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+    if queue {
+        let thread = thread
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--queue needs --thread"))?;
+        let listed = attach::query_queue(home, &credential, thread, attach::ATTACH_TIMEOUT)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&listed.json())?);
+        } else {
+            print!("{}", listed.text());
+        }
+        return Ok(());
+    }
+    if let Some(queue_id) = delete_queue {
+        if queue_id < 1 {
+            anyhow::bail!("--delete-queue needs an id of at least 1");
+        }
+        let thread = thread
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--delete-queue needs --thread"))?;
+        let key = idempotency_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let deleted = attach::delete_queued_message(
+            home,
+            &credential,
+            thread,
+            queue_id,
+            &key,
+            attach::ATTACH_TIMEOUT,
+        )?;
+        if deleted.thread_id != thread {
+            anyhow::bail!(
+                "host deleted queue item for thread {}, not {thread}",
+                deleted.thread_id
+            );
+        }
+        if json {
+            println!("{}", serde_json::to_string_pretty(&deleted.json())?);
+        } else {
+            println!(
+                "deleted queue {} on {}{}",
+                deleted.queue_id,
+                sanitize::sanitize_single_line(&deleted.thread_id),
+                if deleted.replayed { " | replayed" } else { "" }
             );
         }
         return Ok(());

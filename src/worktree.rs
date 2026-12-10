@@ -805,6 +805,72 @@ pub fn clean_managed_entry(
     clean_managed_entry_with_hook(entry, force, shipped_branches, None)
 }
 
+/// Runs the trusted teardown for one managed worktree before removal and
+/// returns any audit warnings. A task folder, a missing repository root, or a
+/// missing teardown section is a no-op. A failed teardown returns an error so
+/// the caller keeps the checkout.
+pub fn teardown_before_remove(
+    store: &crate::store::BatonStore,
+    home: &Path,
+    actor: &str,
+    entry: &ManagedWorktree,
+) -> Result<Vec<String>> {
+    if entry.task_folder.is_some() {
+        return Ok(Vec::new());
+    }
+    let Some(root) = entry.repo_root.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let Some(teardown) = crate::project_setup::trusted_teardown(store, root)? else {
+        return Ok(Vec::new());
+    };
+    let shell = crate::shell::default_shell();
+    let report = crate::project_setup::run_teardown(&shell, &entry.path, &teardown, |_| {});
+    let warning = crate::project_setup::write_teardown_audit(
+        store,
+        home,
+        actor,
+        root,
+        &report,
+        Some(&entry.path),
+    );
+    if report.status != "completed" {
+        let detail = report
+            .commands
+            .iter()
+            .find(|command| command.exit_code != Some(0))
+            .map(|command| match command.exit_code {
+                Some(code) => format!("command {} exited {code}", command.index + 1),
+                None => format!("command {} did not exit", command.index + 1),
+            })
+            .unwrap_or_else(|| format!("status {}", report.status));
+        anyhow::bail!("{detail}");
+    }
+    Ok(warning.into_iter().collect())
+}
+
+/// Like `clean_managed_entry`, but runs the trusted teardown first. Warnings
+/// from the teardown audit are appended to the cleanup warnings.
+pub fn clean_managed_entry_with_teardown(
+    store: &crate::store::BatonStore,
+    home: &Path,
+    actor: &str,
+    entry: &ManagedWorktree,
+    force: bool,
+    shipped_branches: &[String],
+) -> WorktreeCleanup {
+    let warnings = std::cell::RefCell::new(Vec::new());
+    let before_remove = |entry: &ManagedWorktree| -> Result<()> {
+        let mut found = teardown_before_remove(store, home, actor, entry)?;
+        warnings.borrow_mut().append(&mut found);
+        Ok(())
+    };
+    let mut cleanup =
+        clean_managed_entry_with_hook(entry, force, shipped_branches, Some(&before_remove));
+    cleanup.warnings.extend(warnings.into_inner());
+    cleanup
+}
+
 pub fn clean_managed_entry_with_hook(
     entry: &ManagedWorktree,
     force: bool,
@@ -2224,6 +2290,59 @@ mod tests {
         let cleanup = clean_managed_with_hook(home.path(), None, true, &[], &|_| Ok(())).unwrap();
         assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
         assert!(!created.path.exists());
+    }
+
+    #[test]
+    fn a_teardown_helper_runs_before_a_tui_cleanup() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("teardown.txt");
+        std::fs::write(
+            root.path().join("baton.json"),
+            serde_json::json!({
+                "worktree": { "teardown": [format!("printf cleaned > {}", marker.display())] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        git(root.path(), &["add", "baton.json"]).unwrap();
+        git(root.path(), &["commit", "-q", "-m", "teardown"]).unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let store = crate::store::BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        let teardown = crate::project_config::read_teardown(&repo_root)
+            .unwrap()
+            .expect("teardown config");
+        let root_text = repo_root.to_string_lossy().to_string();
+        let event = crate::audit::event(
+            "test",
+            "test-install",
+            Some(&root_text),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": teardown.sha256 }),
+        )
+        .unwrap();
+        store
+            .set_project_trust(&root_text, Some(&teardown.sha256), "2026-12-10T00:00:00Z", &event)
+            .unwrap();
+        let created = create(home.path(), &repo_root, "run-tui-teardown", "TUI teardown").unwrap();
+        let entry = list_managed(home.path())
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.path == created.path)
+            .expect("managed worktree");
+
+        let cleanup = clean_managed_entry_with_teardown(
+            &store,
+            home.path(),
+            crate::audit::TUI_ACTOR,
+            &entry,
+            true,
+            &[],
+        );
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!created.path.exists());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "cleaned");
     }
 
     #[test]

@@ -1892,6 +1892,13 @@ enum SetupEvent {
     },
 }
 
+enum WorktreeCleanupEvent {
+    Done {
+        title: String,
+        result: Result<crate::worktree::WorktreeCleanup, String>,
+    },
+}
+
 const FILES_PICKER_LIMIT: usize = crate::files::MAX_FILES;
 const FILE_REF_LIMIT: usize = crate::files::MAX_FILES;
 const FILE_REF_SUGGESTIONS: usize = 8;
@@ -2284,6 +2291,10 @@ pub struct TuiState {
     setup_receiver: std::sync::mpsc::Receiver<SetupEvent>,
     setup_request: u64,
     setup_run: Option<SetupRun>,
+    worktree_cleanup_sender: std::sync::mpsc::Sender<WorktreeCleanupEvent>,
+    worktree_cleanup_receiver: std::sync::mpsc::Receiver<WorktreeCleanupEvent>,
+    /// The worktree title whose cleanup is running in the background.
+    worktree_cleanup: Option<String>,
     /// A checkout selected inside a task folder. Git actions use this path
     /// instead of the thread root, which is not a repository.
     git_cwd: Option<std::path::PathBuf>,
@@ -2371,6 +2382,7 @@ pub fn run_tui(
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
+    let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
     let (keymap, keymap_error) = crate::keymap::load(&home, policy.as_ref());
     let side_chat_of = store
@@ -2559,6 +2571,9 @@ pub fn run_tui(
         setup_receiver,
         setup_request: 0,
         setup_run: None,
+        worktree_cleanup_sender,
+        worktree_cleanup_receiver,
+        worktree_cleanup: None,
         git_cwd: None,
         worktree_project_only: true,
         policy,
@@ -2774,6 +2789,10 @@ pub fn run_tui(
         }
         while let Ok(event) = state.setup_receiver.try_recv() {
             apply_setup_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
+            apply_worktree_cleanup_event(&mut state, &store, event);
             redraw = true;
         }
         while let Ok(event) = state.ship_receiver.try_recv() {
@@ -10378,14 +10397,28 @@ fn handle_key(
                 }
                 KeyCode::Char('p') => {
                     state.worktree_project_only = !state.worktree_project_only;
-                    match load_worktree_picker(state, store) {
-                        Ok((next, next_shipped)) => {
-                            entries = next;
-                            shipped = next_shipped;
-                            selected = 0;
-                        }
-                        Err(error) => {
-                            state.notice = Some(format!("cannot list worktrees: {error}"));
+                    if state.worktree_cleanup.is_some() {
+                        // A rescan while the cleanup thread mutates the tree can
+                        // block on git. Keep the current rows until the cleanup
+                        // event refreshes the picker.
+                        state.notice = Some(
+                            if state.worktree_project_only {
+                                "showing this project"
+                            } else {
+                                "showing all projects"
+                            }
+                            .into(),
+                        );
+                    } else {
+                        match load_worktree_picker(state, store) {
+                            Ok((next, next_shipped)) => {
+                                entries = next;
+                                shipped = next_shipped;
+                                selected = 0;
+                            }
+                            Err(error) => {
+                                state.notice = Some(format!("cannot list worktrees: {error}"));
+                            }
                         }
                     }
                 }
@@ -10405,33 +10438,11 @@ fn handle_key(
                         if std::path::Path::new(&state.thread.cwd).starts_with(&entry.path) {
                             state.notice =
                                 Some("cannot clean the worktree this thread is using".to_string());
+                        } else if state.worktree_cleanup.is_some() {
+                            state.notice =
+                                Some("a worktree cleanup is already running".to_string());
                         } else {
-                            let title = worktree_entry_title(&entry);
-                            let result =
-                                crate::worktree::clean_managed_entry(&entry, false, &shipped);
-                            if !result.removed.is_empty() {
-                                state.notice = Some(format!(
-                                    "removed {title}{}",
-                                    result
-                                        .warnings
-                                        .first()
-                                        .map(|warning| format!("; {warning}"))
-                                        .unwrap_or_default()
-                                ));
-                            } else if let Some(skip) = result.skipped.first() {
-                                state.notice = Some(format!("skipped {title}: {}", skip.reason));
-                            }
-                            match load_worktree_picker(state, store) {
-                                Ok((fresh, fresh_shipped)) => {
-                                    entries = fresh;
-                                    shipped = fresh_shipped;
-                                }
-                                Err(error) => {
-                                    state.notice =
-                                        Some(format!("cannot refresh worktrees: {error}"))
-                                }
-                            }
-                            selected = selected.min(entries.len().saturating_sub(1));
+                            spawn_worktree_cleanup(state, entry, shipped.clone());
                         }
                     }
                 }
@@ -19377,6 +19388,74 @@ fn worktree_project_scope(state: &TuiState) -> Option<String> {
         return None;
     }
     crate::worktree::project_identity_root(cwd).map(|root| root.to_string_lossy().to_string())
+}
+
+fn spawn_worktree_cleanup(
+    state: &mut TuiState,
+    entry: crate::worktree::ManagedWorktree,
+    shipped: Vec<String>,
+) {
+    let title = worktree_entry_title(&entry);
+    let home = state.home.clone();
+    let sender = state.worktree_cleanup_sender.clone();
+    state.worktree_cleanup = Some(title.clone());
+    state.notice = Some(format!("cleaning {title} in the background..."));
+    std::thread::spawn(move || {
+        let result = (|| -> Result<crate::worktree::WorktreeCleanup, String> {
+            let store = crate::store::BatonStore::open(&home.join("baton.sqlite"))
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(crate::worktree::clean_managed_entry_with_teardown(
+                &store,
+                &home,
+                crate::audit::TUI_ACTOR,
+                &entry,
+                false,
+                &shipped,
+            ))
+        })();
+        let _ = sender.send(WorktreeCleanupEvent::Done { title, result });
+    });
+}
+
+fn apply_worktree_cleanup_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: WorktreeCleanupEvent,
+) {
+    let WorktreeCleanupEvent::Done { title, result } = event;
+    state.worktree_cleanup = None;
+    match result {
+        Ok(cleanup) => {
+            if !cleanup.removed.is_empty() {
+                state.notice = Some(format!(
+                    "removed {title}{}",
+                    cleanup
+                        .warnings
+                        .first()
+                        .map(|warning| format!("; {warning}"))
+                        .unwrap_or_default()
+                ));
+            } else if let Some(skip) = cleanup.skipped.first() {
+                state.notice = Some(format!("skipped {title}: {}", skip.reason));
+            } else {
+                state.notice = Some(format!("nothing removed for {title}"));
+            }
+        }
+        Err(error) => state.notice = Some(format!("cleanup failed for {title}: {error}")),
+    }
+    let Ok((entries, shipped)) = load_worktree_picker(state, store) else {
+        return;
+    };
+    if let Overlay::WorktreePicker {
+        selected,
+        entries: current,
+        shipped: current_shipped,
+    } = &mut state.overlay
+    {
+        *selected = (*selected).min(entries.len().saturating_sub(1));
+        *current = entries;
+        *current_shipped = shipped;
+    }
 }
 
 fn load_worktree_picker(
@@ -36274,6 +36353,7 @@ mod tests {
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
         let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+        let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
         let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
         let slash_usage = store
             .lock()
@@ -36464,6 +36544,9 @@ mod tests {
             setup_receiver,
             setup_request: 0,
             setup_run: None,
+            worktree_cleanup_sender,
+            worktree_cleanup_receiver,
+            worktree_cleanup: None,
             git_cwd: None,
             worktree_project_only: true,
             policy: None,
@@ -49593,6 +49676,21 @@ exit 1
         assert_eq!(text.matches('❯').count(), 1, "{text}");
     }
 
+    fn drain_worktree_cleanup(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
+                apply_worktree_cleanup_event(state, store, event);
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree cleanup did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn worktrees_picker_c_refuses_a_folder_invalid_for_cleanup() {
         let home = tempfile::tempdir().unwrap();
@@ -49610,6 +49708,16 @@ exit 1
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
         );
 
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("cleaning task-456"),
+            "{:?}",
+            state.notice
+        );
+        drain_worktree_cleanup(&mut state, &store);
         let notice = state.notice.as_deref().unwrap_or_default();
         assert!(notice.starts_with("skipped "), "{notice}");
         assert!(notice.contains("not a valid worktree"), "{notice}");
@@ -49691,6 +49799,16 @@ exit 1
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::empty()),
         );
 
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or_default()
+                .starts_with("cleaning task-clean"),
+            "{:?}",
+            state.notice
+        );
+        drain_worktree_cleanup(&mut state, &store);
         assert!(!worktree.path.exists());
         let notice = state.notice.as_deref().unwrap_or_default();
         assert!(notice.starts_with("removed "), "{notice}");

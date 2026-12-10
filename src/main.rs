@@ -5003,16 +5003,30 @@ fn run_attach(
         if json {
             println!("{}", serde_json::to_string_pretty(&accepted.json())?);
         } else {
-            println!(
-                "submitted to {} | {}{}",
-                accepted.thread_id,
-                if accepted.accepted {
-                    "accepted"
-                } else {
-                    "refused"
-                },
-                if accepted.replayed { " | replayed" } else { "" }
-            );
+            if accepted.answered {
+                println!(
+                    "answered {} in {} | {}{}",
+                    accepted.request_id.as_deref().unwrap_or("question"),
+                    accepted.thread_id,
+                    if accepted.accepted {
+                        "accepted"
+                    } else {
+                        "refused"
+                    },
+                    if accepted.replayed { " | replayed" } else { "" }
+                );
+            } else {
+                println!(
+                    "submitted to {} | {}{}",
+                    accepted.thread_id,
+                    if accepted.accepted {
+                        "accepted"
+                    } else {
+                        "refused"
+                    },
+                    if accepted.replayed { " | replayed" } else { "" }
+                );
+            }
         }
         return Ok(());
     }

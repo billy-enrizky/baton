@@ -1159,6 +1159,134 @@ fn project_setup_runs_only_after_trust_and_records_an_audit_row() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn worktrees_clean_runs_a_trusted_teardown_before_removal() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let marker = tempfile::tempdir().unwrap();
+    let marker_file = marker.path().join("teardown.txt");
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "teardown@example.com"]);
+    git(&["config", "user.name", "teardown"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.path().join("README.md"), "# teardown\n").unwrap();
+    let write_config = |command: &str| {
+        std::fs::write(
+            repo.path().join("baton.json"),
+            serde_json::json!({ "worktree": {
+                "setup": ["printf setup"],
+                "teardown": [command],
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        git(&["add", "baton.json"]);
+        git(&["commit", "-qm", command]);
+    };
+    write_config(&format!(
+        "printf cleaned > {}",
+        marker_file.to_string_lossy()
+    ));
+
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.path().to_str().unwrap(), "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        trust.status.success(),
+        "{}",
+        String::from_utf8_lossy(&trust.stderr)
+    );
+
+    let repo_root = baton::worktree::repo_root(repo.path()).unwrap();
+    let created =
+        baton::worktree::create(home.path(), &repo_root, "run-teardown", "Teardown check").unwrap();
+    let clean = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "--clean", "--force", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "{}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(value["removed"].as_array().unwrap().len(), 1, "{value}");
+    assert!(!created.path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&marker_file).unwrap(),
+        "cleaned",
+        "teardown ran before the worktree was removed"
+    );
+    let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+    let root = repo_root.to_string_lossy().to_string();
+    assert!(
+        store.list_audit_events(20).unwrap().iter().any(|event| {
+            event.action == "project.teardown"
+                && event.result == "completed"
+                && event.target.as_deref() == Some(root.as_str())
+        }),
+        "the teardown audit row is missing"
+    );
+    drop(store);
+
+    write_config("exit 7");
+    let trust = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "trust", repo.path().to_str().unwrap()])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(trust.status.success());
+    let blocked = baton::worktree::create(
+        home.path(),
+        &repo_root,
+        "run-teardown-fail",
+        "Teardown failure",
+    )
+    .unwrap();
+    let clean = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["worktrees", "--clean", "--force", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(clean.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(value["removed"].as_array().unwrap().len(), 0, "{value}");
+    assert!(
+        value["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("teardown failed"),
+        "{value}"
+    );
+    assert!(
+        value["skipped"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("command 1 exited 7"),
+        "{value}"
+    );
+    assert!(
+        blocked.path.exists(),
+        "a failed teardown keeps the worktree"
+    );
+}
+
 #[test]
 fn project_setup_reports_a_failed_command_and_audits_it() {
     let home = tempfile::tempdir().unwrap();

@@ -49,10 +49,19 @@ pub struct ProjectTerminal {
 struct WorktreeSection {
     #[serde(default)]
     setup: Vec<String>,
+    #[serde(default)]
+    teardown: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSetup {
+    pub path: PathBuf,
+    pub commands: Vec<String>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTeardown {
     pub path: PathBuf,
     pub commands: Vec<String>,
     pub sha256: String,
@@ -67,9 +76,48 @@ pub fn config_path(project_dir: &Path) -> PathBuf {
 /// limit is checked both before and after the read. Unknown fields are ignored
 /// so later sections can share the file.
 pub fn read(project_dir: &Path) -> Result<ProjectSetup> {
+    let Some((path, bytes)) = read_config_bytes(project_dir)? else {
+        bail!("no setup config at {}", config_path(project_dir).display());
+    };
+    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    let commands = validated_commands(file.worktree.setup, "setup")?;
+    let sha256 = config_digest(&bytes);
+    Ok(ProjectSetup {
+        path,
+        commands,
+        sha256,
+    })
+}
+
+/// Reads the optional `worktree.teardown` section. A missing file or section
+/// returns None. The caller must compare `sha256` with the project trust row
+/// before running anything.
+pub fn read_teardown(project_dir: &Path) -> Result<Option<ProjectTeardown>> {
+    let Some((path, bytes)) = read_config_bytes(project_dir)? else {
+        return Ok(None);
+    };
+    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    if file.worktree.teardown.is_empty() {
+        return Ok(None);
+    }
+    let commands = validated_commands(file.worktree.teardown, "teardown")?;
+    let sha256 = config_digest(&bytes);
+    Ok(Some(ProjectTeardown {
+        path,
+        commands,
+        sha256,
+    }))
+}
+
+fn read_config_bytes(project_dir: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
     let path = config_path(project_dir);
-    let metadata = std::fs::symlink_metadata(&path)
-        .with_context(|| format!("no setup config at {}", path.display()))?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context(format!("read {}", path.display())),
+    };
     if metadata.file_type().is_symlink() {
         bail!("{} must not be a symlink", path.display());
     }
@@ -83,34 +131,35 @@ pub fn read(project_dir: &Path) -> Result<ProjectSetup> {
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         bail!("{} is larger than {MAX_CONFIG_BYTES} bytes", path.display());
     }
-    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
-        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    Ok(Some((path, bytes)))
+}
+
+fn validated_commands(raw: Vec<String>, label: &str) -> Result<Vec<String>> {
     let mut commands = Vec::new();
-    for raw in file.worktree.setup {
+    for raw in raw {
         let command = raw.trim();
         if command.is_empty() {
-            bail!("setup commands cannot be empty");
+            bail!("{label} commands cannot be empty");
         }
         if command.chars().count() > MAX_SETUP_COMMAND_CHARS {
-            bail!("setup command is longer than {MAX_SETUP_COMMAND_CHARS} characters");
+            bail!("{label} command is longer than {MAX_SETUP_COMMAND_CHARS} characters");
         }
         commands.push(command.to_string());
     }
     if commands.is_empty() {
-        bail!("setup must contain at least one command");
+        bail!("{label} must contain at least one command");
     }
     if commands.len() > MAX_SETUP_COMMANDS {
-        bail!("setup has more than {MAX_SETUP_COMMANDS} commands");
+        bail!("{label} has more than {MAX_SETUP_COMMANDS} commands");
     }
-    let sha256 = Sha256::digest(&bytes)
+    Ok(commands)
+}
+
+fn config_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok(ProjectSetup {
-        path,
-        commands,
-        sha256,
-    })
+        .collect()
 }
 
 /// Reads the `terminal` section of `baton.json`. A missing file or section
@@ -243,6 +292,41 @@ mod tests {
         assert_eq!(setup.commands, vec!["cargo fetch", "cargo test"]);
         assert_eq!(setup.sha256.len(), 64);
         assert!(setup.path.ends_with("baton.json"));
+    }
+
+    #[test]
+    fn reads_teardown_from_a_setup_only_file_and_teardown_only_file() {
+        let project = tempfile::tempdir().unwrap();
+        write(
+            project.path(),
+            r#"{"worktree":{"setup":["echo setup"],"teardown":["  ./cleanup.sh  ","echo done"]}}"#,
+        );
+        let setup = read(project.path()).unwrap();
+        assert_eq!(setup.commands, vec!["echo setup"]);
+        let teardown = read_teardown(project.path()).unwrap().unwrap();
+        assert_eq!(teardown.commands, vec!["./cleanup.sh", "echo done"]);
+        assert_eq!(teardown.sha256, setup.sha256);
+        assert!(teardown.path.ends_with(CONFIG_FILE));
+
+        write(
+            project.path(),
+            r#"{"worktree":{"teardown":["echo cleanup"]}}"#,
+        );
+        assert!(
+            read(project.path()).is_err(),
+            "a teardown-only file has no setup"
+        );
+        assert_eq!(
+            read_teardown(project.path()).unwrap().unwrap().commands,
+            vec!["echo cleanup"]
+        );
+
+        write(project.path(), r#"{"worktree":{"setup":["echo setup"]}}"#);
+        assert!(read_teardown(project.path()).unwrap().is_none());
+        write(project.path(), r#"{"worktree":{"teardown":["  "]}}"#);
+        assert!(read_teardown(project.path()).is_err());
+        write(project.path(), "null");
+        assert!(read_teardown(project.path()).is_err());
     }
 
     #[test]

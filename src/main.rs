@@ -2638,11 +2638,56 @@ fn main_result(started: Instant) -> Result<()> {
                     .collect::<Vec<_>>()
             };
             if clean {
-                let mut cleanup = worktree::clean_managed(
+                let teardown_store = open_store(None).ok();
+                let before_remove = |entry: &worktree::ManagedWorktree| -> anyhow::Result<()> {
+                    let Some(store) = teardown_store.as_ref() else {
+                        return Ok(());
+                    };
+                    // Task folders carry several repositories; their
+                    // per-repository teardown is a later slice.
+                    if entry.task_folder.is_some() {
+                        return Ok(());
+                    }
+                    let Some(root) = entry.repo_root.as_ref() else {
+                        return Ok(());
+                    };
+                    let Some(teardown) = baton::project_setup::trusted_teardown(store, root)?
+                    else {
+                        return Ok(());
+                    };
+                    let shell = baton::shell::default_shell();
+                    let report =
+                        baton::project_setup::run_teardown(&shell, &entry.path, &teardown, |_| {});
+                    if let Some(warning) = baton::project_setup::write_teardown_audit(
+                        store,
+                        &home,
+                        baton::audit::LOCAL_CLI_ACTOR,
+                        root,
+                        &report,
+                        Some(&entry.path),
+                    ) {
+                        eprintln!("teardown audit warning: {warning}");
+                    }
+                    if report.status != "completed" {
+                        let detail = report
+                            .commands
+                            .iter()
+                            .find(|command| command.exit_code != Some(0))
+                            .map(|command| match command.exit_code {
+                                Some(code) => format!("command {} exited {code}", command.index + 1),
+                                None => format!("command {} did not exit", command.index + 1),
+                            })
+                            .unwrap_or_else(|| format!("status {}", report.status));
+                        anyhow::bail!("{detail}");
+                    }
+                    Ok(())
+                };
+                let mut cleanup = worktree::clean_managed_with_hook(
                     &home,
                     run.as_deref(),
                     force,
                     &shipped_branches,
+                    &before_remove,
                 )?;
                 if let Some(warning) = store_warning {
                     cleanup.warnings.push(warning);

@@ -30,7 +30,7 @@ Non-goals:
 - A new tab is added when a thread becomes active through `/open`, `/threads`, `/inbox`, `/fork`, `/btw`, `/worktree`, `/task`, `/new`, a native rewind, or a command palette thread choice.
 - One tab per thread id. Opening a thread that already has a tab refreshes that tab instead of adding another.
 - The strip renders only when more than one tab is open, so a single-thread session keeps its full transcript height.
-- Each label reads `<position>:<title>`, sanitized and truncated to 18 characters. Up to nine tabs render; a ` ...` marker appears when more remain.
+- Each label reads `<position>:<title>`, sanitized and truncated to 18 characters. Up to nine labels render in a sliding window that always contains the active tab; a `...` marker appears on either side when more tabs are hidden.
 - The active tab is accent and bold in color mode and reverse video in monochrome mode.
 - Alt+1 through Alt+9 switch to the tab in that position. Alt+0 is ignored so a terminal shortcut is never swallowed. A missing position reports `no tab N`.
 - A switch is allowed while a turn runs. The active thread's running flag, queued provider, streaming text, tool rows, and live subagent rows move into a per-thread `ThreadRunState`, and the target tab's state is restored.
@@ -98,14 +98,14 @@ The key handler reads Alt plus a digit before overlay handling. It checks the pe
 | A failed background turn starts the queue | The advance runs only in the `ok` branch. The gate's `failure` mutant rejects a failure auto-start. |
 | A rejected background submit loses the message or leaves a stuck marker | The non-active `TurnRejected` branch clears the run state, re-queues the message unless it was a retry, and names the tab and reason in the notice. |
 | Switching under a picker or report leaves stale content | The key handler refuses while any picker or full-screen surface is open. |
-| A long title breaks the layout | Titles pass through `sanitize_terminal_text` and `truncate_chars(18)`; the loop stops when the next label would overflow the width. |
+| A long title breaks the layout | Titles pass through `sanitize_terminal_text` and `truncate_chars(18)`; the window drops labels from the side farther from the active tab until it fits. |
 | Monochrome loses the active marker | The active style uses reverse video when palette colors are disabled. |
 | Archiving leaves a dead tab | `apply_archive_command` removes the tab before it starts `/new` for an active archive. |
-| Ten or more tabs crowd the row | The strip renders nine labels and a ` ...` marker when space allows. |
+| Ten or more tabs crowd the row | The strip renders at most nine labels in a sliding window that contains the active tab and adds `...` markers for hidden tabs. Tab and Shift+Tab still reach every position; `tab_window` and `the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs` cover the window at wide and narrow widths. |
 
 ## How to get to it (user POV)
 
-Start Baton in a clean home. The composer opens with one thread and no strip. Run `/new second`. The strip shows `1:New thread` and `2:second`. Press Alt+1 to return to the first thread, then Alt+2 to return to the unsaved draft. Alt+9 reports `no tab 9`. The tabs probe writes the screen after each step.
+Start Baton in a clean home. The composer opens with one thread and no strip. Run `/new second`. The strip shows `1:New thread` and `2:second`. Press Alt+1 to return to the first thread, then Alt+2 to return to the unsaved draft. Alt+9 reports `no tab 9`. Run `/new tab3` through `/new tab10`; tab 10 stays visible in a sliding window with `...` on the left, Tab wraps to tab 1, and Shift+Tab returns to visible tab 10. The tabs probe writes the screen after each step.
 
 The background turn probe starts a fake Codex turn that streams `alpha `, waits, then streams `omega`. It switches to a new tab while the first delta is live, types a draft there, returns to see `alpha`, switches away again, waits for the `*` marker to clear after completion, returns to see `alpha omega`, and confirms the other tab's draft survived:
 
@@ -127,6 +127,9 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `alt_number_without_a_tab_reports_it`
 - `alt_number_restores_an_unsaved_draft_tab`
 - `tab_switches_keep_a_draft_per_thread`
+- `the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs`
+- `tab_cycles_through_more_than_nine_open_worker_tabs`
+- `clicking_a_worker_tab_in_the_overflow_window_switches_to_it`
 - `opening_a_thread_refreshes_cwd_history_and_commands`
 - `a_background_turn_keeps_streaming_in_its_tab`
 - `a_background_turn_finish_clears_its_run_state`

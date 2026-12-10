@@ -4,6 +4,56 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.184 release and installed verification
+
+`review_diff` ran `git show <commit>`, so a follow-up review saw only the newest
+commit. Earlier worker commits and the previous reviewer findings were
+invisible. `review_base` now resolves the fork point from the recorded snapshot
+base, the merge base with the source branch, or the usual main, master, and
+origin refs. `review_diff` reads `git diff <base>..<commit>` and falls back to
+`git show` with an explicit prompt label when no base exists. `reviewer_prompt`
+names the full range and includes the previous findings, capped at 4,000
+characters, while the diff stays capped at 12,000.
+
+`review_diff_reads_the_whole_branch` proves the full diff has both worker
+commits while the latest-commit fallback has only the second.
+`review_task_sends_the_full_branch_diff_and_prior_findings` creates a real
+two-commit worker worktree, calls the real `review_task` path with a fake
+reviewer harness, and asserts both files, the fork-point label, and the prior
+`REQUEST_CHANGES` text reach the prompt.
+
+Pull request 1138 merged as `97f250c6`; CI run
+[48632261765](https://github.com/billy-enrizky/baton/actions/runs/48632261765)
+passed with lib-1 the tail at 1 minute 8 seconds. Release bump pull request 1139
+merged as `3b7e9d82`; CI run
+[48632730975](https://github.com/billy-enrizky/baton/actions/runs/48632730975)
+passed with lib-4 the tail at 1 minute 17 seconds.
+
+The local library suite passed 2,191 tests. Serve passed 19 tests. Format debt
+was 487, Clippy debt 57, and the orchestration state machine passed 6,140
+distinct states. Doc links, 480 parity paths, and the 22-page docs build passed.
+
+Release run [48633216584](https://github.com/billy-enrizky/baton/actions/runs/48633216584)
+published v0.4.184 in 8 minutes 31 seconds. macOS x86 took 6 minutes 57 seconds,
+macOS arm64 took 5 minutes 53 seconds, Linux x86 took 3 minutes 53 seconds, Linux
+arm64 took 2 minutes 54 seconds, and Windows took 7 minutes 42 seconds. The tap
+commit is `ceaa88e`.
+
+The curl installer and Homebrew both report
+`baton 0.4.184 (3b7e9d82f76522613e21f4eedf32cdbfd8778166)`. Both installed
+binaries have SHA-256
+`e871997cd8a5cae0043a45f820c90950ab4fb4b206da450814109f29b85d6435`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `orchestrate-worker-probe-1796932946`: coordinator, three workers, picker, and deep dive passed; Tab and Shift+Tab stayed within 0 to 5 ms.
+- `role-pin-probe-1796932949`: the role prompt reached the harness, the provider default model was used, and the turn completed with a clean exit.
+
+The docs deployment succeeded with deployment
+`https://54b6e8a6.baton-aux.pages.dev`. The cache-busted roles page returns 200
+with the full branch diff wording.
+
 ## 2026-12-10 v0.4.183 release and installed verification
 
 Integration and shipping read worker rows but never the run status, so a

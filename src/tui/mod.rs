@@ -1964,6 +1964,13 @@ enum SetupEvent {
     },
 }
 
+enum ProjectCloneEvent {
+    Done {
+        url: String,
+        result: Result<std::path::PathBuf, String>,
+    },
+}
+
 enum WorktreeCleanupEvent {
     Done {
         title: String,
@@ -2400,6 +2407,9 @@ pub struct TuiState {
     setup_receiver: std::sync::mpsc::Receiver<SetupEvent>,
     setup_request: u64,
     setup_run: Option<SetupRun>,
+    project_clone_sender: std::sync::mpsc::Sender<ProjectCloneEvent>,
+    project_clone_receiver: std::sync::mpsc::Receiver<ProjectCloneEvent>,
+    project_clone_running: bool,
     worktree_cleanup_sender: std::sync::mpsc::Sender<WorktreeCleanupEvent>,
     worktree_cleanup_receiver: std::sync::mpsc::Receiver<WorktreeCleanupEvent>,
     /// The worktree title whose cleanup is running in the background.
@@ -2490,6 +2500,7 @@ pub fn run_tui(
     let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
     let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
     let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+    let (project_clone_sender, project_clone_receiver) = std::sync::mpsc::channel();
     let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
     let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
     let bell_enabled = crate::config::bell_enabled_with(&home, policy.as_ref());
@@ -2686,6 +2697,9 @@ pub fn run_tui(
         setup_receiver,
         setup_request: 0,
         setup_run: None,
+        project_clone_sender,
+        project_clone_receiver,
+        project_clone_running: false,
         worktree_cleanup_sender,
         worktree_cleanup_receiver,
         worktree_cleanup: None,
@@ -2904,6 +2918,10 @@ pub fn run_tui(
         }
         while let Ok(event) = state.setup_receiver.try_recv() {
             apply_setup_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.project_clone_receiver.try_recv() {
+            apply_project_clone_event(&mut state, &store, event);
             redraw = true;
         }
         while let Ok(event) = state.worktree_cleanup_receiver.try_recv() {
@@ -7292,7 +7310,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/roles", _) => Some("roles (no arguments)"),
         ("/role", _) => Some("role orchestrator|planner|implementor|reviewer|off"),
         ("/threads", _) => Some("threads (no arguments)"),
-        ("/projects", _) => Some("projects (no arguments)"),
+        ("/projects", _) => Some("projects [clone <url> [path]]"),
         ("/inbox", _) => Some("inbox (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
         ("/usage", _) => Some("usage (no arguments)"),
@@ -10491,7 +10509,7 @@ fn handle_key(
         let now = Instant::now();
         if let Some(armed) = state.exit_armed {
             if now.duration_since(armed) < Duration::from_secs(1) {
-                state.quit = true;
+                request_quit(state);
                 return;
             }
         }
@@ -15339,6 +15357,11 @@ fn handle_key(
                     let selected = (selected + 1) % projects.len();
                     state.overlay = Overlay::ProjectsPicker { selected, projects };
                 }
+            }
+            KeyCode::Char('c') => {
+                state.overlay = Overlay::None;
+                state.set_input("/projects clone ".into());
+                state.notice = Some("type the repository URL after /projects clone".into());
             }
             KeyCode::Char('t') => {
                 if let Some(project) = projects.get(selected) {
@@ -20189,7 +20212,7 @@ fn handle_command(
         state.slash_usage.truncate(20);
     }
     match command {
-        "/quit" | "/exit" => state.quit = true,
+        "/quit" | "/exit" => request_quit(state),
         "/help" => {
             if args.first().map(String::as_str) == Some("all") {
                 state.notice = None;
@@ -22563,10 +22586,8 @@ fn handle_command(
                     Some("use /schedule [list|pause <id>|resume <id>|remove <id>]".into());
             }
         },
-        "/projects" => {
-            if !args.is_empty() {
-                state.notice = Some("usage: /projects".into());
-            } else {
+        "/projects" => match args.first().map(String::as_str) {
+            None => {
                 let projects = {
                     let guard = store.lock().unwrap();
                     crate::projects::list(&guard, crate::projects::DEFAULT_LIMIT)
@@ -22585,7 +22606,35 @@ fn handle_command(
                     Err(error) => state.notice = Some(format!("cannot read projects: {error}")),
                 }
             }
-        }
+            Some("clone") => {
+                if args.len() < 2 || args.len() > 3 {
+                    state.notice = Some("usage: /projects clone <url> [path]".into());
+                } else {
+                    let url = args[1].clone();
+                    let destination = if let Some(path) = args.get(2) {
+                        let path = std::path::PathBuf::from(path);
+                        if path.is_absolute() {
+                            path
+                        } else {
+                            std::path::PathBuf::from(&state.thread.cwd).join(path)
+                        }
+                    } else {
+                        match crate::projects::clone_destination(
+                            &url,
+                            std::path::Path::new(&state.thread.cwd),
+                        ) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                state.notice = Some(error.to_string());
+                                return;
+                            }
+                        }
+                    };
+                    spawn_project_clone(state, url, destination);
+                }
+            }
+            Some(_) => state.notice = Some("usage: /projects [clone <url> [path]]".into()),
+        },
         "/inbox" => {
             let items = {
                 let guard = store.lock().unwrap();
@@ -32158,6 +32207,81 @@ fn open_project_setup_confirm(
     Ok(())
 }
 
+/// Refuses a normal quit while a clone owns a git child. The clone timeout is
+/// the bound, so an exit cannot leave the child behind.
+fn request_quit(state: &mut TuiState) {
+    if state.project_clone_running {
+        state.notice =
+            Some("a project clone is still running; wait for it to finish before quitting".into());
+        return;
+    }
+    state.quit = true;
+}
+
+/// Starts a clone on a worker thread. The event handler registers the new
+/// project on the UI thread, so the store lock never spans the network wait.
+fn spawn_project_clone(state: &mut TuiState, url: String, destination: std::path::PathBuf) {
+    if state.project_clone_running {
+        state.notice = Some("a project clone is already running".into());
+        return;
+    }
+    let sender = state.project_clone_sender.clone();
+    state.project_clone_running = true;
+    state.notice = Some(format!(
+        "cloning {}...",
+        crate::sanitize::sanitize_single_line(&url)
+    ));
+    std::thread::spawn(move || {
+        let result =
+            crate::projects::clone_repo(&url, &destination, std::time::Duration::from_secs(300))
+                .map_err(|error| error.to_string());
+        let _ = sender.send(ProjectCloneEvent::Done { url, result });
+    });
+}
+
+fn apply_project_clone_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: ProjectCloneEvent,
+) {
+    let ProjectCloneEvent::Done { url, result } = event;
+    state.project_clone_running = false;
+    match result {
+        Ok(root) => {
+            let root_text = root.to_string_lossy().to_string();
+            let name = crate::projects::project_name(&root_text);
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let registered = store
+                .lock()
+                .unwrap()
+                .upsert_project(&root_text, &name, &now);
+            let detail = match registered {
+                Ok(true) => "registered",
+                Ok(false) => "already registered",
+                Err(_) => "not registered",
+            };
+            state.notice = Some(format!(
+                "cloned {} from {} | {} {detail}",
+                crate::sanitize::sanitize_single_line(&name),
+                crate::sanitize::sanitize_single_line(&url),
+                crate::sanitize::sanitize_single_line(&root_text)
+            ));
+            if matches!(
+                state.overlay,
+                Overlay::None | Overlay::ProjectsPicker { .. }
+            ) {
+                refresh_projects_overlay(state, store, &root_text);
+            }
+        }
+        Err(error) => {
+            state.notice = Some(format!(
+                "clone failed: {}",
+                crate::sanitize::sanitize_single_line(&error)
+            ));
+        }
+    }
+}
+
 fn spawn_project_setup(
     state: &mut TuiState,
     store: Arc<Mutex<BatonStore>>,
@@ -33057,7 +33181,7 @@ fn draw_projects_picker(
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "projects | {} | t trust | u untrust | ↑↓ select | enter open latest | esc close",
+            "projects | {} | c clone | t trust | u untrust | ↑↓ select | enter open latest | esc close",
             projects.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -37045,6 +37169,7 @@ mod tests {
         let (grep_picker_sender, grep_picker_receiver) = std::sync::mpsc::channel();
         let (shell_sender, shell_receiver) = std::sync::mpsc::channel();
         let (setup_sender, setup_receiver) = std::sync::mpsc::channel();
+        let (project_clone_sender, project_clone_receiver) = std::sync::mpsc::channel();
         let (worktree_cleanup_sender, worktree_cleanup_receiver) = std::sync::mpsc::channel();
         let (ship_sender, ship_receiver) = std::sync::mpsc::channel();
         let slash_usage = store
@@ -37242,6 +37367,9 @@ mod tests {
             setup_receiver,
             setup_request: 0,
             setup_run: None,
+            project_clone_sender,
+            project_clone_receiver,
+            project_clone_running: false,
             worktree_cleanup_sender,
             worktree_cleanup_receiver,
             worktree_cleanup: None,
@@ -64641,6 +64769,101 @@ exit 1
         assert_eq!(state.thread.id, target.id);
         assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(state.notice.as_deref(), Some("opened failed task"));
+    }
+
+    #[test]
+    fn projects_picker_c_prefills_the_clone_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::ProjectsPicker {
+            selected: 0,
+            projects: Vec::new(),
+        };
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('c')));
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "/projects clone ");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("repository URL"));
+    }
+
+    #[test]
+    fn projects_clone_event_registers_and_opens_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let root = home.path().join("cloned-project");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        apply_project_clone_event(
+            &mut state,
+            &store,
+            ProjectCloneEvent::Done {
+                url: "https://example.test/owner/cloned-project".into(),
+                result: Ok(root.clone()),
+            },
+        );
+
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("cloned cloned-project"));
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .iter()
+            .any(|project| project.root == root.to_string_lossy()));
+        assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
+        assert!(!state.project_clone_running);
+    }
+
+    #[test]
+    fn quit_is_refused_while_a_project_clone_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.project_clone_running = true;
+
+        handle_command(&mut state, &store, &sender, "/quit");
+
+        assert!(!state.quit);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("project clone is still running"));
+
+        state.project_clone_running = false;
+        handle_command(&mut state, &store, &sender, "/quit");
+        assert!(state.quit);
+    }
+
+    #[test]
+    fn projects_clone_requires_a_url() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/projects clone");
+
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("usage: /projects clone <url> [path]"));
+        assert!(!state.project_clone_running);
     }
 
     #[test]

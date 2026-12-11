@@ -143,6 +143,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `a_background_finish_keeps_the_queue_for_a_handoff`
 - `a_background_rejection_queues_the_message_again`
 - `a_worker_turn_does_not_create_a_background_tab`
+- `closing_a_worker_tab_returns_to_the_coordinator_task_root`
 - `pane_command_opens_and_closes`
 - `focusing_the_secondary_pane_swaps_both`
 - `switching_to_the_secondary_tab_swaps_the_pane`

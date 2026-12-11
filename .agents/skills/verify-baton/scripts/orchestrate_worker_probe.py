@@ -11,6 +11,7 @@ import pty
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -658,7 +659,34 @@ def main() -> int:
             }
             for name, entries in switch_groups.items()
         }
+        # Every worker thread must carry the run goal, not only the planner
+        # prompt. The store row is the durable truth the worker tab reads.
+        goal_rows = []
+        try:
+            connection = sqlite3.connect(
+                f"file:{home / 'baton.sqlite'}?mode=ro", uri=True
+            )
+            goal_rows = connection.execute(
+                "select title, goal, goal_paused from threads"
+            ).fetchall()
+            connection.close()
+        except sqlite3.Error:
+            goal_rows = []
+        wanted = set(titles)
+        worker_goal_rows = [
+            {"title": title, "goal": goal, "goal_paused": bool(paused)}
+            for title, goal, paused in goal_rows
+            if title in wanted
+        ]
+        worker_goals_ok = len(worker_goal_rows) == len(wanted) and all(
+            row["goal"] == "dispatch probe" and not row["goal_paused"]
+            for row in worker_goal_rows
+        )
+        (evidence / "worker-goals.json").write_text(
+            json.dumps(worker_goal_rows, indent=2) + "\n"
+        )
         metrics = {
+            "worker_goals_ok": worker_goals_ok,
             "orchestrating_ms": int((marks["orchestrating"] - dispatch_sent) * 1000)
             if "orchestrating" in marks
             else None,
@@ -754,6 +782,7 @@ def main() -> int:
         and metrics["worker_row_ms"] <= budget
         and metrics.get("all_worker_rows_ms") is not None
         and metrics["all_worker_rows_ms"] <= budget
+        and metrics.get("worker_goals_ok") is True
         and metrics.get("worker_elapsed_seen") is True
         and metrics.get("wrap_tail_seen") is True
         and metrics.get("picker_ms") is not None

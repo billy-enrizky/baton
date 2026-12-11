@@ -206,3 +206,7 @@ The real Codex probe is a local integration check, not a nightly gate. It routes
 - Installed 0.4.28 with the real ICA model showed the user message and spinner at 89 ms, the tool row 74 ms from app-server emit, and the reply 294 ms from emit.
 - The first execution of a freshly built binary can add seconds before any TUI work while macOS scans it; run the probe once to warm the binary and compare warm runs only.
 - The config shape gets 250 ms and the set-mode fallback gets 500 ms. A silent config option falls back inside the budget; two silent shapes mark the mode unknown and fail closed inside the same budget. `a_silent_config_option_falls_back_within_one_second` and `two_silent_mode_shapes_fail_closed_within_one_second` pin the adapter paths.
+
+## Event loop invariant
+
+The TUI drains only input events that are already ready before a frame. A fixed drain wait, even 1 ms, is paid by every single keystroke and shows up on the typing budget gate; it coalesced bursts at the cost of per-key latency. `MAX_EVENTS_PER_FRAME` still bounds a continuous stream.

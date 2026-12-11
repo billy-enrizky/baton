@@ -882,6 +882,8 @@ baton --dry-run                   # inspect without running a turn
 
 `--plan` is the read-only permission mode, `--plan-file` feeds a plan to orchestration, and `/plan` shows the plan a harness reported. Plan files, policy files, and custom command markdown accept UTF-8, UTF-8 with a BOM, or UTF-16 with a BOM.
 
+Codex's workspace sandbox keeps `.git` read-only under `--full-auto`. A child turn can edit files, but `git add` and `git commit` fail with an `index.lock` permission error in a normal checkout and in a linked worktree. Codex 0.171 with `sandbox_workspace_write.writable_roots` fails the same way, so this is not a Baton setting. Commit through Baton's `/git` actions or orchestration settlement, or use `--yolo` for that turn; orchestration commits worker changes from the host, so a worker does not need git.
+
 ```sh
 baton                              # fresh session
 baton chat                         # interactive workspace (default)

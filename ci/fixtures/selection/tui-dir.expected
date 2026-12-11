@@ -1,0 +1,5 @@
+test_scope=focused
+test_group=tui
+test_lib_filter=tui::
+test_integration_targets=core
+test_plan_reason=group tui

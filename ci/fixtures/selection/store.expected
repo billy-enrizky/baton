@@ -1,0 +1,5 @@
+test_scope=focused
+test_group=store
+test_lib_filter=store::
+test_integration_targets=
+test_plan_reason=group store

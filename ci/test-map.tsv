@@ -1,0 +1,18 @@
+# pattern|group|lib_filter|integration_targets|reason
+# Leaf modules are the only focused groups. Everything else is full.
+src/tui/|tui|tui::|core|tui
+src/orchestrate.rs|orchestrate|orchestrate::|core|orchestrate
+src/store.rs|store|store::||store
+src/roles.rs|roles|roles::|core|roles
+src/keymap.rs|keymap|keymap::||keymap
+src/worktree.rs|worktree|worktree::|core|worktree
+src/skills.rs|skills|skills::|core|skills
+src/memory_files.rs|memory_files|memory_files::|core|memory files
+src/config.rs|config|config::|core|config
+src/serve.rs|serve|serve::|serve|serve
+src/adapters/codex.rs|codex|adapters::codex::|codex_adapter|codex adapter
+src/adapters/claude.rs|claude|adapters::claude::|claude_adapter|claude adapter
+src/adapters/acp.rs|acp|adapters::acp::|acp_adapter|acp adapter
+src/adapters/opencode.rs|opencode|adapters::opencode::|opencode_adapter|opencode adapter
+src/|full|||source module without a focused group
+tests/|full|||integration helper or unknown test path

@@ -1,0 +1,5 @@
+test_scope=focused
+test_group=codex
+test_lib_filter=adapters::codex::
+test_integration_targets=codex_adapter
+test_plan_reason=group codex

@@ -144,6 +144,22 @@ if [[ $code -eq 0 ]] || ! grep -q 'CI017 changes runs select-tests.sh outside ci
   exit 1
 fi
 
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-plan-test-base.yml" "$root/fixtures/check-ci/selection-plan-test-head.yml" 2>&1); then
+  echo "the focused test job was refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-plan-test-base.yml" "$root/fixtures/check-ci/selection-plan-test-unfocused.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI014 test is missing required command cargo test --locked' <<< "$output"; then
+  echo "a focused test job without cargo test was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
 set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-test-command.yml" 2>&1)
 code=$?

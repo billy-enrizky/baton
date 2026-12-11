@@ -158,7 +158,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/switch",
         "switch to a single harness: /switch <provider> [model]",
     ),
-    ("/model", "set model for this thread"),
+    ("/model", "pick a harness, then its model"),
     (
         "/image",
         "attach a local image to the next prompt on Codex, Claude, or an ACP harness: /image <path>, /image paste, or /image clear",
@@ -1279,6 +1279,11 @@ enum Overlay {
         git_ref: String,
     },
     SwitchPicker {
+        selected: usize,
+    },
+    /// `/model` first asks which harness, then opens that harness's model
+    /// list. Choosing a model here never returns the thread to single mode.
+    ModelProviderPicker {
         selected: usize,
     },
     RegistryPicker {
@@ -11636,6 +11641,58 @@ fn handle_key(
                 }
             }
         }
+        Overlay::ModelProviderPicker { mut selected } => {
+            let targets = switch_targets(state);
+            let count = targets.len().max(1);
+            selected = selected.min(count - 1);
+            match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Up => {
+                    selected = (selected + count - 1) % count;
+                    state.overlay = Overlay::ModelProviderPicker { selected };
+                }
+                KeyCode::Down => {
+                    selected = (selected + 1) % count;
+                    state.overlay = Overlay::ModelProviderPicker { selected };
+                }
+                KeyCode::Enter => {
+                    let target = targets.get(selected).cloned();
+                    let denial = target.as_ref().and_then(|target| {
+                        state
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.provider_denial(target))
+                    });
+                    if let Some(reason) = denial {
+                        state.notice = Some(reason);
+                        state.overlay = Overlay::ModelProviderPicker { selected };
+                        return;
+                    }
+                    if let Some(agent) = target.as_ref().filter(|target| target.builtin().is_none())
+                    {
+                        let model = crate::config::configured_agents(&state.home)
+                            .ok()
+                            .and_then(|agents| {
+                                agents.get(agent).and_then(|entry| entry.model.clone())
+                            })
+                            .unwrap_or_else(|| "default".to_string());
+                        state.notice = Some(format!(
+                            "{agent} uses {model}; /switch changes to a configured agent"
+                        ));
+                        state.overlay = Overlay::ModelProviderPicker { selected };
+                        return;
+                    }
+                    if let Some(provider) = target.as_ref().and_then(|target| target.builtin()) {
+                        open_model_picker(state, store, engine_command_sender, provider);
+                    } else {
+                        state.overlay = Overlay::ModelProviderPicker { selected };
+                    }
+                }
+                _ => {
+                    state.overlay = Overlay::ModelProviderPicker { selected };
+                }
+            }
+        }
         Overlay::RegistryPicker {
             mut selected,
             mut query,
@@ -21387,34 +21444,7 @@ fn handle_command(
             stage_file(state, path);
         }
         "/model" => match args.first() {
-            // A configured agent has no catalog to browse: its model comes from
-            // the config entry and travels to the agent as its session model.
-            None if state.thread.provider_key.builtin().is_none() => {
-                let configured =
-                    crate::config::configured_agents(&state.home)
-                        .ok()
-                        .and_then(|agents| {
-                            agents
-                                .get(&state.thread.provider_key)
-                                .and_then(|agent| agent.model.clone())
-                        });
-                let model = state
-                    .thread
-                    .current_model
-                    .clone()
-                    .or(configured)
-                    .unwrap_or_else(|| "default".to_string());
-                state.notice = Some(format!(
-                    "{} uses {model}; set another with /model <name> or change it in config.json",
-                    state.thread.provider_key
-                ));
-            }
-            None => open_model_picker(
-                state,
-                store,
-                engine_command_sender,
-                state.thread.current_provider,
-            ),
+            None => open_model_provider_picker(state),
             Some(model) => {
                 let result = {
                     let guard = store.lock().unwrap();
@@ -23868,6 +23898,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RetryPicker { choices, .. } => choices.len().min(6) + 9,
             Overlay::CodeConfirm { .. } => 4,
             Overlay::SwitchPicker { .. } => switch_targets(state).len() + 4,
+            Overlay::ModelProviderPicker { .. } => switch_targets(state).len() + 4,
             Overlay::RegistryPicker { filtered, .. } => filtered.len().min(8) + 6,
             Overlay::RegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
             Overlay::MultiPicker { prompt, .. } => {
@@ -24134,6 +24165,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::CodeConfirm { turn, .. } => draw_code_confirm(frame, chunks[2], *turn),
             Overlay::SwitchPicker { selected } => {
                 draw_switch_picker(frame, chunks[2], state, *selected)
+            }
+            Overlay::ModelProviderPicker { selected } => {
+                draw_model_provider_picker(frame, chunks[2], state, *selected)
             }
             Overlay::RegistryPicker { .. } => draw_registry_picker(frame, chunks[2], state),
             Overlay::RegistryInstalling {
@@ -25224,6 +25258,17 @@ fn open_model_picker(
     };
 }
 
+/// `/model` starts at the harness list so every built-in catalog is one
+/// keypress away, then uses the existing model picker for that harness.
+fn open_model_provider_picker(state: &mut TuiState) {
+    let targets = switch_targets(state);
+    let selected = targets
+        .iter()
+        .position(|target| *target == state.thread.provider_key)
+        .unwrap_or(0);
+    state.overlay = Overlay::ModelProviderPicker { selected };
+}
+
 fn set_current_model(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, model: String) {
     let result = {
         let guard = store.lock().unwrap();
@@ -25413,14 +25458,11 @@ fn switch_targets(state: &TuiState) -> Vec<crate::types::ProviderKey> {
     targets
 }
 
-fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
+fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
     let agents = crate::config::configured_agents(&state.home).unwrap_or_default();
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness | a add | s registry | enter select | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
+    let mut lines = Vec::new();
     for (index, target) in switch_targets(state).into_iter().enumerate() {
         let denial = state
             .policy
@@ -25478,12 +25520,37 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
             style,
         ));
     }
+    lines
+}
+
+fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "switch harness | a add | s registry | enter select | esc cancel",
+        Style::default().fg(COLORS.muted),
+    )];
+    lines.extend(switch_target_lines(state, selected));
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_model_provider_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    selected: usize,
+) {
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "model | choose harness | enter next | esc cancel",
+        Style::default().fg(COLORS.muted),
+    )];
+    lines.extend(switch_target_lines(state, selected));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
 fn draw_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     let Overlay::RegistryPicker {
         selected,
@@ -41265,6 +41332,8 @@ mod tests {
         );
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/model");
+        assert!(matches!(state.overlay, Overlay::ModelProviderPicker { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert!(
             store
                 .lock()
@@ -41277,13 +41346,23 @@ mod tests {
     }
 
     #[test]
-    fn model_without_an_argument_opens_the_picker_for_the_current_harness() {
+    fn model_opens_the_harness_picker_then_the_model_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.set_session_mode(&store, SessionMode::Orchestrate);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.input = "/model ".to_string();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let selected = match &state.overlay {
+            Overlay::ModelProviderPicker { selected } => *selected,
+            _ => panic!("expected the harness picker, got a different overlay"),
+        };
+        assert_eq!(
+            switch_targets(&state)[selected],
+            state.thread.provider_key,
+            "the harness picker starts on the current harness"
+        );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let Overlay::ModelPicker {
             provider,
@@ -41317,6 +41396,40 @@ mod tests {
             SessionMode::Orchestrate,
             "choosing a model keeps orchestrate mode"
         );
+    }
+
+    #[test]
+    fn model_harness_picker_lists_every_builtin_and_opens_the_selected_catalog() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/model");
+        let text = buffer_lines(&render_state(&state, 120, 32)).join("\n");
+        assert!(text.contains("model | choose harness"), "{text}");
+        for provider in PROVIDERS {
+            assert!(
+                text.contains(&provider_label(provider)),
+                "the harness list is missing {}: {text}",
+                provider_label(provider)
+            );
+        }
+        let selected = switch_targets(&state)
+            .iter()
+            .position(|target| target.builtin() == Some(ProviderId::Claude))
+            .expect("Claude is a built-in target");
+        state.overlay = Overlay::ModelProviderPicker { selected };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::ModelPicker {
+            provider,
+            switch_mode,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the Claude model picker");
+        };
+        assert_eq!(*provider, ProviderId::Claude);
+        assert!(!switch_mode, "/model must not change the session mode");
     }
 
     #[test]
@@ -46424,8 +46537,13 @@ JSON
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
         );
         assert!(
+            matches!(state.overlay, Overlay::ModelProviderPicker { .. }),
+            "ctrl+p must open the model harness picker"
+        );
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(
             matches!(state.overlay, Overlay::ModelPicker { .. }),
-            "ctrl+p must open the model picker"
+            "enter on the harness opens its model picker"
         );
 
         state.overlay = Overlay::None;
@@ -47483,6 +47601,20 @@ JSON
         apply_switch_agent(&mut state, &store, &agent);
 
         handle_command(&mut state, &store, &engine_command_sender, "/model");
+        assert!(matches!(state.overlay, Overlay::ModelProviderPicker { .. }));
+        let index = switch_targets(&state)
+            .iter()
+            .position(|target| target == &agent)
+            .expect("the configured agent is listed");
+        if let Overlay::ModelProviderPicker { selected } = &mut state.overlay {
+            *selected = index;
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(
             notice.contains("my-agent uses m-1"),
@@ -47490,7 +47622,11 @@ JSON
         );
         assert!(
             !matches!(state.overlay, Overlay::ModelPicker { .. }),
-            "an agent thread opens no built-in model picker"
+            "an agent row does not open a built-in model picker"
+        );
+        assert!(
+            matches!(state.overlay, Overlay::ModelProviderPicker { .. }),
+            "the harness picker stays open after the agent notice"
         );
     }
 

@@ -433,7 +433,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 |---|---|
 | `/help` | Show common paths; `/help all` opens the full command list |
 | `/switch` | Pick a harness, then a model, for this thread; `a` adds a configured ACP agent, `s` searches the ACP Registry, Enter imports an npx or uvx entry or installs a verified binary entry after SHA-256, and a new agent is marked `restart to load` |
-| `/model` | Pick a model for the current harness; the picker also adds a provider or opens the agent registry |
+| `/model` | Pick a harness, then its model; the list covers that harness's whole catalog, and `/model <id>` sets the current harness directly |
 | `/image` | Attach a local image to the next prompt on Codex, Claude, Grok, Cursor, OpenCode, Antigravity, or a configured ACP agent: bare `/image` opens a project image picker, `/image <path>` stages one directly, `/image paste` stages the clipboard image, and `/image clear` empties the list; Ctrl+V also stages a clipboard image when the terminal forwards it; the transcript draws a small half-block preview under each attached image; png, jpg, jpeg, gif, or webp, at most four and 20 MiB each |
 | `/file` | Attach a local non-image file to the next prompt on an OpenCode 2 single-harness thread: bare `/file` opens the project file picker in attach mode, `/file <path>` stages one directly, and `/file clear` empties the list; at most four, 20 MiB each |
 | `/effort` | Pick a reasoning effort on Codex or Claude; `/effort default` clears it |

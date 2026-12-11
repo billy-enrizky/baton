@@ -39,10 +39,17 @@ COMMANDS = [
     ("/find zzz", ["no matches for"]),
     ("/files", ["files |"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
+    # These commands only read the empty store, so they run before any
+    # command that can persist the draft row or change the harness.
+    ("/btw", ["nothing to side-chat yet; send a message first"]),
+    ("/merge-back", ["not a side chat; /btw opens one"]),
+    ("/threads", ["no threads in this directory"]),
+    ("/projects", ["no projects yet"]),
+    ("/pane", ["open another thread to fill the second pane"]),
+    ("/pin", ["no threads in this directory"]),
+    ("/open", ["no threads"]),
     ("/switch", ["switch harness", "antigravity"]),
-    ("/model", ["models |", "enter", "esc"]),
-    ("/btw", ["side chat of"]),
-    ("/merge-back", ["nothing to merge back yet"]),
+    ("/model", ["model | choose harness", "enter next", "esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),
     ("/mode", ["permission mode", "acceptEdits", "plan"]),
     ("/auth", ["billing mode", "1/12", "enter apply"]),
@@ -54,14 +61,9 @@ COMMANDS = [
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
     ("/skills", ["skills (2)", "claude-demo", "codex-demo", "x off/on"]),
     ("/memory", ["Memory |", "Auto-memory"]),
-    ("/threads", ["threads |", "New thread"]),
-    ("/projects", ["projects |", "enter opens:"]),
-    ("/pane", ["pane | enter show", "New thread"]),
-    ("/pin", ["pin |", "New thread"]),
     ("/inbox", ["inbox empty"]),
     ("/questions", ["no open worker questions"]),
     ("/term /bin/echo sweep-term", ["terminal | exited 0", "sweep-term"]),
-    ("/open", ["threads |"]),
     ("/runs", ["no active orchestration runs"]),
     ("/checkpoints", ["no checkpoints yet"]),
     ("/review", ["no turn diff yet"]),
@@ -215,6 +217,18 @@ def main() -> int:
             for value in FORBIDDEN:
                 if value in screen:
                     forbidden.append(f"{command}: {value}")
+            if command == "/model":
+                # The first screen picks the harness; Enter opens that
+                # harness's model list, which every harness must offer.
+                os.write(master, b"\r")
+                pump(master, 1.2, transcript)
+                model_screen = screen_text(transcript, args.width, args.height)
+                for value in ["models |", "type to filter", "enter apply"]:
+                    if value not in model_screen:
+                        missing.append(f"{command} model list: {value}")
+                (evidence / f"{index:02d}b-model-list.txt").write_text(
+                    model_screen + "\n"
+                )
             if command == "/exit":
                 break
             if command.startswith("/term"):

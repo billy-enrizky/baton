@@ -4,6 +4,48 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.200 release, Home and End transcript jumps, and the focused selector measurement
+
+With an empty composer, Home now jumps to the oldest transcript line and End
+returns to live output. Ctrl+Home and Ctrl+End do the same while a draft is
+present, and the draft is left untouched. A plain Home or End with a draft still
+moves the composer cursor. The scroll indicator reads `Home top | End bottom`.
+The `tab_scroll_probe.py` extension proved Home to the top in 3 ms and End to
+live output in 21 ms against the feature commit, with provenance matching.
+
+Pull request 1205 merged as `23ccfa29`. It was the first code-plus-docs pull
+request after the documentation-path selector change, and the plan was focused:
+`test_group=tui`, `test_lib_filter=tui::`, and
+`test_integration_targets=core`. CI run
+[48764118251](https://github.com/billy-enrizky/baton/actions/runs/48764118251)
+passed in 1 minute 11 seconds against 1 minute 44 seconds for the earlier full
+run. Test (lib-1) took 51 seconds, integration-1 41 seconds, Build 43 seconds,
+Check 42 seconds, Selection guard 19 seconds, and Verify 5 seconds. The 60-second
+target remains open; the remaining gap is runner startup plus the Test job.
+
+The release bump pull request 1206 merged as `6c363307`; CI run
+[48764706850](https://github.com/billy-enrizky/baton/actions/runs/48764706850)
+passed the full suite in 1 minute 37 seconds. Release run
+[48765101323](https://github.com/billy-enrizky/baton/actions/runs/48765101323)
+published v0.4.200 in 8 minutes 59 seconds and the release is immutable. The
+aarch64 Linux job took 2 minutes 49 seconds, x86_64 Linux 4 minutes 35 seconds,
+Windows 6 minutes 6 seconds, aarch64 macOS 7 minutes 11 seconds, and x86_64
+macOS 8 minutes 32 seconds. The tap commit is `58c9e16`.
+
+The curl installer and Homebrew both report
+`baton 0.4.200 (6c363307e1331e30b1bac5fe058485137065096d)`. Both binaries have
+SHA-256
+`c9c0b73f48e94e3eb0d10fec7e61ea4adfd09ae53eaaf1e0af4fcff255f105d3`,
+and `brew test` passed. The installed `tab_scroll_probe.py` at
+`tab-scroll-probe-1796985946` measured tab switches at 12, 9, and 9 ms, Home to
+the top in 3 ms, and End to live output in 12 ms. The installed
+`orchestrate_worker_probe.py` at `orchestrate-worker-probe-1796985949` switched
+three worker tabs in at most 6 ms with Tab, 6 ms with Shift+Tab, 6 ms with Alt,
+and 12 ms with a click. The installed `slash_probe.py` at
+`slash-probe-1796985971` rejected no commands and had matching provenance. The
+installed `antigravity_probe.py` at `antigravity-probe-1796985973` returned
+`AGY_OK` in 3.1 seconds.
+
 ## 2026-12-11 v0.4.199 release, Antigravity silent reply, and selector docs focus
 
 An Antigravity turn could emit assistant output and then a `usage_update` while

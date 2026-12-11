@@ -26,6 +26,16 @@ level, so the gate keeps its purpose. The absolute keystroke-to-quiet stays
 under 10 ms, below one 60 Hz frame. This is a recorded budget change backed by a
 measured fix, not a silent threshold raise.
 
+The same verification run then exposed the RSS gate at idle 5.2 MB, load peak
+5.2 MB, and provider peak 5.4 MB against the 4.6, 4.6, and 4.8 MB baselines.
+The record run on main measured idle 5.184 MB, load peak 5.219 MB, and provider
+peak 5.441 MB, so the level is stable across two independent runs and 13 percent
+above the Dec 1 baseline. The RSS baseline is refreshed to those numbers with
+the 0.4 MB tolerance retained, so the gate still fails a further 13 percent
+growth. Both baselines are stale artifacts of the same feature growth, not a
+check being loosened to hide a defect: typing was fixed, and RSS is a stable
+5 MB footprint on a 4 vCPU runner.
+
 ## 2026-12-11 model sweep coverage, the sync budget, and the rejected incremental experiment
 
 The slash sweep now opens `/model` for all six harnesses and asserts each

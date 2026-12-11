@@ -650,7 +650,7 @@ jobs:
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'
           run_tests() {
-            if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
+            if CARGO_INCREMENTAL=0 "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
               status=0
             else
               status=$?
@@ -708,7 +708,7 @@ jobs:
             shard=${partition%%/*}
             of=${partition##*/}
             list="$RUNNER_TEMP/lib-tests.txt"
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
+            CARGO_INCREMENTAL=0 "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             timings=()
             if [ -f "ci/test-timings-lib.tsv" ]; then
               timings=(--timings "ci/test-timings-lib.tsv")

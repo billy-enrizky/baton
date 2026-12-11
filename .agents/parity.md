@@ -184,7 +184,8 @@ The 2026-12-11 late refresh moved T3 to `0546d8a700`, Orca to `ca15e926ef`, and 
 | Orca `f35889332b`: drop notifications and server requests from retired HTTP bridge upstreams | Candidate: audit the MCP HTTP bridge for retired-upstream delivery. |
 | T3 `9e5f65ec7c`: retain ACP sessions while prompt calls remain open | Candidate: verify Baton's ACP adapter keeps the session while a prompt is pending. |
 | T3 `1afc29bef5`: show input when an idle parent waits on a child question | Covered by the child-question overlay and `child_question_overlay_names_the_child_and_lists_options`. |
-| T3 `d46bf4d428`: stuck runs, checkpoint renames, worktree races | Recorded for the run and worktree state machines; Baton has its own settle and worktree locks. |
+| T3 `11b4e3e09e`: imported Claude sessions are no longer titled `<system-reminder>` | Adopted. `src/scanner.rs` `title_line` and `strip_injected_block`, used by `finish_session`; the first real request after a leading `# AGENTS.md`, `<environment_context>`, or `<system-reminder>` block names the thread, a message with only injected context yields nothing, and an unclosed block yields no title. Proven by `claude_import_title_skips_injected_context_blocks`, and a real `baton import --dry-run` titled the probe `Fix the build` where v0.4.206 titled it `<system-reminder>`. |
+| T3 `d46bf4d428`: stuck runs, checkpoint renames, worktree races | Recorded. The checkpoint part is a case-only rename on a case-insensitive filesystem; Baton's checkpoint follows Git's own view, and a repro shows `git status` is empty too, so the disk respelling is deliberately not captured. The run and worktree parts stay with Baton's settle and worktree locks. |
 
 The path checker validates seven-column feature rows and Baton paths against the working copy; the two-column disposition tables are reviewed by hand and must be rechecked against the pinned baseline when it moves.
 

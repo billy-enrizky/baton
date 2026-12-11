@@ -101,6 +101,7 @@ Each row records one matrix run against an installed binary. A `passed` cell car
 - **Fixture-only coverage.** Rejected because fixtures cannot prove the installed CLI, endpoint, model, or account path. Unit and adapter fixtures remain the CI gate; this matrix is a local live proof.
 
 ## Gotchas
+- Codex's workspace sandbox keeps `.git` read-only under `--full-auto`, so an exec child cannot run `git add` or `git commit`. Reproduced in a main checkout, a linked worktree, and Codex's own CLI with `sandbox_workspace_write.writable_roots` set to the git directory; only `--yolo` allowed the commit. This is a sandbox property, not a Baton bug.
 
 - Cursor validates vendor-issued credentials and cannot use the custom endpoint. It rejects the custom key before Baton starts a turn. Use `cursor-agent login`; do not put the custom key in a Cursor provider override.
 - Claude Code uses the custom gateway through `ANTHROPIC_BASE_URL` plus `ANTHROPIC_API_KEY`; Baton stores the endpoint in `apiEnv.ANTHROPIC_BASE_URL`. Native subscription is the fallback when no custom key is supplied. An account with no credit is an external block, not an custom failure.

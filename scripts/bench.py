@@ -95,6 +95,16 @@ def main() -> int:
     parser.add_argument("--check", type=Path, help="baseline JSON to compare against")
     parser.add_argument("--tolerance", type=float, default=0.10)
     parser.add_argument(
+        "--max-process-min-ms",
+        type=float,
+        help="fail when the fastest process start exceeds this absolute budget",
+    )
+    parser.add_argument(
+        "--ratio-report-only",
+        action="store_true",
+        help="report the spawn ratio without gating on it",
+    )
+    parser.add_argument(
         "--resolution-ms",
         type=float,
         default=0.1,
@@ -244,7 +254,13 @@ def main() -> int:
         process_start_ms,
     )
 
-    comparisons = [("spawn_overhead_min_ratio", spawn_overhead_min_ratio, recorded_ratio)]
+    if args.ratio_report_only:
+        LOGGER.info("spawn ratio is reported only; the absolute process budget gates")
+        comparisons = []
+    else:
+        comparisons = [("spawn_overhead_min_ratio", spawn_overhead_min_ratio, recorded_ratio)]
+    if args.max_process_min_ms is not None:
+        comparisons.append(("process_start_min_ms", process_start_min_ms, args.max_process_min_ms))
     for phase in PHASES:
         if phase == "process":
             LOGGER.info(
@@ -266,7 +282,13 @@ def main() -> int:
     failures = []
     for label, current, recorded in comparisons:
         slack = args.slack_ms if label.startswith("startup.") else 0.0
-        limit = recorded * (1.0 + args.tolerance) + slack
+        # An absolute budget is the limit itself; only recorded baselines take
+        # the relative tolerance.
+        limit = (
+            recorded
+            if label == "process_start_min_ms"
+            else recorded * (1.0 + args.tolerance) + slack
+        )
         if current > limit:
             unit = "" if label == "spawn_overhead_min_ratio" else " ms"
             failures.append(
@@ -277,7 +299,13 @@ def main() -> int:
         LOGGER.error("regression: %s", failure)
     if failures:
         return 1
-    LOGGER.info("within %.0f%% of the recorded baseline", args.tolerance * 100)
+    if args.ratio_report_only:
+        LOGGER.info(
+            "process start min is within the %.1f ms budget",
+            args.max_process_min_ms or 0.0,
+        )
+    else:
+        LOGGER.info("within %.0f%% of the recorded baseline", args.tolerance * 100)
     return 0
 
 

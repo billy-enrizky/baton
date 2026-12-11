@@ -2,8 +2,8 @@
   "machine": "Linux-x86_64",
   "metric": "RssAnon",
   "binary": "target/debug/baton",
-  "idle_mb": 4.57421875,
-  "load_peak_mb": 4.60546875,
-  "provider_peak_mb": 4.83984375,
+  "idle_mb": 5.18359375,
+  "load_peak_mb": 5.21875,
+  "provider_peak_mb": 5.44140625,
   "exit_code": 0
 }

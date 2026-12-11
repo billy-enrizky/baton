@@ -28,6 +28,11 @@ jobs:
       full_suite_reason: ${{ steps.classify.outputs.full_suite_reason }}
       has_tests: ${{ steps.classify.outputs.has_tests }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
+      test_scope: ${{ steps.plan.outputs.test_scope }}
+      test_group: ${{ steps.plan.outputs.test_group }}
+      test_lib_filter: ${{ steps.plan.outputs.test_lib_filter }}
+      test_integration_targets: ${{ steps.plan.outputs.test_integration_targets }}
+      test_plan_reason: ${{ steps.plan.outputs.test_plan_reason }}
     steps:
       - name: Classify changed paths
         id: classify
@@ -87,6 +92,35 @@ jobs:
             echo "classification failed; selecting every gate" >&2
             emit_full unknown | tee -a "$GITHUB_OUTPUT"
           fi
+      - name: Selection plan
+        id: plan
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/classify"
+          event='${{ github.event_name }}'
+          full() {
+            printf 'test_scope=full\ntest_group=full\ntest_lib_filter=\ntest_integration_targets=\ntest_plan_reason=%s\n' "$1"
+          }
+          if [ "$event" != "pull_request" ]; then
+            full "event $event" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -f "$dest/files.txt" ]; then
+            full "missing file list" | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base='${{ github.event.pull_request.base.sha }}'
+          tools="$dest/plan-tools"
+          mkdir -p "$tools"
+          for name in budget.sh select-tests.sh test-map.tsv; do
+            if ! git -C "$dest/repo" show "${base}:ci/$name" > "$tools/$name"; then
+              echo "trusted $name is unavailable; selecting every gate" >&2
+              full unknown | tee -a "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          chmod +x "$tools/budget.sh" "$tools/select-tests.sh"
+          "$tools/budget.sh" 30 "$tools/select-tests.sh" --files "$dest/files.txt" | tee -a "$GITHUB_OUTPUT"
 
   selection:
     name: Selection guard
@@ -199,6 +233,31 @@ jobs:
             fi
           else
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 "$RUNNER_TEMP/trusted-ci/check-ci.sh" --bootstrap .github/workflows/ci.yml
+          fi
+      - name: Recompute test plan
+        run: |
+          set -euo pipefail
+          event='${{ github.event_name }}'
+          if [ "$event" = "pull_request" ]; then
+            head='${{ github.event.pull_request.head.sha }}'
+            git fetch --no-tags --quiet --depth=1 origin "$head"
+            git diff --name-only --no-renames --diff-filter=ACDMRT '${{ steps.base.outputs.ref }}' "$head" > "$RUNNER_TEMP/plan-files.txt"
+            plan=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/select-tests.sh" --files "$RUNNER_TEMP/plan-files.txt")
+          else
+            plan=$("$RUNNER_TEMP/trusted-ci/budget.sh" 30 "$RUNNER_TEMP/trusted-ci/select-tests.sh" --event "$event")
+          fi
+          expected_plan=$(printf '%s\n' \
+            "test_scope=${{ needs.changes.outputs.test_scope }}" \
+            "test_group=${{ needs.changes.outputs.test_group }}" \
+            "test_lib_filter=${{ needs.changes.outputs.test_lib_filter }}" \
+            "test_integration_targets=${{ needs.changes.outputs.test_integration_targets }}" \
+            "test_plan_reason=${{ needs.changes.outputs.test_plan_reason }}")
+          if [[ "$plan" != "$expected_plan" ]]; then
+            echo "test plan changed between jobs" >&2
+            if ! diff -u <(printf '%s\n' "$expected_plan") <(printf '%s\n' "$plan") >&2; then
+              :
+            fi
+            exit 1
           fi
 
   check:
@@ -587,7 +646,55 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
+          scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
+          run_tests() {
+            if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
+              status=0
+            else
+              status=$?
+            fi
+            cat "$log"
+            return "$status"
+          }
+          require_tests() {
+            if ! grep -Eq 'running [1-9][0-9]* tests?' "$log"; then
+              echo "focused plan ran no tests" >&2
+              cat "$log" >&2
+              exit 1
+            fi
+          }
+          if [ "$scope" = "focused" ]; then
+            filter='${{ needs.changes.outputs.test_lib_filter }}'
+            targets='${{ needs.changes.outputs.test_integration_targets }}'
+            case '${{ matrix.args }}' in
+              *--lib*)
+                if [ '${{ matrix.shard }}' != "lib-1" ] || [ -z "$filter" ]; then
+                  echo "focused lib tests run on lib-1"
+                  exit 0
+                fi
+                run_tests --lib "$filter"
+                require_tests
+                exit 0
+                ;;
+              *)
+                cargo_args=()
+                for target in ${targets//,/ }; do
+                  [ -n "$target" ] || continue
+                  case ' ${{ matrix.args }} ' in
+                    *" --test $target "*) cargo_args+=(--test "$target") ;;
+                  esac
+                done
+                if [ ${#cargo_args[@]} -eq 0 ]; then
+                  echo "no focused integration target for ${{ matrix.shard }}"
+                  exit 0
+                fi
+                run_tests "${cargo_args[@]}"
+                require_tests
+                exit 0
+                ;;
+            esac
+          fi
           cargo_args=(${{ matrix.args }})
           if [ -z "${cargo_args[*]:-}" ]; then
             for file in tests/*.rs; do
@@ -613,13 +720,7 @@ jobs:
               harness_args+=(--skip "$name")
             done <"$RUNNER_TEMP/skips.txt"
           fi
-          if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "${cargo_args[@]}" "${harness_args[@]}" >"$log" 2>&1; then
-            status=0
-          else
-            status=$?
-          fi
-          cat "$log"
-          exit "$status"
+          run_tests "${cargo_args[@]}" "${harness_args[@]}"
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail
@@ -628,6 +729,11 @@ jobs:
         id: inventory
         run: |
           set -euo pipefail
+          scope='${{ needs.changes.outputs.test_scope }}'
+          if [ "$scope" = "focused" ]; then
+            echo "test inventory floor is skipped for a focused plan"
+            exit 0
+          fi
           floor='${{ matrix.floor }}'
           if [ -n "$floor" ]; then
             floor="$RUNNER_TEMP/trusted-ci/$floor"

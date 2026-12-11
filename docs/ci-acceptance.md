@@ -4,6 +4,50 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.194 release and worker tab labels
+
+The tab strip number is the tab position, not the worker's plan position, so a
+worker tab read `2:say ok` while the report called the same thread worker 1. A
+tab with a worker plan slot now carries a `wN` suffix: `2:say ok w1`,
+`3:say ok again w2`, `4:say ok once mo… w3`. Worker titles use a 15-character
+budget so the suffix and the running marker fit. The unit test
+`a_quiet_worker_tab_gets_a_tilde_marker` asserts both markers with the suffix.
+
+Pull request 1177 merged as `07628912`. Its focused CI run
+[48706959750](https://github.com/billy-enrizky/baton/actions/runs/48706959750)
+passed in 1 minute 28 seconds, with Test lib-1 at 1 minute 10 seconds and
+integration-1 at 51 seconds. The earlier focused sample was 70 seconds, so the
+two samples show hosted-runner variance above the 60-second target.
+
+The four-way focused lib split was measured and rejected. PR 1177 run
+[48706402182](https://github.com/billy-enrizky/baton/actions/runs/48706402182)
+took 1 minute 27 seconds, with lib-2 at 1 minute 5 seconds, lib-1 at 58 seconds,
+and integration-1 at 54 seconds. Each shard paid a compile and the selection
+guard stayed on the critical path, so PR 1179 reverted the split as `3e55ce1a`
+and `docs/ci.md` records the result. Release bump PR 1180 merged as
+`58fa8cba`; CI run
+[48707312708](https://github.com/billy-enrizky/baton/actions/runs/48707312708)
+passed with lib-1 and lib-4 at 1 minute 12 seconds.
+
+Release run [48707552691](https://github.com/billy-enrizky/baton/actions/runs/48707552691)
+published v0.4.194 in 8 minutes 9 seconds and the release is immutable. Linux
+x86 took 3 minutes 51 seconds, Linux arm64 4 minutes 2 seconds, macOS x86 6
+minutes 42 seconds, macOS arm64 7 minutes 16 seconds, and Windows 7 minutes 39
+seconds. The tap commit is `4e63f3b`.
+
+The curl installer and Homebrew both report
+`baton 0.4.194 (58fa8cba646ebf4eeda283ff5762dd9ecac8a72b)`. Both installed
+binaries have SHA-256
+`67ba6a249590f31144a1b740ba5d8627f616ca634c13ce2da95756afa43aed15`,
+and `brew test` passed.
+
+The installed `orchestrate_worker_probe.py` at
+`orchestrate-worker-probe-1796961006` showed `2:say ok w1`,
+`3:say ok again w2`, and `4:say ok once mo… w3`, kept Tab at 8 ms, Shift+Tab at
+11 ms, Alt at 5 ms, and a tab click at 10 ms, and opened the live deep dive.
+The installed tab scroll probe switched in 10, 9, and 7 ms with the scroll
+restored. The installed draft probe switched in 7 and 0 ms.
+
 ## 2026-12-10 v0.4.193 release and End verification
 
 The transcript scroll indicator names `End for bottom`, but End moved the

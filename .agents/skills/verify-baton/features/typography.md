@@ -54,6 +54,7 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PA
 `transcript-presentation-state-machine` covers the label fold, the stored-reply handoff, and the live stream. It checks `LabelsExact`, `PersistedHidesLive`, `StoredReplyVisible`, and `FinalRenderedOnce`. The `Label`, `Live`, and `Stored` mutants fail their named invariants.
 
 ## Gotchas
+- Truncation counts whole grapheme clusters. A ZWJ family, a flag, or a combining mark is never cut in half; when the cluster does not fit, it is dropped and the ellipsis stays within the char budget. `grapheme_probe.py` renames a tab to `abcdefghijklmno` plus a family emoji plus `xyz` and proves the tab strip shows `abcdefghijklmno…` with no ZWJ and no replacement glyph; the previous binary emitted a dangling ZWJ.
 - A hard break is a line that ends with two spaces. Removing those spaces lets the paragraph reflow.
 - A line that starts with indentation is treated as preformatted text and is not joined to the paragraph above it.
 - The dedupe compares the live buffer with the stored text exactly. A provider that rewrites the final text after the stored row lands can still show a second copy.

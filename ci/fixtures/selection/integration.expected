@@ -1,0 +1,5 @@
+test_scope=focused
+test_group=integration_core
+test_lib_filter=
+test_integration_targets=core
+test_plan_reason=group integration_core

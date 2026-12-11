@@ -648,6 +648,7 @@ jobs:
           set -euo pipefail
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
+          partition='${{ matrix.partition }}'
           run_tests() {
             if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
               status=0
@@ -716,7 +717,6 @@ jobs:
             done
           fi
           harness_args=()
-          partition='${{ matrix.partition }}'
           if [ -n "$partition" ]; then
             shard=${partition%%/*}
             of=${partition##*/}

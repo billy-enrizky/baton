@@ -47,6 +47,7 @@ done
 full_reason=
 full=false
 multiple=false
+docs_ignored=false
 seen_group=
 lib_filter=
 integration_targets=
@@ -87,6 +88,10 @@ classify_file() {
       ;;
     tests/*)
       set_full "unmapped: $file"
+      return 0
+      ;;
+    docs/*|docs-site/*|*.md|*.mdx|LICENSE|NOTICE|.agents/*|scripts/*)
+      docs_ignored=true
       return 0
       ;;
     *)
@@ -132,7 +137,9 @@ emit_plan() {
   if [[ "$full" == true ]]; then
     printf 'test_scope=full\ntest_group=full\ntest_lib_filter=\ntest_integration_targets=\ntest_plan_reason=%s\n' "$full_reason"
   elif [[ -z "$seen_group" ]]; then
-    printf 'test_scope=full\ntest_group=full\ntest_lib_filter=\ntest_integration_targets=\ntest_plan_reason=empty\n'
+    reason=empty
+    [[ "$docs_ignored" == true ]] && reason='documentation only'
+    printf 'test_scope=full\ntest_group=full\ntest_lib_filter=\ntest_integration_targets=\ntest_plan_reason=%s\n' "$reason"
   elif [[ "$multiple" == true ]]; then
     printf 'test_scope=full\ntest_group=full\ntest_lib_filter=\ntest_integration_targets=\ntest_plan_reason=multiple groups\n'
   else
@@ -152,6 +159,7 @@ audit_map() {
     fi
     full=false
     multiple=false
+    docs_ignored=false
     seen_group=
     full_reason=
   done < <(find "$repo_root/src" "$repo_root/tests" -type f -name '*.rs' | sed "s#^$repo_root/##" | sort)

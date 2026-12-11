@@ -4,6 +4,50 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.197 release and project add
+
+The project picker could clone a repository and remove a registration, but
+registering an existing checkout still required `baton project add` in a
+separate terminal. `projects::add_root` now resolves a directory to its
+canonical root, or the main repository root for a linked worktree, and both
+the CLI and the TUI use it. `/projects add <path>` registers the directory,
+reports added or already added, and opens the picker on the project. `a` in
+the picker inserts `/projects add `.
+
+Pull request 1194 merged as `5306e387`; CI run
+[48742206542](https://github.com/billy-enrizky/baton/actions/runs/48742206542)
+passed full with lib-1 at 1 minute 19 seconds. The full library suite passed
+2,225 tests. Core and serve passed, including 19 serve tests. Format debt was
+487, Clippy debt 57, doc links reported 16 checked with 0 missing, the docs
+build produced 22 pages, and parity paths reported 174 upstream and 482 Baton
+paths with 0 problems.
+
+The extended `project_clone_probe.py` at `project-clone-probe-1796976175`
+cloned a local repository, removed the registration, and added the same
+directory back, proving the destination survives the whole flow. The slash
+sweep `slash-probe-1796976354` rejected no commands.
+
+Release bump pull request 1195 merged as `0bfd3732`; CI run
+[48742644904](https://github.com/billy-enrizky/baton/actions/runs/48742644904)
+passed with lib-1 at 1 minute 20 seconds.
+
+Release run [48742956400](https://github.com/billy-enrizky/baton/actions/runs/48742956400)
+published v0.4.197 in 7 minutes 12 seconds and the release is immutable. Linux
+x86 took 3 minutes 50 seconds, Linux arm64 3 minutes 49 seconds, macOS x86 6
+minutes 12 seconds, macOS arm64 6 minutes 44 seconds, and Windows 6 minutes 1
+second. The tap commit is `763ab32`.
+
+The curl installer and Homebrew both report
+`baton 0.4.197 (0bfd373235342776cad8d5eab44cd4b47cd7f7a2)`. Both installed
+binaries have SHA-256
+`249b66f5ecaecc6b7dad26aaa32e6d24997b52f1c9f7cc6c14998917d2be3d23`,
+and `brew test` passed.
+
+The installed `project_clone_probe.py` at `project-clone-probe-1796977439`
+passed clone, picker, prefill, removal, add, and destination retention with
+the same binary. The installed slash sweep at `slash-probe-1796977461`
+rejected no commands.
+
 ## 2026-12-10 v0.4.196 release and project registration removal
 
 The project picker could clone, trust, untrust, and run setup, but it could not

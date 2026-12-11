@@ -7,6 +7,7 @@
 - Enter submits the stored first user message as one new turn with the effective current model and permission mode. A turn from the current harness sends directly; a turn from another harness opens the same redacted handoff preview a normal send uses, and Enter there confirms or `n` sends without the handoff. Orchestrate mode does not turn this into a coordinator run.
 - The completion list keeps an exact `/retry <turn>` first, so `/retry 1` does not become `/retry 10`; a highlighted row from bare `/retry ` is still honored.
 - Prompt and error previews replace terminal control characters before rendering.
+- An unsaved draft has no stored turn, so `/retry` reports `retry: no failed or unverified turns` instead of an error about a missing thread. The first message saves the row; retry works from then on.
 - Completed, interrupted, open, missing, or promptless turns are refused.
 - Retry reconciles an orchestration whose owner process is gone, then refuses while this TUI or the durable store reports running, queued, open, or pending-native-rewind work. The store's immediate write transaction serializes two processes, so exactly one racing submit is admitted; `store::tests::two_file_stores_race_a_submit_and_only_one_wins` proves it with two real file-store handles. An ownerless legacy run remains blocked because its liveness cannot be proven, and `/runs` marks it stale while `/retry` names the settle path.
 - A retry rejected by the engine is shown as a refusal and is never added to the durable queue.
@@ -42,4 +43,5 @@ orchestration rows, the original failed rows and errors, and a clean `/quit`.
 - The picker names the durable current harness, effective model, and permission mode, and labels the action as one turn. A provider or effective-model change while the picker is open is revalidated before submit.
 - A dead orchestration owner is reconciled before the retry guard. A running run with no owner stays blocked because Baton cannot prove that a legacy process is gone.
 - A failed turn with no first user message is not listed, and a direct `/retry <turn>` says that no stored prompt exists.
+- An unsaved draft has no stored row or turn, so bare `/retry` reports the normal empty state; `retry_on_an_unsaved_thread_reports_no_turns` proves it.
 - The probe covers a present native session and asserts the provider receives its id and the row shows its covered turn. With no native session, the row says `no session; prompt only`; the unit test covers that presenter. A session that covers a later turn is refused so an old prompt cannot run inside later context.

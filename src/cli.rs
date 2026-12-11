@@ -861,6 +861,17 @@ pub fn login_browser_note(provider: ProviderId) -> &'static str {
 
 #[derive(Subcommand, Clone)]
 pub enum ProjectCommand {
+    /// Clone a repository and register it as a project
+    Clone {
+        /// Repository URL or local path
+        url: String,
+        /// Destination directory; defaults to the repository name under the current directory
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
     /// Register a directory as a project
     Add {
         /// Directory to register

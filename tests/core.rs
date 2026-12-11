@@ -1189,6 +1189,144 @@ fn project_add_registers_a_directory_and_projects_json_lists_it() {
 }
 
 #[test]
+fn project_clone_clones_a_local_repository_and_registers_it() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source-repo");
+    std::fs::create_dir_all(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@test"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(source.join("README.md"), "clone\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-qm", "init"]);
+
+    let destination = root.path().join("cloned");
+    let cloned = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "clone",
+            source.to_str().unwrap(),
+            "--path",
+            destination.to_str().unwrap(),
+            "--json",
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let canonical = destination.canonicalize().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&cloned.stdout).unwrap();
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["added"], true);
+    assert_eq!(value["path"], canonical.to_string_lossy().to_string());
+    assert_eq!(value["name"], "cloned");
+    assert_eq!(
+        std::fs::read_to_string(canonical.join("README.md")).unwrap(),
+        "clone\n"
+    );
+
+    let listed = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["projects", "--json"])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(value["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|project| project["path"] == canonical.to_string_lossy().to_string()));
+
+    let again = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "project",
+            "clone",
+            source.to_str().unwrap(),
+            "--path",
+            destination.to_str().unwrap(),
+        ])
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("destination already exists"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+}
+
+#[test]
+fn project_clone_derives_the_repository_name_from_the_url() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source").join("derived-repo");
+    std::fs::create_dir_all(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@test"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(source.join("README.md"), "derived\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-qm", "init"]);
+
+    let out = root.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let cloned = std::process::Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args(["project", "clone", source.to_str().unwrap(), "--json"])
+        .current_dir(&out)
+        .env("BATON_HOME", home.path())
+        .output()
+        .unwrap();
+    assert!(
+        cloned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cloned.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&cloned.stdout).unwrap();
+    assert_eq!(value["name"], "derived-repo");
+    assert_eq!(
+        value["path"],
+        out.join("derived-repo")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string()
+    );
+}
+
+#[test]
 fn project_remove_unregisters_a_project_and_keeps_threads() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();

@@ -4,6 +4,40 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.201 release and nested link parsing
+
+The transcript link parser now tracks nested brackets in a label and nested
+parentheses in a destination, with backslash escapes. A zero-width non-joiner
+stays in the label, and sentence punctuation after the closing parenthesis stays
+plain. Four unit tests cover those cases. The TUI suite passed 923 tests, core
+passed 111, the typography PTY probe passed every existing check, and the docs
+build produced 22 pages.
+
+Pull request 1212 merged as `090d00a4`. Focused CI run
+[48773254282](https://github.com/billy-enrizky/baton/actions/runs/48773254282)
+planned `test_group=tui`, `test_lib_filter=tui::`, and
+`test_integration_targets=core`, and finished in 1 minute 14 seconds. Test
+(lib-1) took 58 seconds, integration-1 53 seconds, Build 42 seconds, Check 39
+seconds, Selection guard 25 seconds, and Verify 3 seconds.
+
+The release bump pull request 1213 merged as `b1e314a0`; CI run
+[48773875536](https://github.com/billy-enrizky/baton/actions/runs/48773875536)
+passed the full suite in 1 minute 36 seconds. Release run
+[48774257392](https://github.com/billy-enrizky/baton/actions/runs/48774257392)
+published v0.4.201 in 8 minutes 14 seconds and the release is immutable. The
+aarch64 Linux job took 4 minutes 25 seconds, x86_64 Linux 3 minutes 32 seconds,
+Windows 6 minutes 2 seconds, aarch64 macOS 7 minutes 40 seconds, and x86_64
+macOS 6 minutes 20 seconds. The tap commit is `3ae402c`.
+
+The curl installer and Homebrew both report
+`baton 0.4.201 (b1e314a0339c448b9566fd3f5cb96e0b55c2e6c0)`. Both binaries have
+SHA-256
+`f3970647e52884cde831e89cdea51e85d78dc04d8f5c289a01087a84f453c033`,
+and `brew test` passed. The installed `typography_probe.py` at
+`typography-1796989415` passed every transcript check. The installed
+`slash_probe.py` at `slash-probe-1796989417` rejected no commands and had
+matching provenance.
+
 ## 2026-12-11 eight-thread retest
 
 Pull request 1210 tested `RUST_TEST_THREADS=8` in the Test step. The full-suite

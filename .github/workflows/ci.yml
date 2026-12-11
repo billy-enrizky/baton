@@ -669,11 +669,24 @@ jobs:
             targets='${{ needs.changes.outputs.test_integration_targets }}'
             case '${{ matrix.args }}' in
               *--lib*)
-                if [ '${{ matrix.shard }}' != "lib-1" ] || [ -z "$filter" ]; then
-                  echo "focused lib tests run on lib-1"
+                if [ -z "$filter" ]; then
                   exit 0
                 fi
-                run_tests --lib "$filter"
+                list="$RUNNER_TEMP/focused-lib-tests.txt"
+                "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib "$filter" -- --list >"$list" 2>/dev/null
+                shard=${partition%%/*}
+                of=${partition##*/}
+                timings=()
+                if [ -f "ci/test-timings-lib.tsv" ]; then
+                  timings=(--timings "ci/test-timings-lib.tsv")
+                fi
+                "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
+                  --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/focused-skips.txt"
+                harness_args=(--)
+                while IFS= read -r name; do
+                  harness_args+=(--skip "$name")
+                done <"$RUNNER_TEMP/focused-skips.txt"
+                run_tests --lib "$filter" "${harness_args[@]}"
                 require_tests
                 exit 0
                 ;;

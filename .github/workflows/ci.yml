@@ -326,7 +326,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check, format debt, and Clippy debt
         run: |
@@ -427,7 +427,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-windows
+          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Windows cross-compiler
         id: windows-setup
@@ -536,7 +536,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
@@ -641,7 +641,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
+          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: |
@@ -665,12 +665,8 @@ jobs:
             fi
           done
           mark begin
-          # ld.gold is preinstalled on the runner and links this test binary
-          # faster than the default bfd. The first main run fills the cache
-          # with gold-built dependencies; later runs reuse them.
-          rustflags='-C link-arg=-fuse-ld=gold'
           run_tests() {
-            if RUSTFLAGS="$rustflags" "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
+            if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
               status=0
             else
               status=$?
@@ -729,7 +725,7 @@ jobs:
             shard=${partition%%/*}
             of=${partition##*/}
             list="$RUNNER_TEMP/lib-tests.txt"
-            RUSTFLAGS="$rustflags" "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
+            "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             mark list
             timings=()
             if [ -f "ci/test-timings-lib.tsv" ]; then

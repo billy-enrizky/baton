@@ -352,6 +352,59 @@ fn preceded_by_word(previous: Option<char>) -> bool {
     previous.is_some_and(char::is_alphanumeric)
 }
 
+/// The index of the `]` that closes a link label, including nested brackets
+/// and backslash escapes. The caller has already consumed the opening `[`.
+fn link_label_end(after: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for (index, character) in after.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        match character {
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let next = after[index + character.len_utf8()..].chars().next();
+                    return (next == Some('(')).then_some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The index of the `)` that closes a link destination, including nested
+/// parentheses and backslash escapes. The caller passes the text after `](`.
+fn link_url_end(after: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (index, character) in after.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        match character {
+            '(' => depth += 1,
+            ')' if depth == 0 => return Some(index),
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Renders one line of inline Markdown. Emphasis, strike, and link labels
 /// recurse into this same parser, so a code span or an italic run inside bold
 /// text keeps both styles instead of exposing its markers.
@@ -415,9 +468,9 @@ fn inline_spans(line: &str, base: Style) -> Vec<Span<'static>> {
             }
         }
         if let Some(after) = rest.strip_prefix('[') {
-            if let Some(label_end) = after.find("](") {
+            if let Some(label_end) = link_label_end(after) {
                 let url_start = label_end + 2;
-                if let Some(url_end) = after[url_start..].find(')') {
+                if let Some(url_end) = link_url_end(&after[url_start..]) {
                     push_plain(&mut spans, &plain, base);
                     plain.clear();
                     let label = &after[..label_end];
@@ -1657,6 +1710,30 @@ mod tests {
         assert_eq!(rendered, "docs (https://example.com)");
         let file = text(&render("[src/main.rs](src/main.rs)", 80));
         assert_eq!(file, "src/main.rs");
+    }
+
+    #[test]
+    fn link_labels_keep_nested_brackets() {
+        let rendered = text(&render("[outer [inner]](https://example.com)", 80));
+        assert_eq!(rendered, "outer [inner] (https://example.com)");
+    }
+
+    #[test]
+    fn link_urls_keep_nested_parentheses() {
+        let rendered = text(&render("[docs](https://example.com/a_(b))", 80));
+        assert_eq!(rendered, "docs (https://example.com/a_(b))");
+    }
+
+    #[test]
+    fn link_labels_keep_a_zero_width_non_joiner() {
+        let rendered = text(&render("[a\u{200c}b](https://example.com)", 80));
+        assert_eq!(rendered, "a\u{200c}b (https://example.com)");
+    }
+
+    #[test]
+    fn link_punctuation_stays_outside_the_destination() {
+        let rendered = text(&render("[docs](https://example.com).", 80));
+        assert_eq!(rendered, "docs (https://example.com).");
     }
 
     #[test]

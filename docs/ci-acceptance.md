@@ -4,6 +4,43 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.205 release, grapheme-safe truncation, and the Dec 11 upstream pins
+
+Truncation counted chars, so a tab title cut inside a ZWJ family rendered a man
+emoji followed by a dangling joiner. `take_grapheme_chars` now keeps whole
+clusters, and `truncate_chars`, `skill_label`, `elide_end`, and `elide_middle`
+use it. `unicode-segmentation` is a direct dependency; 1.13.3 was already in the
+lock through ratatui. Orca `bee380bd65` is adopted. Pull request 1234 merged as
+`a6afaf8f`; the TUI suite passed 929 tests and core 111.
+
+`truncation_never_splits_a_grapheme_cluster` covers a ZWJ family, a flag, and a
+combining mark. `grapheme_probe.py` renames a tab to `abcdefghijklmno` plus a
+family emoji plus `xyz`. The previous v0.4.204 binary rendered
+`abcdefghijklmno👨‍…` with a dangling joiner and failed; this binary renders
+`abcdefghijklmno…` with no ZWJ and passes at `grapheme-probe-1797009831`.
+
+The 2026-12-11 upstream refresh moved T3 to `0546d8a700` (154 commits), Orca to
+`ca15e926ef` (158), and Codex to `17d448dd07` (10). The parity ledger records
+the dispositions: Codex row-width allocation and writable-roots visibility as
+recorded, stale checkpoint index locks, HTTP bridge retirement, and ACP prompt
+session retention as candidates, and the removed T3 ThreadMergeBack integration
+test path replaced by the surviving ThreadForkService test.
+
+The tag `v0.4.205` points at `9b6212d8`. Release run
+[48837248409](https://github.com/billy-enrizky/baton/actions/runs/48837248409)
+published in 9 minutes 4 seconds and the release is immutable. Job times:
+aarch64 Linux 2 minutes 49 seconds, x86_64 Linux 5 minutes 14 seconds, Windows 5
+minutes 36 seconds, x86_64 macOS 5 minutes 44 seconds, aarch64 macOS 8 minutes
+22 seconds, publish 21 seconds. The tap commit is `17bcb57`.
+
+Curl and Homebrew both report
+`baton 0.4.205 (9b6212d859359c36f5d93b762ca8aadc16b82fca)` with SHA-256
+`1696fcf32f92c7ec95d0ad843fe96c37ebd7dd74e43fac5e7da4aca4f67cea1d`,
+and `brew test` passed. The installed `grapheme_probe.py` passed at
+`grapheme-probe-1797010998` with provenance matching the tag.
+
+The docs were rebuilt and deployed to Cloudflare Pages as `bf2e3f0a`.
+
 ## 2026-12-11 v0.4.204 release and the worker thread goal
 
 An orchestration goal must apply to every harness, not only the planner

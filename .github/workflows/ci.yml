@@ -646,6 +646,7 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
+          export RUST_TEST_THREADS=8
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'

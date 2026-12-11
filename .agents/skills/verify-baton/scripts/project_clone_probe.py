@@ -141,20 +141,43 @@ def main() -> int:
             prefilled = wait_for("/projects clone ", 3.0, "prefilled")
         (evidence / "screen-prefilled.txt").write_text(read_screen() + "\n")
 
+        removed = False
+        if cloned and picker and prefilled:
+            os.write(master, b"\x1b")
+            pump(0.2)
+            send("/projects")
+            os.write(master, b"\r")
+            if wait_for("projects |", 3.0, "reopened"):
+                os.write(master, b"r")
+                if wait_for("remove project |", 3.0, "remove_confirm"):
+                    os.write(master, b"y")
+                    removed = wait_for(
+                        "removed project cloned-dest", 5.0, "removed"
+                    )
+        (evidence / "screen-removed.txt").write_text(read_screen() + "\n")
+
         summary = {
             "binary_sha256": binary_identity(binary),
             "cloud": False,
             "cloned": cloned,
             "picker": picker,
             "prefilled": prefilled,
+            "removed": removed,
             "destination_exists": (destination / "README.md").is_file(),
-            "screens": ["screen-cloned.txt", "screen-prefilled.txt"],
+            "destination_after_remove": (destination / "README.md").is_file(),
+            "screens": [
+                "screen-cloned.txt",
+                "screen-prefilled.txt",
+                "screen-removed.txt",
+            ],
         }
         passed = (
             cloned
             and picker
             and prefilled
+            and removed
             and bool(summary["destination_exists"])
+            and bool(summary["destination_after_remove"])
         )
     except Exception as exc:  # noqa: BLE001
         error = str(exc)

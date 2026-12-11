@@ -876,6 +876,10 @@ struct OrchestrationWorkerView {
     worktree: Option<String>,
     /// The worker thread, once the subprocess prints its deep-dive handle.
     thread_id: Option<String>,
+    /// Set the first time this worker joins the tab strip. A worker whose
+    /// publish raced its stored row is joined on the next Tab press; a tab the
+    /// reader closed on purpose stays closed.
+    tab_opened: bool,
     error: Option<String>,
     /// The worker's own tool and message rows, newest last. Bounded so a long
     /// turn cannot push the rest of the run out of view.
@@ -4344,6 +4348,7 @@ fn apply_orchestration_event(
                         last_activity: None,
                         worktree: None,
                         thread_id: None,
+                        tab_opened: false,
                         error: None,
                         activity: Vec::new(),
                     })
@@ -4714,6 +4719,7 @@ fn orchestration_worker<'a>(
         last_activity: None,
         worktree: None,
         thread_id: None,
+        tab_opened: false,
         error: None,
         activity: Vec::new(),
     });
@@ -6200,11 +6206,25 @@ fn remember_open_thread(state: &mut TuiState, thread: &ThreadRow) {
                 index: worker.index,
             })
     });
+    let worker_index = state
+        .orchestration_workers
+        .iter()
+        .find(|worker| worker.thread_id.as_deref() == Some(thread.id.as_str()))
+        .map(|worker| worker.index);
     state.open_tabs.push(OpenThreadTab {
         thread: thread.clone(),
         worker_slot,
         scroll: 0,
     });
+    if let Some(index) = worker_index {
+        if let Some(worker) = state
+            .orchestration_workers
+            .iter_mut()
+            .find(|worker| worker.index == index)
+        {
+            worker.tab_opened = true;
+        }
+    }
     order_worker_tabs(state);
 }
 
@@ -6550,6 +6570,7 @@ fn switch_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, index: 
 /// supervising surface, so Tab cycles there without taking a key away from
 /// slash or file completion. Drafts are stashed by the normal tab switch.
 fn cycle_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, offset: isize) {
+    materialize_worker_tabs(state, store);
     let count = state.open_tabs.len();
     if count < 2 {
         return;
@@ -6567,6 +6588,31 @@ fn cycle_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, offset: 
         (active + 1) % count
     };
     switch_open_tab(state, store, target);
+}
+
+/// Adds a tab for every orchestration worker that has published its thread
+/// id but is missing from the strip. A worker row can arrive before its stored
+/// thread is readable, and a closed worker tab would otherwise stay
+/// unreachable for the rest of the run. Tab materializes the missing tabs on
+/// the press that needs them, so one key still walks the orchestrator and
+/// every worker in plan order.
+fn materialize_worker_tabs(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    if state.orchestration_source.is_none() || state.orchestration_workers.is_empty() {
+        return;
+    }
+    let missing: Vec<String> = state
+        .orchestration_workers
+        .iter()
+        .filter(|worker| !worker.tab_opened)
+        .filter_map(|worker| worker.thread_id.clone())
+        .filter(|thread_id| !state.open_tabs.iter().any(|tab| tab.id() == thread_id))
+        .collect();
+    for thread_id in missing {
+        let thread = store.lock().unwrap().get_thread(&thread_id).ok().flatten();
+        if let Some(thread) = thread {
+            remember_open_thread(state, &thread);
+        }
+    }
 }
 
 fn persist_thread_context(state: &mut TuiState, thread_id: &str) {
@@ -70492,6 +70538,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -70562,6 +70609,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -70633,6 +70681,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -70727,6 +70776,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -70929,6 +70979,7 @@ exit 1
                 last_activity: None,
                 worktree: None,
                 thread_id: Some(worker.id.clone()),
+                tab_opened: false,
                 error: None,
                 activity: Vec::new(),
             },
@@ -70942,6 +70993,7 @@ exit 1
                 last_activity: None,
                 worktree: None,
                 thread_id: None,
+                tab_opened: false,
                 error: None,
                 activity: Vec::new(),
             },
@@ -70967,6 +71019,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -71132,6 +71185,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: Some(worker.id.clone()),
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -71264,6 +71318,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         });
@@ -71535,6 +71590,85 @@ exit 1
                 workers[2].id.as_str()
             ]
         );
+    }
+
+    #[test]
+    fn tab_materializes_worker_tabs_missing_from_the_strip() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Orchestrate;
+        state.sync_active_tab();
+        let orchestrator = state.thread.id.clone();
+        state.orchestration_source = Some(orchestrator.clone());
+        let workers: Vec<_> = (1..=2)
+            .map(|index| {
+                store
+                    .lock()
+                    .unwrap()
+                    .create_thread(NewThread {
+                        title: format!("worker {index}"),
+                        cwd: state.thread.cwd.clone(),
+                        provider_key: None,
+                        current_provider: ProviderId::Codex,
+                        current_model: None,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        state.orchestration_pending = true;
+        // The run knows each worker thread id, but the publish raced the stored
+        // row and no tab was added for either worker.
+        state.orchestration_workers = workers
+            .iter()
+            .enumerate()
+            .map(|(position, worker)| OrchestrationWorkerView {
+                index: position + 1,
+                title: worker.title.clone(),
+                provider: "codex".into(),
+                model: String::new(),
+                status: "running".into(),
+                started_at: None,
+                last_activity: None,
+                worktree: None,
+                thread_id: Some(worker.id.clone()),
+                tab_opened: false,
+                error: None,
+                activity: Vec::new(),
+            })
+            .collect();
+        assert_eq!(state.open_tabs.len(), 1, "only the orchestrator is open");
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        for expected in [
+            workers[0].id.as_str(),
+            workers[1].id.as_str(),
+            orchestrator.as_str(),
+        ] {
+            handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+            assert_eq!(state.thread.id, expected);
+        }
+        let order: Vec<&str> = state.open_tabs.iter().map(|tab| tab.id()).collect();
+        assert_eq!(
+            order,
+            vec![
+                orchestrator.as_str(),
+                workers[0].id.as_str(),
+                workers[1].id.as_str()
+            ]
+        );
+        assert!(
+            state
+                .orchestration_workers
+                .iter()
+                .all(|worker| worker.tab_opened),
+            "a joined worker is remembered as opened"
+        );
+        // A tab the reader closed on purpose stays closed, so Tab walks the
+        // remaining worker and does not resurrect the closed one.
+        state.open_tabs.retain(|tab| tab.id() != workers[0].id);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, workers[1].id);
+        assert!(state.open_tabs.iter().all(|tab| tab.id() != workers[0].id));
     }
 
     #[test]
@@ -71928,6 +72062,7 @@ exit 1
             last_activity: None,
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: Some("an error that also needs to wrap WORKER_ERROR_TAIL".to_string()),
             activity: vec![
                 "says a long worker message that must wrap WORKER_ACTIVITY_TAIL".to_string(),
@@ -71996,6 +72131,7 @@ exit 1
             last_activity: Some(std::time::Instant::now() - std::time::Duration::from_secs(65)),
             worktree: None,
             thread_id: None,
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];
@@ -72048,6 +72184,7 @@ exit 1
             last_activity: Some(std::time::Instant::now() - std::time::Duration::from_secs(70)),
             worktree: None,
             thread_id: Some("worker-thread".to_string()),
+            tab_opened: false,
             error: None,
             activity: Vec::new(),
         }];

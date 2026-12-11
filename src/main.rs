@@ -5254,13 +5254,7 @@ fn project_root_for_add(path: PathBuf, cwd: &Path) -> Result<PathBuf> {
     } else {
         cwd.join(&path)
     };
-    let canonical = requested
-        .canonicalize()
-        .with_context(|| format!("cannot resolve project path {}", requested.display()))?;
-    if !canonical.is_dir() {
-        anyhow::bail!("project path is not a directory: {}", canonical.display());
-    }
-    Ok(worktree::project_identity_root(&canonical).unwrap_or(canonical))
+    baton::projects::add_root(&requested)
 }
 
 fn project_root_for_remove(path: PathBuf, cwd: &Path) -> PathBuf {

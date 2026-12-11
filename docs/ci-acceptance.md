@@ -4,6 +4,22 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 PR feedback distribution over the last hundred CI runs
+
+The hundred most recent CI workflow runs were sampled on 2026-12-11. Fifty-four
+were successful pull-request runs. Their workflow durations: minimum 27 seconds,
+p50 80 seconds, p95 105 seconds, maximum 137 seconds. Twenty-one finished under
+60 seconds and fifty-two under 120 seconds. The fast runs are docs-only or
+selector-skipped changes; the code runs cluster between 90 and 105 seconds.
+
+The p95 target of 120 seconds is met. The 60-second p50 target is not, and the
+zero-compile floor measured separately explains why: a lib-1 job with a fully
+cached test binary (`Finished test profile in 0.13s`) still took 1 minute 4
+seconds on the standard runner, so no code change can reach 60 seconds on this
+runner class without cutting runner allocation and setup. The remaining levers
+stay the larger hosted or self-hosted runner (spend) and the crate split. No
+check was weakened and no retry was added.
+
 ## 2026-12-11 v0.4.212 release and the worker-tab task root
 
 A worker tab stores the coordinator that opened it, but `/tab close` used only
@@ -28,6 +44,15 @@ installed worker probe kept `pinned_header_seen`, `worker_goals_ok`,
 with the active worker naming the first tab as its source. The
 thread-tabs-state gate passed 4,049 distinct states with all seven mutants
 failing, and the TUI suite passed 938 tests.
+
+The Performance workflow run
+[48879160549](https://github.com/billy-enrizky/baton/actions/runs/48879160549)
+passed on main at `120e6cfe` in 3 minutes 10 seconds. Measured budgets: typing
+p50 8.90 ms and p95 9.02 ms, slash p50 3.71 ms and p95 3.79 ms, idle CPU 0.0
+percent with and without a terminal pane, RSS 5.17 MB idle and 5.41 MB provider
+peak, process start p50 4.99 ms and p95 5.42 ms, and first provider chunk 124.5
+ms. The harness sync artifacts also passed. Every budget stayed well inside its
+recorded limit.
 
 ## 2026-12-11 v0.4.211 release, the Codex catalog default, and the settled coordinator trail
 

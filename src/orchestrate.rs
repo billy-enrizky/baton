@@ -2238,6 +2238,7 @@ fn run_worker(
     worker_bin: Option<&Path>,
     host_id: Option<&str>,
     implementor_prompt: &str,
+    goal: &str,
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&OrchestrationCancel>,
     permission_mode: PermissionMode,
@@ -2255,6 +2256,7 @@ fn run_worker(
         worker_bin,
         host_id,
         implementor_prompt,
+        goal,
         progress,
         cancel,
         permission_mode,
@@ -2303,6 +2305,7 @@ fn precreate_worker_thread(
     task: &PlanTask,
     provider: &crate::types::ProviderKey,
     model: &str,
+    goal: &str,
     worker_cwd: &Path,
 ) -> Option<String> {
     let path = home.join("baton.sqlite");
@@ -2327,6 +2330,9 @@ fn precreate_worker_thread(
             thread_id.clone(),
         )
         .ok()?;
+    // A worker belongs to the run's goal. Persisting it means the worker tab,
+    // a follow-up, and `exec -t` all carry the same goal as the dispatcher.
+    let _ = store.set_thread_goal(&thread_id, Some(goal), false);
     Some(thread_id)
 }
 
@@ -2342,6 +2348,7 @@ fn run_worker_inner(
     worker_bin: Option<&Path>,
     host_id: Option<&str>,
     implementor_prompt: &str,
+    goal: &str,
     progress: Option<&ProgressFn<'_>>,
     cancel: Option<&OrchestrationCancel>,
     permission_mode: PermissionMode,
@@ -2660,7 +2667,7 @@ fn run_worker_inner(
     // precreated thread; `exec -t` accepts an agent when the thread is already
     // pinned to that agent.
     let precreated_thread_id =
-        precreate_worker_thread(home, host_id, task, &provider, &model, &worker_cwd);
+        precreate_worker_thread(home, host_id, task, &provider, &model, goal, &worker_cwd);
     if let Some(thread_id) = precreated_thread_id.as_deref() {
         emit(
             progress,
@@ -4632,6 +4639,7 @@ fn run_with_worker_bin_and_progress(
                             worker_bin.as_deref(),
                             host_id.as_deref(),
                             &implementor_prompt,
+                            goal,
                             progress,
                             cancel,
                             permission_mode,
@@ -5772,6 +5780,7 @@ printf worker > worker.txt"#,
             Some(&worker),
             None,
             "implementor",
+            "test goal",
             None,
             Some(cancel.as_ref()),
             PermissionMode::Default,
@@ -5998,6 +6007,7 @@ printf worker > worker.txt"#,
             Some(&worker),
             None,
             "implementor",
+            "test goal",
             None,
             None,
             PermissionMode::Default,
@@ -6039,6 +6049,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Some(&worker),
             None,
             "implementor",
+            "test goal",
             None,
             None,
             PermissionMode::Default,
@@ -6077,6 +6088,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             Some(&worker),
             None,
             "implementor",
+            "test goal",
             None,
             None,
             PermissionMode::Default,
@@ -6145,6 +6157,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             &task,
             &ProviderId::Claude.into(),
             "claude-test",
+            "ship the fix",
             &worktree,
         )
         .is_none());
@@ -6155,6 +6168,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             &task,
             &ProviderId::Claude.into(),
             "claude-test",
+            "ship the fix",
             &worktree,
         )
         .expect("worker thread");
@@ -6168,6 +6182,8 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(thread.provider_key.to_string(), "claude");
         assert_eq!(thread.current_provider, ProviderId::Claude);
         assert_eq!(thread.current_model.as_deref(), Some("claude-test"));
+        assert_eq!(thread.goal.as_deref(), Some("ship the fix"));
+        assert!(!thread.goal_paused);
     }
 
     #[test]

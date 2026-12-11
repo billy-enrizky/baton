@@ -7,6 +7,7 @@
 - Inline `*italic*`, `**bold**`, `~~strikethrough~~`, code, and links keep their meaning. Arithmetic asterisks and snake_case words stay literal.
 - Task list items render as `☑` or `☐`. Nested bullet levels use a smaller marker.
 - A Markdown link keeps its label and destination unless both strings are equal, in which case it is shown once.
+- A link label can contain nested brackets, and its destination can contain nested parentheses. A zero-width non-joiner stays in the label, and sentence punctuation after the closing parenthesis stays plain.
 - A user prompt renders with an accent `›` gutter and no filled background block. Continuation rows use a two-space gutter.
 - An assistant identity row (`• provider | model`) appears once per response, and the response body is inset two columns. The row repeats only after a user prompt or when the identity changes.
 - The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
@@ -26,6 +27,10 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::markdown::tests::rust_code_uses_distinct_token_colors`
 - `tui::markdown::tests::diff_code_tints_added_and_removed_lines`
 - `tui::markdown::tests::links_keep_the_label_and_url_unless_they_match`
+- `tui::markdown::tests::link_labels_keep_nested_brackets`
+- `tui::markdown::tests::link_urls_keep_nested_parentheses`
+- `tui::markdown::tests::link_labels_keep_a_zero_width_non_joiner`
+- `tui::markdown::tests::link_punctuation_stays_outside_the_destination`
 - `tui::markdown::tests::renders_tables_with_alignment_and_removes_markdown_pipes`
 - `tui::markdown::tests::impossible_tables_fall_back_to_labeled_records`
 - `tui::markdown::tests::table_cells_keep_inline_markup_and_unicode_width`

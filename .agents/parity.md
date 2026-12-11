@@ -49,9 +49,9 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `0546d8a7003288140259faa75bdaa2700350ba20` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `ca15e926efb95777bf9969710a18ef532915bf6c` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `17d448dd07d831938d1549f24686a3342aa69f68` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `5769aab5fc8c7649637d0b634436bdcb142fd199` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `aab4e45af32bff182b84304b08cec7893b370412` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `ef01c8ab6782d9c9b4aa51786d08aee3d3104e74` |
 | Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `4d203d75d08c7296dbc266fd37a8c12f86ebcc36` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-11. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
@@ -186,6 +186,26 @@ The 2026-12-11 late refresh moved T3 to `0546d8a700`, Orca to `ca15e926ef`, and 
 | T3 `1afc29bef5`: show input when an idle parent waits on a child question | Covered by the child-question overlay and `child_question_overlay_names_the_child_and_lists_options`. |
 | T3 `11b4e3e09e`: imported Claude sessions are no longer titled `<system-reminder>` | Adopted. `src/scanner.rs` `title_line` and `strip_injected_block`, used by `finish_session`; the first real request after a leading `# AGENTS.md`, `<environment_context>`, or `<system-reminder>` block names the thread, a message with only injected context yields nothing, and an unclosed block yields no title. Proven by `claude_import_title_skips_injected_context_blocks`, and a real `baton import --dry-run` titled the probe `Fix the build` where v0.4.206 titled it `<system-reminder>`. |
 | T3 `d46bf4d428`: stuck runs, checkpoint renames, worktree races | Recorded. The checkpoint part is a case-only rename on a case-insensitive filesystem; Baton's checkpoint follows Git's own view, and a repro shows `git status` is empty too, so the disk respelling is deliberately not captured. The run and worktree parts stay with Baton's settle and worktree locks. |
+
+The 2026-12-11 second refresh moved T3 to `5769aab5fc`, Orca to `aab4e45af3`, and Codex to `ef01c8ab67`: 772 T3 commits, 930 Orca commits, and 957 Codex commits. The Codex checkout carries local documentation changes and has diverged from upstream, so the pin is its fetched `origin/main`, not a merged local checkout. Most of the window is web, mobile, i18n, browser-cookie, and account work. The terminal-relevant dispositions:
+
+| Upstream change | Disposition |
+|---|---|
+| Codex `219674a394`, T3 `5769aab5fc`: make GPT-6.3 Astra the Codex default | Adopted. `src/models.rs` opens the Codex catalog on `gpt-6.3-astra`, keeps every existing option including the role defaults `gpt-6.2-sol` and `gpt-6.2-astra`, and `default_models()` names the same model. The slash sweep opens the Codex picker on `gpt-6.3-astra`. Proven by `codex_catalog_opens_on_the_current_default_model` and `slash_sweep.py` at `slash-sweep-1797020892` (67 commands, all six harness lists, one cursor). |
+| Codex `d8aeba040a`: use the per-thread store for TUI root session state | Covered. Baton keeps every thread's turn, draft, goal, permission mode, and live run state per tab; `save_run_state` and `restore_run_state` move the live buffers on a switch. |
+| Codex `47d18eb490`: track task roots per TUI thread view | Candidate: Baton roots a thread at its working directory; a per-thread task root is not modeled. First slice would name the root in the worker header and use it for `/files` and `/task` scoping. |
+| Codex `ef01c8ab67`: extension lifecycle hook for thread reattach | Candidate: no extension lifecycle exists; low terminal value until a plugin host exists. |
+| Codex `a315419114`: update thread recency when `turn/steer` succeeds | Candidate: Baton updates recency on a stored turn; verify the steer path before adopting. |
+| Codex `f3de87a2ab`, `92553c7562`: image and output deferral, fixed dynamic tool catalogs | Recorded: Baton's adapter already defers large tool output and reads images as attachments; a dynamic catalog is not exposed in the TUI. |
+| T3 `34e99851eb`: a turn after a model switch on resume records the model Codex ran | Candidate: check the Codex resume plus `/model` path against a real turn before changing the turn row. |
+| T3 `ed791a75fa`: a live question's answer survives the provider's resolved update | Covered. Baton records the answer before the provider receives it and centralizes the settle path; the duplicate-settle failure is recorded in `local_docs/lessons.md`. |
+| T3 `a73e5fe6e7`: mark a steer read at the next model step after tool-only work | Candidate: inspect the Antigravity steer acknowledgement before adopting. |
+| Orca `6a5f660027`: keep terminal split ratios when a pane leaves while another is expanded | Candidate: Baton keeps `secondary_split` per thread and restores it on a tab switch; verify the close path with a pane pair before changing it. |
+| Orca `c427cdee99`: triage the inbox with J/K/U/E/X on non-Latin keyboard layouts | Candidate: Baton's inbox keys are layout-sensitive; adopt the keymap-level fix if the same failure reproduces. |
+| Orca `6016c67e50`: keep manual and scheduled runs separate | Candidate: Baton schedules already store their own run rows; verify the manual run list does not mix them. |
+| Orca `59526ad0bb`: name the model a new Grok chat opens on | Candidate: Baton's banner names the stored model; a live Grok default may differ until the first turn. |
+| Orca `4d05f70c09`: reject a blank repeated `--file` or `--attach` | Not applicable: Baton has no `--file` or `--attach` flag; file mentions are composer tokens. |
+| Orca browser cookie import and i18n batches | Not applicable in a terminal: no embedded browser profile and no translated UI. |
 
 The path checker validates seven-column feature rows and Baton paths against the working copy; the two-column disposition tables are reviewed by hand and must be rechecked against the pinned baseline when it moves.
 

@@ -71304,6 +71304,33 @@ exit 1
     }
 
     #[test]
+    fn a_long_worker_title_keeps_its_plan_suffix() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut worker_thread = state.thread.clone();
+        worker_thread.id = "long-worker-thread".to_string();
+        worker_thread.title = "a worker title that is long enough to truncate".to_string();
+        state.open_tabs.push(OpenThreadTab {
+            thread: worker_thread,
+            worker_slot: Some(WorkerTabSlot {
+                generation: state.orchestration_generation,
+                source: "source".into(),
+                index: 2,
+            }),
+            scroll: 0,
+        });
+
+        let text = buffer_lines(&render_state(&state, 120, 30))[0].clone();
+
+        assert!(text.contains("2:"), "{text}");
+        assert!(
+            text.contains("w2"),
+            "the plan suffix must survive the title budget: {text}"
+        );
+    }
+
+    #[test]
     fn orchestration_report_i_confirms_before_integrating() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

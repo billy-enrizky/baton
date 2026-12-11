@@ -18903,13 +18903,20 @@ fn handle_composer_key(
             state.selection = None;
             state.selection_anchor = None;
         }
+        KeyCode::Home
+            if state.input.is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            // An empty composer has no line to move within, so Home belongs to
+            // the transcript. Ctrl+Home does the same with a draft present.
+            state.scroll_offset = usize::MAX;
+        }
         KeyCode::Home => {
             let (start, _) = state.cursor_line_bounds();
             state.input_cursor = start;
             state.selection = None;
             state.selection_anchor = None;
         }
-        KeyCode::End if state.input.is_empty() => {
+        KeyCode::End if state.input.is_empty() || key.modifiers.contains(KeyModifiers::CONTROL) => {
             // The scroll indicator names End for the bottom. An empty composer
             // has no line to move within, so End belongs to the transcript.
             state.scroll_offset = 0;
@@ -34165,7 +34172,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     let render_lines = if scroll_offset > 0 {
         let mut lines = Vec::with_capacity(visible.len() + 1);
         lines.push(Line::styled(
-            format!("↑ {scroll_offset} lines above | ↓ or End for bottom"),
+            format!("↑ {scroll_offset} lines above | Home top | End bottom"),
             Style::default().fg(COLORS.muted),
         ));
         lines.extend(visible);
@@ -67494,6 +67501,54 @@ exit 1
         state.scroll_offset = 8;
         handle_key(&mut state, &store, &sender, key(KeyCode::End));
         assert_eq!(state.scroll_offset, 8, "End still moves the composer cursor");
+    }
+
+    #[test]
+    fn home_at_an_empty_composer_jumps_to_the_transcript_top() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.scroll_offset = 8;
+        handle_key(&mut state, &store, &sender, key(KeyCode::Home));
+        assert_eq!(state.scroll_offset, usize::MAX);
+
+        state.set_input("one\ntwo".into());
+        state.scroll_offset = 8;
+        handle_key(&mut state, &store, &sender, key(KeyCode::Home));
+        assert_eq!(
+            state.scroll_offset, 8,
+            "Home still moves the composer cursor"
+        );
+        assert_eq!(state.input_cursor, 4, "Home reaches the start of the line");
+    }
+
+    #[test]
+    fn ctrl_home_and_ctrl_end_jump_the_transcript_with_a_draft() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.set_input("draft".into());
+        state.scroll_offset = 8;
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Home, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.scroll_offset, usize::MAX);
+        assert_eq!(state.input, "draft", "the draft survives the jump");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::End, KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.scroll_offset, 0);
+        assert_eq!(state.input, "draft", "the draft survives the return");
     }
 
     #[test]

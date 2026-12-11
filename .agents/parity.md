@@ -49,10 +49,10 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `001eb03d611d067bc8bd923d210f9f93ec5bb8e5` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `45e25aede63744cede4cf866b8708e91de4a7400` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `d808db4dc8aa7223321d545ae6286dedd4f78273` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `242c14b33d6077153a5693a0272018a5a6d3c636` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `447c4291c45fb2c0723fd21bef1d5761288edbc6` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `c3b635f14ff6d50070819a2c666484ac20af0841` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `a68d0012f437afaee6e69b76f502a746cb943a36` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `4d203d75d08c7296dbc266fd37a8c12f86ebcc36` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-09. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 
@@ -139,6 +139,38 @@ terminal-relevant dispositions:
 | Codex `9c98a710f5`: share resolved TUI keymaps across the composer and editor | Partial: `/keymap` rebinds seven global actions; composer and editor editing and history keys are hardcoded, so the shared keymap groups are not covered. |
 | Codex `c673918d11`: trim tool completion payloads when parsing model context | Not applicable in this form: Baton does not reconstruct model context from rollout items, and tool rows keep only a short label that wraps to the terminal width rather than a payload cap. |
 | Codex `2a1af1dd3c`: version the TUI rendering contract for UI extensions | Not applicable: Baton has no UI extension host. |
+
+The 2026-12-11 refresh moved T3 from `001eb03d61` to `447c4291c4`, Orca from
+`45e25aede6` to `c3b635f14f`, and Codex from `d808db4dc8` to `a68d0012f4`: 484
+T3 commits, 539 Orca commits, and 72 Codex commits. Every cited upstream path
+still resolves at the new pins. Most of the window is web, mobile, browser,
+bots, release, and docs work. The filtered terminal-relevant dispositions:
+
+| Upstream change | Disposition |
+|---|---|
+| T3 `127925c624`: recover Antigravity sessions after a mid-turn restart | Candidate: verify the Antigravity resume path after a mid-turn provider exit. |
+| T3 `289610fe97`: file search no longer offers a worktree's or submodule's `.git` file | Covered by `src/files.rs` hidden-path filtering, including `.git` and `.git/`; `should_include_path` rejects both. |
+| T3 `89ea817cba`, `352bab1a00`, `5f7c6bf838`: prices such as `$5+tax` stay text instead of opening the skill menu | Covered by Baton's ASCII skill-name rule and `$skill` token boundary; a price cannot name a skill. |
+| T3 `59713472c2`, `da3ba98389`, `e2c8e390f8`: terminal link parsing keeps nested brackets, sentence punctuation, and a zero-width non-joiner | Candidate: Baton's link parser has no dedicated nested-bracket or ZWNJ fixture. |
+| T3 `1e37ea4d89`: zero-token scheduled gate scripts | Candidate: Baton schedules fire prompts directly and has no pre-fire gate. |
+| T3 `f19f5594bb`: turn off an agent's MCP server from its sign-in notice | Candidate: `/mcp` can toggle a server, but the auth notice does not offer it. |
+| T3 `79acbe1af8`: a regenerated title covers the whole thread, not one end | Candidate: verify Baton's title path when auto-title is configured. |
+| Orca `b50808b134`: find skills and commands whose macOS names are stored decomposed (NFD) | Not applicable to built-in skill names: Baton requires a conservative ASCII skill name. |
+| Orca `961bcefb5b`: PTY replay ring buffer and session meta | Covered in form by `src/pty.rs` bounded scrollback and the pane snapshot; no RPC replay surface. |
+| Orca `48be4e3432`: roll back a session log level when `logging/setLevel` fails | Candidate: Baton's MCP client does not set a session log level. |
+| Orca `900714a5da`: send a picked option's description with its label | Candidate: Baton sends stable option ids and labels, not descriptions. |
+| Orca `9dd952d5c9`: record why an unanswered prompt card was cancelled | Candidate: Baton cancels pending questions without a recorded reason. |
+| Orca `ef834d0af8`: show today's API spend in the usage chip | Candidate: `/usage` reports local tokens and cost, not a provider API spend day. |
+| Codex `9d1dc7f69e`: retry and exit choices after TUI reconnect failures | Candidate: Baton restarts a runtime automatically and has no reconnect choice overlay. |
+| Codex `bb316b9e75`, `9f8689b343`: grouped and budgeted skill catalogs | Candidate: Baton lists skills in one picker and does not group them by plugin. |
+| Codex `618c41b905`: retry guidance for terminal rate-limit errors | Covered by `/limits`, the pending resume, and the failure notice that names the reset; the TUI queues one retry automatically. |
+| Codex `327d0654cd`: repaint styled spaces exposed by overlapping wide glyphs | Candidate: Baton should get a wide-glyph styled-space fixture before claiming the fix. |
+| Codex `d48942761b`: batch line scrolling in the TUI transcript | Covered by PageUp/PageDown ten-line steps and mouse wheel three-line steps. |
+| Codex `bd88bcfa05`: show thread renames immediately in the TUI | Covered by `rename_updates_the_thread_the_store_and_the_open_tab` and the tab sync. |
+| Codex `bd7e23d85f`: `g` and `G` navigation in the Command Center | Candidate: Baton has top/bottom scrolling on PageUp/PageDown and no `g`/`G` transcript binding. |
+| Codex `61e5349ac9`: save a second ChatGPT login | Candidate: `/auth` profiles can hold multiple provider entries; a dedicated second ChatGPT login flow is not exposed. |
+| Codex `42c3109a4c`: opt-in Search MCP preference for local CLI threads | Candidate: Baton's MCP registry is explicit; no per-thread search preference. |
+| Codex `0f0f05de37`: resolve local `codex exec` sessions by name | Candidate: `/sessions` resolves stored sessions by id, not a provider name. |
 
 The path checker validates seven-column feature rows and Baton paths against the working copy; the two-column disposition tables are reviewed by hand and must be rechecked against the pinned baseline when it moves.
 

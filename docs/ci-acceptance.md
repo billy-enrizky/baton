@@ -4,6 +4,42 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.203 release, a cancelled-question cause, and a question-source race
+
+A pending question dropped when its turn settled now writes a
+`question.cancel` audit row with cause `turnEnded` in the readable result
+column. The engine `TurnFinished` and the turn-event settle share
+`cancel_pending_questions`, and an answered card records no cancel row. Baton
+produces only `turnEnded` because it has no dismiss key, withdraw event, card
+cap, or restored card. Orca `9dd952d5c9` is adopted in another form. Pull
+request 1228 merged as `e7a3c9ed`; the TUI suite passed 928 tests and core 111.
+
+The same work fixed a race: a question that arrived in the same read burst as
+the `turn/start` response was compared only with the active turn, which is
+registered after that response, so the session thread was labelled a child. The
+Codex adapter now records the session thread at `thread/start` or
+`thread/resume`. The adapter test sends the question before the turn response
+and fails without the fix with `Some("native-question")`. Probes
+`question-cancel-probe-1797006357` and `question-probe-1797006261` passed.
+
+The tag `v0.4.203` points at `c88c2dd2`. Release run
+[48826249589](https://github.com/billy-enrizky/baton/actions/runs/48826249589)
+published in 9 minutes 6 seconds and the release is immutable. Job times:
+aarch64 Linux 3 minutes 59 seconds, x86_64 Linux 4 minutes 43 seconds, x86_64
+macOS 4 minutes 59 seconds, aarch64 macOS 6 minutes 55 seconds, Windows 8
+minutes 21 seconds, publish 24 seconds. The tap commit is `e329209`.
+
+Curl and Homebrew both report
+`baton 0.4.203 (c88c2dd27e0d06ae0fc9d0a0a2fff31641a647e0)` with SHA-256
+`84699a9a96c69c80beb6f15759cbfa92e99b021960971e1220f3759c2da3ea16`,
+and `brew test` passed. The installed `question_cancel_probe.py` at
+`question-cancel-probe-1797007459` observed the card render, then settle, with
+the cancel row. The installed `question_probe.py` at
+`question-probe-1797007460` passed the answer path.
+
+The docs were rebuilt and deployed to Cloudflare Pages as `5ac23b64`; the live
+CLI reference serves the new `question.cancel` row.
+
 ## 2026-12-11 typing budget: drain fix and a recorded baseline refresh
 
 The nightly Performance workflow failed three runs in a row on typing. The

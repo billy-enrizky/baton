@@ -617,7 +617,7 @@ fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
                 .get("detail")
                 .and_then(serde_json::Value::as_str)
                 .filter(|detail| !detail.trim().is_empty())
-                .map(bounded_activity_text);
+                .map(bounded_tool_text);
             Some(WorkerToolRow {
                 id,
                 tool: bounded_activity_text(tool),
@@ -633,7 +633,7 @@ fn worker_tool_row(line: &str) -> Option<WorkerToolRow> {
                 .get("detail")
                 .and_then(serde_json::Value::as_str)
                 .filter(|detail| !detail.trim().is_empty())
-                .map(bounded_activity_text);
+                .map(bounded_tool_text);
             Some(WorkerToolRow {
                 id,
                 tool: bounded_activity_text(tool),
@@ -694,6 +694,20 @@ fn bounded_activity_text(text: &str) -> String {
     }
     let mut capped = cleaned.chars().take(MAX_CHARS).collect::<String>();
     capped.push_str("...");
+    capped
+}
+
+/// Tool detail keeps its newlines so an expanded live row shows the command
+/// as written. The cap bounds a single coordinator tool row in memory.
+fn bounded_tool_text(text: &str) -> String {
+    const MAX_CHARS: usize = 4_000;
+    let stripped = strip_escape_sequences(text);
+    let cleaned = crate::sanitize::sanitize_terminal_text(&stripped);
+    if cleaned.chars().count() <= MAX_CHARS {
+        return cleaned.into_owned();
+    }
+    let mut capped = cleaned.chars().take(MAX_CHARS).collect::<String>();
+    capped.push_str("[...truncated]");
     capped
 }
 

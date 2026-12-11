@@ -124,6 +124,24 @@ for line in sys.stdin:
         })
         send({
             "jsonrpc": "2.0",
+            "method": "item/completed",
+            "params": {
+                "threadId": native_id,
+                "turnId": turn_id,
+                "item": {
+                    "id": f"fake-message-{turns}",
+                    "type": "agentMessage",
+                    "text": "WORKER_DONE",
+                },
+            },
+        })
+        # A planner-feed probe holds the live block open long enough to
+        # exercise expand, collapse, and click. Worker runs leave it unset.
+        delay = os.environ.get("BATON_PROBE_PLANNER_DELAY")
+        if delay:
+            time.sleep(float(delay))
+        send({
+            "jsonrpc": "2.0",
             "method": "turn/completed",
             "params": {
                 "threadId": native_id,
@@ -638,7 +656,13 @@ def main() -> int:
                 "live_replaced",
             )
         final_visible = final_seen and final_marker in read_screen()
-        (evidence / "screen-worker-thread.txt").write_text(read_screen())
+        worker_screen = read_screen()
+        (evidence / "screen-worker-thread.txt").write_text(worker_screen)
+        # The worker tab pins the compact header above the transcript, so the
+        # brand, harness, folder, and permissions survive scrolling.
+        pinned_header_seen = ">_ baton v" in worker_screen and (
+            "permissions:" in worker_screen
+        )
         (evidence / "transcript.raw").write_bytes(bytes(transcript))
         switch_groups = {
             "click": click_workers_ms + click_orchestrators_ms,
@@ -719,6 +743,7 @@ def main() -> int:
             "all_workers_seen": all_workers_seen,
             "worker_elapsed_seen": worker_elapsed_seen,
             "wrap_tail_seen": wrap_tail_seen,
+            "pinned_header_seen": pinned_header_seen,
             "picker": picker,
             "thread_row": thread_row,
             "worker_opened": selected_worker,
@@ -785,6 +810,7 @@ def main() -> int:
         and metrics.get("worker_goals_ok") is True
         and metrics.get("worker_elapsed_seen") is True
         and metrics.get("wrap_tail_seen") is True
+        and metrics.get("pinned_header_seen") is True
         and metrics.get("picker_ms") is not None
         and metrics["picker_ms"] <= budget
         and metrics.get("thread_row_ms") is not None

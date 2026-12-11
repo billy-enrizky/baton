@@ -15438,11 +15438,10 @@ fn handle_key(
                         Some(thread_id) => open_thread_by_id(state, store, thread_id),
                         None => {
                             let name = crate::sanitize::sanitize_single_line(&project.name);
-                            let root = crate::sanitize::sanitize_single_line(&project.root);
-                            state.notice = Some(format!(
-                                "{name} has no thread yet. Run baton -C {root} to start one."
-                            ));
-                            state.overlay = Overlay::ProjectsPicker { selected, projects };
+                            let root = project.root.clone();
+                            state.overlay = Overlay::None;
+                            start_draft_thread(state, store, name.clone(), root);
+                            state.notice = Some(format!("started a thread in {name}"));
                         }
                     }
                 }
@@ -33305,22 +33304,22 @@ fn draw_projects_picker(
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "projects | {} | a add | c clone | r remove | t trust | u untrust | ↑↓ select | enter open latest | esc close",
+            "projects | {} | a add | c clone | r remove | t trust | u untrust | ↑↓ select | enter open/start | esc close",
             projects.len()
         ),
         Style::default().fg(COLORS.muted),
     )];
     if let Some(project) = projects.get(selected) {
-        let title: String = project
+        let title: Option<String> = project
             .latest_title
             .as_deref()
             .map(crate::sanitize::sanitize_single_line)
-            .unwrap_or_else(|| "no thread yet".to_string())
-            .chars()
-            .take(60)
-            .collect();
+            .map(|title| title.chars().take(60).collect());
         lines.push(Line::styled(
-            format!("enter opens: {title}"),
+            match title {
+                Some(title) => format!("enter opens: {title}"),
+                None => "enter starts a thread in this project".to_string(),
+            },
             Style::default().fg(COLORS.muted),
         ));
         let trust = match &project.config {
@@ -65164,7 +65163,7 @@ exit 1
     }
 
     #[test]
-    fn projects_picker_reports_a_project_without_threads() {
+    fn projects_picker_enter_starts_a_thread_for_a_project_without_threads() {
         let home = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -65200,20 +65199,26 @@ exit 1
             );
         }
         let screen = buffer_lines(&render_state(&state, 120, 40)).join("\n");
-        assert!(screen.contains("enter opens: no thread yet"), "{screen}");
+        assert!(
+            screen.contains("enter starts a thread in this project"),
+            "{screen}"
+        );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
-        assert_eq!(state.thread.id, current, "Enter must not switch projects");
-        let tag = match &state.overlay {
-            Overlay::None => "none",
-            Overlay::ProjectsPicker { .. } => "projects",
-            _ => "other",
-        };
-        assert_eq!(tag, "projects");
+        assert_ne!(
+            state.thread.id, current,
+            "Enter starts a new project thread"
+        );
+        assert_eq!(state.thread.cwd, empty.path().to_string_lossy());
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state
+            .open_tabs
+            .iter()
+            .any(|tab| tab.id() == state.thread.id));
         assert!(state
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("empty project has no thread yet"));
+            .contains("started a thread in empty project"));
     }
 
     #[test]

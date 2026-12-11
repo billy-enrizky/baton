@@ -7314,7 +7314,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/roles", _) => Some("roles (no arguments)"),
         ("/role", _) => Some("role orchestrator|planner|implementor|reviewer|off"),
         ("/threads", _) => Some("threads (no arguments)"),
-        ("/projects", _) => Some("projects [clone <url> [path]]"),
+        ("/projects", _) => Some("projects [add <path> | clone <url> [path]]"),
         ("/inbox", _) => Some("inbox (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
         ("/usage", _) => Some("usage (no arguments)"),
@@ -15362,6 +15362,11 @@ fn handle_key(
                     state.overlay = Overlay::ProjectsPicker { selected, projects };
                 }
             }
+            KeyCode::Char('a') => {
+                state.overlay = Overlay::None;
+                state.set_input("/projects add ".into());
+                state.notice = Some("type the project directory after /projects add".into());
+            }
             KeyCode::Char('c') => {
                 state.overlay = Overlay::None;
                 state.set_input("/projects clone ".into());
@@ -22623,6 +22628,50 @@ fn handle_command(
                         };
                     }
                     Err(error) => state.notice = Some(format!("cannot read projects: {error}")),
+                }
+            }
+            Some("add") => {
+                if args.len() != 2 {
+                    state.notice = Some("usage: /projects add <path>".into());
+                } else {
+                    let path = std::path::PathBuf::from(&args[1]);
+                    let path = if path.is_absolute() {
+                        path
+                    } else {
+                        std::path::PathBuf::from(&state.thread.cwd).join(path)
+                    };
+                    match crate::projects::add_root(&path) {
+                        Ok(root) => {
+                            let root_text = root.to_string_lossy().to_string();
+                            let name = crate::projects::project_name(&root_text);
+                            let now = chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                            let added = store
+                                .lock()
+                                .unwrap()
+                                .upsert_project(&root_text, &name, &now);
+                            state.notice = Some(match added {
+                                Ok(true) => format!(
+                                    "added {} | {}",
+                                    crate::sanitize::sanitize_single_line(&name),
+                                    crate::sanitize::sanitize_single_line(&root_text)
+                                ),
+                                Ok(false) => format!(
+                                    "already added {} | {}",
+                                    crate::sanitize::sanitize_single_line(&name),
+                                    crate::sanitize::sanitize_single_line(&root_text)
+                                ),
+                                Err(error) => format!("cannot add project: {error}"),
+                            });
+                            if matches!(
+                                state.overlay,
+                                Overlay::None | Overlay::ProjectsPicker { .. }
+                            ) {
+                                refresh_projects_overlay(state, store, &root_text);
+                            }
+                        }
+                        Err(error) => state.notice = Some(error.to_string()),
+                    }
                 }
             }
             Some("clone") => {
@@ -33256,7 +33305,7 @@ fn draw_projects_picker(
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "projects | {} | c clone | r remove | t trust | u untrust | ↑↓ select | enter open latest | esc close",
+            "projects | {} | a add | c clone | r remove | t trust | u untrust | ↑↓ select | enter open latest | esc close",
             projects.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -64922,6 +64971,81 @@ exit 1
         state.project_clone_running = false;
         handle_command(&mut state, &store, &sender, "/quit");
         assert!(state.quit);
+    }
+
+    #[test]
+    fn projects_add_registers_an_existing_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let project = home.path().join("existing");
+        std::fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!("/projects add {}", project.display()),
+        );
+
+        assert!(store
+            .lock()
+            .unwrap()
+            .list_projects()
+            .unwrap()
+            .iter()
+            .any(|row| row.root == project.to_string_lossy()));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("added existing"));
+        assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
+    }
+
+    #[test]
+    fn projects_add_refuses_a_missing_path() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &sender,
+            &format!("/projects add {}", home.path().join("missing").display()),
+        );
+
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot resolve project path"));
+    }
+
+    #[test]
+    fn projects_picker_a_prefills_the_add_command() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::ProjectsPicker {
+            selected: 0,
+            projects: Vec::new(),
+        };
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "/projects add ");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("project directory"));
     }
 
     #[test]

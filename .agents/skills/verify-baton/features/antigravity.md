@@ -11,7 +11,7 @@
 - ACP `usage_update` frames report `used` tokens and a positive `size`; Baton maps them to the context used and window, so `/context` and the 80 percent composer warning work for this harness
 - A subscription login reports account quota through `agy usage --json`. Baton copies the isolated OAuth token into a private usage home, runs the command with a 20-second limit, and maps every Gemini and Claude/GPT bucket to a named window. API-key billing returns no account quota. The command requires Antigravity 1.5.22 or newer.
 - Baton inherits the global MCP configuration into its isolated Antigravity profile before the next `agy acp` start. A missing global file removes only a matching dangling Baton link. A directory or profile-owned file at the profile path is never replaced.
-- ACP `fs/read_text_file` is advertised read-only: relative paths resolve against the active session workspace, canonical paths must stay inside it, and reads are bounded to 8 MiB of UTF-8 text with optional line and limit
+- ACP `fs/read_text_file` is advertised read-only: relative paths resolve against the active session workspace, canonical paths must stay inside it, and reads are bounded to 8 MiB of UTF-8 text with optional line and limit. If an idle `state_update` settles the foreground turn before `session/prompt` returns, the open prompt keeps its session and workspace available for late reads until the reply arrives.
 - An `agy` exit fails the active turn, rejects pending client requests immediately, cancels an open question, and forces a fresh runtime on the next turn
 - A turn that emits output and then `usage_update` but never receives `session/prompt` or an idle `state_update` is checked after 10 seconds against the session's own `antigravity-acp/conversations/<id>.db`. It retires only when the newest step after the prompt baseline is a done planner response with no tool calls, then recycles the runtime. Without that proof the turn stays open, so a usage frame alone cannot complete a turn.
 - `baton import` and `/sessions antigravity` read the user's Gemini home (`GEMINI_HOME` or `~/.gemini`). They scan `antigravity-cli`, `antigravity-ide`, and `antigravity`, each with `history.jsonl` and `brain/<id>/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`). User records unwrap `<USER_REQUEST>`; assistant records are `MODEL` + `PLANNER_RESPONSE`. A duplicate conversation across roots keeps the newest transcript.
@@ -41,7 +41,10 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `adapters::acp::tests::client_file_reads_resolve_symlinks_before_containment`
 - `adapters::acp::tests::client_file_reads_reject_binary_and_non_utf8_files`
 - `adapters::acp::tests::client_file_reads_reject_files_over_the_size_limit`
+- `adapters::acp::tests::retained_prompt_workspaces_use_the_newest_prompt_for_a_session`
 - `tests/acp_adapter.rs::acp_client_file_reads_use_relative_cwd_and_advertise_read_only`
+- `tests/acp_adapter.rs::a_prompt_that_idles_keeps_its_session_for_late_client_file_reads`
+- `scripts/acp_prompt_retention_probe.py`
 - `antigravity_profile::tests::links_user_mcp_config_when_profile_placeholder_is_empty`
 - `antigravity_profile::tests::keeps_a_profile_owned_mcp_config`
 - `antigravity_profile::tests::copies_user_mcp_config_when_symlinks_are_disabled`
@@ -64,7 +67,8 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `scanner::tests::recent_sessions_with_native_lists_antigravity_and_skips_imported`
 - `scripts/sessions_picker_probe.py`, 19 checks including both roots, the IDE row, and the import
 - `tests/acp_adapter.rs::a_lost_acp_session_starts_a_fresh_one`
-- `local_docs/verification/acp-session-fallback-state-machine`, 18 generated states, 7 distinct states, and the stale-session mutant
+- `local_docs/verification/acp-session-fallback-state-machine`, 19 generated states, 11 distinct states, and the stale-session, release-early, and failure-keeps-lease mutants
+- `local_docs/verification/acp-client-file-state-machine`, 82 generated states, 9 distinct states, and the release-retained-session mutant
 - `adapters::acp::tests::a_silent_antigravity_turn_finishes_from_its_native_trajectory_and_recycles`
 - `adapters::acp::tests::a_silent_antigravity_turn_without_native_proof_stays_open`
 - `adapters::acp::tests::antigravity_planner_proof_requires_a_new_final_step_without_tool_calls`

@@ -17991,6 +17991,43 @@ fn wrap_banner_lines(banner: Vec<Line<'static>>, width: usize) -> Vec<Line<'stat
         .collect()
 }
 
+/// A worker tab pins one row per banner field: version, folder, title,
+/// harness, permissions, and billing. A long value is elided instead of
+/// wrapped, so a narrow terminal never pushes the permissions row out of the
+/// five pinned rows.
+fn compact_banner_lines(banner: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut banner = banner;
+    while banner
+        .last()
+        .is_some_and(|line| line.spans.iter().all(|span| span.content.trim().is_empty()))
+    {
+        banner.pop();
+    }
+    banner
+        .into_iter()
+        .map(|line| {
+            let limit = width.max(1).saturating_sub(1);
+            let (mut prefix, _, used) = markdown::take_prefix_by_width(&line.spans, limit);
+            let plain: usize = line.spans.iter().map(|span| span.content.width()).sum();
+            if used < plain {
+                let style = prefix
+                    .last()
+                    .map(|span| span.style)
+                    .unwrap_or_default();
+                if used < limit {
+                    prefix.push(Span::styled("…", style));
+                } else if let Some(last) = prefix.last_mut() {
+                    let mut text: Vec<char> = last.content.chars().collect();
+                    text.pop();
+                    last.content = text.into_iter().collect::<String>().into();
+                    prefix.push(Span::styled("…", style));
+                }
+            }
+            Line::from(prefix)
+        })
+        .collect()
+}
+
 /// Assistant Markdown sits two columns inside the transcript. The identity
 /// bullet and the shell header own the left edge, so their bodies read as one
 /// group without a filled block.
@@ -34017,9 +34054,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         full_banner.clone()
     };
     let area = if worker_tab && area.height >= 12 {
-        let pinned_height = (full_banner.len() as u16)
-            .min(5)
-            .min(area.height.saturating_sub(6));
+        let pinned = compact_banner_lines(state.banner_lines(), width);
+        let pinned_height = (pinned.len() as u16).min(area.height.saturating_sub(6));
         if pinned_height == 0 {
             area
         } else {
@@ -34029,10 +34065,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             };
             frame.render_widget(
                 Paragraph::new(
-                    full_banner
-                        .iter()
+                    pinned
+                        .into_iter()
                         .take(pinned_height as usize)
-                        .cloned()
                         .collect::<Vec<_>>(),
                 ),
                 pinned_area,
@@ -70060,6 +70095,40 @@ exit 1
             effective_permission_mode(PermissionMode::Plan, PermissionMode::BypassPermissions),
             PermissionMode::Plan
         );
+    }
+
+    #[test]
+    fn compact_banner_keeps_every_field_on_one_row_in_narrow_widths() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Single;
+        state.thread.cwd =
+            "/Users/someone/a/very/long/working/directory/that/keeps/going/and/going".into();
+        state.thread.title = "a worker title that is much longer than a narrow screen".into();
+        for width in [40usize, 60, 80, 120] {
+            let lines = compact_banner_lines(state.banner_lines(), width);
+            assert!(lines.len() >= 5, "width {width}: {lines:?}");
+            for line in &lines {
+                let used: usize = line.spans.iter().map(|span| span.content.width()).sum();
+                assert!(used <= width, "width {width} line {} > {width}", used);
+            }
+            let text: Vec<String> = lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect()
+                })
+                .collect();
+            assert!(text[0].starts_with(">_ baton v"), "{text:?}");
+            assert!(text[3].contains("single"), "{text:?}");
+            assert!(text[4].contains("permissions:"), "{text:?}");
+            if width >= 80 {
+                assert!(text[4].contains("billing:"), "{text:?}");
+            }
+        }
     }
 
     #[test]

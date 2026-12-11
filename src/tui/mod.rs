@@ -1573,6 +1573,10 @@ enum Overlay {
         selected: usize,
         projects: Vec<crate::projects::ProjectRow>,
     },
+    ProjectRemoveConfirm {
+        root: String,
+        name: String,
+    },
     ProjectTrustConfirm {
         root: String,
         name: String,
@@ -15363,6 +15367,14 @@ fn handle_key(
                 state.set_input("/projects clone ".into());
                 state.notice = Some("type the repository URL after /projects clone".into());
             }
+            KeyCode::Char('r') => {
+                if let Some(project) = projects.get(selected) {
+                    state.overlay = Overlay::ProjectRemoveConfirm {
+                        root: project.root.clone(),
+                        name: project.name.clone(),
+                    };
+                }
+            }
             KeyCode::Char('t') => {
                 if let Some(project) = projects.get(selected) {
                     let root = project.root.clone();
@@ -15433,6 +15445,13 @@ fn handle_key(
             _ => {
                 state.overlay = Overlay::ProjectsPicker { selected, projects };
             }
+        },
+        Overlay::ProjectRemoveConfirm { root, name } => match key.code {
+            KeyCode::Esc | KeyCode::Char('n') => refresh_projects_overlay(state, store, &root),
+            KeyCode::Enter | KeyCode::Char('y') => {
+                remove_project_registration(state, store, &root, &name);
+            }
+            _ => state.overlay = Overlay::ProjectRemoveConfirm { root, name },
         },
         Overlay::ProjectTrustConfirm {
             root,
@@ -24097,6 +24116,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
             Overlay::RemoteView { .. } => 14,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
+            Overlay::ProjectRemoveConfirm { .. } => 6,
             Overlay::ProjectTrustConfirm {
                 commands, teardown, ..
             } => (commands.len() + teardown.len()).min(12) + 8,
@@ -24568,6 +24588,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::ProjectsPicker { selected, projects } => {
                 draw_projects_picker(frame, chunks[2], projects, *selected)
+            }
+            Overlay::ProjectRemoveConfirm { name, .. } => {
+                draw_project_remove_confirm(frame, chunks[2], name)
             }
             Overlay::ProjectTrustConfirm {
                 root,
@@ -33037,6 +33060,58 @@ fn draw_project_trust_confirm(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn remove_project_registration(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    root: &str,
+    name: &str,
+) {
+    let safe_name = crate::sanitize::sanitize_single_line(name);
+    let result = store.lock().unwrap().remove_project(root);
+    state.notice = Some(match result {
+        Ok(true) => format!("removed project {safe_name}; threads and files stay"),
+        Ok(false) => format!("project {safe_name} is not registered; threads and files stay"),
+        Err(error) => format!("cannot remove project: {error}"),
+    });
+    let projects = crate::projects::list(&store.lock().unwrap(), crate::projects::DEFAULT_LIMIT)
+        .unwrap_or_default();
+    if projects.is_empty() {
+        state.overlay = Overlay::None;
+    } else {
+        let selected = projects
+            .iter()
+            .position(|project| project.root == root)
+            .unwrap_or(0);
+        state.overlay = Overlay::ProjectsPicker { selected, projects };
+    }
+}
+
+fn draw_project_remove_confirm(frame: &mut ratatui::Frame, area: Rect, name: &str) {
+    let lines = vec![
+        Line::styled(
+            format!(
+                "remove project | {}",
+                crate::sanitize::sanitize_single_line(name)
+            ),
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            "removes the registration only; threads and files stay",
+            Style::default().fg(COLORS.text),
+        ),
+        Line::styled(
+            "enter or y remove | esc cancel",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_project_setup_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -33181,7 +33256,7 @@ fn draw_projects_picker(
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
-            "projects | {} | c clone | t trust | u untrust | ↑↓ select | enter open latest | esc close",
+            "projects | {} | c clone | r remove | t trust | u untrust | ↑↓ select | enter open latest | esc close",
             projects.len()
         ),
         Style::default().fg(COLORS.muted),
@@ -64847,6 +64922,104 @@ exit 1
         state.project_clone_running = false;
         handle_command(&mut state, &store, &sender, "/quit");
         assert!(state.quit);
+    }
+
+    #[test]
+    fn projects_picker_r_opens_remove_confirm() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let root = home.path().join("removable");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let row = crate::projects::ProjectRow {
+            root: root.to_string_lossy().to_string(),
+            name: "removable".into(),
+            threads: 0,
+            last_active: String::new(),
+            latest_thread: None,
+            latest_title: None,
+            config: crate::projects::ProjectConfigSummary::Missing,
+            trusted: false,
+        };
+        state.overlay = Overlay::ProjectsPicker {
+            selected: 0,
+            projects: vec![row],
+        };
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('r')));
+
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProjectRemoveConfirm { .. }
+        ));
+    }
+
+    #[test]
+    fn project_remove_confirm_removes_the_registration_and_keeps_files() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let root = home.path().join("removable");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "keep\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_text = root.to_string_lossy().to_string();
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        store
+            .lock()
+            .unwrap()
+            .upsert_project(&root_text, "removable", &now)
+            .unwrap();
+        state.overlay = Overlay::ProjectRemoveConfirm {
+            root: root_text.clone(),
+            name: "removable".into(),
+        };
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+
+        assert!(store.lock().unwrap().list_projects().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(root.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("removed project removable"));
+        assert!(!matches!(
+            state.overlay,
+            Overlay::ProjectRemoveConfirm { .. }
+        ));
+    }
+
+    #[test]
+    fn project_remove_confirm_cancel_returns_to_the_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let root = home.path().join("removable");
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let root_text = root.to_string_lossy().to_string();
+        let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        store
+            .lock()
+            .unwrap()
+            .upsert_project(&root_text, "removable", &now)
+            .unwrap();
+        state.overlay = Overlay::ProjectRemoveConfirm {
+            root: root_text,
+            name: "removable".into(),
+        };
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+
+        assert!(matches!(state.overlay, Overlay::ProjectsPicker { .. }));
     }
 
     #[test]

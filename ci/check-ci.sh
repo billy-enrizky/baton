@@ -168,8 +168,13 @@ fail!("CI005", "verify needs jobs that do not exist: #{unknown_needs.join(", ")}
 
 changes = jobs["changes"]
 fail!("CI009", "missing changes job") unless changes.is_a?(Hash)
+changes_text = Array(changes["steps"]).map { |step| step["run"].to_s }.join("\n")
 outputs = changes["outputs"].is_a?(Hash) ? changes["outputs"].keys.map(&:to_s) : []
-%w[check_needed build_needed test_needed debt_needed full_suite_reason has_tests docs_only].each do |output|
+required_outputs = %w[check_needed build_needed test_needed debt_needed full_suite_reason has_tests docs_only]
+if changes_text.include?("select-tests.sh")
+  required_outputs += %w[test_scope test_group test_lib_filter test_integration_targets test_plan_reason]
+end
+required_outputs.each do |output|
   fail!("CI009", "changes is missing output #{output}") unless outputs.include?(output)
 end
 
@@ -205,12 +210,15 @@ else
   end
 end
 
-changes_text = Array(changes["steps"]).map { |step| step["run"].to_s }.join("\n")
-if changes_text.include?("--files")
-  unless changes_text.include?("github.event.pull_request.head.sha")
+classify_text = Array(changes["steps"])
+  .select { |step| step["run"].to_s.include?("classify-paths.sh") }
+  .map { |step| step["run"].to_s }
+  .join("\n")
+if classify_text.include?("--files")
+  unless classify_text.include?("github.event.pull_request.head.sha")
     fail!("CI018", "changes classifies a file list without the immutable event head SHA")
   end
-  if changes_text.include?("refs/pull/")
+  if classify_text.include?("refs/pull/")
     fail!("CI018", "changes reads refs/pull/, which is refreshed asynchronously and can name the previous head")
   end
 end
@@ -219,6 +227,24 @@ end
 # without changing what that gate proves. The Windows cross-check is the one
 # accepted addition: it runs the same target check outside pull requests.
 WINDOWS_COMMAND = "cargo check --locked --target x86_64-pc-windows-gnu".freeze
+
+SELECT_TESTS = "select-tests.sh".freeze
+SELECTION_OUTPUTS = %w[test_scope test_group test_lib_filter test_integration_targets test_plan_reason].freeze
+
+def without_selection_outputs(job)
+  outputs = job["outputs"]
+  return job unless outputs.is_a?(Hash)
+  job.merge("outputs" => outputs.reject { |key, _| SELECTION_OUTPUTS.include?(key.to_s) })
+end
+
+def selection_steps(steps)
+  Array(steps).select { |step| step["run"].to_s.include?(SELECT_TESTS) }
+end
+
+def without_selection_steps(steps)
+  Array(steps).reject { |step| step["run"].to_s.include?(SELECT_TESTS) }
+end
+
 
 # Steps that only carry the Windows cross-check. They may move from Check into
 # the allowed windows job without counting as a Check wiring change.
@@ -286,6 +312,10 @@ known_commands = {
   "debt" => DEBT_COMMANDS,
   "verify" => ["check_gate"],
 }
+if changes_text.include?(SELECT_TESTS)
+  known_commands["changes"] << SELECT_TESTS
+  known_commands["selection"] << SELECT_TESTS
+end
 required_commands = known_commands.dup
 required_commands["check"] = required_commands["check"] + DEBT_COMMANDS unless jobs["debt"].is_a?(Hash)
 required_commands.delete("debt") unless jobs["debt"].is_a?(Hash)
@@ -397,6 +427,19 @@ elsif File.file?(base_path)
       end
       head_job = head_job.merge("steps" => strip_windows.call(windows_steps))
       base_job = base_job.merge("steps" => strip_windows.call(base_job["steps"]))
+    end
+    if changes_text.include?(SELECT_TESTS) && %w[changes selection].include?(name)
+      plan_steps = selection_steps(head_job["steps"])
+      fail!("CI013", "job #{name} does not run #{SELECT_TESTS}") if plan_steps.empty?
+      plan_text = plan_steps.map { |step| step["run"].to_s }.join("\n")
+      budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*" + Regexp.escape(SELECT_TESTS))
+      unless plan_text.match?(budgeted)
+        fail!("CI013", "job #{name} runs #{SELECT_TESTS} outside ci/budget.sh")
+      end
+      head_job = without_selection_outputs(head_job)
+      base_job = without_selection_outputs(base_job)
+      head_job = head_job.merge("steps" => without_selection_steps(head_job["steps"]))
+      base_job = base_job.merge("steps" => without_selection_steps(base_job["steps"]))
     end
     base_trusted = trusted_base_steps(base_job["steps"])
     head_trusted = trusted_base_steps(head_job["steps"])

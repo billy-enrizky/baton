@@ -25,6 +25,17 @@ for fixture in "$root"/fixtures/paths/*.txt; do
   fi
 done
 
+for fixture in "$root"/fixtures/selection/*.txt; do
+  expected="${fixture%.txt}.expected"
+  actual=$(bash "$root/select-tests.sh" --files "$fixture")
+  if [[ "$actual" != "$(cat "$expected")" ]]; then
+    echo "selection fixture failed: $fixture" >&2
+    diff -u "$expected" <(printf '%s\n' "$actual") >&2 || true
+    exit 1
+  fi
+done
+bash "$root/select-tests.sh" --audit --root "$repo_root" >/dev/null
+
 stale_root=$(mktemp -d)
 git -C "$stale_root" init --quiet -b main
 git -C "$stale_root" config user.email ci@example.invalid
@@ -116,6 +127,22 @@ for invalid in "$root"/fixtures/check-ci/invalid-*.yml; do
     exit 1
   fi
 done
+
+if ! output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-plan-base.yml" "$root/fixtures/check-ci/selection-plan-head.yml" 2>&1); then
+  echo "the selection plan additions were refused" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+
+set +e
+output=$(bash "$root/check-ci.sh" --base "$root/fixtures/check-ci/selection-plan-base.yml" "$root/fixtures/check-ci/selection-plan-unbudgeted.yml" 2>&1)
+code=$?
+set -e
+if [[ $code -eq 0 ]] || ! grep -q 'CI017 changes runs select-tests.sh outside ci/budget.sh' <<< "$output"; then
+  echo "an unbudgeted selection plan was accepted" >&2
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
 
 set +e
 output=$(bash "$root/check-ci.sh" --base "$valid" "$root/fixtures/check-ci/changed-test-command.yml" 2>&1)

@@ -3,10 +3,104 @@
 //! rather than how many checkout directories exist on disk.
 
 use crate::store::BatonStore;
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
+
+/// The directory a clone URL suggests when `--path` is omitted. HTTPS, SSH,
+/// and local paths all use the last nonempty segment, with a trailing `.git`
+/// removed.
+pub fn clone_name(url: &str) -> Result<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let segment = trimmed
+        .rsplit(['/', ':'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or_default();
+    let name = segment.strip_suffix(".git").unwrap_or(segment);
+    if name.is_empty() || name == "." || name == ".." {
+        bail!("cannot derive a directory name from {url}; pass --path");
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        bail!("cannot derive a safe directory name from {url}; pass --path");
+    }
+    Ok(name.to_string())
+}
+
+/// Clones a repository without a shell, with a bounded wait. The destination
+/// must not exist. A failed or timed-out clone removes only the directory git
+/// created for this attempt.
+pub fn clone_repo(url: &str, destination: &Path, timeout: Duration) -> Result<PathBuf> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with('-') || url.chars().any(char::is_control) {
+        bail!("invalid clone URL");
+    }
+    if destination.exists() {
+        bail!("destination already exists: {}", destination.display());
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("cannot create {}", parent.display()))?;
+    let mut child = std::process::Command::new("git")
+        .arg("clone")
+        .arg("--")
+        .arg(url)
+        .arg(destination)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("cannot start git clone")?;
+    let stderr = child.stderr.take().map(|pipe| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let _ = pipe.take(8192).read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).trim().to_string()
+        })
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().context("cannot wait for git clone")? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if destination.exists() {
+                    let _ = std::fs::remove_dir_all(destination);
+                }
+                if let Some(reader) = stderr {
+                    let _ = reader.join();
+                }
+                bail!("git clone timed out after {} seconds", timeout.as_secs());
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
+    let error = stderr
+        .and_then(|reader| reader.join().ok())
+        .filter(|text| !text.is_empty());
+    if !status.success() {
+        if destination.exists() {
+            let _ = std::fs::remove_dir_all(destination);
+        }
+        bail!(
+            "git clone failed{}",
+            error.map(|text| format!(": {text}")).unwrap_or_default()
+        );
+    }
+    std::fs::canonicalize(destination)
+        .with_context(|| format!("cannot resolve {}", destination.display()))
+}
+
+/// The default parent-relative destination for a clone.
+pub fn clone_destination(url: &str, cwd: &Path) -> Result<PathBuf> {
+    Ok(cwd.join(clone_name(url)?))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectConfigSummary {
@@ -317,6 +411,70 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].config, ProjectConfigSummary::Invalid);
         assert!(!rows[0].trusted);
+    }
+
+    #[test]
+    fn clone_name_handles_common_repository_urls() {
+        assert_eq!(
+            clone_name("https://github.com/owner/repo.git").unwrap(),
+            "repo"
+        );
+        assert_eq!(clone_name("git@github.com:owner/repo.git").unwrap(), "repo");
+        assert_eq!(clone_name("/tmp/local/repo").unwrap(), "repo");
+        assert_eq!(
+            clone_name("https://github.com/owner/repo.git/").unwrap(),
+            "repo"
+        );
+        assert!(clone_name("https://host/../").is_err());
+    }
+
+    #[test]
+    fn clone_repo_clones_a_local_repository_and_cleans_a_failure() {
+        let source = tempfile::tempdir().unwrap();
+        git(source.path(), &["init", "-q"]);
+        git(source.path(), &["config", "user.email", "test@test"]);
+        git(source.path(), &["config", "user.name", "test"]);
+        std::fs::write(source.path().join("README.md"), "clone\n").unwrap();
+        git(source.path(), &["add", "README.md"]);
+        git(source.path(), &["commit", "-qm", "init"]);
+
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("cloned");
+        let cloned = clone_repo(
+            source.path().to_str().unwrap(),
+            &dest,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(cloned, dest.canonicalize().unwrap());
+        assert_eq!(
+            std::fs::read_to_string(dest.join("README.md")).unwrap(),
+            "clone\n"
+        );
+        assert!(clone_repo(
+            source.path().to_str().unwrap(),
+            &dest,
+            Duration::from_secs(30)
+        )
+        .is_err());
+
+        let failed = root.path().join("failed");
+        assert!(clone_repo(
+            root.path().to_str().unwrap(),
+            &failed,
+            Duration::from_secs(30)
+        )
+        .is_err());
+        assert!(!failed.exists());
+    }
+
+    #[test]
+    fn clone_repo_refuses_an_option_like_url() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("destination");
+        let error =
+            clone_repo("--upload-pack=evil", &destination, Duration::from_secs(5)).unwrap_err();
+        assert!(error.to_string().contains("invalid clone URL"));
     }
 
     #[test]

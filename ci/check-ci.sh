@@ -245,6 +245,24 @@ def without_selection_steps(steps)
   Array(steps).reject { |step| step["run"].to_s.include?(SELECT_TESTS) }
 end
 
+def focused_test_steps(steps)
+  Array(steps).select do |step|
+    name = step["name"].to_s
+    name == "Test" || name.start_with?("Test inventory")
+  end
+end
+
+def without_focused_test_steps(steps)
+  Array(steps).reject do |step|
+    name = step["name"].to_s
+    run = step["run"].to_s
+    name == "Test" ||
+      name.start_with?("Test inventory") ||
+      run.include?("cargo test --locked") ||
+      run.include?("test-inventory.sh")
+  end
+end
+
 
 # Steps that only carry the Windows cross-check. They may move from Check into
 # the allowed windows job without counting as a Check wiring change.
@@ -440,6 +458,28 @@ elsif File.file?(base_path)
       base_job = without_selection_outputs(base_job)
       head_job = head_job.merge("steps" => without_selection_steps(head_job["steps"]))
       base_job = base_job.merge("steps" => without_selection_steps(base_job["steps"]))
+    end
+    if changes_text.include?(SELECT_TESTS) && name == "test"
+      test_steps = Array(head_job["steps"]).select { |step| step["name"].to_s == "Test" }
+      base_test_steps = Array(base_job["steps"]).select { |step| step["name"].to_s == "Test" }
+      # A shadow-mode PR adds the selector without touching the test job.
+      # Only a job that names a Test step, now or in the base, is wired for
+      # the focused plan and must keep its contract.
+      unless test_steps.empty? && base_test_steps.empty?
+        fail!("CI013", "test job has no Test step") if test_steps.empty?
+        test_text = test_steps.map { |step| step["run"].to_s }.join("\n")
+        fail!("CI013", "test job lost cargo test --locked") unless test_text.include?("cargo test --locked")
+        fail!("CI013", "test job does not read the focused plan") unless test_text.include?("test_scope")
+        inventory_steps = Array(head_job["steps"]).select { |step| step["name"].to_s.start_with?("Test inventory") }
+        fail!("CI013", "test job has no Test inventory step") if inventory_steps.empty?
+        inventory_text = inventory_steps.map { |step| step["run"].to_s }.join("\n")
+        inventory_budgeted = Regexp.new("budget\\.sh\"?\\s+\\d+\\s+\\S*test-inventory\\.sh")
+        unless inventory_text.match?(inventory_budgeted)
+          fail!("CI013", "test inventory runs outside ci/budget.sh")
+        end
+        head_job = head_job.merge("steps" => without_focused_test_steps(head_job["steps"]))
+        base_job = base_job.merge("steps" => without_focused_test_steps(base_job["steps"]))
+      end
     end
     base_trusted = trusted_base_steps(base_job["steps"])
     head_trusted = trusted_base_steps(head_job["steps"])

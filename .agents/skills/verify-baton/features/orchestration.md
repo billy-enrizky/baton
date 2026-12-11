@@ -14,6 +14,7 @@
 - Push worker branches and open PRs with `--open-prs` or `p` in the report
 - Live per-worker progress in the TUI and with `--progress`
 - An interleaved coordinator feed: each planner message keeps its full text and consecutive tool calls fold into one collapsed row, expanded by Ctrl+T or a click
+- A settled transcript that keeps each coordinator message and one collapsed count per tool run after the live block disappears
 - A worker tab that pins the header (version, folder, title, harness, permissions, billing) above the transcript and opens on the handoff prompt, showing only that worker's own activity
 - A `/workers` deep dive that streams the selected worker's reply while it runs
 - Tab and Shift+Tab switch between the orchestrator and worker threads when the composer is empty; a tab click uses the same switch path. The probe reads the PTY immediately and polls at 2 ms, and holds both click and key switches to 100 ms. `git_branch_label` reads the repository `HEAD` without starting a process, `BranchLabelCache` keeps the branch lookup off the store lock, and `TranscriptCache` retains up to eight inactive threads so returning to a worker reuses its rendered transcript
@@ -61,6 +62,8 @@ In the TUI:
 `/worktree [title]` forks the current conversation into an isolated worktree and binds the new thread to a completed one-task run. The first successful turn commits through the worker follow-up path; the report then exposes integrate, ship, archive, and cleanup. Dirty source checkouts are refused, and the original thread stays in the source checkout.
 
 While the coordinator works, the transcript shows what it is doing in order: its own messages, then the commands it ran. A message keeps its whole text. Consecutive commands collapse into one muted row such as `Ran 2 shell commands · ctrl+t expand`, so the live view stays about the work rather than a wall of commands. Ctrl+T, or a click on that row, expands every command with its full text and changes the hint to `ctrl+t collapse`; Ctrl+T or a click folds it again. Expanding is one gesture for diffs and coordinator detail, so a user learns it once.
+
+When the run settles, the live block disappears, and the coordinator's own messages plus one `coordinator | Ran N shell commands` row for each tool run are stored in the thread, in arrival order. Phase notes stay live-only. A cancelled or failed run keeps the same trail, so a failed plan is not a blank screen.
 
 The transcript shows a live per-worker list while the run is active: queued, running, completed with commit, failed with the error, or cancelled. Ctrl+C cancels the run, terminates the worker process groups, and kills a running repository setup command. If the orchestrator process dies, the next Baton start marks unfinished tasks failed, keeps completed tasks and commits, settles the run, and shows a recovery notice in the TUI. A run owned by another live Baton process is left alone. `--progress` prints the same lines to stderr. When it
 finishes, the full-screen report lists each worker. A `?` row is waiting for input; the report prints its `BATON_QUESTION:` line, and Enter opens the worker thread so the answer can be sent as a normal follow-up. Up/Down selects a worker,

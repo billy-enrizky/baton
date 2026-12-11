@@ -286,6 +286,7 @@ pub fn capture_checkpoint_at(cwd: &Path, reference: &str, message: &str) -> Resu
 }
 
 fn write_tree_from_snapshot(snapshot: &WorktreeSnapshot) -> Result<String> {
+    crate::worktree::sweep_stale_temp_indexes_once();
     let index_dir = std::env::temp_dir().join(format!("baton-index-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&index_dir)?;
     let index_path = index_dir.join("index");
@@ -347,6 +348,7 @@ pub fn capture_checkpoint_from_snapshot(
 /// still on disk looks deleted. Stage the worktree into a temporary index and
 /// diff the reference against that, which matches what a checkpoint captures.
 pub fn diff_checkpoint_against_worktree(cwd: &Path, reference: &str) -> Result<String> {
+    crate::worktree::sweep_stale_temp_indexes_once();
     let index_dir = std::env::temp_dir().join(format!("baton-diff-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&index_dir)?;
     let index_path = index_dir.join("index");

@@ -2332,6 +2332,7 @@ fn tree_fingerprint(root: &Path, mode: CommitMode) -> Result<String> {
     if mode == CommitMode::Staged {
         return Ok(git_text(root, &["write-tree"])?.trim().to_string());
     }
+    crate::worktree::sweep_stale_temp_indexes_once();
     let index = std::env::temp_dir().join(format!("baton-git-index-{}", uuid::Uuid::new_v4()));
     let index_text = index.to_string_lossy().to_string();
     let result = (|| -> Result<String> {

@@ -1,6 +1,6 @@
 [package]
 name = "baton"
-version = "0.4.203"
+version = "0.4.204"
 edition = "2021"
 description = "One terminal CLI for every coding agent harness. Same thread, any model, native prompt caching."
 license = "MIT"

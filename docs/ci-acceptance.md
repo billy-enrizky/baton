@@ -4,6 +4,53 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.195 release and project clone
+
+Project onboarding could register, remove, trust, and set up an existing
+checkout, but could not bring a repository in. `baton project clone <url>
+[--path <dir>] [--json]` now runs `git clone` without a shell, refuses an
+existing destination, derives the directory from the last URL segment when
+`--path` is omitted, registers the canonical root, and reports `url`, `path`,
+`name`, and `added`. A failed or timed-out clone removes only the directory git
+created for that attempt. `/projects clone <url> [path]` runs the same clone on
+a worker thread, registers on the UI thread, opens the picker on the new
+project, and `c` in the picker inserts the command. A normal quit or the double
+Ctrl+C exit is refused while a clone is running so the git child is not
+orphaned.
+
+Pull request 1188 merged as `5659b405`; CI run
+[48733563533](https://github.com/billy-enrizky/baton/actions/runs/48733563533)
+passed full with lib-1 at 1 minute 14 seconds. The full library suite passed
+2,219 tests. Core and serve passed, including 19 serve tests. Format debt was
+487, Clippy debt 57, doc links reported 16 checked with 0 missing, the docs
+build produced 22 pages, and parity paths reported 174 upstream and 482 Baton
+paths with 0 problems.
+
+The real TUI `project_clone_probe.py` at `project-clone-probe-1796970692`
+cloned a local repository, opened the picker on `cloned-dest`, inserted
+`/projects clone ` with `c`, and left the destination README in place. The
+slash sweep `slash-probe-1796971767` rejected no commands.
+
+Release bump pull request 1189 merged as `39ee0b56`; CI run
+[48733953559](https://github.com/billy-enrizky/baton/actions/runs/48733953559)
+passed with lib-1 at 1 minute 10 seconds.
+
+Release run [48734245519](https://github.com/billy-enrizky/baton/actions/runs/48734245519)
+published v0.4.195 in 6 minutes 59 seconds and the release is immutable. Linux
+x86 took 3 minutes 22 seconds, Linux arm64 4 minutes 7 seconds, macOS arm64 6
+minutes 23 seconds, macOS x86 6 minutes 24 seconds, and Windows 6 minutes 18
+seconds. The tap commit is `f1e0563`.
+
+The curl installer and Homebrew both report
+`baton 0.4.195 (39ee0b56eff808b9062eb09f12cdc4554ad69a69)`. Both installed
+binaries have SHA-256
+`972ac3b6ffc5b682aa8473b0563acb0c73ef8684d817f2cb1f6a6b68874941bb`,
+and `brew test` passed.
+
+The installed `project_clone_probe.py` at `project-clone-probe-1796973665`
+passed every check with the same binary. The installed slash sweep at
+`slash-probe-1796973687` rejected no commands.
+
 ## 2026-12-10 v0.4.194 release and worker tab labels
 
 The tab strip number is the tab position, not the worker's plan position, so a

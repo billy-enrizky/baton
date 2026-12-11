@@ -4,6 +4,41 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.193 release and End verification
+
+The transcript scroll indicator names `End for bottom`, but End moved the
+composer cursor. An empty composer now sends End to the transcript bottom,
+while a non-empty composer keeps the cursor behavior. The unit test
+`end_at_an_empty_composer_returns_the_transcript_to_the_bottom` covers both
+paths. The temporary real-TUI probe at `tab-scroll-probe-1796958852` scrolled
+to 30 lines above, switched tabs, restored the scroll, and reached live output
+with one End key.
+
+The fix merged in pull request 1171 as `1b8a97a4`; the focused CI run
+[48701377516](https://github.com/billy-enrizky/baton/actions/runs/48701377516)
+passed in 1 minute 10 seconds. Release bump pull request 1173 merged as
+`9320f4f4`; CI run
+[48702567088](https://github.com/billy-enrizky/baton/actions/runs/48702567088)
+passed with lib-1 at 1 minute 2 seconds, lib-3 at 1 minute, and lib-4 at 1
+minute 2 seconds.
+
+Release run [48702841672](https://github.com/billy-enrizky/baton/actions/runs/48702841672)
+published v0.4.193 in 9 minutes 2 seconds and the release is immutable. Linux
+x86 took 3 minutes 45 seconds, Linux arm64 4 minutes 22 seconds, macOS arm64 4
+minutes 32 seconds, macOS x86 7 minutes 6 seconds, and Windows 7 minutes 51
+seconds. The tap commit is `94ae2a4`.
+
+The curl installer and Homebrew both report
+`baton 0.4.193 (9320f4f4060694f53b9c23eddfb8a5d1e82243eb)`. Both installed
+binaries have SHA-256
+`d9d5c827fa11e50d0b48ddc254421b62780736aeb148226070c58325480730d8`,
+and `brew test` passed.
+
+The installed `tab_scroll_probe.py` switched in 10, 7, and 7 ms with the scroll
+restored. The installed `tab_draft_probe.py` switched in 7 and 0 ms and
+restored the draft. The installed temporary End probe reported
+`back_to_live: true` with the same binary.
+
 ## 2026-12-10 diff-aware test selection enforcement
 
 The selector landed in shadow mode, so every code pull request still ran the

@@ -162,7 +162,7 @@ bots, release, and docs work. The filtered terminal-relevant dispositions:
 | Orca `9dd952d5c9`: record why an unanswered prompt card was cancelled | Candidate: Baton cancels pending questions without a recorded reason. |
 | Orca `ef834d0af8`: show today's API spend in the usage chip | Candidate: `/usage` reports local tokens and cost, not a provider API spend day. |
 | Codex `9d1dc7f69e`: retry and exit choices after TUI reconnect failures | Candidate: Baton restarts a runtime automatically and has no reconnect choice overlay. |
-| Codex `bb316b9e75`, `9f8689b343`: grouped and budgeted skill catalogs | Candidate: Baton lists skills in one picker and does not group them by plugin. |
+| Codex `bb316b9e75`, `9f8689b343`: grouped and budgeted skill catalogs | Adopted in another form. `/skills` groups rows by harness source with a per-source count, such as `Claude (3)` and `Codex (1)`. No token budget is shown because Baton has no plugin host or plugin budget. Proven by `tui::tests::skills_picker_groups_sources_with_counts` and the extended `slash_probe.py` headers. |
 | Codex `618c41b905`: retry guidance for terminal rate-limit errors | Covered by `/limits`, the pending resume, and the failure notice that names the reset; the TUI queues one retry automatically. |
 | Codex `327d0654cd`: repaint styled spaces exposed by overlapping wide glyphs | Candidate: Baton should get a wide-glyph styled-space fixture before claiming the fix. |
 | Codex `d48942761b`: batch line scrolling in the TUI transcript | Covered by PageUp/PageDown ten-line steps and mouse wheel three-line steps. |

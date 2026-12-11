@@ -21303,7 +21303,7 @@ fn handle_command(
                     return;
                 }
             };
-            let skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
+            let mut skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
                 .into_iter()
                 .map(|skill| {
                     let project = sync::is_project_skill(&cwd, &skill.path);
@@ -21321,6 +21321,11 @@ fn handle_command(
                     }
                 })
                 .collect();
+            // The picker groups rows by source, so the list must be ordered by
+            // source first and name second for the headers to stay contiguous.
+            skills.sort_by(|a, b| {
+                (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
+            });
             if skills.is_empty() {
                 state.notice = Some(match &repaired {
                     Some(outcome) => format!(
@@ -24091,7 +24096,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
             Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 5,
             Overlay::McpTogglePicker { servers, .. } => servers.len().min(8) + 4,
-            Overlay::SkillsPicker { skills, .. } => skills.len().min(8) + 4,
+            Overlay::SkillsPicker { skills, .. } => {
+                skills.len().min(8) + 4 + skill_header_count(skills)
+            }
             Overlay::SkillRemoveConfirm { .. } => 5,
             Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 4,
             Overlay::SnippetRemoveConfirm { .. } => 5,
@@ -26823,13 +26830,46 @@ fn draw_snippet_remove_confirm(frame: &mut ratatui::Frame, area: Rect, name: &st
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn skill_header_count(skills: &[SkillChoice]) -> usize {
+    let mut last = "";
+    let mut count = 0;
+    for skill in skills {
+        if skill.source.as_str() != last {
+            count += 1;
+            last = skill.source.as_str();
+        }
+    }
+    count
+}
+
+fn skill_source_label(source: &str) -> String {
+    match source {
+        "claude" => "Claude".into(),
+        "codex" => "Codex".into(),
+        other => {
+            let mut characters = other.chars();
+            match characters.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + characters.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+fn skill_source_count(skills: &[SkillChoice], source: &str) -> usize {
+    skills.iter().filter(|skill| skill.source == source).count()
+}
+
 fn draw_skills_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     skills: &[SkillChoice],
     selected: usize,
 ) {
-    let visible = (area.height.saturating_sub(3) as usize).min(8);
+    let header_count = skill_header_count(skills);
+    let visible = (area.height.saturating_sub(3) as usize)
+        .saturating_sub(header_count)
+        .min(8);
     let selected = selected.min(skills.len().saturating_sub(1));
     let start = if visible == 0 || skills.len() <= visible {
         0
@@ -26858,7 +26898,23 @@ fn draw_skills_picker(
     };
     let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
     let description_budget = (area.width as usize).saturating_sub(46).clamp(8, 80);
+    let mut current_source = "";
     for (index, skill) in skills.iter().enumerate().skip(start).take(visible) {
+        // A window that starts inside a group still names its source, so the
+        // first visible row never floats under the previous group's header.
+        if index == start || skill.source.as_str() != current_source {
+            current_source = skill.source.as_str();
+            lines.push(Line::styled(
+                format!(
+                    "{} ({})",
+                    skill_source_label(current_source),
+                    skill_source_count(skills, current_source)
+                ),
+                Style::default()
+                    .fg(COLORS.secondary)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
@@ -44674,6 +44730,97 @@ mod tests {
                 .any(|skill| skill.name == "project-skill" && skill.source == "claude"),
             "project skill missing: {skills:?}"
         );
+    }
+
+    #[test]
+    fn skills_picker_groups_sources_with_counts() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![
+                SkillChoice {
+                    name: "review".into(),
+                    source: "claude".into(),
+                    description: None,
+                    path: std::path::PathBuf::from("/skill"),
+                    project: false,
+                    disabled: false,
+                    global_root: None,
+                },
+                SkillChoice {
+                    name: "docs".into(),
+                    source: "claude".into(),
+                    description: None,
+                    path: std::path::PathBuf::from("/skill"),
+                    project: false,
+                    disabled: false,
+                    global_root: None,
+                },
+                SkillChoice {
+                    name: "run".into(),
+                    source: "codex".into(),
+                    description: None,
+                    path: std::path::PathBuf::from("/skill"),
+                    project: false,
+                    disabled: false,
+                    global_root: None,
+                },
+            ],
+        };
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("Claude (2)"), "{text}");
+        assert!(text.contains("Codex (1)"), "{text}");
+        assert!(
+            text.find("Claude (2)").unwrap() < text.find("review (claude | global)").unwrap(),
+            "{text}"
+        );
+        assert!(
+            text.find("Codex (1)").unwrap() < text.find("run (codex | global)").unwrap(),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn skills_command_groups_sources_before_name_order() {
+        let home = tempfile::tempdir().unwrap();
+        // "zeta" sorts after "alpha" by name, so a name-only scan would put the
+        // Codex row first and split the Claude group.
+        let claude = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zeta-skill");
+        std::fs::create_dir_all(&claude).unwrap();
+        std::fs::write(claude.join("SKILL.md"), "---\nname: zeta-skill\n---\n").unwrap();
+        let codex = home
+            .path()
+            .join(".codex")
+            .join("skills")
+            .join("alpha-skill");
+        std::fs::create_dir_all(&codex).unwrap();
+        std::fs::write(codex.join("SKILL.md"), "---\nname: alpha-skill\n---\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/skills");
+        let Overlay::SkillsPicker { skills, .. } = &state.overlay else {
+            panic!("expected the skills picker");
+        };
+        let names: Vec<(&str, &str)> = skills
+            .iter()
+            .map(|skill| (skill.source.as_str(), skill.name.as_str()))
+            .collect();
+        let claude_position = names
+            .iter()
+            .position(|row| *row == ("claude", "zeta-skill"))
+            .expect("claude row");
+        let codex_position = names
+            .iter()
+            .position(|row| *row == ("codex", "alpha-skill"))
+            .expect("codex row");
+        assert!(claude_position < codex_position, "{names:?}");
     }
 
     #[test]

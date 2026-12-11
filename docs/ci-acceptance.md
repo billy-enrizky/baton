@@ -4,6 +4,50 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.196 release and project registration removal
+
+The project picker could clone, trust, untrust, and run setup, but it could not
+remove a registration. `r` in `/projects` now opens a confirmation that names
+the project and states that only the registration is removed. Enter or `y`
+removes it, refreshes the list, and keeps the selection when the project
+remains through threads or trust. Esc or `n` returns without changing
+anything. README, the CLI reference, and the parity row describe the action.
+
+Pull request 1191 merged as `bc66761b`; CI run
+[48738008990](https://github.com/billy-enrizky/baton/actions/runs/48738008990)
+passed full with lib-1 at 1 minute 7 seconds. The full library suite passed
+2,222 tests. Core and serve passed, including 19 serve tests. Format debt was
+487, Clippy debt 57, doc links reported 16 checked with 0 missing, the docs
+build produced 22 pages, and parity paths reported 174 upstream and 482 Baton
+paths with 0 problems.
+
+The extended `project_clone_probe.py` at `project-clone-probe-1796974360`
+cloned a local repository, opened the picker on the clone, inserted
+`/projects clone ` with `c`, removed the registration with `r` and `y`, and
+proved the destination README still exists. The slash sweep
+`slash-probe-1796974547` rejected no commands.
+
+Release bump pull request 1192 merged as `9f97ec54`; CI run
+[48738418240](https://github.com/billy-enrizky/baton/actions/runs/48738418240)
+passed with lib-2 at 1 minute 5 seconds and lib-4 at 1 minute 16 seconds.
+
+Release run [48738709391](https://github.com/billy-enrizky/baton/actions/runs/48738709391)
+published v0.4.196 in 7 minutes 36 seconds and the release is immutable. Linux
+x86 took 3 minutes 54 seconds, Linux arm64 3 minutes 58 seconds, macOS x86 5
+minutes 57 seconds, macOS arm64 7 minutes 1 second, and Windows 4 minutes 48
+seconds. The tap commit is `340abc8`.
+
+The curl installer and Homebrew both report
+`baton 0.4.196 (9f97ec54934c7c600637de39043f2d564e4ec80c)`. Both installed
+binaries have SHA-256
+`4e715309a86f676ba410342121e4421056199165f05efeeefdd4187ed36d3266`,
+and `brew test` passed.
+
+The installed `project_clone_probe.py` at `project-clone-probe-1796975612`
+passed clone, picker, prefill, removal, and destination retention with the
+same binary. The installed slash sweep at `slash-probe-1796975633` rejected no
+commands.
+
 ## 2026-12-10 v0.4.195 release and project clone
 
 Project onboarding could register, remove, trust, and set up an existing

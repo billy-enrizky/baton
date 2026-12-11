@@ -166,6 +166,44 @@ def main() -> int:
         os.write(master, sgr_mouse(0, column, row, True))
         os.write(master, sgr_mouse(0, column, row, False))
         checks.append(("click collapses", wait_for("Ran 1 shell command · ctrl+t expand", 10.0)))
+
+        # The live block disappears when the run settles. The coordinator's
+        # words and one collapsed tool count must survive in the transcript,
+        # which sits behind the full-screen report until Esc closes it.
+        settled = False
+        settle_deadline = time.time() + 60.0
+        while time.time() < settle_deadline:
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
+            if any(
+                "orchestration " in line and "completed" in line
+                for line in read_screen().splitlines()
+            ):
+                settled = True
+                break
+            time.sleep(0.02)
+        checks.append(("run settles", settled))
+        (evidence / "settled-screen.txt").write_text(read_screen() + "\n")
+        if settled:
+            pump(master, 0.5, transcript)
+            os.write(master, b"\x1b")
+            pump(master, 1.0, transcript)
+            trail = read_screen()
+            (evidence / "settled-screen.txt").write_text(trail + "\n")
+            checks.append(
+                (
+                    "coordinator trail persisted",
+                    "coordinator | WORKER_DONE" in trail,
+                )
+            )
+            checks.append(
+                (
+                    "collapsed tool count persisted",
+                    "coordinator | Ran 1 shell command" in trail,
+                )
+            )
+            checks.append(("live block gone", "ctrl+t expand" not in trail))
     except Exception as exc:  # noqa: BLE001
         error = str(exc)
     finally:

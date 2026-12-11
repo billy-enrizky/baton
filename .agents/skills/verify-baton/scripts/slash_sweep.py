@@ -39,6 +39,7 @@ COMMANDS = [
     ("/find zzz", ["no matches for"]),
     ("/files", ["files |"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
+    ("/skills", ["skills (2)", "claude-demo", "codex-demo", "x off/on"]),
     # These commands only read the empty store, so they run before any
     # command that can persist the draft row or change the harness.
     ("/btw", ["nothing to side-chat yet; send a message first"]),
@@ -59,7 +60,6 @@ COMMANDS = [
     ("/settings", ["+ global", "default session mode", "enter apply"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
-    ("/skills", ["skills (2)", "claude-demo", "codex-demo", "x off/on"]),
     ("/memory", ["Memory |", "Auto-memory"]),
     ("/inbox", ["inbox empty"]),
     ("/questions", ["no open worker questions"]),
@@ -106,6 +106,17 @@ HINT_MARKERS = [
     "tab/enter complete",
     "completes the selected choice",
     "enter runs it",
+]
+
+# The switch picker offers these harnesses in this order. Enter opens the
+# model list for the highlighted harness, and Esc closes without applying.
+MODEL_HARNESSES = [
+    ("claude", "claude-opus-5-5"),
+    ("codex", "gpt-6.1-sol"),
+    ("cursor", "composer-2.5"),
+    ("grok", "grok-build"),
+    ("opencode", "anthropic/claude-sonnet-4-5"),
+    ("antigravity", "gemini-4-neon"),
 ]
 
 FORBIDDEN = [
@@ -217,18 +228,34 @@ def main() -> int:
             for value in FORBIDDEN:
                 if value in screen:
                     forbidden.append(f"{command}: {value}")
+            # A picker paints exactly one cursor. Two means every row claims
+            # to be selected, which is the defect the model probe found once.
+            if screen.count("❯") > 1:
+                forbidden.append(f"{command}: more than one picker cursor")
             if command == "/model":
                 # The first screen picks the harness; Enter opens that
-                # harness's model list, which every harness must offer.
-                os.write(master, b"\r")
-                pump(master, 1.2, transcript)
-                model_screen = screen_text(transcript, args.width, args.height)
-                for value in ["models |", "type to filter", "enter apply"]:
-                    if value not in model_screen:
-                        missing.append(f"{command} model list: {value}")
-                (evidence / f"{index:02d}b-model-list.txt").write_text(
-                    model_screen + "\n"
-                )
+                # harness's model list. Every harness must offer its catalog,
+                # not just the harness the thread currently uses.
+                for position, (harness, first_model) in enumerate(MODEL_HARNESSES):
+                    if position > 0:
+                        os.write(master, b"\x1b")
+                        pump(master, 0.3, transcript)
+                        os.write(master, b"/model\r")
+                        pump(master, 0.8, transcript)
+                        for _ in range(position):
+                            os.write(master, b"\x1b[B")
+                            pump(master, 0.15, transcript)
+                    os.write(master, b"\r")
+                    pump(master, 1.2, transcript)
+                    model_screen = screen_text(transcript, args.width, args.height)
+                    for value in ["models |", "type to filter", "enter apply", first_model]:
+                        if value not in model_screen:
+                            missing.append(f"{command} {harness} models: {value}")
+                    if model_screen.count("❯") != 1:
+                        missing.append(f"{command} {harness} model list paints one cursor")
+                    (evidence / f"{index:02d}b-model-{harness}.txt").write_text(
+                        model_screen + "\n"
+                    )
             if command == "/exit":
                 break
             if command.startswith("/term"):

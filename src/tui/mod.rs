@@ -18863,6 +18863,11 @@ fn handle_composer_key(
             state.selection = None;
             state.selection_anchor = None;
         }
+        KeyCode::End if state.input.is_empty() => {
+            // The scroll indicator names End for the bottom. An empty composer
+            // has no line to move within, so End belongs to the transcript.
+            state.scroll_offset = 0;
+        }
         KeyCode::End => {
             let (_, end) = state.cursor_line_bounds();
             state.input_cursor = end;
@@ -66933,6 +66938,23 @@ exit 1
         );
         assert_eq!(state.thread.id, second);
         assert_eq!(state.input, "draft two");
+    }
+
+    #[test]
+    fn end_at_an_empty_composer_returns_the_transcript_to_the_bottom() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.scroll_offset = 8;
+        handle_key(&mut state, &store, &sender, key(KeyCode::End));
+        assert_eq!(state.scroll_offset, 0);
+
+        state.set_input("draft".into());
+        state.scroll_offset = 8;
+        handle_key(&mut state, &store, &sender, key(KeyCode::End));
+        assert_eq!(state.scroll_offset, 8, "End still moves the composer cursor");
     }
 
     #[test]

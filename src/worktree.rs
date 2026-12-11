@@ -284,11 +284,72 @@ pub struct RepoSnapshot {
     pub patch: Vec<u8>,
 }
 
+/// Removes temp index artifacts left by a crashed Baton process. Every live
+/// operation uses a fresh UUID, so an entry older than a day cannot belong to
+/// one. Only exact Baton prefixes are touched, symlinks are skipped, and
+/// removal errors are ignored: temp hygiene must never fail a checkpoint.
+pub fn sweep_stale_temp_indexes_once() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        let _ = sweep_stale_temp_indexes_in(
+            &std::env::temp_dir(),
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(24 * 60 * 60),
+        );
+    });
+}
+
+fn sweep_stale_temp_indexes_in(
+    dir: &Path,
+    now: std::time::SystemTime,
+    stale_after: std::time::Duration,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_dir = name.starts_with("baton-index-") || name.starts_with("baton-diff-");
+        let is_file = name.starts_with("baton-git-index-")
+            || (name.starts_with("baton-") && name.ends_with(".index"));
+        if !is_dir && !is_file {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < stale_after {
+            continue;
+        }
+        let path = entry.path();
+        let removed_entry = if metadata.is_dir() {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if removed_entry {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn temp_index_path(prefix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "baton-{prefix}-{}.index",
-        uuid::Uuid::new_v4()
-    ))
+    sweep_stale_temp_indexes_once();
+    std::env::temp_dir().join(format!("baton-{prefix}-{}.index", uuid::Uuid::new_v4()))
 }
 
 fn cleanup_index(path: &Path) {
@@ -1749,6 +1810,88 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         init_repo(&root);
         root
+    }
+
+    fn aged(path: &Path, now: std::time::SystemTime, age: std::time::Duration) {
+        let file = if path.is_dir() {
+            std::fs::File::open(path).unwrap()
+        } else {
+            std::fs::File::options().write(true).open(path).unwrap()
+        };
+        file.set_times(std::fs::FileTimes::new().set_modified(now.checked_sub(age).unwrap()))
+            .unwrap();
+    }
+
+    #[test]
+    fn stale_temp_index_artifacts_are_swept_and_live_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now();
+        let old = std::time::Duration::from_secs(48 * 60 * 60);
+        let fresh = std::time::Duration::from_secs(60);
+
+        let stale_dir = dir
+            .path()
+            .join("baton-index-11111111-1111-1111-1111-111111111111");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("index"), "x").unwrap();
+        let stale_file = dir
+            .path()
+            .join("baton-git-index-22222222-2222-2222-2222-222222222222");
+        std::fs::write(&stale_file, "x").unwrap();
+        let stale_index = dir
+            .path()
+            .join("baton-snapshot-33333333-3333-3333-3333-333333333333.index");
+        std::fs::write(&stale_index, "x").unwrap();
+        let fresh_dir = dir
+            .path()
+            .join("baton-diff-44444444-4444-4444-4444-444444444444");
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        let fresh_file = dir
+            .path()
+            .join("baton-git-index-55555555-5555-5555-5555-555555555555");
+        std::fs::write(&fresh_file, "x").unwrap();
+        let foreign = dir
+            .path()
+            .join("other-index-66666666-6666-6666-6666-666666666666");
+        std::fs::write(&foreign, "x").unwrap();
+        let baton_other = dir.path().join("baton-notes.txt");
+        std::fs::write(&baton_other, "x").unwrap();
+        let link = dir
+            .path()
+            .join("baton-index-77777777-7777-7777-7777-777777777777");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&foreign, &link).unwrap();
+
+        for path in [
+            &stale_dir,
+            &stale_file,
+            &stale_index,
+            &foreign,
+            &baton_other,
+        ] {
+            aged(path, now, old);
+        }
+        for path in [&fresh_dir, &fresh_file] {
+            aged(path, now, fresh);
+        }
+
+        let removed = sweep_stale_temp_indexes_in(
+            dir.path(),
+            now,
+            std::time::Duration::from_secs(24 * 60 * 60),
+        );
+        assert_eq!(removed, 3, "stale dir, file, and index are removed");
+        for path in [&stale_dir, &stale_file, &stale_index] {
+            assert!(!path.exists(), "{} should be swept", path.display());
+        }
+        for path in [&fresh_dir, &fresh_file, &foreign, &baton_other] {
+            assert!(path.exists(), "{} should stay", path.display());
+        }
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "a Baton-named symlink is skipped, never followed"
+        );
     }
 
     #[test]

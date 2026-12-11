@@ -819,6 +819,7 @@ The table rejects updates and deletes. A grant mint or revoke commits with its a
 | `turn.submit_request` | Grant id. Scope `operate`. Thread id. Written before the engine starts for a socket submit. |
 | `approval.decide` | `tui` or the grant id. Scope `approve`. Request id, kind, decision, and chosen label. Written before the provider receives the answer. If the row fails, the provider receives a denial. |
 | `question.answer` | `tui` or the grant id. Scope `approve`. Request id, prompt count, and chosen option labels. Baton counts free text but never commits it. If the row fails, the provider receives empty answers. |
+| `question.cancel` | `tui`. Scope `approve`. Request id and prompt count, with the cause in the result column as `turnEnded`. Written when a pending question is dropped because its turn settled. |
 | `git.commit`, `git.push`, `git.pr`, `git.review`, `git.merge` | `tui`. Scope `git`. Thread id and the commit sha, branch, pull request number, or merge method. A failed git command writes no row. If the row fails after the action, the notice says so. |
 | `settings.write` | `tui`. Scope `settings`. Setting key. The digest covers the key and value. The notice reports a failed write after the setting saves. |
 | `orchestration.start_request` | `mcp_stdio`. Scope `orchestrate`. Request UUID. Result `accepted`. Written after validation and role resolution, before the engine starts. Validation, read-only, and HTTP refusals write no row. |

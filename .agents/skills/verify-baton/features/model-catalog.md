@@ -27,3 +27,4 @@ cargo test --locked --lib -- model_cache merge_catalogs short_live_catalog faile
 - The recorded list has no expiry. It is replaced only by a listing at least as long, so a provider that genuinely removes models keeps the removed ones until a full listing replaces the file. This is deliberate: a stale extra row is a smaller failure than a missing model.
 - The file is read on `/model`, not at startup, so it never delays the first screen.
 - Cache write failures are ignored; the picker still works from the live and static lists.
+- Listing a harness can change that harness's own home. The Codex app-server seeds its built-in `.system` skills into `CODEX_HOME` on the first `model/list`, so a sweep that checks the exact `/skills` count must run it before opening the Codex model list.

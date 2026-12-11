@@ -10,6 +10,19 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_LIMIT: usize = 20;
 pub const MAX_LIMIT: usize = 200;
 
+/// Resolves a directory to the root a project registration should store. A
+/// linked worktree resolves to the main repository root; a directory outside
+/// Git stays itself.
+pub fn add_root(path: &Path) -> Result<PathBuf> {
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("cannot resolve project path {}", path.display()))?;
+    if !canonical.is_dir() {
+        bail!("project path is not a directory: {}", canonical.display());
+    }
+    Ok(crate::worktree::project_identity_root(&canonical).unwrap_or(canonical))
+}
+
 /// The directory a clone URL suggests when `--path` is omitted. HTTPS, SSH,
 /// and local paths all use the last nonempty segment, with a trailing `.git`
 /// removed.

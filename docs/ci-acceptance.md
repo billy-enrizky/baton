@@ -4,6 +4,61 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.209 release, the live coordinator feed, and the pinned worker header
+
+The orchestration live view printed one row per tool call, so a planning stretch
+read as a wall of shell commands. `PlannerActivity` now carries a kind:
+coordinator messages keep their whole text and render in arrival order,
+consecutive tools fold into one muted `Ran N shell commands · ctrl+t expand`
+row, and Ctrl+T or a click anywhere on the coordinator block expands every
+command with its full text. Tool detail keeps newlines and is capped at 4,000
+characters. A worker tab pins a compact header with one row per field (version,
+folder, title, harness, permissions, billing), opens the transcript on the
+handoff prompt, and hides the run overview, which stays on the coordinator tab.
+Tabs, transcript, notice, composer, and status clear their rectangle each frame;
+a `Paragraph` paints only its spans, so a shorter line otherwise left its tail
+on screen through the buffer diff. Pull request 1243 merged as `b7ab44d1`
+(933 TUI and 111 core tests), pull request 1245 as `3f17b280` (934 TUI tests),
+and the test-only pull request 1247 as `ba0386f1` (935 TUI tests).
+
+`planner_feed_probe.py` proves the collapsed row, the full message after the
+tool summary, Ctrl+T expand and collapse, and click expand and collapse.
+`orchestrate_worker_probe.py --fake-codex` proves the pinned header and the
+handoff prompt. The installed v0.4.209 binary passed both probes at
+`planner-feed-probe-1797018910` with `passed: true`, and the worker probe with
+`pinned_header_seen: true`, `worker_goals_ok: true`, and `live_replaced: true`.
+The installed v0.4.207 binary is the negative control: the same worker probe
+reported `pinned_header_seen: false`.
+
+Release history:
+
+- `v0.4.207`, tag `ccfa41d1`, run
+  [48847040601](https://github.com/billy-enrizky/baton/actions/runs/48847040601)
+  published in 8 minutes 36 seconds. It ships the import-title fix; a real
+  `baton import --dry-run` titled a session whose first user row was a
+  `<system-reminder>` block `Fix the build`. Tap commit `8b7076a`.
+- `v0.4.208`, tag `3444dad4`, run
+  [48859584223](https://github.com/billy-enrizky/baton/actions/runs/48859584223)
+  published in 8 minutes 28 seconds with the live feed, the pinned worker
+  header, and the ACP prompt session retention fix. The tap moved from 0.4.207
+  straight to 0.4.209 minutes later, so no separate formula commit exists for
+  this tag.
+- `v0.4.209`, tag `07e9854f`, run
+  [48861679738](https://github.com/billy-enrizky/baton/actions/runs/48861679738)
+  published in 8 minutes 26 seconds and the release is immutable. Job times:
+  x86_64 Linux 4 minutes 2 seconds, aarch64 Linux 4 minutes 4 seconds, Windows
+  5 minutes 13 seconds, x86_64 macOS 7 minutes 33 seconds, aarch64 macOS 7
+  minutes 45 seconds. Tap commit `2385caa`.
+
+Curl and Homebrew both report
+`baton 0.4.209 (07e9854f5324a7c8072a2f68794a44cd0da644fb)` with SHA-256
+`558e88cec9a854b11b09734cb21d6877b0662d422e0ca7113caf2229bdd9eaa5`
+for the aarch64 macOS archive, and `brew test` passed.
+
+The docs were rebuilt and deployed to Cloudflare Pages; the live search index
+at `https://baton.openbrowser.me/docs/_mintlify/search-index.json` contains the
+`ctrl+t expand` hint.
+
 ## 2026-12-11 v0.4.206 release and the temp index sweep
 
 Orca `03200fbf0c` was triaged against Baton. The lock failure does not apply:

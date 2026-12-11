@@ -4,6 +4,50 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.211 release, the Codex catalog default, and the settled coordinator trail
+
+v0.4.210 shipped the settled coordinator trail. `flush_planner_activity` stores
+each coordinator message as `coordinator | <text>` and each consecutive tool run
+as one `coordinator | Ran N shell commands` row, in arrival order, on the run's
+source thread; phase notes stay live-only, the trail is capped at 20 rows, and a
+cancelled or failed run keeps the same trail. The tag is `2be9e87b`, release run
+[48867903614](https://github.com/billy-enrizky/baton/actions/runs/48867903614)
+published in 8 minutes 45 seconds, and the tap commit is `4f3c456`. Curl and
+Homebrew both report `baton 0.4.210 (2be9e87b...)` with SHA-256
+`e5e2c81b66a9939a79c96e124dafa5fed01c7632d6e7ee1e4fc47b898e773f67` for the
+aarch64 macOS archive, and `brew test` passed. The installed planner feed probe
+passed at `planner-feed-probe-1797021277`, including the settled report, the
+stored coordinator message, the collapsed count, and the absence of the live
+hint. The installed worker probe kept `pinned_header_seen`, `worker_goals_ok`,
+`live_replaced`, and `final_visible` true. The planner-state, orchestration-state,
+and thread-tabs-state gates passed locally with OpenJDK 27: planner 8 distinct
+states and its failure variant, orchestration 6,140 distinct states with all
+four broken variants failing, and tabs 4,049 distinct states with all seven
+mutants failing. The JDK is keg-only, so the gate runs prefix `PATH` with
+`$(brew --prefix openjdk)/bin`.
+
+v0.4.211 added GPT-6.3 Astra as the first Codex catalog model after upstream
+made it the default. Every existing option stays, including the role defaults
+`gpt-6.2-sol` and `gpt-6.2-astra`. The tag is `6106f6b4`, release run
+[48871408938](https://github.com/billy-enrizky/baton/actions/runs/48871408938)
+published in 8 minutes 18 seconds, and the tap commit is `1cda987`. The tag
+commit is the docs branch that carried the public orchestration wording, merged
+as `15a9d038`; both trees are `ff25e6fe`, so the released content is exactly
+main. Curl and Homebrew both report `baton 0.4.211 (6106f6b4...)` with SHA-256
+`1e80cd2edc2cc69f2e509e2f3169d6c1a9cd3a580b27e25754047319423017da` for the
+aarch64 macOS archive, and `brew test` passed.
+
+The installed model menu probe passed at `model-menu-probe` with
+`provenance_match: true`, all six harnesses, menu 8 ms, and submenu 18 ms. The
+installed slash sweep at `slash-sweep-1797022306` passed 67 commands with 0
+missing and 0 forbidden; the binary commit `6106f6b4` and the repo commit
+`15a9d038` differ only as the tag and its squash merge of the same tree. The
+sweep opens the Codex list on `gpt-6.3-astra`.
+
+The public orchestration page now describes the interleaved coordinator
+messages, the collapsed command run, Ctrl+T and click expansion, and the stored
+trail. The docs were rebuilt and deployed to Cloudflare Pages.
+
 ## 2026-12-11 the focused CI floor is runner overhead, not the compile flag
 
 The 60-second target was re-measured with a workflow-only pull request whose

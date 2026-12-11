@@ -19,7 +19,12 @@ aarch64 macOS archive, and `brew test` passed. The installed planner feed probe
 passed at `planner-feed-probe-1797021277`, including the settled report, the
 stored coordinator message, the collapsed count, and the absence of the live
 hint. The installed worker probe kept `pinned_header_seen`, `worker_goals_ok`,
-`live_replaced`, and `final_visible` true.
+`live_replaced`, and `final_visible` true. The planner-state, orchestration-state,
+and thread-tabs-state gates passed locally with OpenJDK 27: planner 8 distinct
+states and its failure variant, orchestration 6,140 distinct states with all
+four broken variants failing, and tabs 4,049 distinct states with all seven
+mutants failing. The JDK is keg-only, so the gate runs prefix `PATH` with
+`$(brew --prefix openjdk)/bin`.
 
 v0.4.211 added GPT-6.3 Astra as the first Codex catalog model after upstream
 made it the default. Every existing option stays, including the role defaults

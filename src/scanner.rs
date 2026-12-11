@@ -76,9 +76,52 @@ fn codex_turn_id(metadata: &Value) -> Option<String> {
     }
 }
 
-fn is_context_injection(text: &str) -> bool {
-    let trimmed = text.trim_start();
-    trimmed.starts_with("# AGENTS.md") || trimmed.starts_with("<environment_context>")
+/// The first line of a user message that can name a thread. Leading context
+/// blocks are skipped and a message that is only injected context yields
+/// nothing, so an import never titles a thread with a tag.
+fn title_line(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    loop {
+        if rest.starts_with("# AGENTS.md") {
+            return None;
+        }
+        match strip_injected_block(rest) {
+            Some(after) => rest = after.trim_start(),
+            None => {
+                if rest.starts_with("<environment_context>")
+                    || rest.starts_with("<system-reminder>")
+                {
+                    // A cut-off block has no readable request after it.
+                    return None;
+                }
+                break;
+            }
+        }
+    }
+    rest.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| {
+            line.chars()
+                .take(100)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|line| !line.is_empty())
+}
+
+fn strip_injected_block(text: &str) -> Option<&str> {
+    for (open, close) in [
+        ("<environment_context>", "</environment_context>"),
+        ("<system-reminder>", "</system-reminder>"),
+    ] {
+        if let Some(rest) = text.strip_prefix(open) {
+            let end = rest.find(close)?;
+            return Some(&rest[end + close.len()..]);
+        }
+    }
+    None
 }
 
 fn finish_session(
@@ -109,10 +152,8 @@ fn finish_session(
     let title_candidate = title.or_else(|| {
         visible
             .iter()
-            .filter(|message| message.role == "user" && !is_context_injection(&message.text))
-            .filter_map(|message| message.text.trim().lines().next())
-            .map(|line| line.chars().take(100).collect::<String>().trim().to_string())
-            .find(|line| !line.is_empty())
+            .filter(|message| message.role == "user")
+            .find_map(|message| title_line(&message.text))
     });
     Some(DiscoveredSession {
         provider,
@@ -1424,6 +1465,55 @@ mod tests {
     use super::*;
     use crate::store::BatonStore;
     use serde_json::json;
+
+    fn claude_transcript(records: &[serde_json::Value]) -> String {
+        records
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn claude_import_title_skips_injected_context_blocks() {
+        let path = Path::new("/tmp/claude.jsonl");
+        let reminder = "<system-reminder>\nThe user opened the file.\n</system-reminder>";
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s1", "cwd": "/work", "message": {"content": reminder}}),
+            json!({"type": "assistant", "message": {"content": "ok"}}),
+            json!({"type": "user", "sessionId": "s1", "message": {"content": "Fix the build"}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.title, "Fix the build");
+
+        let contents = claude_transcript(&[json!({
+            "type": "user",
+            "sessionId": "s2",
+            "message": {"content": format!("{reminder}\nShip the release")},
+        })]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.title, "Ship the release");
+
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s3", "message": {"content": reminder}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.title, "Imported thread");
+
+        let contents = claude_transcript(&[json!({
+            "type": "user",
+            "sessionId": "s4",
+            "message": {"content": "<system-reminder>\ncut off"},
+        })]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.title, "Imported thread");
+
+        let contents = claude_transcript(&[
+            json!({"type": "user", "sessionId": "s5", "message": {"content": "Add the parser"}}),
+        ]);
+        let session = parse_claude_transcript(&contents, path, 1_000, "fallback").expect("session");
+        assert_eq!(session.title, "Add the parser");
+    }
 
     fn seed_grok_session(
         root: &Path,

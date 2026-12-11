@@ -643,16 +643,6 @@ jobs:
         with:
           shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Linker inventory
-        run: |
-          set -euo pipefail
-          for linker in ld.bfd ld.gold ld.lld mold; do
-            if command -v "$linker" >/dev/null 2>&1; then
-              echo "linker $linker $(command -v "$linker")"
-            else
-              echo "linker $linker absent"
-            fi
-          done
       - name: Test
         run: |
           set -euo pipefail
@@ -667,6 +657,13 @@ jobs:
             echo "timing $1 $(( $(now_ms) - mark_start ))ms"
             mark_start=$(now_ms)
           }
+          for linker in ld.bfd ld.gold ld.lld mold; do
+            if command -v "$linker" >/dev/null 2>&1; then
+              echo "linker $linker $(command -v "$linker")"
+            else
+              echo "linker $linker absent"
+            fi
+          done
           mark begin
           run_tests() {
             if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then

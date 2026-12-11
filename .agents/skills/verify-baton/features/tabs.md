@@ -39,7 +39,8 @@ Non-goals:
 - A failed background turn sets a notice that names the tab title and the error, so a failure is not silent while another tab is active.
 - A successful background finish starts the thread's next queued message as a new background turn, records the prompt, clears that thread's plans, uses the thread's goal and permission mode, and updates the `*` marker and notice. The active tab is not touched.
 - A successful finish keeps the queue when the thread needs a handoff preview, and says so. A failed finish keeps the queue.
-- A switch is refused with a notice while an orchestration or `/multi` run is active, a review, activity, or run report is open, a picker is open, or an approval or question waits for an answer.
+- A switch is refused while a picker, file preview, or the `/multi` surface is open, or while an approval or question waits for an answer, so the current surface is never torn. The orchestration report hands Tab and Shift+Tab to the same cycle instead of trapping it.
+- During a live orchestration, the cycle walks the orchestrator and every worker whose thread id the run has published, in plan order. A worker whose publish raced its stored row joins the strip on the next Tab press; a worker tab the reader closed on purpose stays closed.
 - Archiving a thread removes its tab. Archiving the active thread still starts `/new`, and the new draft gets its own tab.
 - A draft that has never been sent has no store row. Its tab stores the whole thread row, so switching back restores its title, provider, model, cwd, permission mode, and goal before the first message persists it.
 - Composer text is saved under the current thread id on every thread open and restored for the thread being opened, so a tab switch never sends one thread's draft to another. Archiving a thread drops its saved composer text.
@@ -83,6 +84,7 @@ The key handler reads Alt plus a digit before overlay handling. It checks the pe
 |---|---|
 | Two tabs for one thread | `remember_open_thread` searches by id before appending; a test opens the same thread twice and asserts one tab. |
 | Active thread missing from the strip | Every assignment path calls `remember_open_thread`, and the initial state seeds the first tab. |
+| A worker publish loses the race against its stored row | `materialize_worker_tabs` adds the missing tab on the next Tab press, while `tab_opened` keeps a tab the reader closed closed; `tab_materializes_worker_tabs_missing_from_the_strip` proves both halves. |
 | Unsaved draft lost on a switch | The tab stores the full row and `switch_open_tab` falls back to it when the store has no row. |
 | Stale draft mode or title | `apply_permission_mode`, `set_session_mode`, `set_goal_state`, the orchestration title derivation, and the turn-finished refresh update the tab row. |
 | Composer text follows a tab switch | `stash_composer` saves the active thread's text before the swap, and `restore_composer` loads the target thread's text after it. |
@@ -129,6 +131,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `tab_switches_keep_a_draft_per_thread`
 - `the_tab_strip_keeps_the_active_worker_visible_past_nine_tabs`
 - `tab_cycles_through_more_than_nine_open_worker_tabs`
+- `tab_materializes_worker_tabs_missing_from_the_strip`
 - `clicking_a_worker_tab_in_the_overflow_window_switches_to_it`
 - `opening_a_thread_refreshes_cwd_history_and_commands`
 - `a_background_turn_keeps_streaming_in_its_tab`
@@ -147,6 +150,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `secondary_pane_renders_the_other_transcript`
 - `tabs_probe.py`
 - `background_turn_probe.py`
+- `orchestrate_worker_probe.py --fake-codex`: Tab across the orchestrator and all three workers stayed at or under 15 ms against a 100 ms budget, and Shift+Tab and Alt+number matched. `report_tab_probe.py`: Tab out of the settled report in 112 ms and Shift+Tab back in 60 ms against a 250 ms budget.
 - `pane_probe.py`
 - `pane-focus-state-machine` gate
 

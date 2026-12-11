@@ -326,7 +326,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check, format debt, and Clippy debt
         run: |
@@ -427,7 +427,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-windows
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Windows cross-compiler
         id: windows-setup
@@ -536,7 +536,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: |
@@ -641,7 +641,7 @@ jobs:
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          shared-key: baton-v3-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
+          shared-key: baton-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test
         run: |

@@ -4,6 +4,31 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 the focused CI floor is runner overhead, not the compile flag
+
+The 60-second target was re-measured with a workflow-only pull request whose
+source hash matched the restored target cache, so the test binary needed no
+compile. Pull request 1249, run
+[48864675714](https://github.com/billy-enrizky/baton/actions/runs/48864675714),
+lib-1: `Finished test profile in 0.13s`, 563 tests in 13.75s, job 1 minute 4
+seconds. About 14 seconds were setup and cache restore, about 14 seconds were
+the tests, and the rest was runner allocation and post steps.
+
+The same job on a normal source change adds the test-crate compile, measured at
+34.85 seconds on run 48860608751, which puts the real critical path near 1
+minute 30 seconds. `Swatinem/rust-cache` already exports
+`CARGO_INCREMENTAL=0`, so incremental state was never part of that compile; a
+job-level `env` for it was rejected by the selection guard as `CI015`, because a
+head-controlled env can shadow cargo on PATH. The change was closed without
+merging.
+
+A cached run at 1 minute 4 seconds with no compile is the floor of the current
+job shape. Meeting the one-minute target therefore needs a larger hosted runner
+or a self-hosted runner to cut runner allocation and codegen time, or a crate
+split that shrinks the 35-second test-crate compile. Both are recorded as
+explicit levers; the larger runner is spend, and the crate split is the free
+option. No check was weakened and no retry was added.
+
 ## 2026-12-11 v0.4.209 release, the live coordinator feed, and the pinned worker header
 
 The orchestration live view printed one row per tool call, so a planning stretch

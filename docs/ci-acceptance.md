@@ -4,6 +4,31 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 the test-step breakdown and the runner linkers
+
+The timing markers merged in pull request 1263 measured two lib shards on the
+same run. Lib-1: list 27,684 ms (this invocation performs the compile), shard
+325 ms, run 8,622 ms, job 53 seconds. Lib-2: list 36,964 ms, shard 503 ms, run
+14,409 ms, job 73 seconds. The slowest job at 73 seconds set the workflow at
+about 86 seconds.
+
+The earlier "zero-compile floor" claim was wrong. The `Finished test profile in
+0.13s` line belongs to the second cargo invocation; the compile happens inside
+the `--list` invocation, which the log hid because its stderr was discarded.
+The critical path is compile 28 to 37 seconds, run 9 to 17 seconds, setup about
+14 seconds, and post steps about 7 seconds. The shard map is already balanced by
+recorded weight: with the committed map the four shards hold 564, 564, 564, and
+563 tests at 14.24 seconds each, and the fresh 2,256-test map from run
+48882823418 is equally balanced, so refreshing it does not shorten the wall
+time.
+
+The runner has `ld.bfd` and `ld.gold` preinstalled under `/usr/bin`; `ld.lld`
+and `mold` are absent. The next free experiment is a gold-linker A/B. A 20
+percent compile cut saves about 6 seconds and leaves the slowest job near 67
+seconds, so the 60-second target likely still needs a crate split or a larger
+hosted or self-hosted runner. Both remain explicit levers; no check was
+weakened and no retry was added.
+
 ## 2026-12-11 PR feedback distribution over the last hundred CI runs
 
 The hundred most recent CI workflow runs were sampled on 2026-12-11. Fifty-four
@@ -12,13 +37,16 @@ p50 80 seconds, p95 105 seconds, maximum 137 seconds. Twenty-one finished under
 60 seconds and fifty-two under 120 seconds. The fast runs are docs-only or
 selector-skipped changes; the code runs cluster between 90 and 105 seconds.
 
-The p95 target of 120 seconds is met. The 60-second p50 target is not, and the
-zero-compile floor measured separately explains why: a lib-1 job with a fully
-cached test binary (`Finished test profile in 0.13s`) still took 1 minute 4
-seconds on the standard runner, so no code change can reach 60 seconds on this
-runner class without cutting runner allocation and setup. The remaining levers
-stay the larger hosted or self-hosted runner (spend) and the crate split. No
-check was weakened and no retry was added.
+The p95 target of 120 seconds is met. The 60-second p50 target is not. An
+earlier record called the 1 minute 4 second cached lib-1 job a zero-compile
+floor, but that was wrong: the `Finished test profile in 0.13s` line belongs to
+the second cargo invocation, and the Test step was 49 seconds against a 13.75
+second test run. About 35 seconds are hidden in the listing, shard selection,
+cargo fingerprint work, or a compile the log does not show, so the `--list`
+invocation is now timed explicitly. Until that breakdown is measured, the
+60-second target cannot be called infeasible. The candidate levers stay a
+faster compile (crate split or a measured faster link step) and a larger hosted
+or self-hosted runner (spend). No check was weakened and no retry was added.
 
 ## 2026-12-11 v0.4.212 release and the worker-tab task root
 

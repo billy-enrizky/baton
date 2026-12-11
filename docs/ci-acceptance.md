@@ -4,6 +4,51 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.191 release and installed verification
+
+Bare `/model` opened only the current harness's model list, so a user could not
+choose another harness without knowing `/switch` and accepting its session-mode
+change. `/model` now opens a harness picker first. It lists all six built-in
+harnesses and any configured agent, starts on the current harness, and opens the
+chosen harness's catalog on Enter. The session mode is unchanged, so an
+orchestrate thread stays in orchestrate mode. A configured-agent row names its
+configured model and keeps the picker open. Bare `/model <id>` still sets the
+current harness directly.
+
+Pull request 1162 merged as `485f52f7`; CI run
+[48686002921](https://github.com/billy-enrizky/baton/actions/runs/48686002921)
+passed with lib-2 the tail at 1 minute 24 seconds. Release bump pull request 1163
+merged as `464283ee`; CI run
+[48686402309](https://github.com/billy-enrizky/baton/actions/runs/48686402309)
+passed with lib-1 the tail at 1 minute 17 seconds.
+
+The local library suite passed 2,207 tests. The core integration suite passed
+109 tests and serve passed 19. Format debt was 486, Clippy debt 57, parity paths
+and 16 doc links passed, and the docs build produced 22 pages.
+
+Release run [48686776635](https://github.com/billy-enrizky/baton/actions/runs/48686776635)
+published v0.4.191 in about 9 minutes. Linux x86 took 3 minutes 43 seconds, Linux
+arm64 took 4 minutes 1 second, macOS x86 took 5 minutes 46 seconds, macOS arm64
+took 7 minutes 4 seconds, and Windows took 8 minutes 28 seconds. The tap commit
+is `0e1b042`.
+
+The curl installer and Homebrew both report
+`baton 0.4.191 (464283eea06b8c6876de2dc9a85c3e08ff43e74e)`. Both installed
+binaries have SHA-256
+`b2219ba06e4ea71e5fb3940dcefaa4a52f344fd084bc56fd2a3b018c441a49d2`,
+and `brew test` passed.
+
+The installed probes passed:
+
+- `model-menu-probe-1796951591`: the harness menu opened in 10 ms, the Claude catalog in 27 ms, and all six harnesses were present.
+- `tab-draft-probe-1796951592`: Tab reached worker 1 in 7 ms, Shift+Tab returned in 0 ms, and the draft was restored.
+- `slash-probe-1796951944`: every slash path passed after the probe was updated to follow the `/model` harness submenu. The probe now selects the current harness before checking the catalog and persists a draft through that picker before the pin move checks.
+
+The docs deployment succeeded with deployment
+`https://bd4d05f8.baton-aux.pages.dev`. The cache-busted keyboard page serves
+`model harness picker`, the slash-command page serves the two-step `/model`
+wording, and the landing page returns 200.
+
 ## 2026-12-10 v0.4.190 release and installed verification
 
 Tab and Shift+Tab only cycled open thread tabs when the composer was empty, so a

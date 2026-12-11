@@ -1,0 +1,5 @@
+test_scope=focused
+test_group=orchestrate
+test_lib_filter=orchestrate::
+test_integration_targets=core
+test_plan_reason=group orchestrate

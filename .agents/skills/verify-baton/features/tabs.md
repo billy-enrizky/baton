@@ -84,6 +84,7 @@ The key handler reads Alt plus a digit before overlay handling. It checks the pe
 |---|---|
 | Two tabs for one thread | `remember_open_thread` searches by id before appending; a test opens the same thread twice and asserts one tab. |
 | Active thread missing from the strip | Every assignment path calls `remember_open_thread`, and the initial state seeds the first tab. |
+| A worker publish loses the race against its stored row | `materialize_worker_tabs` adds the missing tab on the next Tab press, while `tab_opened` keeps a tab the reader closed closed; `tab_materializes_worker_tabs_missing_from_the_strip` proves both halves. |
 | Unsaved draft lost on a switch | The tab stores the full row and `switch_open_tab` falls back to it when the store has no row. |
 | Stale draft mode or title | `apply_permission_mode`, `set_session_mode`, `set_goal_state`, the orchestration title derivation, and the turn-finished refresh update the tab row. |
 | Composer text follows a tab switch | `stash_composer` saves the active thread's text before the swap, and `restore_composer` loads the target thread's text after it. |

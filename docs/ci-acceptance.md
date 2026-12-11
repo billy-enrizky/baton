@@ -4,6 +4,28 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.212 harness matrix on the installed binary
+
+The installed v0.4.212 binary (`c44455ae`) ran
+`harness_matrix_probe.py --include-claude` through the ICA endpoint at
+`https://api.servicesessentials.ibm.com` with `gemini-3.7-flash` for the ACP
+paths. Results:
+
+| Harness | Mode | Seconds | Reply | Status |
+|---|---|---|---|---|
+| codex | native | 1.8 | `CODEX_OK` | passed |
+| claude | native | 4.2 | `CLAUDE_OK` | passed |
+| grok | native | 5.1 | `GROK_OK` | passed |
+| opencode | native | 3.1 | `OPENCODE_OK` | passed |
+| antigravity | ACP | 2.4 | `AGY_OK` | passed |
+| cursor | native ACP | 0.7 | none | blocked |
+
+Cursor is blocked by its own `cursor-agent login required` check and its
+rejection of a custom endpoint; Baton reports the vendor reason and does not
+bypass it. The probe passed overall, every provider process list was empty after
+each turn, and the evidence is
+`local_docs/verification/evidence/harness-matrix-1797027800-3a8db9af`.
+
 ## 2026-12-11 the gold-linker experiment is a recorded negative
 
 `ld.gold` is preinstalled on the runner, so the test step linked with

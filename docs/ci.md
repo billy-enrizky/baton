@@ -321,11 +321,12 @@ Phase 3A adds the selector and its proof. Enforcement is not enabled yet, so eve
 
 `ci/select-tests.sh --files <list>` emits five fields: `test_scope`, `test_group`, `test_lib_filter`, `test_integration_targets`, and `test_plan_reason`. It is deliberately conservative:
 
-- Any full-suite mapping, unknown path, build input, CI input, or non-code path selects the full suite.
+- Any full-suite mapping, unknown path, build input, or CI input selects the full suite.
+- A documentation path is ignored when the diff also selects a focused source path. A diff with only documentation selects the full suite with reason `documentation only`; the workflow still skips the Rust jobs through the classifier's `docs_only` output.
 - Two different focused groups in one diff select the full suite.
 - A focused group must carry a non-empty library filter or integration target.
 - `--audit` walks every `.rs` file under `src/` and `tests/` and proves that each one is classified by the map. The catch-all entries are explicit full-suite groups, so a new module is never silently skipped.
-- `--selftest` runs the committed fixtures in `ci/fixtures/selection/`: one focused module, two files from one focused group, a different focused group, a focused integration target, a multiple-group diff, an unmapped source file, a build input, a nested test helper, and an empty diff.
+- `--selftest` runs the committed fixtures in `ci/fixtures/selection/`: one focused module, two files from one focused group, a different focused group, a focused integration target, a multiple-group diff, a code change with a documentation file, an unmapped source file, a build input, a nested test helper, a documentation-only diff, and an empty diff.
 
 The remaining Phase 3 work is enforcement: add the plan fields to the `changes` job, recompute them in `selection`, branch the `test` job between focused and full, keep the full suite on `push`, `merge_group`, and `workflow_dispatch`, and prove the selected filters are a union of the discovered inventory. The generated reverse transitive import graph described in the original design is still the stronger long-term map; the committed group map is the conservative first step that lets the fixtures and audit land before the workflow changes.
 

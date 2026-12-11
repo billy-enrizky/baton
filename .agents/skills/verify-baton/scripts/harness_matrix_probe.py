@@ -316,16 +316,128 @@ def run_codex(
         )
 
 
-def run_claude(binary: str, evidence: Path, secret: str, include_live: bool) -> dict:
-    claude_env = os.environ.copy()
-    for name in (
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-    ):
-        claude_env.pop(name, None)
+CLAUDE_ENV_CLEAR = (
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+)
+
+
+def clean_claude_env() -> dict[str, str]:
+    env = os.environ.copy()
+    for name in CLAUDE_ENV_CLEAR:
+        env.pop(name, None)
+    return env
+
+
+def doctor_model(binary: str, provider: str, cwd: Path, env: dict[str, str]) -> str | None:
+    doctor = run_command(
+        [binary, "-C", str(cwd), "doctor", "--json"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    try:
+        payload = json.loads(doctor.stdout)
+        for entry in payload.get("providers", []):
+            if entry.get("provider") == provider:
+                return entry.get("model")
+    except (json.JSONDecodeError, AttributeError):
+        pass
+    return None
+
+
+def run_claude_ica(
+    binary: str,
+    evidence: Path,
+    secret: str,
+    key_env: str,
+    base_url: str,
+    include_live: bool,
+) -> dict:
+    version = command_version("claude")
+    if not include_live:
+        return write_row(
+            evidence,
+            "claude",
+            row(
+                "claude",
+                "ica-anthropic-compatible",
+                version,
+                "skipped",
+                reason="live Claude turn requires --include-claude",
+            ),
+        )
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True, prefix="baton-claude-ica-") as root:
+        root_path = Path(root)
+        home = root_path / "home"
+        cwd = root_path / "cwd"
+        home.mkdir()
+        cwd.mkdir()
+        (home / "config.json").write_text(
+            json.dumps(
+                {
+                    "claude": {
+                        "mode": "api",
+                        "apiKeyEnv": key_env,
+                        "apiEnv": {"ANTHROPIC_BASE_URL": base_url},
+                    }
+                }
+            )
+            + "\n"
+        )
+        env = clean_claude_env()
+        env["BATON_HOME"] = str(home)
+        env[key_env] = secret
+        claude_model = doctor_model(binary, "claude", cwd, env)
+        turn = baton_turn(binary, "claude", cwd, env, secret, timeout=180)
+        processes = check_processes(binary, env)
+        error = str(turn["error"] or "")
+        if expected_turn(turn, "CLAUDE_OK", processes):
+            status = "passed"
+            reason = None
+        elif (
+            "credit balance" in error.lower()
+            or "usage limit" in error.lower()
+            or rate_limited(turn["text"], turn["error"])
+        ):
+            status = "blocked"
+            reason = error.splitlines()[0] if error else "provider rate limit exceeded"
+        else:
+            status = "failed"
+            reason = None
+        return write_row(
+            evidence,
+            "claude",
+            row(
+                "claude",
+                "ica-anthropic-compatible",
+                version,
+                status,
+                processes=processes,
+                model=claude_model,
+                endpoint=base_url,
+                reason=reason,
+                detail="apiEnv ANTHROPIC_BASE_URL",
+                **turn,
+            ),
+        )
+
+
+def run_claude(
+    binary: str,
+    evidence: Path,
+    secret: str,
+    include_live: bool,
+    key_env: str,
+    base_url: str,
+) -> dict:
+    if secret and base_url:
+        return run_claude_ica(binary, evidence, secret, key_env, base_url, include_live)
+    claude_env = clean_claude_env()
     status_run = run_command(
         ["claude", "auth", "status"],
         env=claude_env,
@@ -718,7 +830,14 @@ def main() -> int:
             "version_command": "claude",
             "model": None,
             "endpoint": None,
-            "runner": lambda: run_claude(binary, evidence, secret, args.include_claude),
+            "runner": lambda: run_claude(
+                binary,
+                evidence,
+                secret,
+                args.include_claude,
+                args.key_env,
+                args.base_url,
+            ),
         },
         {
             "provider": "grok",

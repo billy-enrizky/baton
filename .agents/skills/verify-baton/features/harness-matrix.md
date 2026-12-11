@@ -71,6 +71,14 @@ The second command is the explicit Claude consent path over ICA. Evidence lands 
 
 A live pass requires turn exit 0, the expected exact text, no provider error, and no tracked processes. A blocked row requires an explicit external cause such as `cursor-agent login`, a Claude credit or rate limit, or an ICA rate limit. A skipped row is an intentional policy gate. Cursor's `capability_verified` row proves installation, a recognized vendor login status, and Baton's preflight rejection of a custom Cursor endpoint only, not a live turn. Unrecognized Cursor status output is failed.
 
+## Live run log
+
+Each row records one matrix run against an installed binary. A `passed` cell carries the live turn time in seconds. A `blocked` cell names the external cause.
+
+| Date | Binary | Codex | Claude | Grok | OpenCode | Antigravity | Cursor |
+|---|---|---|---|---|---|---|---|
+| 2026-12-11 | v0.4.202 | passed 1.7s | passed 4.7s | passed 6.2s | passed 3.7s | passed 2.8s | blocked (cursor-agent login required; Baton rejects a custom endpoint) |
+
 ## Risks and mitigations
 
 | Risk | Mitigation |

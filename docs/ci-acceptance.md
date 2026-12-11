@@ -4,6 +4,35 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.204 release and the worker thread goal
+
+An orchestration goal must apply to every harness, not only the planner
+prompt. Worker threads were created without a goal, so a deep dive, a
+follow-up, or `exec -t` saw no objective. `precreate_worker_thread` now stores
+the run goal on the worker row before the child starts, with `goal_paused`
+false, so the existing `[goal: ...]` wrapper applies there too. Pull request
+1231 merged as `140c609b`; the TUI suite passed 928 tests and core 111.
+
+`a_worker_thread_is_precreated_in_its_worktree` asserts the stored goal and the
+unpaused flag. `orchestrate_worker_probe.py --fake-codex` now reads every worker
+row from the store and requires `worker_goals_ok`; it passed with three worker
+threads, all holding the run goal `dispatch probe`.
+
+The tag `v0.4.204` points at `e4af9c71`. Release run
+[48831160141](https://github.com/billy-enrizky/baton/actions/runs/48831160141)
+published in 8 minutes 58 seconds and the release is immutable. Job times:
+aarch64 Linux 2 minutes 54 seconds, x86_64 Linux 4 minutes 53 seconds, aarch64
+macOS 6 minutes 55 seconds, Windows 7 minutes 58 seconds, x86_64 macOS 8
+minutes 12 seconds, publish 24 seconds. The tap commit is `5586e31`.
+
+Curl and Homebrew both report
+`baton 0.4.204 (e4af9c713aaf37b2c7b3f28e41effeba783b9c78)` with SHA-256
+`ca0eb3fa3fa946c62a3089adf56212367fbb064b796658b563f5def2c062c415`,
+and `brew test` passed. The installed `orchestrate_worker_probe.py` passed with
+`worker_goals_ok: true` and Tab at most 8 ms.
+
+The docs were rebuilt and deployed to Cloudflare Pages as `c6893958`.
+
 ## 2026-12-11 v0.4.203 release, a cancelled-question cause, and a question-source race
 
 A pending question dropped when its turn settled now writes a

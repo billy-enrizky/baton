@@ -4,6 +4,57 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.202 release, grouped skills, worker tabs, retry empty state, and the Formal workflow
+
+Four changes landed. The skills picker groups rows by harness source with a
+whole-catalog count, and the list sorts by source then name so each group stays
+contiguous (#1215, `70da57f4`). Tab materializes the tab of an orchestration
+worker that never joined the strip, while a worker tab the reader closed on
+purpose stays closed (#1216, `2332dcd3`). `/retry` on an unsaved draft reports
+the normal empty state instead of a missing-thread error, and the slash sweep
+now proves the real empty states and both steps of `/model` (#1218,
+`7278ff84`). A separate Formal workflow runs the TLA+ CI admission model when
+its inputs change (#1219, `105ba63d`).
+
+Focused CI runs: skills
+[48779652622](https://github.com/billy-enrizky/baton/actions/runs/48779652622)
+finished in 1 minute 3 seconds with Test (lib-1) at 47 seconds, the closest
+focused run to the 60-second target so far; worker tabs
+[48780817258](https://github.com/billy-enrizky/baton/actions/runs/48780817258)
+in 1 minute 31 seconds; retry
+[48785276236](https://github.com/billy-enrizky/baton/actions/runs/48785276236)
+in 1 minute 19 seconds; version bump
+[48781973774](https://github.com/billy-enrizky/baton/actions/runs/48781973774)
+in 1 minute 24 seconds. The Formal workflow run
+[48785940701](https://github.com/billy-enrizky/baton/actions/runs/48785940701)
+passed in 29 seconds, and its pull request CI
+[48785940472](https://github.com/billy-enrizky/baton/actions/runs/48785940472)
+passed in 1 minute 43 seconds. The local TLA+ run passed all seven configs,
+including the six mutants.
+
+A debug-info experiment was rejected. With dependencies warm and the crate
+cleaned, `cargo test --lib --no-run` rebuilt in 15.1 seconds with
+`CARGO_PROFILE_TEST_DEBUG=0` against 15.6 seconds with the default, a 3 percent
+change that does not justify weaker backtraces. The 60-second gap is still the
+test-crate compile and the runner, not debug info.
+
+The tag `v0.4.202` points at `7278ff84`. Release run
+[48785588762](https://github.com/billy-enrizky/baton/actions/runs/48785588762)
+published in 7 minutes 40 seconds and the release is immutable. Job times:
+aarch64 Linux 4 minutes 4 seconds, x86_64 Linux 3 minutes 52 seconds, Windows 5
+minutes 37 seconds, x86_64 macOS 6 minutes 49 seconds, aarch64 macOS 7 minutes 5
+seconds. The tap commit is `11f1496`.
+
+Curl and Homebrew both report
+`baton 0.4.202 (7278ff84864ae0b0c6251efd8824f1d3ec742d62)` with SHA-256
+`80feddd176e67206c27f00709a9142dd5bb26a4ef21de142ad2f67e35aaa3cdd`,
+and `brew test` passed. The installed `orchestrate_worker_probe.py
+--fake-codex` passed with Tab at most 12 ms, Shift+Tab 6 ms, and Alt+number 6 ms
+against a 100 ms budget. The installed `slash_probe.py` at
+`slash-probe-1796993742` passed, and the installed `slash_sweep.py` at
+`slash-sweep-1796993853` ran 67 commands with 0 missing and 0 forbidden. Both
+report the tag commit; the working copy was one CI-only commit ahead.
+
 ## 2026-12-11 v0.4.201 release and nested link parsing
 
 The transcript link parser now tracks nested brackets in a label and nested

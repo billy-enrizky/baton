@@ -35446,7 +35446,21 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         } else {
             ""
         };
-        let label = format!(" {}:{}{} ", index + 1, truncate_chars(&title, 18), marker);
+        // A worker tab carries its plan number, so the strip names the same
+        // worker 1, worker 2, and worker 3 the report and the cycle use.
+        let worker = tab
+            .worker_slot
+            .as_ref()
+            .map(|slot| format!(" w{}", slot.index))
+            .unwrap_or_default();
+        let budget = if worker.is_empty() { 18 } else { 15 };
+        let label = format!(
+            " {}:{}{}{} ",
+            index + 1,
+            truncate_chars(&title, budget),
+            worker,
+            marker
+        );
         let width = text_width(&label);
         labels.push((index, label, width, active == index));
     }
@@ -71253,7 +71267,11 @@ exit 1
         worker_thread.title = "worker one".to_string();
         state.open_tabs.push(OpenThreadTab {
             thread: worker_thread,
-            worker_slot: None,
+            worker_slot: Some(WorkerTabSlot {
+                generation: state.orchestration_generation,
+                source: "source".into(),
+                index: 1,
+            }),
             scroll: 0,
         });
         state.background_runs.insert(
@@ -71278,11 +71296,11 @@ exit 1
             activity: Vec::new(),
         }];
         let text = buffer_lines(&render_state(&state, 120, 30))[0].clone();
-        assert!(text.contains("2:worker one ~"), "{text}");
+        assert!(text.contains("2:worker one w1 ~"), "{text}");
 
         state.orchestration_workers[0].last_activity = Some(std::time::Instant::now());
         let text = buffer_lines(&render_state(&state, 120, 30))[0].clone();
-        assert!(text.contains("2:worker one *"), "{text}");
+        assert!(text.contains("2:worker one w1 *"), "{text}");
     }
 
     #[test]

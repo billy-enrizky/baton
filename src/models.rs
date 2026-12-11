@@ -21,6 +21,7 @@ pub fn catalog(provider: ProviderId) -> &'static [&'static str] {
     match provider {
         ProviderId::Claude => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5"],
         ProviderId::Codex => &[
+            "gpt-6.3-astra",
             "gpt-6.1-sol",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
@@ -394,6 +395,14 @@ mod tests {
         let catalog = catalog(ProviderId::Codex);
         assert!(catalog.contains(&"gpt-6.2-sol"));
         assert!(catalog.contains(&"gpt-6.2-astra"));
+    }
+
+    #[test]
+    fn codex_catalog_opens_on_the_current_default_model() {
+        assert_eq!(default_model(ProviderId::Codex), "gpt-6.3-astra");
+        assert_eq!(catalog(ProviderId::Codex)[0], "gpt-6.3-astra");
+        assert!(catalog(ProviderId::Codex).contains(&"gpt-6.1-sol"));
+        assert!(catalog(ProviderId::Codex).contains(&"gpt-6.2-astra"));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+// Measurement build: forces a crate recompile after the gold cache warm-up.
 pub mod acp_registry;
 pub mod activity;
 pub mod adapters;

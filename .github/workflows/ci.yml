@@ -665,8 +665,12 @@ jobs:
             fi
           done
           mark begin
+          # ld.gold is preinstalled on the runner and links this test binary
+          # faster than the default bfd. The first main run fills the cache
+          # with gold-built dependencies; later runs reuse them.
+          rustflags='-C link-arg=-fuse-ld=gold'
           run_tests() {
-            if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
+            if RUSTFLAGS="$rustflags" "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
               status=0
             else
               status=$?
@@ -725,7 +729,7 @@ jobs:
             shard=${partition%%/*}
             of=${partition##*/}
             list="$RUNNER_TEMP/lib-tests.txt"
-            "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
+            RUSTFLAGS="$rustflags" "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
             mark list
             timings=()
             if [ -f "ci/test-timings-lib.tsv" ]; then

@@ -4,6 +4,53 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.192 release and tab scroll verification
+
+Tab, Shift+Tab, Alt+number, a tab click, and a worker-row click all returned
+the transcript to the bottom. `OpenThreadTab` now carries `scroll`,
+`stash_active_tab_scroll` saves the outgoing view before another thread takes
+the surface, and `activate_thread` and `load_thread_state` restore the target's
+value after the history loads. `switch_open_tab` reads the stored row once
+instead of twice and skips the prefix and unarchive path.
+
+Pull request 1166 merged as `ff3828db`; CI run
+[48695902474](https://github.com/billy-enrizky/baton/actions/runs/48695902474)
+passed with lib-1 at 1 minute 10 seconds and lib-4 at 1 minute 14 seconds.
+Release bump pull request 1167 merged as `b3c6c676`; CI run
+[48697303681](https://github.com/billy-enrizky/baton/actions/runs/48697303681)
+passed with lib-1 at 1 minute 7 seconds and lib-4 at 1 minute 6 seconds.
+
+The local library suite passed 2,209 tests. Core and serve passed, including 19
+serve tests. Format debt was 486, Clippy debt 57, doc links reported 16 checked
+with 0 missing, and the docs build produced 22 pages.
+
+Release run [48697635132](https://github.com/billy-enrizky/baton/actions/runs/48697635132)
+published v0.4.192 in 8 minutes 7 seconds and the release is immutable. Linux
+x86 took 3 minutes 57 seconds, Linux arm64 took 4 minutes 4 seconds, macOS x86
+took 6 minutes 52 seconds, macOS arm64 took 6 minutes 48 seconds, and Windows
+took 7 minutes 32 seconds. The tap commit is `1e44181`.
+
+The curl installer and Homebrew both report
+`baton 0.4.192 (b3c6c67657c7f73ec18bca6e4b4a45631d83cc42)`. Both installed
+binaries have SHA-256
+`7460840a028835866dc3d7463139e62febfcda3eb85ac53d847619274d26d84c`,
+and `brew test` passed.
+
+The installed `tab_scroll_probe.py` at `tab-scroll-probe-1796956369` scrolled a
+60-line thread to 30 lines above, switched to a short tab that started at the
+bottom, and returned in 7 ms with the same indicator. Its switches were 10 ms
+and 7 ms. The installed `tab_draft_probe.py` at `tab-draft-probe-1796956381`
+reached the worker in 8 ms, returned in 0 ms, and restored the draft. The
+installed `orchestrate_worker_probe.py` at `orchestrate-worker-probe-1796956430`
+kept Tab, Shift+Tab, and Alt at 5 ms or less, a tab click at 10 ms or less, and
+opened a live worker deep dive. The changed-build
+`tab-scroll-probe-1796954870` restored the indicator in 10 ms. The installed
+v0.4.191 binary failed the same probe at `tab-scroll-probe-1796954335` with
+`scroll_restored: false`, which proves the gap.
+
+Docs deployment `0ee77eea` serves the new sentence on the threads, keyboard,
+and orchestration pages under a cache-busted request.
+
 ## 2026-12-10 v0.4.191 release and installed verification
 
 Bare `/model` opened only the current harness's model list, so a user could not

@@ -37,6 +37,7 @@ pub enum AuditAction {
     TurnSubmit,
     ApprovalDecide,
     QuestionAnswer,
+    QuestionCancel,
     GitCommit,
     GitPush,
     GitPr,
@@ -81,6 +82,7 @@ impl AuditAction {
             AuditAction::TurnSubmit => "turn.submit",
             AuditAction::ApprovalDecide => "approval.decide",
             AuditAction::QuestionAnswer => "question.answer",
+            AuditAction::QuestionCancel => "question.cancel",
             AuditAction::GitCommit => "git.commit",
             AuditAction::GitPush => "git.push",
             AuditAction::GitPr => "git.pr",
@@ -142,7 +144,9 @@ impl AuditAction {
             AuditAction::TurnSubmit
             | AuditAction::ScheduleTrigger
             | AuditAction::LimitResume => OPERATE_SCOPE,
-            AuditAction::ApprovalDecide | AuditAction::QuestionAnswer => APPROVE_SCOPE,
+            AuditAction::ApprovalDecide
+            | AuditAction::QuestionAnswer
+            | AuditAction::QuestionCancel => APPROVE_SCOPE,
             AuditAction::GitCommit
             | AuditAction::GitPush
             | AuditAction::GitPr
@@ -236,6 +240,16 @@ pub fn grant_event(
 /// The prompt count and option labels an answer touches. Free-text answers are
 /// counted as custom and never written, so a secret typed by the user stays out
 /// of the durable log.
+/// Why a pending question was dropped. The cause is stored in the audit row's
+/// readable result column, because the payload itself is only digested.
+pub fn question_cancel_payload(request_id: &str, prompts: usize, cause: &str) -> Value {
+    serde_json::json!({
+        "request_id": request_id,
+        "prompts": prompts,
+        "cause": cause,
+    })
+}
+
 pub fn question_answer_payload(
     request_id: &str,
     questions: &[QuestionPrompt],
@@ -345,6 +359,16 @@ mod tests {
         );
         assert_eq!(payload["answers"][1]["custom"], true);
         assert!(!payload.to_string().contains("a secret"));
+    }
+
+    #[test]
+    fn question_cancel_payload_names_the_cause_and_stays_readable() {
+        let payload = question_cancel_payload("req-1", 2, "turnEnded");
+        assert_eq!(payload["request_id"], "req-1");
+        assert_eq!(payload["prompts"], 2);
+        assert_eq!(payload["cause"], "turnEnded");
+        assert_eq!(AuditAction::QuestionCancel.as_str(), "question.cancel");
+        assert_eq!(AuditAction::QuestionCancel.scope(), APPROVE_SCOPE);
     }
 
     #[test]

@@ -25,6 +25,11 @@ struct CodexRuntime {
     active_turn: AsyncMutex<Option<ActiveTurn>>,
     /// The initialize handshake runs once per process, not once per turn.
     initialized: AtomicBool,
+    /// The native thread this session runs on, set as soon as thread/start or
+    /// thread/resume answers. A question can arrive in the same read burst as
+    /// the turn/start response, before the active turn is registered, and it
+    /// still belongs to this thread rather than a child.
+    session_thread: AsyncMutex<Option<String>>,
 }
 
 /// Sends one JSON-RPC request and waits for its response. Free so the steer
@@ -277,10 +282,12 @@ async fn handle_user_input_request(runtime: &Arc<CodexRuntime>, id: Value, param
     );
     let source = {
         let active = runtime.active_turn.lock().await;
-        question_source(
-            params,
-            active.as_ref().map(|turn| turn.native_thread_id.as_str()),
-        )
+        let session = runtime.session_thread.lock().await;
+        let current = active
+            .as_ref()
+            .map(|turn| turn.native_thread_id.as_str())
+            .or(session.as_deref());
+        question_source(params, current)
     };
     let (respond, receiver) = oneshot::channel::<Vec<QuestionAnswer>>();
     {
@@ -455,6 +462,7 @@ impl CodexAdapter {
                 current_emit: AsyncMutex::new(None),
                 active_turn: AsyncMutex::new(None),
                 initialized: AtomicBool::new(false),
+                session_thread: AsyncMutex::new(None),
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
@@ -977,6 +985,10 @@ impl BatonAdapter for CodexAdapter {
             rollout_path: rollout_path.clone(),
         });
 
+        // Register the session thread before turn/start, so a question that
+        // arrives in the same burst as its response is not mistaken for a
+        // child thread.
+        *runtime.session_thread.lock().await = Some(thread_id.clone());
         let (approval_policy, sandbox_policy) = match input.permission_mode {
             PermissionMode::BypassPermissions => ("never".to_string(), json!({ "type": "dangerFullAccess" })),
             PermissionMode::Plan => ("on-request".to_string(), json!({ "type": "readOnly", "networkAccess": false })),

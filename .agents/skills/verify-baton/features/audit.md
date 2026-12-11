@@ -8,8 +8,8 @@ Each event carries:
 - environment: the installation id
 - target: what changed, such as a grant id, run id, request UUID, thread id, provider request id, commit sha, or pull request number
 - optional thread id
-- action: `grant.mint`, `grant.renew`, `grant.revoke`, `turn.submit`, `approval.decide`, `question.answer`, `git.commit`, `git.push`, `git.pr`, `git.review`, `git.merge`, `settings.write`, `orchestration.start_request`, `orchestration.start`, `orchestration.settle`, `memory.add`, `memory.remove`, `memory.clear`, `queue.delete`, `queue.clear`, or `thread.fork`
-- scope: `admin` for grants, MCP fork, and queue clear; `operate` for turn submission; `approve` for approval and question answers; `git` for repository actions; `settings` for global settings and memory writes; `orchestrate` for run start; `admin` for run settlement
+- action: `grant.mint`, `grant.renew`, `grant.revoke`, `turn.submit`, `approval.decide`, `question.answer`, `question.cancel`, `git.commit`, `git.push`, `git.pr`, `git.review`, `git.merge`, `settings.write`, `orchestration.start_request`, `orchestration.start`, `orchestration.settle`, `memory.add`, `memory.remove`, `memory.clear`, `queue.delete`, `queue.clear`, or `thread.fork`
+- scope: `admin` for grants, MCP fork, and queue clear; `operate` for turn submission; `approve` for approval answers and question answers or cancellations; `git` for repository actions; `settings` for global settings and memory writes; `orchestrate` for run start; `admin` for run settlement
 - confirmation: `host_terminal`, `local_cli`, `host_session`, or `stdio_spawner`
 - payload digest: SHA-256 of the canonical JSON payload, without the secret
 - result: `ok`, or `accepted` for an orchestration start request

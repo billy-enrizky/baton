@@ -36,8 +36,11 @@ and `brew test` passed.
 
 The installed `tab_scroll_probe.py` switched in 10, 7, and 7 ms with the scroll
 restored. The installed `tab_draft_probe.py` switched in 7 and 0 ms and
-restored the draft. The installed temporary End probe reported
-`back_to_live: true` with the same binary.
+restored the draft. The installed `orchestrate_worker_probe.py` at
+`orchestrate-worker-probe-1796958977` kept Tab at 5 ms, Shift+Tab at 10 ms, Alt
+at 5 ms, and a tab click at 10 ms, and opened a live worker deep dive. The
+installed temporary End probe reported `back_to_live: true` with the same
+binary.
 
 ## 2026-12-10 diff-aware test selection enforcement
 

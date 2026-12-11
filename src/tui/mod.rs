@@ -69149,6 +69149,26 @@ exit 1
     }
 
     #[test]
+    fn closing_a_pane_keeps_the_split_for_the_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, &format!("/pane open {second}"));
+        handle_command(&mut state, &store, &sender, "/pane wider");
+        assert_eq!(state.secondary_split, 55);
+
+        handle_command(&mut state, &store, &sender, "/pane close");
+        assert_eq!(state.secondary_tab, None);
+        assert_eq!(state.secondary_split, 55);
+
+        open_thread_by_id(&mut state, &store, &second);
+        open_thread_by_id(&mut state, &store, &first);
+        assert_eq!(state.secondary_split, 55, "the thread keeps its split");
+        assert_eq!(state.secondary_tab, None, "the pane stays closed");
+    }
+
+    #[test]
     fn each_thread_restores_its_own_pane_layout() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

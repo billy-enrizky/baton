@@ -2011,6 +2011,9 @@ struct OpenThreadTab {
     /// tab is a worker. The orchestrator, side chats, and ordinary threads
     /// leave it empty.
     worker_slot: Option<WorkerTabSlot>,
+    /// Lines above the bottom that this tab was scrolled to when it was left.
+    /// Restoring it keeps a reader's place across a Tab cycle.
+    scroll: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -2501,6 +2504,7 @@ pub fn run_tui(
     let open_tabs = vec![OpenThreadTab {
         thread: thread.clone(),
         worker_slot: None,
+        scroll: 0,
     }];
     let mut state = TuiState {
         bell_enabled,
@@ -6177,6 +6181,7 @@ fn remember_open_thread(state: &mut TuiState, thread: &ThreadRow) {
     state.open_tabs.push(OpenThreadTab {
         thread: thread.clone(),
         worker_slot,
+        scroll: 0,
     });
     order_worker_tabs(state);
 }
@@ -6509,9 +6514,11 @@ fn switch_open_tab(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, index: 
         focus_secondary_pane(state, store);
         return;
     }
+    // One read names the stored row and feeds the switch. A draft tab has no
+    // stored row and takes the draft path.
     let stored = store.lock().unwrap().get_thread(tab.id()).ok().flatten();
-    if stored.is_some() {
-        open_thread_by_id(state, store, tab.id());
+    if let Some(thread) = stored {
+        activate_thread(state, store, thread, false);
     } else {
         load_thread_state(state, store, tab.thread);
     }
@@ -6599,9 +6606,16 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.file_preview = None;
     state.file_preview_scroll_max.set(0);
     state.stash_pane_layout();
+    stash_active_tab_scroll(state);
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
+    let target_scroll = state
+        .open_tabs
+        .iter()
+        .find(|tab| tab.id() == thread.id)
+        .map(|tab| tab.scroll)
+        .unwrap_or(0);
     state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
     state.goal_paused = thread.goal_paused;
@@ -6620,7 +6634,7 @@ fn load_thread_state(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     let read_error = guard.mark_notifications_read(&thread.id).err();
     clear_diff_views(state);
     state.shell_output = None;
-    state.scroll_offset = 0;
+    state.scroll_offset = target_scroll;
     drop(guard);
     let branch_label = state
         .branch_label_cache
@@ -9944,10 +9958,6 @@ fn resolve_thread_reference(store: &Arc<Mutex<BatonStore>>, reference: &str) -> 
 }
 
 fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, thread_id: &str) {
-    state.file_preview = None;
-    state.file_preview_scroll_max.set(0);
-    let previous = state.thread.id.clone();
-    let previous_cwd = state.thread.cwd.clone();
     let found = {
         let guard = store.lock().unwrap();
         guard.get_thread(thread_id).ok().flatten().or_else(|| {
@@ -9962,13 +9972,48 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
         state.notice = Some(format!("no thread matches \"{thread_id}\""));
         return;
     };
+    activate_thread(state, store, thread, true);
+}
+
+/// Saves the active thread's scroll position on its tab before another
+/// thread takes the surface, so a later switch restores the reader's place.
+fn stash_active_tab_scroll(state: &mut TuiState) {
+    if let Some(tab) = state
+        .open_tabs
+        .iter_mut()
+        .find(|tab| tab.id() == state.thread.id)
+    {
+        tab.scroll = state.scroll_offset;
+    }
+}
+
+/// Makes a known row the active thread. A tab switch reads the row once and
+/// passes it here, so the id is not resolved twice. Only an explicit open,
+/// not a switch, clears an archive marker.
+fn activate_thread(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    thread: ThreadRow,
+    unarchive: bool,
+) {
+    state.file_preview = None;
+    state.file_preview_scroll_max.set(0);
+    let previous = state.thread.id.clone();
+    let previous_cwd = state.thread.cwd.clone();
     let swaps_pane = state.secondary_tab.as_deref() == Some(thread.id.as_str());
     if !swaps_pane {
         state.stash_pane_layout();
     }
+    stash_active_tab_scroll(state);
     state.stash_composer();
     state.save_run_state();
     remember_open_thread(state, &thread);
+    let target_scroll = state
+        .open_tabs
+        .iter()
+        .find(|tab| tab.id() == thread.id)
+        .map(|tab| tab.scroll)
+        .unwrap_or(0);
     state.permission_mode = state.capped_permission(thread.permission_mode);
     state.goal = thread.goal.clone();
     state.goal_paused = thread.goal_paused;
@@ -9976,7 +10021,8 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     state.thread.permission_mode = state.permission_mode;
     // Finish the archive write before taking the read guard. A lock taken in a
     // match or if-let scrutinee stays alive for the arm.
-    let unarchived = thread.archived_at.is_some()
+    let unarchived = unarchive
+        && thread.archived_at.is_some()
         && matches!(
             store.lock().unwrap().unarchive_thread(&thread.id),
             Ok(crate::store::ArchiveOutcome::Unarchived)
@@ -9992,7 +10038,7 @@ fn open_thread_by_id(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, threa
     let read_error = guard.mark_notifications_read(&thread.id).err();
     clear_diff_views(state);
     state.shell_output = None;
-    state.scroll_offset = 0;
+    state.scroll_offset = target_scroll;
     state.notice = Some(if unarchived {
         state.thread.archived_at = None;
         format!("opened {} | unarchived", thread.title)
@@ -36991,6 +37037,7 @@ mod tests {
         let open_tabs = vec![OpenThreadTab {
             thread: thread.clone(),
             worker_slot: None,
+            scroll: 0,
         }];
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
@@ -43012,6 +43059,7 @@ mod tests {
         state.open_tabs.push(OpenThreadTab {
             thread: second,
             worker_slot: None,
+            scroll: 0,
         });
         state.background_tasks = vec![background_task("bg-1", "Sign in", true)];
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
@@ -51196,6 +51244,7 @@ exit 1
         state.open_tabs.push(OpenThreadTab {
             thread: second.clone(),
             worker_slot: None,
+            scroll: 0,
         });
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/pane");
@@ -66887,6 +66936,41 @@ exit 1
     }
 
     #[test]
+    fn tab_switches_restore_each_threads_scroll_offset() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        state.scroll_offset = 12;
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.scroll_offset, 0);
+
+        state.scroll_offset = 5;
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.scroll_offset, 12, "the first tab keeps its place");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Tab));
+        assert_eq!(state.thread.id, second);
+        assert_eq!(state.scroll_offset, 5, "the second tab keeps its place");
+    }
+
+    #[test]
+    fn reopening_the_active_tab_keeps_its_scroll() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, _second) = two_thread_state(home.path(), &store);
+        state.scroll_offset = 7;
+
+        open_thread_by_id(&mut state, &store, &first);
+
+        assert_eq!(state.thread.id, first);
+        assert_eq!(state.scroll_offset, 7);
+    }
+
+    #[test]
     fn tab_with_a_plain_draft_switches_tabs_and_keeps_it() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -70000,6 +70084,7 @@ exit 1
         state.open_tabs.push(OpenThreadTab {
             thread: background.clone(),
             worker_slot: None,
+            scroll: 0,
         });
         let run = state
             .background_runs
@@ -70701,6 +70786,7 @@ exit 1
         state.open_tabs.push(OpenThreadTab {
             thread: source_b.clone(),
             worker_slot: None,
+            scroll: 0,
         });
         state.orchestration_source = Some(source_b.id.clone());
         let worker_b = store
@@ -71146,6 +71232,7 @@ exit 1
         state.open_tabs.push(OpenThreadTab {
             thread: worker_thread,
             worker_slot: None,
+            scroll: 0,
         });
         state.background_runs.insert(
             "worker-thread".to_string(),

@@ -909,10 +909,21 @@ struct OrchestrationPlannerView {
     started: std::time::Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlannerActivityKind {
+    /// A phase or the coordinator thread handle.
+    Note,
+    /// One tool call. Consecutive tools render as one collapsed summary.
+    Tool,
+    /// A coordinator chat message. This is the content a reader follows.
+    Message,
+}
+
 struct PlannerActivity {
     id: Option<String>,
     label: String,
     completed: bool,
+    kind: PlannerActivityKind,
 }
 
 fn push_planner_activity(
@@ -920,6 +931,7 @@ fn push_planner_activity(
     id: Option<String>,
     label: String,
     completed: bool,
+    kind: PlannerActivityKind,
 ) {
     if let Some(id) = id.as_deref() {
         if let Some(existing) = planner
@@ -929,6 +941,7 @@ fn push_planner_activity(
         {
             existing.label = label;
             existing.completed = completed;
+            existing.kind = kind;
             return;
         }
     }
@@ -936,8 +949,11 @@ fn push_planner_activity(
         id,
         label,
         completed,
+        kind,
     });
-    if planner.activity.len() > 6 {
+    // A burst of tools must not push the coordinator's own messages out of
+    // the live view. Four dozen entries still bound a long planning stretch.
+    if planner.activity.len() > 48 {
         planner.activity.remove(0);
     }
 }
@@ -1039,6 +1055,9 @@ struct TranscriptViewport {
     static_len: usize,
     live_plain: Vec<String>,
     worker_rows: Vec<WorkerRowHit>,
+    /// The live coordinator block, as absolute transcript lines. A click
+    /// anywhere in it toggles the tool detail.
+    planner_rows: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug)]
@@ -2191,6 +2210,9 @@ pub struct TuiState {
     monochrome: bool,
     /// Expands long diff cells in the transcript.
     expand_diffs: bool,
+    /// Expands the coordinator's tool calls in the live orchestration view.
+    /// Messages stay visible either way; only tool detail is collapsed.
+    expand_planner: bool,
     /// Live global key bindings; `keymap_error` names a config that fell back
     /// to the defaults.
     keymap: crate::keymap::Keymap,
@@ -2532,6 +2554,7 @@ pub fn run_tui(
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
         expand_diffs: false,
+        expand_planner: false,
         keymap,
         keymap_error,
         host_pressure: None,
@@ -3280,6 +3303,23 @@ fn handle_mouse_with_store(
                 return;
             }
             switch_open_tab(state, store, index);
+            return;
+        }
+        let planner_hit = transcript_line_at(state, mouse.column, mouse.row)
+            .and_then(|line| {
+                state.transcript_view.borrow().as_ref().and_then(|view| {
+                    view.planner_rows
+                        .map(|(start, end)| line >= start && line < end)
+                })
+            })
+            .unwrap_or(false);
+        if planner_hit {
+            state.expand_planner = !state.expand_planner;
+            state.notice = Some(if state.expand_planner {
+                "coordinator detail expanded".into()
+            } else {
+                "coordinator detail collapsed".into()
+            });
             return;
         }
         let worker_hit = transcript_line_at(state, mouse.column, mouse.row).and_then(|line| {
@@ -4291,7 +4331,13 @@ fn apply_orchestration_event(
             OrchestrationProgress::PlannerPhase { status } => {
                 if let Some(planner) = &mut state.orchestration_planner {
                     planner.status = status.clone();
-                    push_planner_activity(planner, None, status.clone(), true);
+                    push_planner_activity(
+                        planner,
+                        None,
+                        status.clone(),
+                        true,
+                        PlannerActivityKind::Note,
+                    );
                 }
                 state.notice = Some(format!("orchestrating: {status}"));
             }
@@ -4304,6 +4350,7 @@ fn apply_orchestration_event(
                         None,
                         format!("coordinator thread {short}"),
                         true,
+                        PlannerActivityKind::Note,
                     );
                 }
             }
@@ -4324,14 +4371,20 @@ fn apply_orchestration_event(
                             label.push_str(&format!(" (exit {code})"));
                         }
                     }
-                    push_planner_activity(planner, id, label, completed);
+                    push_planner_activity(planner, id, label, completed, PlannerActivityKind::Tool);
                 }
             }
             OrchestrationProgress::PlannerMessage { text } => {
                 if let Some(planner) = &mut state.orchestration_planner {
-                    if let Some(line) = text.lines().find(|line| !line.trim().is_empty()) {
-                        let summary: String = line.trim().chars().take(100).collect();
-                        push_planner_activity(planner, None, format!("says: {summary}"), true);
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        push_planner_activity(
+                            planner,
+                            None,
+                            text.to_string(),
+                            true,
+                            PlannerActivityKind::Message,
+                        );
                     }
                 }
             }
@@ -10801,11 +10854,15 @@ fn handle_key(
                 return;
             }
             Some("expand_diffs") if reports_closed => {
-                state.expand_diffs = !state.expand_diffs;
-                state.notice = Some(if state.expand_diffs {
-                    "long diffs expanded".into()
+                // One gesture expands everything long on screen: diff cells and
+                // the coordinator's tool calls. Press again to collapse both.
+                let expand = !(state.expand_diffs && state.expand_planner);
+                state.expand_diffs = expand;
+                state.expand_planner = expand;
+                state.notice = Some(if expand {
+                    "long output expanded".into()
                 } else {
-                    "long diffs collapsed".into()
+                    "long output collapsed".into()
                 });
                 return;
             }
@@ -24966,6 +25023,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::None => {}
         }
     }
+    frame.render_widget(ratatui::widgets::Clear, chunks[3]);
     if let Some(notice) = &state.notice {
         let paragraph = Paragraph::new(notice.clone())
             .style(Style::default().fg(COLORS.warning))
@@ -33869,6 +33927,9 @@ fn draw_file_preview(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
 }
 
 fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spinner_frame: usize) {
+    // Ratatui paints a buffer diff, so a shorter line leaves the old tail on
+    // screen. The transcript owns this rectangle and clears it every frame.
+    frame.render_widget(ratatui::widgets::Clear, area);
     if let Some(diff) = state
         .diff_output
         .as_ref()
@@ -33902,15 +33963,15 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         return;
     }
     let width = area.width as usize;
-    let banner = wrap_banner_lines(state.banner_lines(), width);
+    let full_banner = wrap_banner_lines(state.banner_lines(), width);
     if empty_state && area.height >= 12 {
         hide_transcript_view(state);
-        let banner_height = (banner.len() as u16).min(area.height);
+        let banner_height = (full_banner.len() as u16).min(area.height);
         let banner_area = Rect {
             height: banner_height,
             ..area
         };
-        frame.render_widget(Paragraph::new(banner.clone()), banner_area);
+        frame.render_widget(Paragraph::new(full_banner.clone()), banner_area);
         let remaining = Rect {
             y: area.y + banner_height,
             height: area.height.saturating_sub(banner_height),
@@ -33940,6 +34001,64 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         return;
     }
 
+    // A worker tab pins the compact header, so the brand, harness, folder, and
+    // permissions stay visible while the worker transcript scrolls. The
+    // scrolling banner copy sits above the viewport and is not repeated.
+    let worker_tab = state
+        .open_tabs
+        .iter()
+        .find(|tab| tab.id() == state.thread.id)
+        .is_some_and(|tab| tab.worker_slot.is_some());
+    // The pinned header replaces the scrolling banner on a worker tab, so the
+    // handoff prompt starts right under it instead of losing its first rows.
+    let banner = if worker_tab {
+        Vec::new()
+    } else {
+        full_banner.clone()
+    };
+    let area = if worker_tab && area.height >= 12 {
+        let pinned_height = (full_banner.len() as u16)
+            .min(5)
+            .min(area.height.saturating_sub(6));
+        if pinned_height == 0 {
+            area
+        } else {
+            let pinned_area = Rect {
+                height: pinned_height,
+                ..area
+            };
+            frame.render_widget(
+                Paragraph::new(
+                    full_banner
+                        .iter()
+                        .take(pinned_height as usize)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
+                pinned_area,
+            );
+            let rule = Rect {
+                y: area.y + pinned_height,
+                height: 1,
+                ..area
+            };
+            frame.render_widget(
+                Paragraph::new(Line::styled(
+                    "─".repeat(area.width as usize),
+                    Style::default().fg(COLORS.border),
+                )),
+                rule,
+            );
+            Rect {
+                y: area.y + pinned_height + 1,
+                height: area.height.saturating_sub(pinned_height + 1),
+                ..area
+            }
+        }
+    } else {
+        area
+    };
+
     // Pre-wrap all text at the actual terminal width so line counts are exact.
     // The banner and stored history live in one cache, so a streaming frame
     // renders only the live suffix and clones only the visible rows.
@@ -33967,6 +34086,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     // transcript itself rather than a separate panel above the composer.
     let mut live: Vec<Line<'static>> = Vec::new();
     let mut worker_line_hits: Vec<(usize, usize, String)> = Vec::new();
+    let mut planner_live_range: Option<(usize, usize)> = None;
     if state.running
         && !state.provider_finished
         && state.tool_lines.is_empty()
@@ -34055,7 +34175,9 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             width,
         ));
     }
-    if state.orchestration_pending {
+    // The run overview belongs to the coordinator. A worker tab shows only
+    // that worker's own prompt and activity, so the pane stays about one job.
+    if state.orchestration_pending && !worker_tab {
         live.push(Line::from(vec![
             Span::styled(spinner, Style::default().fg(COLORS.secondary)),
             Span::raw(" "),
@@ -34090,24 +34212,85 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 width.max(1),
                 4,
             ));
-            for activity in &planner.activity {
-                let (marker, color) = if activity.id.is_none() {
-                    ("·", COLORS.secondary)
-                } else if activity.completed {
-                    ("✓", COLORS.success)
-                } else {
-                    (spinner, COLORS.accent)
-                };
-                live.extend(markdown::wrap_spans_with_indent(
-                    vec![
-                        Span::raw("      "),
-                        Span::styled(marker, Style::default().fg(color)),
-                        Span::raw(" "),
-                        Span::styled(activity.label.clone(), Style::default().fg(color)),
-                    ],
-                    width.max(1),
-                    8,
-                ));
+            let planner_start = live.len();
+            let mut index = 0;
+            while index < planner.activity.len() {
+                match planner.activity[index].kind {
+                    PlannerActivityKind::Message => {
+                        let text = planner.activity[index].label.clone();
+                        index += 1;
+                        live.extend(markdown::wrap_spans_with_indent(
+                            vec![
+                                Span::raw("      "),
+                                Span::styled("•", Style::default().fg(COLORS.secondary)),
+                                Span::raw(" "),
+                                Span::styled(text, Style::default().fg(COLORS.text)),
+                            ],
+                            width.max(1),
+                            8,
+                        ));
+                    }
+                    PlannerActivityKind::Tool => {
+                        let start = index;
+                        while index < planner.activity.len()
+                            && planner.activity[index].kind == PlannerActivityKind::Tool
+                        {
+                            index += 1;
+                        }
+                        let tools = &planner.activity[start..index];
+                        if state.expand_planner {
+                            for activity in tools {
+                                let (marker, color) = if activity.completed {
+                                    ("✓", COLORS.success)
+                                } else {
+                                    (spinner, COLORS.accent)
+                                };
+                                live.extend(markdown::wrap_spans_with_indent(
+                                    vec![
+                                        Span::raw("      "),
+                                        Span::styled(marker, Style::default().fg(color)),
+                                        Span::raw(" "),
+                                        Span::styled(
+                                            activity.label.clone(),
+                                            Style::default().fg(COLORS.secondary),
+                                        ),
+                                    ],
+                                    width.max(1),
+                                    8,
+                                ));
+                            }
+                            live.push(Line::styled(
+                                "      ctrl+t collapse",
+                                Style::default().fg(COLORS.muted),
+                            ));
+                        } else {
+                            let all_shell = tools
+                                .iter()
+                                .all(|activity| activity.label.starts_with("shell"));
+                            let noun = match (all_shell, tools.len()) {
+                                (true, 1) => "shell command",
+                                (true, _) => "shell commands",
+                                (false, 1) => "tool call",
+                                (false, _) => "tool calls",
+                            };
+                            live.push(Line::styled(
+                                format!("      Ran {} {} · ctrl+t expand", tools.len(), noun),
+                                Style::default().fg(COLORS.muted),
+                            ));
+                        }
+                    }
+                    PlannerActivityKind::Note => {
+                        let label = planner.activity[index].label.clone();
+                        index += 1;
+                        live.push(Line::styled(
+                            format!("      · {label}"),
+                            Style::default().fg(COLORS.secondary),
+                        ));
+                    }
+                }
+            }
+            if live.len() > planner_start {
+                planner_live_range = Some((planner_start, live.len()));
             }
         }
         for worker in &state.orchestration_workers {
@@ -34152,17 +34335,6 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                 width.max(1),
                 4,
             ));
-            for activity in &worker.activity {
-                live.extend(markdown::wrap_spans_with_indent(
-                    vec![
-                        Span::raw("      "),
-                        Span::styled("- ", Style::default().fg(COLORS.muted)),
-                        Span::styled(activity.clone(), Style::default().fg(COLORS.muted)),
-                    ],
-                    width.max(1),
-                    8,
-                ));
-            }
             if let Some(thread_id) = &worker.thread_id {
                 worker_line_hits.push((row_start, live.len(), thread_id.clone()));
             }
@@ -34285,6 +34457,8 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
             thread_id,
         })
         .collect();
+    let planner_rows =
+        planner_live_range.map(|(start, end)| (static_len + start, static_len + end));
     *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
         area,
         content_top: if scroll_offset > 0 {
@@ -34299,6 +34473,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         static_len,
         live_plain,
         worker_rows,
+        planner_rows,
     });
 
     let render_lines = if scroll_offset > 0 {
@@ -35619,6 +35794,8 @@ fn draw_composer(
     meta_lines: &[Line<'static>],
     hint_lines: &[Line<'static>],
 ) {
+    // A shorter composer must not leave the previous frame's hint behind.
+    frame.render_widget(ratatui::widgets::Clear, area);
     let mut rows: Vec<Line> = Vec::new();
     let shell_mode = shell_mode_input(&state.input);
     if !suggestions.is_empty() {
@@ -35837,6 +36014,7 @@ fn draw_tabs(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    frame.render_widget(ratatui::widgets::Clear, area);
     let total = state.open_tabs.len();
     if total == 0 {
         return;
@@ -36365,6 +36543,7 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         ),
     ]);
 
+    frame.render_widget(ratatui::widgets::Clear, area);
     let chunks =
         Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
     frame.render_widget(Paragraph::new(left), chunks[0]);
@@ -37199,6 +37378,31 @@ mod tests {
     }
 
     #[test]
+    fn the_composer_repaints_the_meta_row_when_the_hint_goes_away() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.notice = Some("orchestration completed".to_string());
+        state.running = true;
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal.draw(|frame| draw(frame, &state, 0)).unwrap();
+        let running_screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(
+            running_screen.contains("enter steers the live turn"),
+            "{running_screen}"
+        );
+        state.running = false;
+        state.provider_finished = true;
+        terminal.draw(|frame| draw(frame, &state, 0)).unwrap();
+        let done_screen = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(
+            !done_screen.contains("enter steers the live turn"),
+            "the stale hint row must be repainted: {done_screen}"
+        );
+        assert!(done_screen.contains(" | mode "), "{done_screen}");
+    }
+
+    #[test]
     fn display_path_only_shortens_a_home_prefix() {
         assert_eq!(
             display_path("/Users/billy/project", "/Users/billy"),
@@ -37512,6 +37716,7 @@ mod tests {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
             monochrome: false,
             expand_diffs: false,
+            expand_planner: false,
             keymap: Default::default(),
             keymap_error: None,
             host_pressure: None,
@@ -42456,6 +42661,7 @@ mod tests {
             static_len: 2,
             live_plain: Vec::new(),
             worker_rows: Vec::new(),
+            planner_rows: None,
         });
         state.transcript_selection.set(Some((
             TranscriptPoint { line: 0, column: 2 },
@@ -72133,7 +72339,10 @@ exit 1
         );
         let running = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(running.contains("planner attempt 1"), "{running}");
-        assert!(running.contains("shell rg planner"), "{running}");
+        assert!(
+            running.contains("Ran 1 shell command · ctrl+t expand"),
+            "{running}"
+        );
         apply_orchestration_event(
             &mut state,
             &store,
@@ -72165,6 +72374,7 @@ exit 1
                 id: Some("tool-1".into()),
                 label: "shell rg planner".into(),
                 completed: false,
+                kind: PlannerActivityKind::Tool,
             }],
             started: std::time::Instant::now(),
         });
@@ -72174,9 +72384,151 @@ exit 1
             "{text}"
         );
         assert!(
-            text.contains("shell rg planner"),
-            "the planner tool row must render: {text}"
+            text.contains("Ran 1 shell command · ctrl+t expand"),
+            "a tool run is one collapsed row: {text}"
         );
+        assert!(!text.contains("shell rg planner"), "{text}");
+        state.expand_planner = true;
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("shell rg planner"),
+            "the expanded planner tool row must render: {text}"
+        );
+        assert!(text.contains("ctrl+t collapse"), "{text}");
+    }
+
+    #[test]
+    fn planner_messages_interleave_with_collapsed_tool_runs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "gpt-test".into(),
+            status: "planning".into(),
+            thread_id: None,
+            activity: vec![
+                PlannerActivity {
+                    id: None,
+                    label: "Reading the repository".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Message,
+                },
+                PlannerActivity {
+                    id: Some("t1".into()),
+                    label: "shell rg planner".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Tool,
+                },
+                PlannerActivity {
+                    id: Some("t2".into()),
+                    label: "shell sed -n '1,40p' README.md".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Tool,
+                },
+                PlannerActivity {
+                    id: None,
+                    label: "Now the plan".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Message,
+                },
+            ],
+            started: std::time::Instant::now(),
+        });
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Reading the repository"), "{text}");
+        assert!(text.contains("Now the plan"), "{text}");
+        assert!(
+            text.contains("Ran 2 shell commands · ctrl+t expand"),
+            "{text}"
+        );
+        assert!(!text.contains("rg planner"), "{text}");
+        assert!(!text.contains("sed -n"), "{text}");
+        state.expand_planner = true;
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("rg planner"), "{text}");
+        assert!(text.contains("sed -n '1,40p' README.md"), "{text}");
+        assert!(text.contains("ctrl+t collapse"), "{text}");
+    }
+
+    #[test]
+    fn planner_message_keeps_the_whole_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "gpt-test".into(),
+            status: "planning".into(),
+            thread_id: None,
+            activity: Vec::new(),
+            started: std::time::Instant::now(),
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Progress(OrchestrationProgress::PlannerMessage {
+                text: "First line of the coordinator note\nSecond line with detail".into(),
+            }),
+        );
+        let planner = state.orchestration_planner.as_ref().unwrap();
+        assert_eq!(planner.activity.len(), 1);
+        assert_eq!(planner.activity[0].kind, PlannerActivityKind::Message);
+        assert_eq!(
+            planner.activity[0].label,
+            "First line of the coordinator note\nSecond line with detail"
+        );
+    }
+
+    #[test]
+    fn ctrl_t_expands_the_live_planner_and_the_block_is_clickable() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "gpt-test".into(),
+            status: "planning".into(),
+            thread_id: None,
+            activity: vec![PlannerActivity {
+                id: Some("tool-1".into()),
+                label: "shell rg planner".into(),
+                completed: false,
+                kind: PlannerActivityKind::Tool,
+            }],
+            started: std::time::Instant::now(),
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let _ = render_state(&state, 120, 30);
+        assert!(
+            state
+                .transcript_view
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .planner_rows
+                .is_some(),
+            "the live coordinator block records its click range"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        assert!(state.expand_planner);
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("shell rg planner"), "{text}");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        assert!(!state.expand_planner);
     }
 
     #[test]
@@ -72223,6 +72575,7 @@ exit 1
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.orchestration_pending = true;
+        state.expand_planner = true;
         state.orchestration_planner = Some(OrchestrationPlannerView {
             provider: ProviderId::Codex.into(),
             model: "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017-PLANNER_MODEL_TAIL".to_string(),
@@ -72233,6 +72586,7 @@ exit 1
                 label: "shell a very long planner command that keeps going PLANNER_ACTIVITY_TAIL"
                     .to_string(),
                 completed: false,
+                kind: PlannerActivityKind::Tool,
             }],
             started: std::time::Instant::now(),
         });
@@ -72273,7 +72627,6 @@ exit 1
             "WORKER_TITLE_TAIL",
             "WORKER_MODEL_TAIL",
             "WORKER_ERROR_TAIL",
-            "WORKER_ACTIVITY_TAIL",
         ] {
             assert!(text.contains(tail), "missing wrapped tail {tail}: {text}");
         }

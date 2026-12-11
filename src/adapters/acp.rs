@@ -1,10 +1,12 @@
 use anyhow::Result;
 use async_trait::async_trait;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
@@ -43,6 +45,12 @@ struct WarmSession {
 }
 
 const ACP_CLIENT_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+const ANTIGRAVITY_SETTLE_GRACE: Duration = Duration::from_secs(10);
+const ANTIGRAVITY_STEP_MAX_BYTES: i64 = 1024 * 1024;
+const ANTIGRAVITY_PLANNER_RESPONSE: i64 = 15;
+const ANTIGRAVITY_PLANNER_STEP_FIELD: u64 = 20;
+const ANTIGRAVITY_PLANNER_TOOL_CALL_FIELD: u64 = 7;
+const ANTIGRAVITY_STEP_DONE: i64 = 3;
 
 pub type HalvesSpawner = Arc<dyn Fn(&[(String, String)]) -> Result<TransportHalves> + Send + Sync>;
 
@@ -84,6 +92,10 @@ pub struct AcpAdapter {
     session_modes: Mutex<HashMap<String, String>>,
     /// Antigravity reads account quota through a separate CLI subcommand.
     antigravity_usage: Option<crate::antigravity_usage::AntigravityUsageProbe>,
+    /// Antigravity writes each turn to a native SQLite trajectory under this profile.
+    antigravity_profile: Option<PathBuf>,
+    /// How long a silent prompt may stay open after a reply-closing usage update.
+    antigravity_settle_grace: Duration,
     /// Grok reads plan usage from the CLI billing proxy with its stored login.
     grok_usage: Option<crate::grok_usage::GrokUsageProbe>,
     /// Cursor reads plan usage from its dashboard summary.
@@ -1115,6 +1127,159 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
     None
 }
 
+fn antigravity_session_database(profile: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(
+        profile
+            .join("antigravity-acp")
+            .join("conversations")
+            .join(format!("{session_id}.db")),
+    )
+}
+
+fn antigravity_open_session_database(profile: &Path, session_id: &str) -> Option<Connection> {
+    let path = antigravity_session_database(profile, session_id)?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let database = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = database.busy_timeout(Duration::from_millis(100));
+    Some(database)
+}
+
+/// The last trajectory step before a prompt. A session whose database does not
+/// exist yet starts at -1, so its first turn can still prove a new final step.
+fn antigravity_session_baseline(profile: &Path, session_id: &str) -> Option<i64> {
+    let path = antigravity_session_database(profile, session_id)?;
+    if !path.exists() {
+        return Some(-1);
+    }
+    let database = antigravity_open_session_database(profile, session_id)?;
+    database
+        .query_row("SELECT COALESCE(MAX(idx), -1) FROM steps", [], |row| {
+            row.get(0)
+        })
+        .optional()
+        .ok()
+        .flatten()
+}
+
+/// Length-delimited protobuf fields only. Trajectory payloads are native
+/// protobuf, so a malformed or unknown wire shape never counts as proof.
+fn antigravity_proto_varint(bytes: &[u8], offset: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in 0..10 {
+        let byte = *bytes.get(*offset)?;
+        *offset += 1;
+        value |= u64::from(byte & 0x7f) << (shift * 7);
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn antigravity_proto_fields(bytes: &[u8]) -> Option<Vec<(u64, &[u8])>> {
+    let mut fields = Vec::new();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let key = antigravity_proto_varint(bytes, &mut offset)?;
+        match key % 8 {
+            0 => {
+                antigravity_proto_varint(bytes, &mut offset)?;
+            }
+            1 => offset = offset.checked_add(8)?,
+            5 => offset = offset.checked_add(4)?,
+            2 => {
+                let length = usize::try_from(antigravity_proto_varint(bytes, &mut offset)?).ok()?;
+                let end = offset.checked_add(length)?;
+                fields.push((key / 8, bytes.get(offset..end)?));
+                offset = end;
+            }
+            _ => return None,
+        }
+        if offset > bytes.len() {
+            return None;
+        }
+    }
+    Some(fields)
+}
+
+fn antigravity_proto_messages(bytes: &[u8], field: u64) -> Option<Vec<&[u8]>> {
+    Some(
+        antigravity_proto_fields(bytes)?
+            .into_iter()
+            .filter_map(|(number, value)| (number == field).then_some(value))
+            .collect(),
+    )
+}
+
+fn antigravity_planner_has_tool_calls(payload: &[u8]) -> Option<bool> {
+    let planner = antigravity_proto_messages(payload, ANTIGRAVITY_PLANNER_STEP_FIELD)?
+        .into_iter()
+        .next()?;
+    let calls = antigravity_proto_messages(planner, ANTIGRAVITY_PLANNER_TOOL_CALL_FIELD)?;
+    Some(!calls.is_empty())
+}
+
+/// A silent Antigravity prompt is finished only when its own native trajectory
+/// gained a done planner response with no tool calls after the prompt started.
+fn antigravity_turn_finished(profile: &Path, session_id: &str, baseline: i64) -> bool {
+    let Some(database) = antigravity_open_session_database(profile, session_id) else {
+        return false;
+    };
+    let row: Option<(i64, i64, i64, Vec<u8>)> = database
+        .query_row(
+            "SELECT step_type, status, step_format,
+                    CASE WHEN length(step_payload) <= ?1 THEN step_payload ELSE x'' END
+             FROM steps WHERE idx > ?2 ORDER BY idx DESC LIMIT 1",
+            rusqlite::params![ANTIGRAVITY_STEP_MAX_BYTES, baseline],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((step_type, status, step_format, payload)) = row else {
+        return false;
+    };
+    step_type == ANTIGRAVITY_PLANNER_RESPONSE
+        && status == ANTIGRAVITY_STEP_DONE
+        && step_format == 0
+        && antigravity_planner_has_tool_calls(&payload) == Some(false)
+}
+
+/// Output that keeps a prompt open. Metadata and usage updates do not count.
+fn acp_turn_activity(variant: &str) -> bool {
+    matches!(
+        variant,
+        "agent_message"
+            | "agent_message_chunk"
+            | "agent_thought"
+            | "agent_thought_chunk"
+            | "tool_call"
+            | "tool_call_update"
+            | "tool_call_content_chunk"
+            | "terminal_output_chunk"
+            | "terminal_update"
+            | "plan"
+            | "plan_update"
+            | "plan_removed"
+            | "compaction_update"
+            | "compaction_summary_chunk"
+    )
+}
+
 fn handle_session_update(
     update: &Value,
     provider: &crate::types::ProviderKey,
@@ -1259,6 +1424,8 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
+            antigravity_profile: None,
+            antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
             grok_usage: None,
             cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
@@ -1274,8 +1441,9 @@ impl AcpAdapter {
     ) -> Self {
         let mut adapter = Self::new(ProviderId::Antigravity, spawner);
         adapter.antigravity_usage = Some(
-            crate::antigravity_usage::AntigravityUsageProbe::new(command, profile_dir),
+            crate::antigravity_usage::AntigravityUsageProbe::new(command, profile_dir.clone()),
         );
+        adapter.antigravity_profile = Some(profile_dir);
         adapter
     }
 
@@ -1307,6 +1475,8 @@ impl AcpAdapter {
             auth_signature: Arc::new(Mutex::new(None)),
             session_modes: Mutex::new(HashMap::new()),
             antigravity_usage: None,
+            antigravity_profile: None,
+            antigravity_settle_grace: ANTIGRAVITY_SETTLE_GRACE,
             grok_usage: None,
             cursor_usage: None,
             lifecycle: AdapterLifecycle::new(),
@@ -1754,6 +1924,10 @@ impl BatonAdapter for AcpAdapter {
             return Ok(());
         }
 
+        let antigravity_baseline = self
+            .antigravity_profile
+            .as_ref()
+            .and_then(|profile| antigravity_session_baseline(profile, &session_id));
         let prompt_params = json!({
             "sessionId": session_id,
             "prompt": prompt_content
@@ -1777,6 +1951,9 @@ impl BatonAdapter for AcpAdapter {
         // reason. A `cancelled` reason is an interrupted turn, not a completed
         // one, and must reach the UI as an interruption.
         let mut stop_reason: Option<String> = None;
+        let mut reply_open = false;
+        let mut settle_deadline: Option<tokio::time::Instant> = None;
+        let mut silent_recovered = false;
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -1793,6 +1970,17 @@ impl BatonAdapter for AcpAdapter {
                     }
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                    if acp_turn_activity(variant) {
+                        reply_open = true;
+                        settle_deadline = None;
+                    } else if variant == "usage_update" {
+                        if reply_open && antigravity_baseline.is_some() {
+                            settle_deadline = Some(
+                                tokio::time::Instant::now() + self.antigravity_settle_grace,
+                            );
+                        }
+                        reply_open = false;
+                    }
                     if variant == "current_mode_update" {
                         remember_mode(
                             &self.session_modes,
@@ -1812,9 +2000,34 @@ impl BatonAdapter for AcpAdapter {
                                 }
                                 break Ok(());
                             }
+                            reply_open = true;
+                            settle_deadline = None;
                         }
                         _ => {
                             handle_session_update(&update, &self.key, &emit, &mut final_text)
+                        }
+                    }
+                }
+                _ = async {
+                    if let Some(deadline) = settle_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if settle_deadline.is_some() => {
+                    settle_deadline = None;
+                    if let (Some(profile), Some(baseline)) =
+                        (self.antigravity_profile.clone(), antigravity_baseline)
+                    {
+                        let session_id = session_id.clone();
+                        let finished = tokio::task::spawn_blocking(move || {
+                            antigravity_turn_finished(&profile, &session_id, baseline)
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if finished {
+                            silent_recovered = true;
+                            break Ok(());
                         }
                     }
                 }
@@ -1879,6 +2092,11 @@ impl BatonAdapter for AcpAdapter {
         self.notification_receiver = Some(receiver);
         *runtime.current_emit.lock().await = None;
         *runtime.active_session.lock().await = None;
+        if silent_recovered {
+            fail_runtime(&runtime, "acp runtime retired after a silent turn");
+            let mut writer = runtime.writer.lock().await;
+            let _ = writer.shutdown().await;
+        }
 
         match result {
             Ok(()) => {
@@ -1956,8 +2174,313 @@ mod tests {
         question_answers_or_cancel, read_acp_client_text_file, xai_question_prompts,
         xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
-    use crate::types::{ApprovalDecision, QuestionAnswer, QuestionOption, QuestionPrompt};
+    use crate::adapters::BatonAdapter;
+    use crate::types::{
+        ApprovalDecision, PermissionMode, QuestionAnswer, QuestionOption, QuestionPrompt,
+    };
     use serde_json::json;
+    use std::path::Path;
+    use std::time::Duration;
+
+    async fn send_fake(write: &mut tokio::io::DuplexStream, value: serde_json::Value) {
+        use tokio::io::AsyncWriteExt;
+        let mut line = serde_json::to_string(&value).unwrap();
+        line.push('\n');
+        write.write_all(line.as_bytes()).await.unwrap();
+        write.flush().await.unwrap();
+    }
+
+    async fn fake_antigravity_silent_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+        database: std::path::PathBuf,
+        write_final: bool,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: serde_json::Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "silent-session" }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    if write_final {
+                        let connection = rusqlite::Connection::open(&database).unwrap();
+                        connection
+                            .execute(
+                                "INSERT INTO steps (idx, step_type, status, step_format, step_payload)
+                                 VALUES (1, 15, 3, 0, ?1)",
+                                rusqlite::params![vec![0xA2u8, 0x01, 0x00]],
+                            )
+                            .unwrap();
+                    }
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "silent-session",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "silent done" }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "silent-session",
+                                "update": { "sessionUpdate": "usage_update", "used": 9000, "size": 1048576 }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn antigravity_trajectory(database: &Path) -> rusqlite::Connection {
+        let connection = rusqlite::Connection::open(database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE steps (
+                    idx INTEGER PRIMARY KEY,
+                    step_type INTEGER NOT NULL,
+                    status INTEGER NOT NULL,
+                    step_format INTEGER NOT NULL,
+                    step_payload BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_format, step_payload)
+                 VALUES (0, 14, 3, 0, x'')",
+                [],
+            )
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn antigravity_planner_proof_requires_a_new_final_step_without_tool_calls() {
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("profile");
+        let conversations = profile.join("antigravity-acp").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let database = conversations.join("silent-session.db");
+        let connection = antigravity_trajectory(&database);
+        assert!(!super::antigravity_turn_finished(
+            &profile,
+            "silent-session",
+            0
+        ));
+        connection
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_format, step_payload)
+                 VALUES (1, 15, 3, 0, ?1)",
+                rusqlite::params![vec![0xA2u8, 0x01, 0x02, 0x3A, 0x00]],
+            )
+            .unwrap();
+        assert!(
+            !super::antigravity_turn_finished(&profile, "silent-session", 0),
+            "a planner response with tool calls is not final"
+        );
+        assert!(
+            !super::antigravity_turn_finished(&profile, "silent-session", 1),
+            "a final step before the prompt baseline is not proof"
+        );
+        connection
+            .execute(
+                "INSERT INTO steps (idx, step_type, status, step_format, step_payload)
+                 VALUES (2, 15, 3, 0, ?1)",
+                rusqlite::params![vec![0xA2u8, 0x01, 0x00]],
+            )
+            .unwrap();
+        assert!(super::antigravity_turn_finished(
+            &profile,
+            "silent-session",
+            1
+        ));
+        assert!(!super::antigravity_turn_finished(
+            &profile,
+            "../silent-session",
+            0
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_antigravity_turn_finishes_from_its_native_trajectory_and_recycles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("gemini");
+        let conversations = profile.join("antigravity-acp").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let database = conversations.join("silent-session.db");
+        antigravity_trajectory(&database);
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_for = spawns.clone();
+        let database_for = database.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_antigravity_silent_agent(
+                server_read,
+                server_write,
+                database_for.clone(),
+                true,
+            ));
+            Ok(halves)
+        });
+        let mut adapter =
+            AcpAdapter::new_antigravity(spawner, std::path::PathBuf::from("agy"), profile.clone());
+        adapter.antigravity_settle_grace = Duration::from_millis(50);
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "gemini".into(),
+                    effort: None,
+                    prompt: "hello".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("a silent turn with native proof returns instead of hanging")
+        .expect("the recovered turn completes");
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::TextDelta { text } if text == "silent done"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::ContextUsed { tokens: 9000 })),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+        let runtime = adapter.runtime.lock().await.clone().unwrap();
+        assert!(!runtime.alive.load(Ordering::Acquire));
+        adapter.ensure_runtime(&[]).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_antigravity_turn_without_native_proof_stays_open() {
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let profile = root.path().join("gemini");
+        let conversations = profile.join("antigravity-acp").join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let database = conversations.join("silent-session.db");
+        antigravity_trajectory(&database);
+        let database_for = database.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_antigravity_silent_agent(
+                server_read,
+                server_write,
+                database_for.clone(),
+                false,
+            ));
+            Ok(halves)
+        });
+        let mut adapter =
+            AcpAdapter::new_antigravity(spawner, std::path::PathBuf::from("agy"), profile);
+        adapter.antigravity_settle_grace = Duration::from_millis(50);
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let turn = tokio::time::timeout(
+            Duration::from_millis(300),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "gemini".into(),
+                    effort: None,
+                    prompt: "hello".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await;
+        assert!(
+            turn.is_err(),
+            "usage_update alone must not complete a turn without native proof"
+        );
+        adapter.dispose().await.unwrap();
+    }
 
     #[test]
     fn prompt_content_keeps_text_and_base64_images() {

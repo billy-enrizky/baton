@@ -70098,6 +70098,40 @@ exit 1
     }
 
     #[test]
+    fn a_worker_tab_pins_every_header_field_at_eighty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Single;
+        state.thread.cwd =
+            "/Users/someone/a/very/long/working/directory/with/a/deep/task/folder".into();
+        state.thread.title = "a worker title that runs past the narrow strip".into();
+        state.open_tabs[0].worker_slot = Some(WorkerTabSlot {
+            generation: 0,
+            source: state.thread.id.clone(),
+            index: 1,
+        });
+        state.history.push(crate::store::MessageRow {
+            id: 1,
+            thread_id: state.thread.id.clone(),
+            role: "user".into(),
+            text: "You are a worker in an isolated git worktree.".into(),
+            created_at: "2026-12-11T12:00:00.000Z".into(),
+            turn: 1,
+            provider: None,
+            model: None,
+        });
+        let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
+        assert!(text.contains(">_ baton v"), "{text}");
+        assert!(text.contains("single |"), "{text}");
+        assert!(text.contains("permissions:"), "{text}");
+        assert!(
+            text.contains("You are a worker in an isolated git worktree."),
+            "the handoff prompt opens the transcript: {text}"
+        );
+    }
+
+    #[test]
     fn compact_banner_keeps_every_field_on_one_row_in_narrow_widths() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

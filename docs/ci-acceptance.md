@@ -4,6 +4,31 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.212 release and the worker-tab task root
+
+A worker tab stores the coordinator that opened it, but `/tab close` used only
+the tab position, so closing a worker with several tabs open could land on
+another worker. `close_active_tab` now reads the worker source before the tab is
+removed and switches to that tab when it is still open; an ordinary tab and a
+closed source keep the positional neighbor rule. The tag is `c44455ae`, release
+run [48876605738](https://github.com/billy-enrizky/baton/actions/runs/48876605738)
+published in 7 minutes 44 seconds, and the tap commit is `72a2660`. Job times:
+x86_64 Linux 3 minutes 57 seconds, aarch64 Linux 4 minutes 6 seconds, Windows 5
+minutes 52 seconds, x86_64 macOS 6 minutes 19 seconds, aarch64 macOS 7 minutes
+4 seconds, publish 25 seconds.
+
+Curl and Homebrew both report `baton 0.4.212 (c44455ae...)` with SHA-256
+`978e15c8dbe398907591d2950b238c196fd9f585029449460f47e5a5f62ae749` for the
+aarch64 macOS archive, and `brew test` passed. The installed tabs probe passed
+at `tabs-probe-1797024098` with `provenance_match: true` and exit 0, and the
+installed worker probe kept `pinned_header_seen`, `worker_goals_ok`,
+`live_replaced`, and `final_visible` true.
+
+`closing_a_worker_tab_returns_to_the_coordinator_task_root` covers three tabs
+with the active worker naming the first tab as its source. The
+thread-tabs-state gate passed 4,049 distinct states with all seven mutants
+failing, and the TUI suite passed 938 tests.
+
 ## 2026-12-11 v0.4.211 release, the Codex catalog default, and the settled coordinator trail
 
 v0.4.210 shipped the settled coordinator trail. `flush_planner_activity` stores

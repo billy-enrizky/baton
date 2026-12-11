@@ -646,9 +646,6 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
-          # The CI test profile does not need debug info. The smaller binary
-          # compiles and links faster, and assertion messages keep their text.
-          export CARGO_PROFILE_TEST_DEBUG=0
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'

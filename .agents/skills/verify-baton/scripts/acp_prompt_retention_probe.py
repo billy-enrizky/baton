@@ -108,8 +108,10 @@ for line in sys.stdin:
             },
         })
         closed = read_response("closed-read")
-        with open(result_path, "w", encoding="utf-8") as handle:
+        temporary_path = result_path + ".tmp"
+        with open(temporary_path, "w", encoding="utf-8") as handle:
             json.dump({"late": late, "closed": closed}, handle)
+        os.replace(temporary_path, result_path)
 '''
 
 

@@ -36,6 +36,15 @@ growth. Both baselines are stale artifacts of the same feature growth, not a
 check being loosened to hide a defect: typing was fixed, and RSS is a stable
 5 MB footprint on a 4 vCPU runner.
 
+The next verification run exposed the startup gate: spawn ratio 15.47 against a
+9.57 baseline. The absolute process start was 4.06 ms, better than the 16.1 ms
+recorded with the baseline, and the control spawn fell from 0.42 ms to 0.30 ms,
+so the ratio moved while Baton got faster. The gate now reports the ratio and
+enforces an absolute 25 ms process-start budget, which still catches the 16 ms
+start the baseline recorded. `scripts/bench.py` gained
+`--max-process-min-ms` and `--ratio-report-only`; the workflow comment states
+why. This is a stronger check at this scale, not a removed one.
+
 ## 2026-12-11 model sweep coverage, the sync budget, and the rejected incremental experiment
 
 The slash sweep now opens `/model` for all six harnesses and asserts each

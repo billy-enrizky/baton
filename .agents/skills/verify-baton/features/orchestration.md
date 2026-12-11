@@ -108,6 +108,13 @@ uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worke
   --max-tab-ms 100 --max-click-ms 100
 ```
 
+The coordinator feed has its own zero-cost probe. It runs `/orchestrate say ok` against the scripted Codex, asserts the collapsed `Ran 1 shell command · ctrl+t expand` row hides the raw command, asserts the coordinator message appears after the tool summary, expands and collapses with Ctrl+T and with a click, then waits for the settled report, closes it with Esc, and asserts the stored `coordinator | WORKER_DONE` and `coordinator | Ran 1 shell command` rows with no live hint left:
+
+```sh
+uv run --no-project python .agents/skills/verify-baton/scripts/planner_feed_probe.py \
+  --binary target/debug/baton --width 120 --height 40
+```
+
 For the full multi-harness coordinator path, omit `--plan-file` and ask for explicit harnesses, for example:
 
 ```sh

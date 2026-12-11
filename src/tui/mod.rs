@@ -3840,9 +3840,7 @@ fn apply_engine_event(
             state
                 .approvals
                 .retain(|approval| approval.thread_id != thread_id);
-            state
-                .questions
-                .retain(|question| question.thread_id != thread_id);
+            cancel_pending_questions(state, &thread_id, "turnEnded");
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
                 multi
                     .children
@@ -6052,9 +6050,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         state
             .approvals
             .retain(|approval| approval.thread_id != thread_id);
-        state
-            .questions
-            .retain(|question| question.thread_id != thread_id);
+        cancel_pending_questions(state, &thread_id, "turnEnded");
     }
     if let Some(child) = state.multi.as_mut().and_then(|multi| {
         multi
@@ -34352,6 +34348,59 @@ fn record_question_answers(
     Ok(())
 }
 
+/// Drops every pending question for a settled thread and records one cause for
+/// each. Both the engine's TurnFinished and the turn event's settle call this;
+/// whichever arrives first records, and the second finds nothing to record.
+fn cancel_pending_questions(state: &mut TuiState, thread_id: &str, cause: &str) {
+    let mut cancelled = Vec::new();
+    state.questions.retain(|question| {
+        if question.thread_id == thread_id {
+            cancelled.push((question.id.clone(), question.questions.len()));
+            false
+        } else {
+            true
+        }
+    });
+    for (request_id, prompts) in cancelled {
+        record_question_cancel(state, thread_id, &request_id, prompts, cause);
+    }
+}
+
+/// A pending question whose turn settled is gone from the screen, so the only
+/// durable answer to what happened is the audit row. The cause is readable in
+/// the result column; the payload keeps only the request id and prompt count.
+fn record_question_cancel(
+    state: &mut TuiState,
+    thread_id: &str,
+    request_id: &str,
+    prompts: usize,
+    cause: &str,
+) {
+    let payload = crate::audit::question_cancel_payload(request_id, prompts, cause);
+    let event = crate::audit::event_with_result(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(request_id),
+        Some(thread_id),
+        crate::audit::AuditAction::QuestionCancel,
+        &payload,
+        cause,
+    );
+    let error = match event {
+        Ok(event) => state
+            .store
+            .lock()
+            .unwrap()
+            .append_audit_event(&event)
+            .err()
+            .map(|error| error.to_string()),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(error) = error {
+        state.notice = Some(format!("question cancel not recorded: {error}"));
+    }
+}
+
 /// Records one global settings write after the config file landed. The file
 /// is the mutation and cannot join a store transaction, so a failed append is
 /// reported, never allowed to pretend the write did not happen.
@@ -41056,6 +41105,68 @@ mod tests {
             Some(state.thread.id.as_str())
         );
         assert_eq!(events[0].payload_digest.len(), 64);
+        // The answered card is already gone, so a later settle records no
+        // cancel row for it.
+        let thread_id = state.thread.id.clone();
+        cancel_pending_questions(&mut state, &thread_id, "turnEnded");
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].action, "question.answer");
+    }
+
+    #[test]
+    fn a_settled_turn_records_why_its_question_was_cancelled() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (respond, _receiver) = tokio::sync::oneshot::channel();
+        let thread_id = state.thread.id.clone();
+        state.questions.push(QuestionState {
+            thread_id: thread_id.clone(),
+            id: "question-request".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: String::new(),
+                question: "Which database?".into(),
+                options: Vec::new(),
+                allow_custom: true,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond,
+        });
+        apply_turn_event_for_thread(
+            &mut state,
+            thread_id.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert!(state.questions.is_empty());
+        let events = store.lock().unwrap().list_audit_events(10).unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.action == "question.cancel")
+            .expect("question.cancel row");
+        assert_eq!(event.target.as_deref(), Some("question-request"));
+        assert_eq!(event.result, "turnEnded");
+        assert_eq!(event.actor, crate::audit::TUI_ACTOR);
+        assert_eq!(event.scope, crate::audit::APPROVE_SCOPE);
+        assert_eq!(event.thread_id.as_deref(), Some(thread_id.as_str()));
+        assert_eq!(event.payload_digest.len(), 64);
+        assert!(
+            !events.iter().any(|event| event.action == "question.answer"),
+            "{events:?}"
+        );
     }
 
     #[test]

@@ -4,6 +4,39 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 v0.4.206 release and the temp index sweep
+
+Orca `03200fbf0c` was triaged against Baton. The lock failure does not apply:
+every checkpoint, diff, and worktree tree uses a unique temp index path, so a
+crash cannot block the next run. The orphaned artifact does apply, so
+`sweep_stale_temp_indexes_once` in `src/worktree.rs` removes Baton index
+directories and files older than 24 hours at the next checkpoint. It matches
+only the exact `baton-index-`, `baton-diff-`, `baton-git-index-`, and
+`baton-*.index` names, skips symlinks, ignores errors, and runs once per
+process. Pull request 1237 merged as `010c0f1f`; the TUI suite passed 929 tests
+and core 111.
+
+`stale_temp_index_artifacts_are_swept_and_live_ones_kept` covers a stale
+directory, file, and `.index`, fresh artifacts, a foreign name, a Baton-named
+non-index, and a Baton-named symlink. A real `baton exec` turn in a dirty
+repository swept a 48-hour-old artifact and kept a fresh one.
+
+The tag `v0.4.206` points at `82fc0363`. Release run
+[48842337098](https://github.com/billy-enrizky/baton/actions/runs/48842337098)
+published in 8 minutes 36 seconds and the release is immutable. Job times:
+x86_64 Linux 3 minutes 52 seconds, aarch64 Linux 4 minutes 23 seconds, aarch64
+macOS 6 minutes 48 seconds, x86_64 macOS 7 minutes 2 seconds, Windows 8 minutes
+2 seconds, publish 14 seconds. The tap commit is `7acb3d0`.
+
+Curl and Homebrew both report
+`baton 0.4.206 (82fc0363b5657710e7fd9a2105ff53349c77f4f2)` with SHA-256
+`d2a4354181461b01a6d89abe3c617e317f940d071f16da782924f31befe0df52`,
+and `brew test` passed. The installed binary repeated the real-turn sweep proof:
+the turn completed, the 48-hour-old artifact was swept, and the fresh one was
+kept.
+
+The docs were rebuilt and deployed to Cloudflare Pages as `6de19765`.
+
 ## 2026-12-11 v0.4.205 release, grapheme-safe truncation, and the Dec 11 upstream pins
 
 Truncation counted chars, so a tab title cut inside a ZWJ family rendered a man

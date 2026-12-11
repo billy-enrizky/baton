@@ -649,6 +649,15 @@ jobs:
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'
+          # The cached job's Test step was 49s against a 13.75s test run, so
+          # this marks each hidden phase to find the missing time.
+          now_ms() { date +%s%3N; }
+          mark_start=$(now_ms)
+          mark() {
+            echo "timing $1 $(( $(now_ms) - mark_start ))ms"
+            mark_start=$(now_ms)
+          }
+          mark begin
           run_tests() {
             if "$RUNNER_TEMP/trusted-ci/budget.sh" 300 cargo test --locked "$@" >"$log" 2>&1; then
               status=0
@@ -675,6 +684,7 @@ jobs:
                   exit 0
                 fi
                 run_tests --lib "$filter"
+                mark run
                 require_tests
                 exit 0
                 ;;
@@ -709,18 +719,21 @@ jobs:
             of=${partition##*/}
             list="$RUNNER_TEMP/lib-tests.txt"
             "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib -- --list >"$list" 2>/dev/null
+            mark list
             timings=()
             if [ -f "ci/test-timings-lib.tsv" ]; then
               timings=(--timings "ci/test-timings-lib.tsv")
             fi
             "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
               --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$RUNNER_TEMP/skips.txt"
+            mark shard
             harness_args=(--)
             while IFS= read -r name; do
               harness_args+=(--skip "$name")
             done <"$RUNNER_TEMP/skips.txt"
           fi
           run_tests "${cargo_args[@]}" "${harness_args[@]}"
+          mark run
       - name: Verify trusted tools are unchanged
         run: |
           set -euo pipefail

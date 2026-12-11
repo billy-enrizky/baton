@@ -134,7 +134,10 @@ const TERMINAL_FRAME_INTERVAL: Duration = Duration::from_millis(32);
 /// bound so a continuous stream still yields frames, and wait only a moment for
 /// the next event before painting.
 const MAX_EVENTS_PER_FRAME: usize = 64;
-const EVENT_DRAIN_WAIT: Duration = Duration::from_millis(1);
+/// Drain only events that are already ready. A fixed wait after every event
+/// coalesced bursts but added that wait to each single keystroke, which showed
+/// up as a typing-latency regression on the Linux budget gate.
+const EVENT_DRAIN_WAIT: Duration = Duration::ZERO;
 
 fn terminal_frame_due(pending: bool, last: Instant) -> bool {
     pending && last.elapsed() >= TERMINAL_FRAME_INTERVAL

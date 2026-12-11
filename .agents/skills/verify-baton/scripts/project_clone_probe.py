@@ -156,6 +156,15 @@ def main() -> int:
                     )
         (evidence / "screen-removed.txt").write_text(read_screen() + "\n")
 
+        added = False
+        if removed:
+            os.write(master, b"\x1b")
+            pump(0.2)
+            send(f"/projects add {destination}")
+            os.write(master, b"\r")
+            added = wait_for("added cloned-dest", 5.0, "added")
+        (evidence / "screen-added.txt").write_text(read_screen() + "\n")
+
         summary = {
             "binary_sha256": binary_identity(binary),
             "cloud": False,
@@ -163,12 +172,14 @@ def main() -> int:
             "picker": picker,
             "prefilled": prefilled,
             "removed": removed,
+            "added": added,
             "destination_exists": (destination / "README.md").is_file(),
             "destination_after_remove": (destination / "README.md").is_file(),
             "screens": [
                 "screen-cloned.txt",
                 "screen-prefilled.txt",
                 "screen-removed.txt",
+                "screen-added.txt",
             ],
         }
         passed = (
@@ -176,6 +187,7 @@ def main() -> int:
             and picker
             and prefilled
             and removed
+            and added
             and bool(summary["destination_exists"])
             and bool(summary["destination_after_remove"])
         )

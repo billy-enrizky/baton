@@ -32,6 +32,12 @@ passed in 29 seconds, and its pull request CI
 passed in 1 minute 43 seconds. The local TLA+ run passed all seven configs,
 including the six mutants.
 
+A debug-info experiment was rejected. With dependencies warm and the crate
+cleaned, `cargo test --lib --no-run` rebuilt in 15.1 seconds with
+`CARGO_PROFILE_TEST_DEBUG=0` against 15.6 seconds with the default, a 3 percent
+change that does not justify weaker backtraces. The 60-second gap is still the
+test-crate compile and the runner, not debug info.
+
 The tag `v0.4.202` points at `7278ff84`. Release run
 [48785588762](https://github.com/billy-enrizky/baton/actions/runs/48785588762)
 published in 7 minutes 40 seconds and the release is immutable. Job times:

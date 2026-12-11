@@ -485,6 +485,8 @@ jobs:
     if: needs.changes.outputs.build_needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout head
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -554,6 +556,11 @@ jobs:
     if: needs.changes.outputs.test_needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      # A CI build always starts from a restored target directory, so the
+      # incremental graph only adds work. A clean non-incremental compile is
+      # the measured faster path here.
+      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:

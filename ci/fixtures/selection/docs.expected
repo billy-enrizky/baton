@@ -1,0 +1,5 @@
+test_scope=full
+test_group=full
+test_lib_filter=
+test_integration_targets=
+test_plan_reason=not a source or test path: README.md

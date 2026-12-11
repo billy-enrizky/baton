@@ -5627,6 +5627,43 @@ fn run_task_setup(
 
 fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<()> {
     match command {
+        cli::ProjectCommand::Clone { url, path, json } => {
+            let destination = match path {
+                Some(path) if path.is_absolute() => path,
+                Some(path) => cwd.join(path),
+                None => baton::projects::clone_destination(&url, cwd)?,
+            };
+            let cloned = baton::projects::clone_repo(
+                &url,
+                &destination,
+                std::time::Duration::from_secs(300),
+            )?;
+            let root_text = cloned.to_string_lossy().to_string();
+            let name = baton::projects::project_name(&root_text);
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            let store = open_store(None)?;
+            let added = store.upsert_project(&root_text, &name, &now)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema_version": 1,
+                        "url": sanitize::sanitize_single_line(&url),
+                        "path": root_text,
+                        "name": name,
+                        "added": added,
+                    }))?
+                );
+            } else {
+                println!(
+                    "cloned {} to {} | {} {}",
+                    sanitize::sanitize_single_line(&url),
+                    sanitize::sanitize_single_line(&root_text),
+                    if added { "added" } else { "already added" },
+                    sanitize::sanitize_single_line(&name)
+                );
+            }
+        }
         cli::ProjectCommand::Add { path, json } => {
             let root = project_root_for_add(path, cwd)?;
             let root_text = root.to_string_lossy().to_string();

@@ -4,6 +4,29 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 the gold-linker experiment is a recorded negative
+
+`ld.gold` is preinstalled on the runner, so the test step linked with
+`RUSTFLAGS='-C link-arg=-fuse-ld=gold'` inline. The flag is invisible to
+`Swatinem/rust-cache` because the cache action runs before the Test step, so the
+restored target still held bfd-built dependencies and every run rebuilt all of
+them with gold. Pull request 1266 measured list 65,457 ms on lib-1 and 68,024 ms
+on lib-2 against the bfd baseline 27,684 ms and 36,964 ms; the run phases stayed
+normal at 12.1 seconds and 8.6 seconds. The experiment was reverted in pull
+request 1267.
+
+The cache keys did not change: the main run tried to save under the existing
+`baton-v2` key, so the gold-built target was not stored and the caches stayed
+bfd-built. The revert therefore restores the fast path without a cache purge. A
+`shared-key` bump to `baton-v3` was attempted and removed because the selection
+guard rejects workflow command changes in a pull request (`CI013`).
+
+A correct gold experiment needs the flag in the trusted cache-key environment.
+The selection guard deliberately forbids a head-controlled `env:` block because
+it can shadow cargo on PATH, so that change is security-sensitive and is not
+taken. The remaining levers for the 60-second target are the crate split and a
+larger hosted or self-hosted runner (spend).
+
 ## 2026-12-11 the test-step breakdown and the runner linkers
 
 The timing markers merged in pull request 1263 measured two lib shards on the

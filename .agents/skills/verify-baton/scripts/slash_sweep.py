@@ -228,6 +228,10 @@ def main() -> int:
             for value in FORBIDDEN:
                 if value in screen:
                     forbidden.append(f"{command}: {value}")
+            # A picker paints exactly one cursor. Two means every row claims
+            # to be selected, which is the defect the model probe found once.
+            if screen.count("❯") > 1:
+                forbidden.append(f"{command}: more than one picker cursor")
             if command == "/model":
                 # The first screen picks the harness; Enter opens that
                 # harness's model list. Every harness must offer its catalog,

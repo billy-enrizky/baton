@@ -13,6 +13,7 @@
 - Baton inherits the global MCP configuration into its isolated Antigravity profile before the next `agy acp` start. A missing global file removes only a matching dangling Baton link. A directory or profile-owned file at the profile path is never replaced.
 - ACP `fs/read_text_file` is advertised read-only: relative paths resolve against the active session workspace, canonical paths must stay inside it, and reads are bounded to 8 MiB of UTF-8 text with optional line and limit
 - An `agy` exit fails the active turn, rejects pending client requests immediately, cancels an open question, and forces a fresh runtime on the next turn
+- A turn that emits output and then `usage_update` but never receives `session/prompt` or an idle `state_update` is checked after 10 seconds against the session's own `antigravity-acp/conversations/<id>.db`. It retires only when the newest step after the prompt baseline is a done planner response with no tool calls, then recycles the runtime. Without that proof the turn stays open, so a usage frame alone cannot complete a turn.
 - `baton import` and `/sessions antigravity` read the user's Gemini home (`GEMINI_HOME` or `~/.gemini`). They scan `antigravity-cli`, `antigravity-ide`, and `antigravity`, each with `history.jsonl` and `brain/<id>/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`). User records unwrap `<USER_REQUEST>`; assistant records are `MODEL` + `PLANNER_RESPONSE`. A duplicate conversation across roots keeps the newest transcript.
 - A stored Antigravity id may not exist in Baton's isolated profile, and an IDE id is a reference rather than a CLI session. A turn with a stored id tries `session/resume`, then `session/load`, then `session/new`; the fresh id replaces the stored one.
 
@@ -64,6 +65,10 @@ The probe writes a throwaway config with `mode: "api"`, `apiKeyEnv: "CODEX_ICA_A
 - `scripts/sessions_picker_probe.py`, 19 checks including both roots, the IDE row, and the import
 - `tests/acp_adapter.rs::a_lost_acp_session_starts_a_fresh_one`
 - `local_docs/verification/acp-session-fallback-state-machine`, 18 generated states, 7 distinct states, and the stale-session mutant
+- `adapters::acp::tests::a_silent_antigravity_turn_finishes_from_its_native_trajectory_and_recycles`
+- `adapters::acp::tests::a_silent_antigravity_turn_without_native_proof_stays_open`
+- `adapters::acp::tests::antigravity_planner_proof_requires_a_new_final_step_without_tool_calls`
+- `local_docs/verification/antigravity-silent-reply-state-machine`, six caught mutants
 
 ## Gotchas
 - The base URL is the host root. `agy` appends `/v1beta/models/...`; adding `/v1` returns HTTP 404.

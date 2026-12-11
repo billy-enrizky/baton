@@ -167,7 +167,7 @@ bots, release, and docs work. The filtered terminal-relevant dispositions:
 | Codex `327d0654cd`: repaint styled spaces exposed by overlapping wide glyphs | Candidate: Baton should get a wide-glyph styled-space fixture before claiming the fix. |
 | Codex `d48942761b`: batch line scrolling in the TUI transcript | Covered by PageUp/PageDown ten-line steps and mouse wheel three-line steps. |
 | Codex `bd88bcfa05`: show thread renames immediately in the TUI | Covered by `rename_updates_the_thread_the_store_and_the_open_tab` and the tab sync. |
-| Codex `bd7e23d85f`: `g` and `G` navigation in the Command Center | Candidate: Baton has top/bottom scrolling on PageUp/PageDown and no `g`/`G` transcript binding. |
+| Codex `bd7e23d85f`: `g` and `G` navigation in the Command Center | Covered in another form. With an empty composer, Home jumps to the top and End returns to the bottom; Ctrl+Home and Ctrl+End do the same with a draft present. `src/tui/mod.rs` `handle_composer_key` and the scroll indicator, proven by `home_at_an_empty_composer_jumps_to_the_transcript_top`, `ctrl_home_and_ctrl_end_jump_the_transcript_with_a_draft`, and `tab_scroll_probe.py` at `tab-scroll-probe-home-end` (top in 3 ms and bottom under 25 ms with the draft unchanged). |
 | Codex `61e5349ac9`: save a second ChatGPT login | Candidate: `/auth` profiles can hold multiple provider entries; a dedicated second ChatGPT login flow is not exposed. |
 | Codex `42c3109a4c`: opt-in Search MCP preference for local CLI threads | Candidate: Baton's MCP registry is explicit; no per-thread search preference. |
 | Codex `0f0f05de37`: resolve local `codex exec` sessions by name | Candidate: `/sessions` resolves stored sessions by id, not a provider name. |

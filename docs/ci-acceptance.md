@@ -4,6 +4,18 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 eight-thread retest
+
+Pull request 1210 tested `RUST_TEST_THREADS=8` in the Test step. The full-suite
+run [48770789648](https://github.com/billy-enrizky/baton/actions/runs/48770789648)
+passed in 1 minute 32 seconds against 1 minute 37 seconds for the release-bump
+run 48764706850. The tail improved: lib-4 moved from 1 minute 21 seconds to 1
+minute 12 seconds, lib-3 from 1 minute 4 seconds to 1 minute 1 second, and
+integration-2 from 39 seconds to 35 seconds. The critical focused shard
+regressed: lib-1 moved from 55 seconds to 58 seconds, lib-2 from 49 to 53, and
+integration-1 from 46 to 53. The setting was closed without merge because the
+focused path is the 60-second target and its first shard got slower.
+
 ## 2026-12-11 v0.4.200 release, Home and End transcript jumps, and the focused selector measurement
 
 With an empty composer, Home now jumps to the oldest transcript line and End

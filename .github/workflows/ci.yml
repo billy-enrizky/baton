@@ -646,7 +646,6 @@ jobs:
       - name: Test
         run: |
           set -euo pipefail
-          export CARGO_INCREMENTAL=1
           scope='${{ needs.changes.outputs.test_scope }}'
           log="$RUNNER_TEMP/test-output.log"
           partition='${{ matrix.partition }}'

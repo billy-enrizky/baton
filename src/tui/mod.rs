@@ -7177,10 +7177,15 @@ fn retry_choices(
 ) -> std::result::Result<Vec<RetryChoice>, String> {
     let (current_provider, current_model, cwd, session, turns) = {
         let guard = store.lock().unwrap();
-        let thread = guard
+        let Some(thread) = guard
             .get_thread(&state.thread.id)
             .map_err(|error| format!("cannot read retry thread: {error}"))?
-            .ok_or_else(|| "the current thread no longer exists".to_string())?;
+        else {
+            // A draft has no stored row until its first message, so it has no
+            // turn to retry. The empty state is the honest answer, not an
+            // error about a thread the reader is looking at.
+            return Ok(Vec::new());
+        };
         let current_provider = thread.current_provider;
         let session = guard
             .get_provider_session(&state.thread.id, current_provider)
@@ -38156,6 +38161,19 @@ mod tests {
                 None,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn retry_on_an_unsaved_thread_reports_no_turns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/retry");
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("retry: no failed or unverified turns")
+        );
     }
 
     #[test]

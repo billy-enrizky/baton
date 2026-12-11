@@ -1,8 +1,67 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-10. Sections dated before this status are historical.
+Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-11 v0.4.199 release, Antigravity silent reply, and selector docs focus
+
+An Antigravity turn could emit assistant output and then a `usage_update` while
+the ACP server never sent `session/prompt` or an idle `state_update`. The adapter
+now records the session trajectory baseline before the prompt, waits 10 seconds
+after a reply-closing usage frame, and retires the turn only when the session
+database gained a done planner response with no tool calls after that baseline.
+A turn without that proof stays open. A retired turn marks the runtime dead and
+closes its writer, so the next prompt starts a fresh process. The native check
+validates the session id, rejects symlinked databases, bounds the payload to
+1 MiB, and parses the protobuf planner and tool-call fields.
+
+Pull request 1201 merged as `c5db4632`. CI run
+[48757706289](https://github.com/billy-enrizky/baton/actions/runs/48757706289)
+passed the full suite in 1 minute 44 seconds; Test (lib-3) was the critical path
+at 1 minute 24 seconds. The full library suite passed 2,228 tests, the ACP
+integration suite passed 37, core passed 111, and serve passed 19. The new
+`antigravity-silent-reply-state-machine` gate passed its correct model and
+caught six mutants: `CompletionHasNativeProof`, `CompletionHasNoToolCalls`,
+`CompletionWaitsForGrace`, `CompletionHasNoLateActivity`,
+`SilentCompletionRecycles`, and `CompletionUsesNewFinal`. The ACP runtime-exit
+and Antigravity post-settle gates also passed. The real debug-binary ICA turn
+returned `AGY_OK` in 3.6 seconds at `antigravity-probe-1796982281`.
+
+The same feature changed two Markdown files, so the old selector selected the
+full suite. Pull request 1203 merged as `8fd37e4a` and changed
+`ci/select-tests.sh` to ignore documentation paths when a focused source group
+is present. A documentation-only diff still selects the full suite with reason
+`documentation only`, and a CI or build input still wins. The new
+`code-and-docs` fixture pins `test_group=codex`; the same Antigravity file list
+now plans `test_group=acp`, `adapters::acp::`, and `acp_adapter` instead of the
+full suite. Run
+[48760251003](https://github.com/billy-enrizky/baton/actions/runs/48760251003)
+passed the full meta path in 1 minute 33 seconds. The first code-plus-docs
+feature PR after this merge is the timing acceptance for the focused path.
+
+The release bump pull request 1202 merged as `739b31f5`; CI run
+[48758909096](https://github.com/billy-enrizky/baton/actions/runs/48758909096)
+passed in 1 minute 23 seconds. Release run
+[48759294704](https://github.com/billy-enrizky/baton/actions/runs/48759294704)
+published v0.4.199 in 11 minutes 35 seconds and the release is immutable. The
+aarch64 Linux job took 2 minutes 43 seconds, x86_64 Linux 4 minutes 11 seconds,
+Windows 6 minutes 56 seconds, x86_64 macOS 6 minutes 58 seconds, and aarch64
+macOS 6 minutes 22 seconds. The tap commit is `cbb1311`.
+
+The curl installer and Homebrew both report
+`baton 0.4.199 (739b31f50ecc6ea1125b573bb28ab3c57d63ae3b)`. Both binaries have
+SHA-256
+`4a0d973629b5eef18c992a42bf14a725070b162d845e071976dcdb8d69adc9ef`,
+and `brew test` passed. The installed `antigravity_probe.py` at
+`antigravity-probe-1796983940` returned `AGY_OK` in 2.3 seconds. The installed
+`orchestrate_worker_probe.py` at `orchestrate-worker-probe-1796983942` switched
+three worker tabs in at most 12 ms with Tab, 6 ms with Shift+Tab, 6 ms with Alt,
+and 10 ms with a click. The installed `slash_probe.py` at
+`slash-probe-1796983972` rejected no commands and had matching provenance. The
+installed `model_menu_probe.py` at `model-menu-probe-1796984085` measured the
+harness menu in 6 ms and the Claude catalog in 26 ms with all six built-in
+harnesses present.
 
 ## 2026-12-10 v0.4.198 release and project Enter start
 

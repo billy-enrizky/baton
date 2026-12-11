@@ -24,6 +24,7 @@ struct AcpRuntime {
     reader: AsyncMutex<Box<dyn LineReader>>,
     writer: AsyncMutex<Box<dyn LineWriter>>,
     pending: Mutex<HashMap<u32, oneshot::Sender<Result<Value, String>>>>,
+    open_prompts: Mutex<HashMap<u32, OpenPrompt>>,
     alive: AtomicBool,
     exit: tokio::sync::watch::Sender<bool>,
     notifications: tokio::sync::mpsc::UnboundedSender<(String, Value)>,
@@ -36,6 +37,12 @@ struct AcpRuntime {
     /// A session opened before the first turn. The next turn for this cwd
     /// consumes it instead of paying `session/new` on the critical path.
     warm_session: AsyncMutex<Option<WarmSession>>,
+}
+
+#[derive(Debug, Clone)]
+struct OpenPrompt {
+    session_id: String,
+    cwd: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +147,7 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
                     if let Some(id) = response_id.and_then(|id| id.as_i64()) {
                         let mut pending = runtime.pending.lock().unwrap();
                         if let Some(sender) = pending.remove(&(id as u32)) {
+                            runtime.open_prompts.lock().unwrap().remove(&(id as u32));
                             let result = match frame.get("error") {
                                 Some(error) => Err(error
                                     .get("message")
@@ -161,6 +169,7 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
 fn fail_runtime(runtime: &Arc<AcpRuntime>, message: &str) {
     runtime.alive.store(false, Ordering::Release);
     runtime.exit.send_replace(true);
+    runtime.open_prompts.lock().unwrap().clear();
     let pending = std::mem::take(&mut *runtime.pending.lock().unwrap());
     for sender in pending.into_values() {
         let _ = sender.send(Err(message.to_string()));
@@ -241,6 +250,26 @@ fn register_pending(
         anyhow::bail!("acp connection closed");
     }
     pending.insert(id, sender);
+    Ok(())
+}
+
+fn register_prompt_pending(
+    runtime: &AcpRuntime,
+    id: u32,
+    sender: oneshot::Sender<Result<Value, String>>,
+    session_id: String,
+    cwd: PathBuf,
+) -> Result<()> {
+    let mut pending = runtime.pending.lock().unwrap();
+    if !runtime.alive.load(Ordering::Acquire) {
+        anyhow::bail!("acp connection closed");
+    }
+    pending.insert(id, sender);
+    runtime
+        .open_prompts
+        .lock()
+        .unwrap()
+        .insert(id, OpenPrompt { session_id, cwd });
     Ok(())
 }
 
@@ -333,9 +362,19 @@ async fn handle_client_file_read(runtime: &Arc<AcpRuntime>, id: Value, params: &
         .await;
         return;
     };
-    if let Some(requested_session) = requested_session {
-        let active_session = runtime.active_session.lock().await.clone();
-        if active_session.as_deref() != Some(requested_session.as_str()) {
+    let active_session = runtime.active_session.lock().await.clone();
+    let active_cwd = runtime.session_cwd.lock().await.clone();
+    let open_prompt_cwd = requested_session.as_ref().and_then(|requested| {
+        retained_prompt_cwd(&runtime.open_prompts.lock().unwrap(), requested)
+    });
+    let cwd = match requested_session.as_deref() {
+        Some(requested) if active_session.as_deref() == Some(requested) => active_cwd,
+        Some(_) => open_prompt_cwd,
+        None => active_cwd,
+    };
+    let cwd = match cwd {
+        Some(cwd) => cwd,
+        None if requested_session.is_some() => {
             write_client_file_response(
                 runtime,
                 json!({
@@ -347,18 +386,18 @@ async fn handle_client_file_read(runtime: &Arc<AcpRuntime>, id: Value, params: &
             .await;
             return;
         }
-    }
-    let Some(cwd) = runtime.session_cwd.lock().await.clone() else {
-        write_client_file_response(
-            runtime,
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32602, "message": "no ACP session workspace is active" }
-            }),
-        )
-        .await;
-        return;
+        None => {
+            write_client_file_response(
+                runtime,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "no ACP session workspace is active" }
+                }),
+            )
+            .await;
+            return;
+        }
     };
     let response = match read_acp_client_text_file(&cwd, &path, line, limit).await {
         Ok(content) => json!({
@@ -380,6 +419,14 @@ async fn write_client_file_response(runtime: &Arc<AcpRuntime>, response: Value) 
         let mut writer = runtime.writer.lock().await;
         let _ = writer.write_line(&serialized).await;
     }
+}
+
+fn retained_prompt_cwd(prompts: &HashMap<u32, OpenPrompt>, session_id: &str) -> Option<PathBuf> {
+    prompts
+        .iter()
+        .filter(|(_, prompt)| prompt.session_id == session_id)
+        .max_by_key(|(id, _)| **id)
+        .map(|(_, prompt)| prompt.cwd.clone())
 }
 
 async fn read_acp_client_text_file(
@@ -1502,6 +1549,7 @@ impl AcpAdapter {
                 reader: AsyncMutex::new(reader),
                 writer: AsyncMutex::new(writer),
                 pending: Mutex::new(HashMap::new()),
+                open_prompts: Mutex::new(HashMap::new()),
                 alive: AtomicBool::new(true),
                 exit: tokio::sync::watch::channel(false).0,
                 notifications: notification_sender,
@@ -1934,11 +1982,23 @@ impl BatonAdapter for AcpAdapter {
         });
         let prompt_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, mut prompt_receiver) = oneshot::channel();
-        register_pending(&runtime, prompt_id, sender)?;
         let frame = json!({ "jsonrpc": "2.0", "id": prompt_id, "method": "session/prompt", "params": prompt_params });
-        {
+        let serialized = serde_json::to_string(&frame)?;
+        register_prompt_pending(
+            &runtime,
+            prompt_id,
+            sender,
+            session_id.clone(),
+            PathBuf::from(&input.cwd),
+        )?;
+        let write_result = {
             let mut writer = runtime.writer.lock().await;
-            writer.write_line(&serde_json::to_string(&frame)?).await?;
+            writer.write_line(&serialized).await
+        };
+        if let Err(error) = write_result {
+            runtime.pending.lock().unwrap().remove(&prompt_id);
+            runtime.open_prompts.lock().unwrap().remove(&prompt_id);
+            return Err(error);
         }
 
         let mut receiver = match self.notification_receiver.take() {
@@ -1954,6 +2014,7 @@ impl BatonAdapter for AcpAdapter {
         let mut reply_open = false;
         let mut settle_deadline: Option<tokio::time::Instant> = None;
         let mut silent_recovered = false;
+        let mut prompt_open = true;
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -2034,6 +2095,7 @@ impl BatonAdapter for AcpAdapter {
                 // The prompt RPC reply is the authoritative turn end. Every
                 // branch below breaks, so the oneshot is never polled again.
                 prompt_result = &mut prompt_receiver => {
+                    prompt_open = false;
                     match prompt_result {
                         Ok(Ok(result)) => {
                             if let Some(reason) = result.get("stopReason").and_then(Value::as_str) {
@@ -2088,7 +2150,10 @@ impl BatonAdapter for AcpAdapter {
                 }
             }
         };
-        runtime.pending.lock().unwrap().remove(&prompt_id);
+        if !prompt_open {
+            runtime.open_prompts.lock().unwrap().remove(&prompt_id);
+            runtime.pending.lock().unwrap().remove(&prompt_id);
+        }
         self.notification_receiver = Some(receiver);
         *runtime.current_emit.lock().await = None;
         *runtime.active_session.lock().await = None;
@@ -2171,15 +2236,17 @@ mod tests {
         antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
         antigravity_question_response, approval_decision_or_cancel, approval_summary,
         handle_session_update, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, xai_question_prompts,
-        xai_question_response, AcpAdapter, HalvesSpawner, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        question_answers_or_cancel, read_acp_client_text_file, retained_prompt_cwd,
+        xai_question_prompts, xai_question_response, AcpAdapter, HalvesSpawner, OpenPrompt,
+        TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
         ApprovalDecision, PermissionMode, QuestionAnswer, QuestionOption, QuestionPrompt,
     };
     use serde_json::json;
-    use std::path::Path;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     async fn send_fake(write: &mut tokio::io::DuplexStream, value: serde_json::Value) {
@@ -2506,6 +2573,38 @@ mod tests {
         assert_eq!(image_only.len(), 1);
         assert_eq!(image_only[0]["type"], "image");
         assert!(prompt_content("[image: /missing.png]").is_err());
+    }
+
+    #[test]
+    fn retained_prompt_workspaces_use_the_newest_prompt_for_a_session() {
+        let prompts = HashMap::from([
+            (
+                1,
+                OpenPrompt {
+                    session_id: "session".into(),
+                    cwd: PathBuf::from("/old"),
+                },
+            ),
+            (
+                3,
+                OpenPrompt {
+                    session_id: "session".into(),
+                    cwd: PathBuf::from("/new"),
+                },
+            ),
+            (
+                2,
+                OpenPrompt {
+                    session_id: "other".into(),
+                    cwd: PathBuf::from("/other"),
+                },
+            ),
+        ]);
+        assert_eq!(
+            retained_prompt_cwd(&prompts, "session"),
+            Some(PathBuf::from("/new"))
+        );
+        assert_eq!(retained_prompt_cwd(&prompts, "missing"), None);
     }
 
     #[test]

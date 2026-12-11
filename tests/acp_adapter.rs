@@ -490,6 +490,142 @@ async fn fake_acp_agent_reads_client_file(
     }
 }
 
+async fn fake_acp_agent_keeps_the_prompt_open(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    request_path: String,
+    request_late_read: Arc<tokio::sync::Notify>,
+    late_response: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "protocolVersion": 2, "authMethods": [] }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "sessionId": "acp-session-1" }
+                    }),
+                )
+                .await;
+            }
+            "session/set_mode" | "session/set_config_option" | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "working" }
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "update": {
+                                "sessionUpdate": "state_update",
+                                "state": "idle",
+                                "stopReason": "end_turn"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                request_late_read.notified().await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "late-client-file-read",
+                        "method": "fs/read_text_file",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "path": request_path,
+                            "line": 2,
+                            "limit": 2
+                        }
+                    }),
+                )
+                .await;
+                let mut response_line = String::new();
+                lines.read_line(&mut response_line).await.unwrap();
+                let response: Value = serde_json::from_str(response_line.trim()).unwrap();
+                let _ = late_response.send(response);
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "stopReason": "end_turn" } }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": "closed-client-file-read",
+                        "method": "fs/read_text_file",
+                        "params": {
+                            "sessionId": "acp-session-1",
+                            "path": request_path,
+                            "line": 2,
+                            "limit": 2
+                        }
+                    }),
+                )
+                .await;
+                let mut closed_line = String::new();
+                lines.read_line(&mut closed_line).await.unwrap();
+                let closed: Value = serde_json::from_str(closed_line.trim()).unwrap();
+                let _ = late_response.send(closed);
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn fake_acp_agent_exits_with_question(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
@@ -1235,6 +1371,74 @@ async fn acp_client_file_reads_use_relative_cwd_and_advertise_read_only() {
                     && final_text.contains("file:two\nthree")
         )),
         "the client file response and capability reach the turn: {events:?}"
+    );
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_that_idles_keeps_its_session_for_late_client_file_reads() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("notes.txt"), "one\ntwo\nthree\nfour").unwrap();
+    let late_read_requested = Arc::new(tokio::sync::Notify::new());
+    let (late_response, mut late_response_rx) = tokio::sync::mpsc::unbounded_channel();
+    let late_read_requested_for_spawner = late_read_requested.clone();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            let late_response = late_response.clone();
+            tokio::spawn(fake_acp_agent_keeps_the_prompt_open(
+                server_read,
+                server_write,
+                "notes.txt".to_string(),
+                late_read_requested_for_spawner.clone(),
+                late_response,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, spawner);
+    let input = baton::adapters::TurnStartInput {
+        turn: 1,
+        thread_id: "thread".into(),
+        cwd: workspace.path().to_string_lossy().to_string(),
+        model: "model".into(),
+        effort: None,
+        prompt: "read after idle".into(),
+        permission_mode: PermissionMode::Default,
+        auth_env: vec![],
+    };
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(input, None, event_sender),
+    )
+    .await
+    .expect("the idle turn settles")
+    .expect("the turn completes");
+
+    late_read_requested.notify_one();
+    let response = tokio::time::timeout(Duration::from_secs(3), late_response_rx.recv())
+        .await
+        .expect("the late client file request is answered")
+        .expect("the fake agent reports its response");
+    assert_eq!(
+        response
+            .get("result")
+            .and_then(|result| result.get("content"))
+            .and_then(Value::as_str),
+        Some("two\nthree"),
+        "a prompt that is still open keeps its ACP session available: {response}"
+    );
+    let response = tokio::time::timeout(Duration::from_secs(3), late_response_rx.recv())
+        .await
+        .expect("the closed session answers the late client file request")
+        .expect("the fake agent reports its response");
+    assert!(
+        response
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .is_some_and(|message| message.contains("inactive session")),
+        "a settled prompt releases the ACP session: {response}"
     );
     adapter.dispose().await.unwrap();
 }

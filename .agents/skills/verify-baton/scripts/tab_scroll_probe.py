@@ -250,11 +250,18 @@ def main() -> int:
         restored_ms = int((marks["restored"] - sent) * 1000) if restored else None
         (evidence / "screen-long-restored.txt").write_text(read_screen() + "\n")
 
-        # Return to live output.
-        for _ in range(8):
-            os.write(master, b"\x1b[6~")
-            pump(0.05)
+        # Home jumps to the top, and End returns to live output.
+        sent = time.time()
+        os.write(master, b"\x1b[H")
+        top = wait_for("LONG_LINE_000", 3.0, "home_top")
+        home_ms = int((marks["home_top"] - sent) * 1000) if top else None
+        (evidence / "screen-home-top.txt").write_text(read_screen() + "\n")
+
+        sent = time.time()
+        os.write(master, b"\x1b[F")
         live = wait_for("LONG_END", 3.0, "live")
+        end_ms = int((marks["live"] - sent) * 1000) if live else None
+        (evidence / "screen-end-bottom.txt").write_text(read_screen() + "\n")
 
         summary = {
             "binary_sha256": binary_identity(binary),
@@ -267,12 +274,18 @@ def main() -> int:
             "restored_ms": restored_ms,
             "short_tab_starts_at_bottom": short_clean,
             "scroll_restored": restored,
+            "home_to_top": top,
+            "home_ms": home_ms,
+            "end_to_bottom": live,
+            "end_ms": end_ms,
             "back_to_live": live,
             "max_tab_ms": args.max_tab_ms,
             "screens": [
                 "screen-long-scrolled.txt",
                 "screen-short.txt",
                 "screen-long-restored.txt",
+                "screen-home-top.txt",
+                "screen-end-bottom.txt",
             ],
         }
         passed = (
@@ -280,6 +293,7 @@ def main() -> int:
             and to_short
             and short_clean
             and restored
+            and top
             and live
             and (to_long_ms or 0) <= args.max_tab_ms
             and (to_short_ms or 0) <= args.max_tab_ms

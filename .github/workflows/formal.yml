@@ -1,0 +1,50 @@
+name: Formal
+
+on:
+  pull_request:
+    paths:
+      - "ci/formal/**"
+      - "ci/budget.sh"
+      - "ci/classify-paths.sh"
+      - "ci/select-tests.sh"
+      - "ci/test-map.tsv"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/formal.yml"
+  push:
+    branches: [main]
+    paths:
+      - "ci/formal/**"
+      - "ci/budget.sh"
+      - "ci/classify-paths.sh"
+      - "ci/select-tests.sh"
+      - "ci/test-map.tsv"
+      - ".github/workflows/ci.yml"
+      - ".github/workflows/formal.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  admission:
+    name: CI admission model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Setup Java
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Run the TLA+ admission gate
+        run: |
+          set -euo pipefail
+          ./ci/budget.sh 180 bash ci/formal/ci-admission/run.sh

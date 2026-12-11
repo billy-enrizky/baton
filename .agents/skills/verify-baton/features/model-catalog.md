@@ -5,6 +5,7 @@
 - A live probe that returns fewer models than the recorded list does not replace it, so a degraded probe cannot shrink the picker.
 - A failed, timed-out, or busy probe opens the picker with the recorded and known models and a notice that names the error and, when the file records one, the cache age.
 - The recorded list is a private file under `~/.baton/model-cache/`, written atomically with an `updatedAt` timestamp and read only when it is a regular file at or below 64 KiB. A named profile gets its own file.
+- The static Codex catalog opens on `gpt-6.3-astra` and keeps the role models (`gpt-6.2-sol`, `gpt-6.2-astra`) plus the older entries, so a degraded live probe cannot hide a model the picker already knew.
 
 ## How to get to it (user POV)
 Open `/model` or start `/switch` and choose a harness. The picker shows the merged list and the notice says whether the listing was live, cached, or both. A cached notice adds an age such as `(2h old)` when the cache file has a timestamp.

@@ -6470,6 +6470,14 @@ fn close_active_tab(
         .get(index)
         .map(|tab| tab.title().to_string())
         .unwrap_or_default();
+    // A worker tab was opened from a coordinator task, so closing it returns
+    // to that task root instead of whichever tab happens to sit next to it.
+    // Ordinary tabs keep the positional neighbor rule.
+    let worker_source = state
+        .open_tabs
+        .get(index)
+        .and_then(|tab| tab.worker_slot.as_ref())
+        .map(|slot| slot.source.clone());
     state.stash_composer();
     forget_tab_layout(state, &thread_id);
     if state.open_tabs.is_empty() {
@@ -6477,7 +6485,14 @@ fn close_active_tab(
         state.notice = Some(format!("closed {title} | started a new thread"));
         return;
     }
-    let target = index.min(state.open_tabs.len() - 1);
+    let target = worker_source
+        .and_then(|source| {
+            state
+                .open_tabs
+                .iter()
+                .position(|tab| tab.id() == source.as_str())
+        })
+        .unwrap_or_else(|| index.min(state.open_tabs.len() - 1));
     switch_open_tab(state, store, target);
     state.notice = Some(format!("closed {title} | the thread is still in /threads"));
 }
@@ -68399,6 +68414,37 @@ exit 1
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn closing_a_worker_tab_returns_to_the_coordinator_task_root() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let threads = open_many_tabs(&mut state, &store, 3);
+        let first = threads[0].id.clone();
+        let third = threads[2].id.clone();
+        open_thread_by_id(&mut state, &store, &third);
+        let generation = state.orchestration_generation;
+        let tab = state
+            .open_tabs
+            .iter_mut()
+            .find(|tab| tab.id() == third)
+            .expect("worker tab");
+        tab.worker_slot = Some(WorkerTabSlot {
+            generation,
+            source: first.clone(),
+            index: 1,
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &sender, "/tab close");
+
+        assert_eq!(
+            state.thread.id, first,
+            "the closed worker returns to its opener, not the neighbor"
+        );
+        assert_eq!(state.open_tabs.len(), 2);
     }
 
     #[test]

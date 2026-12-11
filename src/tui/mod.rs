@@ -23506,16 +23506,42 @@ fn wrap_plan_text(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
+/// Keeps whole grapheme clusters while their char count fits the budget.
+/// Returns the kept text and whether a cluster was left behind.
+fn take_grapheme_chars(text: &str, budget: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut chars = 0;
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true) {
+        let count = grapheme.chars().count();
+        if chars + count > budget {
+            return (out, true);
+        }
+        out.push_str(grapheme);
+        chars += count;
+    }
+    (out, false)
+}
+
 fn truncate_chars(text: &str, limit: usize) -> String {
     if limit == 0 {
         return String::new();
     }
-    let mut chars = text.chars();
-    let mut out: String = chars.by_ref().take(limit).collect();
-    if chars.next().is_some() {
-        out.pop();
-        out.push('…');
+    let (mut out, truncated) = take_grapheme_chars(text, limit);
+    if !truncated {
+        return out;
     }
+    // A cluster can hold many chars, so drop whole clusters until the
+    // ellipsis fits. This never leaves half an emoji or a detached mark.
+    while out.chars().count() + 1 > limit {
+        let Some((index, _)) =
+            unicode_segmentation::UnicodeSegmentation::grapheme_indices(out.as_str(), true)
+                .next_back()
+        else {
+            break;
+        };
+        out.truncate(index);
+    }
+    out.push('…');
     out
 }
 
@@ -26572,15 +26598,15 @@ fn is_insertable_skill_name(name: &str) -> bool {
 
 fn skill_label(value: &str, max_chars: usize) -> String {
     let sanitized = crate::sanitize::sanitize_terminal_text(value);
-    let mut label = sanitized
+    let mapped: String = sanitized
         .chars()
-        .take(max_chars)
         .map(|character| match character {
             '\n' | '\t' => crate::sanitize::REPLACEMENT,
             other => other,
         })
-        .collect::<String>();
-    if sanitized.chars().count() > max_chars {
+        .collect();
+    let (mut label, _) = take_grapheme_chars(&mapped, max_chars);
+    if mapped.chars().count() > max_chars {
         label.push('…');
     }
     label
@@ -36178,7 +36204,7 @@ fn elide_end(text: &str, max: usize) -> String {
     if max <= 1 {
         return "…".to_string();
     }
-    let mut out: String = text.chars().take(max - 1).collect();
+    let (mut out, _) = take_grapheme_chars(text, max - 1);
     out.push('…');
     out
 }
@@ -36190,13 +36216,23 @@ fn elide_middle(text: &str, max: usize) -> String {
     if max <= 1 {
         return "…".to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
     let keep = max - 1;
-    let head = keep / 2;
-    let tail = keep - head;
-    let mut out: String = chars[..head].iter().collect();
+    let head_budget = keep / 2;
+    let tail_budget = keep - head_budget;
+    let (mut out, _) = take_grapheme_chars(text, head_budget);
+    let mut tail_clusters: Vec<&str> = Vec::new();
+    let mut tail_chars = 0;
+    for grapheme in unicode_segmentation::UnicodeSegmentation::graphemes(text, true).rev() {
+        let count = grapheme.chars().count();
+        if tail_chars + count > tail_budget {
+            break;
+        }
+        tail_clusters.push(grapheme);
+        tail_chars += count;
+    }
+    tail_clusters.reverse();
     out.push('…');
-    out.extend(chars[chars.len() - tail..].iter());
+    out.push_str(&tail_clusters.concat());
     out
 }
 
@@ -55070,6 +55106,23 @@ exit 1
             }
             _ => panic!("expected grep picker"),
         }
+    }
+
+    #[test]
+    fn truncation_never_splits_a_grapheme_cluster() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        let flag = "\u{1F1E8}\u{1F1E6}";
+        let combining = "e\u{301}";
+        assert_eq!(truncate_chars("abcdef", 4), "abc…");
+        assert_eq!(truncate_chars(&format!("ab{family}cd"), 5), "ab…");
+        assert!(!truncate_chars(&format!("ab{family}cd"), 5).contains('\u{200D}'));
+        assert_eq!(truncate_chars(&format!("ab{flag}cd"), 4), "ab…");
+        assert_eq!(truncate_chars(&format!("a{combining}b"), 2), "a…");
+        assert_eq!(elide_end(&format!("ab{family}cd"), 5), "ab…");
+        assert_eq!(elide_middle(&format!("ab{family}"), 4), "a…");
+        assert!(!elide_middle(&format!("ab{family}"), 4).contains('\u{200D}'));
+        assert_eq!(skill_label(family, 3), "…");
+        assert!(!skill_label(family, 3).contains('\u{200D}'));
     }
 
     #[test]

@@ -165,6 +165,14 @@ def main() -> int:
             added = wait_for("added cloned-dest", 5.0, "added")
         (evidence / "screen-added.txt").write_text(read_screen() + "\n")
 
+        started_thread = False
+        if added:
+            os.write(master, b"\r")
+            started_thread = wait_for(
+                "started a thread in cloned-dest", 5.0, "started_thread"
+            )
+        (evidence / "screen-started.txt").write_text(read_screen() + "\n")
+
         summary = {
             "binary_sha256": binary_identity(binary),
             "cloud": False,
@@ -173,6 +181,7 @@ def main() -> int:
             "prefilled": prefilled,
             "removed": removed,
             "added": added,
+            "started_thread": started_thread,
             "destination_exists": (destination / "README.md").is_file(),
             "destination_after_remove": (destination / "README.md").is_file(),
             "screens": [
@@ -180,6 +189,7 @@ def main() -> int:
                 "screen-prefilled.txt",
                 "screen-removed.txt",
                 "screen-added.txt",
+                "screen-started.txt",
             ],
         }
         passed = (
@@ -188,6 +198,7 @@ def main() -> int:
             and prefilled
             and removed
             and added
+            and started_thread
             and bool(summary["destination_exists"])
             and bool(summary["destination_after_remove"])
         )

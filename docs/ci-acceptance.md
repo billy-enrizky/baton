@@ -4,6 +4,49 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 diff-aware test selection enforcement
+
+The selector landed in shadow mode, so every code pull request still ran the
+full Rust suite. Pull request 1169 merged as `c9f8e891` and taught the trusted
+guard to accept a focused test job: a job that names a `Test` step, now or in
+the base, must keep `cargo test --locked`, read `test_scope`, and keep a
+budgeted inventory step. A shadow-mode request is not forced to name one.
+Pull request 1170 merged as `e25fef69` and wired the plan into `changes`,
+`selection`, and the test matrix.
+
+The test matrix now runs a focused lib filter on the lib shards, runs only the
+focused integration targets assigned to each shard, and exits before compiling
+on a shard with no work. A focused job fails when its filter reports zero tests.
+The inventory floor is skipped in focused mode. Every push, merge-queue run,
+workflow dispatch, and full plan still runs the full suite with the floor. The
+`selection` job recomputes the plan from the immutable base and head and
+compares all five fields.
+
+Pull request 1170 touched the workflow and a CI doc, so its plan was `full`.
+CI run [48700717723](https://github.com/billy-enrizky/baton/actions/runs/48700717723)
+passed in 1 minute 31 seconds, with Test lib-4 at 1 minute 15 seconds and
+Test lib-1 at 1 minute 2 seconds.
+
+Pull request 1171 changed only `src/tui/mod.rs` and planned `focused`, group
+`tui`, filter `tui::`, integration target `core`. CI run
+[48701377516](https://github.com/billy-enrizky/baton/actions/runs/48701377516)
+passed in 1 minute 10 seconds: Changes 3 seconds, Selection guard 18 seconds,
+Test lib-1 55 seconds with 905 tests, integration-1 49 seconds with 109 core
+tests, the other shards 14 to 32 seconds, and Verify 5 seconds. The inventory
+step reported that the floor is skipped for a focused plan. The focused run is
+21 seconds faster than the full CI-input run, 23 percent.
+
+The main push for the merge, run
+[48701647417](https://github.com/billy-enrizky/baton/actions/runs/48701647417),
+passed the full suite in 1 minute 22 seconds, with Test lib-4 at 1 minute 5
+seconds and the Windows cross-check at 48 seconds.
+
+The Test job is under one minute on the focused path. The whole focused run is
+70 seconds, so the 60-second pull-request p50 target remains open. The next
+lever is splitting the filtered lib tests across the four lib shards, where
+each shard pays one compile, or a larger paid runner. The generated import
+graph is still required before the map can claim dependency completeness.
+
 ## 2026-12-10 v0.4.192 release and tab scroll verification
 
 Tab, Shift+Tab, Alt+number, a tab click, and a worker-row click all returned

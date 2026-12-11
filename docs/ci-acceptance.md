@@ -4,6 +4,35 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-11 model sweep coverage, the sync budget, and the rejected incremental experiment
+
+The slash sweep now opens `/model` for all six harnesses and asserts each
+harness's first catalog model, the filter and apply hints, and exactly one
+cursor. It also rejects any command screen with more than one picker cursor.
+The exact `/skills` count runs before any harness engine starts, because the
+Codex app-server seeds its built-in `.system` skills into `CODEX_HOME` on the
+first model list request. Pull request 1221 merged as `42af9bd4`. The installed
+v0.4.202 sweep at `slash-sweep-1796995555` ran 67 commands with 0 missing and 0
+forbidden and kept one model screen per harness.
+
+The installed `harness_reply_sync_probe.py` passed every adapter family against
+the 1000 ms budget: Codex emitted to screen in 99 ms, Claude 110 ms, ACP 87 ms,
+and OpenCode 117 ms. Spinner latency was 108 to 133 ms against 500 ms, and
+submit to screen was 390 to 617 ms. Tool rows reached the screen in 78 to 152
+ms after the harness emitted them.
+
+The incremental compilation experiment was rejected. A clean crate build took
+12.9 seconds with `CARGO_INCREMENTAL=0` against 15.6 seconds with the default on
+this host. That local test removed the incremental directory, which is not the
+CI state: rust-cache restores one built from main, so incremental-on can reuse
+work the local test discarded. The two CI samples could not isolate the env.
+The lib-1 Test step was 52.2 seconds with the same 560 tests at 14.9 seconds,
+then 34.5 seconds with the same 560 tests at 9.4 seconds. The test runtime swing
+shows runner speed dominated. A compile claim needs a same-runner paired
+measurement, which GitHub-hosted runners do not provide. Pull request 1222 was
+closed without merge. The 60-second target remains open, and the remaining
+levers are the crate split or a larger paid runner.
+
 ## 2026-12-11 v0.4.202 release, grouped skills, worker tabs, retry empty state, and the Formal workflow
 
 Four changes landed. The skills picker groups rows by harness source with a

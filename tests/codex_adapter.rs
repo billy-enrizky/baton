@@ -281,15 +281,8 @@ async fn fake_server_with_question(
                 .await;
             }
             "turn/start" => {
-                send(
-                    &mut write,
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": { "turn": { "id": "turn-question", "status": "inProgress" } }
-                    }),
-                )
-                .await;
+                // The question arrives before the turn/start response, which is
+                // the race that used to label the session thread a child.
                 if !question_sent {
                     question_sent = true;
                     send(
@@ -318,6 +311,15 @@ async fn fake_server_with_question(
                     )
                     .await;
                 }
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "turn": { "id": "turn-question", "status": "inProgress" } }
+                    }),
+                )
+                .await;
             }
             _ => {
                 if id == Some(Value::from(91)) {
@@ -1012,10 +1014,13 @@ async fn codex_adapter_routes_user_input_questions() {
         loop {
             while let Ok(event) = event_receiver.try_recv() {
                 if let baton::adapters::TurnEvent::QuestionRequest {
-                    questions, respond, ..
+                    questions,
+                    respond,
+                    source,
+                    ..
                 } = event
                 {
-                    return (questions, respond);
+                    return (questions, respond, source);
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1024,6 +1029,7 @@ async fn codex_adapter_routes_user_input_questions() {
     .await
     .expect("question event");
     assert_eq!(question.0.len(), 1);
+    assert_eq!(question.2, None, "the turn's own thread is not a child");
     assert_eq!(question.0[0].id, "schema_preference");
     assert_eq!(question.0[0].question, "Strict schemas or UI flexibility?");
     assert_eq!(question.0[0].options[0].label, "Strict schemas");

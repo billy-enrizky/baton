@@ -31,6 +31,7 @@ FAKE_CODEX = '''#!/usr/bin/env python3
 import json
 import os
 import sys
+import time
 
 state_path = os.environ.get("BATON_QUESTION_STATE")
 if "app-server" not in sys.argv:
@@ -112,6 +113,28 @@ for line in sys.stdin:
                     ],
                 },
             })
+            if os.environ.get("BATON_QUESTION_SETTLE"):
+                # Give the card a frame to render, then settle under it.
+                time.sleep(0.6)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "native-question",
+                        "turn": {
+                            "id": "turn-question",
+                            "status": "completed",
+                            "items": [
+                                {
+                                    "type": "agentMessage",
+                                    "id": "msg-question",
+                                    "text": "question unanswered",
+                                    "phase": "final_answer",
+                                }
+                            ],
+                        },
+                    },
+                })
     elif request_id == 91:
         record(frame)
         send({

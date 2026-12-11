@@ -382,6 +382,8 @@ def main() -> int:
         skills_picker = screen_text(transcript, args.width, args.height)
         skills_required = [
             "skills (4)",
+            "Claude (3)",
+            "Codex (1)",
             "enter insert",
             "i install",
             "u update",
@@ -412,8 +414,16 @@ def main() -> int:
             missing.append("disabled skill insertion refusal")
         os.write(master, b"x")
         pump(master, 0.5, transcript)
-        os.write(master, b"\x1b[B")
-        pump(master, 0.2, transcript)
+        # Rows are grouped by source, so every Claude row comes before the
+        # Codex row. Walk past the three Claude rows to reach the Codex one.
+        for _ in range(3):
+            os.write(master, b"\x1b[B")
+            pump(master, 0.2, transcript)
+        skills_codex_selected = screen_text(transcript, args.width, args.height)
+        if not any(
+            "❯ codex-demo" in line for line in skills_codex_selected.splitlines()
+        ):
+            missing.append("codex skill could not be selected with the cursor")
         os.write(master, b"\r")
         pump(master, 0.8, transcript)
         skills_result = screen_text(transcript, args.width, args.height)

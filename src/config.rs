@@ -1056,7 +1056,7 @@ pub struct ProviderSecret {
 pub fn default_models() -> BTreeMap<String, String> {
     BTreeMap::from([
         ("claude".to_string(), "claude-sonnet-4-5".to_string()),
-        ("codex".to_string(), "gpt-6.1-sol".to_string()),
+        ("codex".to_string(), "gpt-6.3-astra".to_string()),
     ])
 }
 

@@ -67764,6 +67764,35 @@ exit 1
     }
 
     #[test]
+    fn a_slid_tab_strip_keeps_the_worker_suffix_on_the_active_tab() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        for index in 1..=12 {
+            let mut thread = state.thread.clone();
+            thread.id = format!("worker-{index}");
+            thread.title = format!("worker {index}");
+            state.open_tabs.push(OpenThreadTab {
+                thread,
+                worker_slot: Some(WorkerTabSlot {
+                    generation: state.orchestration_generation,
+                    source: "source".into(),
+                    index,
+                }),
+                scroll: 0,
+            });
+        }
+        let active = state.open_tabs[11].thread.clone();
+        load_thread_state(&mut state, &store, active);
+
+        let rendered = render_state(&state, 44, 30);
+        let text = buffer_lines(&rendered).join("\n");
+
+        assert!(text.contains("12:worker 11 w11"), "{text}");
+        assert!(text.contains("..."), "the strip should slide: {text}");
+    }
+
+    #[test]
     fn clicking_a_worker_tab_in_the_overflow_window_switches_to_it() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let home = tempfile::tempdir().unwrap();

@@ -4,6 +4,50 @@ Status of record: 2026-12-10. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-10 v0.4.198 release and project Enter start
+
+Enter on a project with no latest thread only printed a notice that pointed at
+`baton -C`. It now starts an unsaved draft in that project root, switches to
+it, and opens its tab. A project with a latest thread still opens that thread.
+The picker hint reads `enter open/start`, and a project without a thread says
+`enter starts a thread in this project`.
+
+Pull request 1197 merged as `aef9a1be`; CI run
+[48747145179](https://github.com/billy-enrizky/baton/actions/runs/48747145179)
+passed full with lib-1 at 1 minute 8 seconds. The full library suite passed
+2,225 tests. Core and serve passed, including 19 serve tests. Format debt was
+487, Clippy debt 57, doc links reported 16 checked with 0 missing, the docs
+build produced 22 pages, and parity paths reported 174 upstream and 482 Baton
+paths with 0 problems.
+
+The extended `project_clone_probe.py` at `project-clone-probe-1796978132`
+cloned a local repository, removed the registration, added the same directory
+back, and pressed Enter to start a thread, with `started_thread: true`. The
+slash sweep `slash-probe-1796978346` rejected no commands.
+
+Release bump pull request 1198 merged as `6dd158e5`. CI run
+[48747627129](https://github.com/billy-enrizky/baton/actions/runs/48747627129)
+first hit a one-off `mcp::tests::keychain_token_source_names_a_missing_account`
+failure on lib-2; the failed job passed on rerun with lib-2 at 1 minute 37
+seconds, and the release was tagged from the merged release commit.
+
+Release run [48748524067](https://github.com/billy-enrizky/baton/actions/runs/48748524067)
+published v0.4.198 in 8 minutes 41 seconds and the release is immutable. Linux
+x86 took 4 minutes 54 seconds, Linux arm64 3 minutes 55 seconds, macOS x86 7
+minutes 50 seconds, macOS arm64 6 minutes 47 seconds, and Windows 6 minutes 57
+seconds. The tap commit is `a0c62a6`.
+
+The curl installer and Homebrew both report
+`baton 0.4.198 (6dd158e5a2016ec632bf69b33226189191f4910b)`. Both installed
+binaries have SHA-256
+`dab2605b36e2556b2b61f01b74255dc494d714abf0fd391299fc67094cb1e67a`,
+and `brew test` passed.
+
+The installed `project_clone_probe.py` at `project-clone-probe-1796979742`
+passed clone, picker, prefill, removal, add, thread start, and destination
+retention with the same binary. The installed slash sweep at
+`slash-probe-1796979766` rejected no commands.
+
 ## 2026-12-10 v0.4.197 release and project add
 
 The project picker could clone a repository and remove a registration, but

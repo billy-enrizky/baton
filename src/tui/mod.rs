@@ -4248,6 +4248,10 @@ fn apply_orchestration_event(
             }
         }
         OrchestrationEvent::Done(report) => {
+            let planner_thread = state
+                .orchestration_source
+                .clone()
+                .unwrap_or_else(|| state.thread.id.clone());
             state.orchestration_source = None;
             let viewing_worker = report
                 .tasks
@@ -4256,6 +4260,7 @@ fn apply_orchestration_event(
             let keep_report_for_picker = matches!(state.overlay, Overlay::WorkerPicker { .. });
             state.orchestration_pending = false;
             state.orchestration_cancelling = false;
+            flush_planner_activity(state, &planner_thread);
             state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_scroll = 0;
@@ -4308,9 +4313,14 @@ fn apply_orchestration_event(
             };
         }
         OrchestrationEvent::Failed(error) => {
+            let planner_thread = state
+                .orchestration_source
+                .clone()
+                .unwrap_or_else(|| state.thread.id.clone());
             state.orchestration_pending = false;
             state.orchestration_source = None;
             state.orchestration_cancelling = false;
+            flush_planner_activity(state, &planner_thread);
             state.orchestration_planner = None;
             state.orchestration_workers.clear();
             state.orchestration_report = None;
@@ -5159,6 +5169,56 @@ fn last_orchestration_context(history: &[MessageRow]) -> Option<String> {
 fn record_orchestration_message(state: &mut TuiState, text: String) {
     let thread_id = state.thread.id.clone();
     record_orchestration_message_for(state, &thread_id, text);
+}
+
+/// Keeps the coordinator's own words after the live block disappears. A run of
+/// tools collapses to one count row, the same rule the live view uses, so the
+/// stored transcript reads as a conversation instead of a command dump. Phase
+/// notes stay live-only because they describe the process, not the work.
+fn flush_planner_activity(state: &mut TuiState, thread_id: &str) {
+    let Some(planner) = state.orchestration_planner.take() else {
+        return;
+    };
+    let mut rows: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < planner.activity.len() {
+        match planner.activity[index].kind {
+            PlannerActivityKind::Message => {
+                let text = planner.activity[index].label.trim();
+                if !text.is_empty() {
+                    rows.push(format!("coordinator | {text}"));
+                }
+                index += 1;
+            }
+            PlannerActivityKind::Tool => {
+                let start = index;
+                while index < planner.activity.len()
+                    && planner.activity[index].kind == PlannerActivityKind::Tool
+                {
+                    index += 1;
+                }
+                let count = index - start;
+                let all_shell = planner.activity[start..index]
+                    .iter()
+                    .all(|activity| activity.label.starts_with("shell"));
+                let noun = match (all_shell, count) {
+                    (true, 1) => "shell command",
+                    (true, _) => "shell commands",
+                    (false, 1) => "tool call",
+                    (false, _) => "tool calls",
+                };
+                rows.push(format!("coordinator | Ran {count} {noun}"));
+            }
+            PlannerActivityKind::Note => index += 1,
+        }
+    }
+    let keep = 20;
+    if rows.len() > keep {
+        rows.drain(0..rows.len() - keep);
+    }
+    for row in rows {
+        record_orchestration_message_for(state, thread_id, row);
+    }
 }
 
 fn record_orchestration_message_for(state: &mut TuiState, thread_id: &str, text: String) {
@@ -70753,6 +70813,130 @@ exit 1
         assert!(!state.orchestration_pending);
         assert!(state.orchestration_report.is_none());
         assert!(state.notice.as_deref().unwrap_or("").contains("boom"));
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_coordinator_trail() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_source = Some(state.thread.id.clone());
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "plan-model".into(),
+            status: "planning".into(),
+            thread_id: None,
+            activity: vec![PlannerActivity {
+                id: None,
+                label: "The plan needs three workers.".into(),
+                completed: true,
+                kind: PlannerActivityKind::Message,
+            }],
+            started: std::time::Instant::now(),
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Failed("coordinator exited 1".to_string()),
+        );
+        let stored: Vec<&str> = state
+            .history
+            .iter()
+            .filter(|message| message.role == "orchestration")
+            .map(|message| message.text.as_str())
+            .collect();
+        assert!(
+            stored
+                .iter()
+                .any(|text| text.contains("coordinator | The plan needs three workers.")),
+            "{stored:?}"
+        );
+        assert!(
+            stored.iter().any(|text| text.contains("run failed")),
+            "{stored:?}"
+        );
+    }
+
+    #[test]
+    fn a_settled_run_keeps_the_coordinator_words_and_collapses_its_tools() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.orchestration_pending = true;
+        state.orchestration_source = Some(state.thread.id.clone());
+        state.orchestration_planner = Some(OrchestrationPlannerView {
+            provider: ProviderId::Codex.into(),
+            model: "plan-model".into(),
+            status: "planning".into(),
+            thread_id: None,
+            activity: vec![
+                PlannerActivity {
+                    id: None,
+                    label: "Searching the repository first.".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Message,
+                },
+                PlannerActivity {
+                    id: Some("t1".into()),
+                    label: "shell rg planner".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Tool,
+                },
+                PlannerActivity {
+                    id: Some("t2".into()),
+                    label: "shell cargo test --lib".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Tool,
+                },
+                PlannerActivity {
+                    id: None,
+                    label: "Two workers can run in parallel.".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Message,
+                },
+                PlannerActivity {
+                    id: None,
+                    label: "before_plan hooks".into(),
+                    completed: true,
+                    kind: PlannerActivityKind::Note,
+                },
+            ],
+            started: std::time::Instant::now(),
+        });
+        apply_orchestration_event(
+            &mut state,
+            &store,
+            OrchestrationEvent::Done(Box::new(sample_report(None))),
+        );
+        let stored: Vec<&str> = state
+            .history
+            .iter()
+            .filter(|message| message.role == "orchestration")
+            .map(|message| message.text.as_str())
+            .collect();
+        let first = stored
+            .iter()
+            .position(|text| text.starts_with("coordinator | Searching the repository first."))
+            .expect("the first planner message is stored");
+        let tools = stored
+            .iter()
+            .position(|text| text.contains("coordinator | Ran 2 shell commands"))
+            .expect("the tool run is collapsed");
+        let second = stored
+            .iter()
+            .position(|text| text.contains("coordinator | Two workers can run in parallel."))
+            .expect("the second planner message is stored");
+        assert!(first < tools && tools < second, "{stored:?}");
+        assert!(
+            !stored.iter().any(|text| text.contains("cargo test")),
+            "{stored:?}"
+        );
+        assert!(
+            !stored.iter().any(|text| text.contains("before_plan hooks")),
+            "phase notes stay live-only: {stored:?}"
+        );
+        assert!(state.orchestration_planner.is_none());
     }
 
     #[test]

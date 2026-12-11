@@ -340,7 +340,18 @@ def main() -> int:
         os.write(master, b"\x1b")
         pump(master, 0.2, transcript)
         os.write(master, b"/model\r")
-        pump(master, 1.5, transcript)
+        if not wait_for_screen(
+            master,
+            "model | choose harness",
+            1.5,
+            transcript,
+            args.width,
+            args.height,
+        ):
+            missing.append("model harness picker")
+        else:
+            os.write(master, b"\r")
+            pump(master, 1.5, transcript)
         model_picker = screen_text(transcript, args.width, args.height)
         model_required = ["models |", "type to filter", "enter apply | esc close"]
         missing.extend(value for value in model_required if value not in model_picker)
@@ -535,13 +546,24 @@ def main() -> int:
         os.write(master, b"/model \r")
         if not wait_for_screen(
             master,
-            "models |",
+            "model | choose harness",
             3.0,
             transcript,
             args.width,
             args.height,
         ):
-            missing.append("model trailing-space Enter opens the picker")
+            missing.append("model trailing-space Enter opens the harness picker")
+        else:
+            os.write(master, b"\r")
+            if not wait_for_screen(
+                master,
+                "models |",
+                3.0,
+                transcript,
+                args.width,
+                args.height,
+            ):
+                missing.append("model trailing-space Enter opens the picker")
         (evidence / "model-trailing-space-screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )
@@ -1505,8 +1527,13 @@ def main() -> int:
             pump(master, 0.2, transcript)
             os.write(master, b"/new\r")
             pump(master, 1.0, transcript)
+            # The harness picker does not touch the store. Select the current
+            # harness so the draft thread is persisted, then close its model
+            # list; the pin move below needs two stored threads.
             os.write(master, b"/model\r")
-            pump(master, 1.5, transcript)
+            pump(master, 1.0, transcript)
+            os.write(master, b"\r")
+            pump(master, 1.0, transcript)
             os.write(master, b"\x1b")
             pump(master, 0.2, transcript)
 

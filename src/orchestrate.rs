@@ -158,6 +158,9 @@ struct CommandResult {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     cancelled: bool,
+    /// The child was stopped because it produced no output for the quiet
+    /// window. The caller decides whether to retry it.
+    quiet: bool,
 }
 
 fn cancelled_exit_status() -> std::process::ExitStatus {
@@ -186,6 +189,7 @@ fn cancelled_before_start() -> CommandResult {
         stdout: Vec::new(),
         stderr: Vec::new(),
         cancelled: true,
+        quiet: false,
     }
 }
 
@@ -273,6 +277,7 @@ fn run_command_cancellable(
         stdout,
         stderr,
         cancelled,
+        quiet: false,
     })
 }
 
@@ -283,6 +288,7 @@ fn run_command_cancellable_streaming(
     mut command: Command,
     cancel: Option<&OrchestrationCancel>,
     on_line: &(dyn Fn(&str) + Sync),
+    quiet_after: Option<Duration>,
 ) -> std::io::Result<CommandResult> {
     let start_guard = match cancel {
         Some(cancel) => match cancel.begin_start() {
@@ -307,6 +313,7 @@ fn run_command_cancellable_streaming(
     drop(start_guard);
     let stdout_stream = child.stdout.take();
     let stderr_stream = child.stderr.take();
+    let last_activity = std::sync::Arc::new(Mutex::new(std::time::Instant::now()));
     std::thread::scope(|scope| {
         let stdout = stdout_stream.map(|stream| {
             scope.spawn(|| {
@@ -322,6 +329,7 @@ fn run_command_cancellable_streaming(
                                 let text = text.trim_end_matches(['\r', '\n']);
                                 if !text.is_empty() {
                                     on_line(text);
+                                    *last_activity.lock().unwrap() = std::time::Instant::now();
                                 }
                             }
                         }
@@ -339,6 +347,7 @@ fn run_command_cancellable_streaming(
             })
         });
         let mut cancelled = false;
+        let mut quiet = false;
         loop {
             if child.try_wait()?.is_some() {
                 break;
@@ -356,6 +365,22 @@ fn run_command_cancellable_streaming(
                     let _ = child.kill();
                 }
                 break;
+            }
+            if let Some(limit) = quiet_after {
+                if last_activity.lock().unwrap().elapsed() >= limit {
+                    quiet = true;
+                    #[cfg(unix)]
+                    {
+                        if !crate::process::terminate_group(pgid) {
+                            let _ = child.kill();
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                    }
+                    break;
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -377,6 +402,7 @@ fn run_command_cancellable_streaming(
             stdout,
             stderr,
             cancelled,
+            quiet,
         })
     })
 }
@@ -1688,7 +1714,7 @@ fn run_coordinator(
             emit(progress, OrchestrationProgress::PlannerMessage { text });
         }
     };
-    let output = run_command_cancellable_streaming(command, cancel, &relay);
+    let output = run_command_cancellable_streaming(command, cancel, &relay, None);
     let _ = std::fs::remove_dir_all(&temp_home);
     let output = output?;
     if output.cancelled {
@@ -2249,6 +2275,16 @@ fn panicked_worker(fallback: &WorkerFallback) -> (usize, WorkerResult) {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// A worker that produces no stdout for this window is stopped once and
+/// retried with a status prompt. `BATON_WORKER_QUIET_SECS=0` disables it.
+fn worker_quiet_after() -> Option<Duration> {
+    let seconds = std::env::var("BATON_WORKER_QUIET_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(180);
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 fn run_worker(
     task: &PlanTask,
     index: usize,
@@ -2266,6 +2302,7 @@ fn run_worker(
     permission_mode: PermissionMode,
     worker_setup: Option<&WorkerSetup>,
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
+    quiet_after: Option<Duration>,
 ) -> (usize, WorkerResult) {
     let (index, result) = run_worker_inner(
         task,
@@ -2284,6 +2321,7 @@ fn run_worker(
         permission_mode,
         worker_setup,
         setup_audits,
+        quiet_after,
     );
     emit(
         progress,
@@ -2376,6 +2414,7 @@ fn run_worker_inner(
     permission_mode: PermissionMode,
     worker_setup: Option<&WorkerSetup>,
     setup_audits: &Mutex<Vec<SetupAuditRecord>>,
+    quiet_after: Option<Duration>,
 ) -> (usize, WorkerResult) {
     let created_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let Some(provider) = crate::types::ProviderKey::parse(task.provider.trim()) else {
@@ -2700,31 +2739,37 @@ fn run_worker_inner(
             },
         );
     }
-    let mut command = Command::new(binary);
-    apply_host_identity(&mut command, host_id);
-    command.arg("-C").arg(&worker_cwd).arg("exec");
-    if let Some(thread_id) = precreated_thread_id.as_deref() {
-        command.arg("-t").arg(thread_id);
-    }
-    command.arg("-p").arg(provider.as_str());
-    if !model.is_empty() {
-        command.arg("-m").arg(&model);
-    }
-    command.arg("--stream-json");
-    if let Some(effort) = effort.as_deref() {
-        command.arg("--effort").arg(effort);
-    }
-    apply_permission_args(&mut command, permission_mode);
-    command
-        .arg(&effective_prompt)
-        .env("BATON_HOME", home)
-        .env("BATON_DISABLE_SKILL_DISPATCH", "1");
+    let build_worker_command = |prompt: &str, thread_id: Option<&str>| {
+        let mut command = Command::new(&binary);
+        apply_host_identity(&mut command, host_id);
+        command.arg("-C").arg(&worker_cwd).arg("exec");
+        if let Some(thread_id) = thread_id {
+            command.arg("-t").arg(thread_id);
+        }
+        command.arg("-p").arg(provider.as_str());
+        if !model.is_empty() {
+            command.arg("-m").arg(&model);
+        }
+        command.arg("--stream-json");
+        if let Some(effort) = effort.as_deref() {
+            command.arg("--effort").arg(effort);
+        }
+        apply_permission_args(&mut command, permission_mode);
+        command
+            .arg(prompt)
+            .env("BATON_HOME", home)
+            .env("BATON_DISABLE_SKILL_DISPATCH", "1");
+        command
+    };
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
     // tool and message rows keeps the transcript honest while it runs.
     let saw_text_delta = AtomicBool::new(false);
     let reserved_thread_id = precreated_thread_id.clone();
+    let relay_thread_id: std::sync::Arc<Mutex<Option<String>>> =
+        std::sync::Arc::new(Mutex::new(None));
     let relay = |line: &str| {
         if let Some(thread_id) = worker_thread_row(line) {
+            *relay_thread_id.lock().unwrap() = Some(thread_id.clone());
             if worker_thread_is_new(reserved_thread_id.as_deref(), &thread_id) {
                 emit(
                     progress,
@@ -2777,13 +2822,50 @@ fn run_worker_inner(
             }
         }
     };
-    let output = run_command_cancellable_streaming(command, cancel, &relay);
+    let mut attempt = 0;
+    let output = loop {
+        let prompt = if attempt == 0 {
+            effective_prompt.clone()
+        } else {
+            WORKER_FOLLOW_UP_PROMPT.to_string()
+        };
+        let thread_id = if attempt == 0 {
+            precreated_thread_id.clone()
+        } else {
+            precreated_thread_id
+                .clone()
+                .or_else(|| relay_thread_id.lock().unwrap().clone())
+        };
+        saw_text_delta.store(false, Ordering::Relaxed);
+        let command = build_worker_command(&prompt, thread_id.as_deref());
+        let output = run_command_cancellable_streaming(command, cancel, &relay, quiet_after);
+        match output {
+            Ok(result) if result.quiet && attempt == 0 => {
+                attempt = 1;
+                let seconds = quiet_after.map(|limit| limit.as_secs()).unwrap_or(0);
+                emit(
+                    progress,
+                    OrchestrationProgress::WorkerTextDelta {
+                        index: index + 1,
+                        title: task.title.clone(),
+                        text: format!(
+                            "\nworker produced no activity for {seconds}s; sending one follow-up\n"
+                        ),
+                    },
+                );
+                continue;
+            }
+            other => break other,
+        }
+    };
     let (reported_thread_id, text, error, _phase, cancelled, plan) = match output {
         Ok(result) => {
             let parsed = parse_exec_output(&result.stdout, &result.stderr);
             let ok = result.status.success() && parsed.phase.as_deref() == Some("completed");
             let error = if result.cancelled || ok {
                 None
+            } else if result.quiet {
+                Some("worker produced no activity twice; stopped after one follow-up".to_string())
             } else {
                 parsed
                     .error
@@ -2891,6 +2973,8 @@ fn run_worker_inner(
         },
     )
 }
+
+const WORKER_FOLLOW_UP_PROMPT: &str = "Your previous turn produced no tool or text output for a while. Report what you have done, then continue the task. If you are blocked, state the blocker and stop.";
 
 pub const REVIEW_APPROVE: &str = "approve";
 pub const REVIEW_REQUEST_CHANGES: &str = "request_changes";
@@ -4667,6 +4751,7 @@ fn run_with_worker_bin_and_progress(
                             permission_mode,
                             worker_setup,
                             setup_audits,
+                            worker_quiet_after(),
                         );
                         gate.settle(index, result.1.status == "completed");
                         result
@@ -5808,6 +5893,7 @@ printf worker > worker.txt"#,
             PermissionMode::Default,
             Some(&setup),
             &audits,
+            None,
         );
         assert!(watcher.join().unwrap(), "the setup command never started");
         assert_eq!(result.status, "cancelled");
@@ -6035,6 +6121,7 @@ printf worker > worker.txt"#,
             PermissionMode::Default,
             None,
             &Mutex::new(Vec::new()),
+            None,
         );
         assert_eq!(result.status, "failed");
         let error = result.error.unwrap_or_default();
@@ -6050,6 +6137,83 @@ printf worker > worker.txt"#,
                 .exists(),
             "the worker must not start after a failing hook"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_worker_gets_one_follow_up_and_recovers() {
+        let (home, repo, worker) = hook_fixture(
+            r#"{}"#,
+            r#"marker="${BATON_HOME}/worker-follow-up-marker"
+if [ -f "$marker" ]; then
+  printf '%s' '{"thread_id":"t","text":"FOLLOW_UP_OK","error":null,"phase":"completed"}'
+else
+  : > "$marker"
+  sleep 10
+fi"#,
+        );
+        let events = Mutex::new(Vec::new());
+        let progress = |event: OrchestrationProgress| {
+            if let OrchestrationProgress::WorkerTextDelta { text, .. } = event {
+                events.lock().unwrap().push(text);
+            }
+        };
+        let (_, result) = run_worker_inner(
+            &hooked_task(),
+            0,
+            "quiet-run",
+            home.path(),
+            repo.path(),
+            Some(repo.path()),
+            None,
+            Some(&worker),
+            None,
+            "implementor",
+            "test goal",
+            Some(&progress),
+            None,
+            PermissionMode::Default,
+            None,
+            &Mutex::new(Vec::new()),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(result.status, "completed", "{:?}", result.error);
+        assert_eq!(result.text.as_deref(), Some("FOLLOW_UP_OK"));
+        let events = events.into_inner().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|text| text.contains("sending one follow-up")),
+            "{events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_stays_silent_fails_after_one_follow_up() {
+        let (home, repo, worker) = hook_fixture(r#"{}"#, "sleep 10");
+        let (_, result) = run_worker_inner(
+            &hooked_task(),
+            0,
+            "quiet-twice-run",
+            home.path(),
+            repo.path(),
+            Some(repo.path()),
+            None,
+            Some(&worker),
+            None,
+            "implementor",
+            "test goal",
+            None,
+            None,
+            PermissionMode::Default,
+            None,
+            &Mutex::new(Vec::new()),
+            Some(Duration::from_secs(1)),
+        );
+        assert_eq!(result.status, "failed");
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("no activity twice"), "{error}");
     }
 
     #[cfg(unix)]
@@ -6077,6 +6241,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             PermissionMode::Default,
             None,
             &Mutex::new(Vec::new()),
+            None,
         );
         assert_eq!(result.status, "needs_input", "{:?}", result.error);
         let commit = result.commit.expect("a commit with the hook output");
@@ -6116,6 +6281,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             PermissionMode::Default,
             None,
             &Mutex::new(Vec::new()),
+            None,
         );
         assert_eq!(result.status, "completed", "{:?}", result.error);
         let commit = result.commit.expect("a commit with the hook output");
@@ -10216,7 +10382,7 @@ printf 'worker\n' > worker.txt",
         let lines = std::sync::Mutex::new(Vec::new());
         let record = |line: &str| lines.lock().unwrap().push(line.to_string());
 
-        let result = run_command_cancellable_streaming(command, Some(&cancel), &record).unwrap();
+        let result = run_command_cancellable_streaming(command, Some(&cancel), &record, None).unwrap();
 
         assert!(result.cancelled);
         assert!(lines.lock().unwrap().is_empty());

@@ -81,6 +81,73 @@ async fn fake_server_full_turn(
                         "method": "item/started",
                         "params": {
                             "threadId": "native-t1",
+                            "item": {
+                                "type": "dynamicToolCall", "id": "dyn-1", "namespace": "kb",
+                                "tool": "lookup", "arguments": {}, "status": "inProgress"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "dynamicToolCall", "id": "dyn-1", "namespace": "kb",
+                                "tool": "lookup", "arguments": {}, "status": "completed",
+                                "success": true
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "imageView", "id": "img-1", "path": "/tmp/shot.png" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "enteredReviewMode", "id": "rev-1", "review": "review" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "exitedReviewMode", "id": "rev-2", "review": "review" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
                             "item": { "type": "webSearch", "id": "web-1", "query": "baton tui" }
                         }
                     }),
@@ -813,6 +880,20 @@ async fn codex_adapter_runs_a_full_turn() {
         event,
         baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
             if tool == "mcp docs/search" && *exit_code == Some(0)
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolStarted { tool, .. } if tool == "tool kb/lookup"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, detail, .. }
+            if tool == "image" && detail.as_deref() == Some("/tmp/shot.png")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
+            if tool == "review" && *exit_code == Some(0)
     )));
     let provider_turn = events.iter().find_map(|event| match event {
         baton::adapters::TurnEvent::ProviderTurnId { id } => Some(id.clone()),

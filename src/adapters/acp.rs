@@ -10,9 +10,9 @@ use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
 use crate::adapters::{
-    standard_approval_choices, AdapterLifecycle, AdapterState, AdapterTurnGuard, BatonAdapter,
-    LineReader, LineWriter, ModelListInput, TransportHalves, TurnEvent, TurnEventSender,
-    TurnStartInput,
+    standard_approval_choices, AdapterLifecycle, AdapterState, AdapterTurnGuard, BackgroundTask,
+    BackgroundTaskKind, BatonAdapter, LineReader, LineWriter, ModelListInput, TransportHalves,
+    TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::config::auth_signature;
 use crate::types::{
@@ -1359,6 +1359,97 @@ fn acp_turn_activity(variant: &str) -> bool {
     )
 }
 
+fn acp_terminal_command(update: &Value, terminals: &mut HashMap<String, String>) -> bool {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if variant != "terminal_update" && variant != "terminal_output_chunk" {
+        return false;
+    }
+    let Some(id) = update.get("terminalId").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(command) = update
+        .get("command")
+        .and_then(Value::as_str)
+        .filter(|command| !command.trim().is_empty())
+    else {
+        return false;
+    };
+    terminals.insert(id.to_string(), command.to_string());
+    true
+}
+
+fn acp_background_roster(
+    update: &Value,
+    terminals: &HashMap<String, String>,
+) -> Option<Vec<BackgroundTask>> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("state_update") {
+        return None;
+    }
+    let entries = update.get("background")?.as_array()?;
+    Some(
+        entries
+            .iter()
+            .filter_map(|entry| {
+                let kind = match entry.get("type").and_then(Value::as_str)? {
+                    "terminal" => BackgroundTaskKind::Command,
+                    "monitor" => BackgroundTaskKind::Monitor,
+                    _ => return None,
+                };
+                let id = entry
+                    .get("terminalId")
+                    .or_else(|| entry.get("taskId"))
+                    .or_else(|| entry.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())?;
+                Some(BackgroundTask {
+                    id: id.to_string(),
+                    kind,
+                    description: terminals.get(id).cloned(),
+                    awaited: false,
+                    needs_user_action: false,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn update_acp_background(
+    update: &Value,
+    terminals: &mut HashMap<String, String>,
+    tasks: &mut Vec<BackgroundTask>,
+    emit: &TurnEventSender,
+) {
+    let command_changed = acp_terminal_command(update, terminals);
+    if command_changed {
+        let mut changed = false;
+        for task in tasks.iter_mut() {
+            if let Some(command) = terminals.get(&task.id) {
+                if task.description.as_deref() != Some(command.as_str()) {
+                    task.description = Some(command.clone());
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = emit.send(TurnEvent::BackgroundTasks {
+                tasks: tasks.clone(),
+            });
+        }
+    }
+    let Some(next) = acp_background_roster(update, terminals) else {
+        return;
+    };
+    if *tasks != next {
+        *tasks = next;
+        let _ = emit.send(TurnEvent::BackgroundTasks {
+            tasks: tasks.clone(),
+        });
+    }
+}
+
 fn handle_session_update(
     update: &Value,
     provider: &crate::types::ProviderKey,
@@ -2139,6 +2230,8 @@ impl BatonAdapter for AcpAdapter {
         let mut settle_deadline: Option<tokio::time::Instant> = None;
         let mut silent_recovered = false;
         let mut prompt_open = true;
+        let mut background_terminals = HashMap::new();
+        let mut background_tasks = Vec::new();
         let result: Result<()> = loop {
             tokio::select! {
                 notification = receiver.recv() => {
@@ -2155,6 +2248,12 @@ impl BatonAdapter for AcpAdapter {
                     }
                     let update = params.get("update").cloned().unwrap_or(Value::Null);
                     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                    update_acp_background(
+                        &update,
+                        &mut background_terminals,
+                        &mut background_tasks,
+                        &emit,
+                    );
                     if acp_turn_activity(variant) {
                         reply_open = true;
                         settle_deadline = None;
@@ -2183,7 +2282,15 @@ impl BatonAdapter for AcpAdapter {
                                 if let Some(state_usage) = update.get("usage") {
                                     usage = Some(parse_usage(state_usage));
                                 }
-                                break Ok(());
+                                if stop_reason.as_deref() == Some("cancelled") {
+                                    break Ok(());
+                                }
+                                if background_tasks.is_empty() {
+                                    break Ok(());
+                                }
+                                reply_open = false;
+                                settle_deadline = None;
+                                continue;
                             }
                             reply_open = true;
                             settle_deadline = None;
@@ -2199,7 +2306,7 @@ impl BatonAdapter for AcpAdapter {
                     } else {
                         std::future::pending::<()>().await;
                     }
-                }, if settle_deadline.is_some() => {
+                }, if settle_deadline.is_some() && background_tasks.is_empty() => {
                     settle_deadline = None;
                     if let (Some(profile), Some(baseline)) =
                         (self.antigravity_profile.clone(), antigravity_baseline)
@@ -2218,7 +2325,7 @@ impl BatonAdapter for AcpAdapter {
                 }
                 // The prompt RPC reply is the authoritative turn end. Every
                 // branch below breaks, so the oneshot is never polled again.
-                prompt_result = &mut prompt_receiver => {
+                prompt_result = &mut prompt_receiver, if prompt_open => {
                     prompt_open = false;
                     match prompt_result {
                         Ok(Ok(result)) => {
@@ -2243,6 +2350,12 @@ impl BatonAdapter for AcpAdapter {
                                 }
                                 let update = params.get("update").cloned().unwrap_or(Value::Null);
                                 let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+                                update_acp_background(
+                                    &update,
+                                    &mut background_terminals,
+                                    &mut background_tasks,
+                                    &emit,
+                                );
                                 if variant == "current_mode_update" {
                                     remember_mode(
                                         &self.session_modes,
@@ -2266,7 +2379,12 @@ impl BatonAdapter for AcpAdapter {
                                     );
                                 }
                             }
-                            break Ok(());
+                            if stop_reason.as_deref() == Some("cancelled") {
+                                break Ok(());
+                            }
+                            if background_tasks.is_empty() {
+                                break Ok(());
+                            }
                         }
                         Ok(Err(error)) => break Err(anyhow::anyhow!("acp error: {error}")),
                         Err(_) => break Err(anyhow::anyhow!("acp connection closed")),
@@ -2362,13 +2480,13 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
-        antigravity_question_response, antigravity_session_loss_notice,
-        approval_decision_or_cancel, approval_summary, handle_session_update, permission_choices,
-        pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, retained_prompt_cwd, xai_question_prompts,
-        xai_question_response, AcpAdapter, HalvesSpawner, OpenPrompt, TurnEvent,
-        ACP_CLIENT_FILE_MAX_BYTES,
+        acp_background_roster, antigravity_failure_notice, antigravity_model_family,
+        antigravity_question_prompts, antigravity_question_response,
+        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
+        handle_session_update, permission_choices, pick_permission_option, prompt_content,
+        question_answers_or_cancel, read_acp_client_text_file, retained_prompt_cwd,
+        update_acp_background, xai_question_prompts, xai_question_response, AcpAdapter,
+        BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -2561,6 +2679,119 @@ mod tests {
                             "id": id,
                             "result": { "stopReason": "end_turn" }
                         }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn fake_acp_background_terminal_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: serde_json::Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "background-session" }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    let update = |update: serde_json::Value| {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": { "sessionId": "background-session", "update": update }
+                        })
+                    };
+                    send_fake(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "running",
+                            "background": []
+                        })),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "terminal_update",
+                            "terminalId": "term-1",
+                            "command": "sleep 60"
+                        })),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "idle",
+                            "stopReason": "end_turn",
+                            "background": [{ "type": "terminal", "terminalId": "term-1" }]
+                        })),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
+                        }),
+                    )
+                    .await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    send_fake(
+                        &mut write,
+                        update(json!({
+                            "sessionUpdate": "state_update",
+                            "state": "idle",
+                            "stopReason": "end_turn",
+                            "background": []
+                        })),
                     )
                     .await;
                 }
@@ -2822,6 +3053,129 @@ mod tests {
 
         adapter.ensure_runtime(&[]).await.unwrap();
         assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_waits_for_its_listed_background_terminal_to_clear() {
+        use std::sync::Arc;
+
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_background_terminal_agent(
+                server_read,
+                server_write,
+            ));
+            Ok(halves)
+        });
+        let mut adapter = AcpAdapter::new(crate::types::ProviderId::OpenCode, spawner);
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "model".into(),
+                    effort: None,
+                    prompt: "launch the background command".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("the turn ends after the background roster clears")
+        .expect("the turn completes");
+        assert!(started.elapsed() >= Duration::from_millis(100));
+
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        let rosters: Vec<&Vec<BackgroundTask>> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::BackgroundTasks { tasks } => Some(tasks),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            rosters.iter().any(|tasks| {
+                tasks.len() == 1
+                    && tasks[0].id == "term-1"
+                    && tasks[0].description.as_deref() == Some("sleep 60")
+            }),
+            "{events:?}"
+        );
+        assert_eq!(
+            rosters.last().map(|tasks| tasks.len()),
+            Some(0),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn acp_background_roster_uses_terminal_commands_and_ignores_unknown_entries() {
+        let terminals = HashMap::from([("term-1".to_string(), "sleep 60".to_string())]);
+        let update = json!({
+            "sessionUpdate": "state_update",
+            "state": "idle",
+            "background": [
+                { "type": "terminal", "terminalId": "term-1" },
+                { "type": "terminal", "terminalId": "term-2" },
+                { "type": "unknown", "id": "ignore-me" }
+            ]
+        });
+        let tasks = acp_background_roster(&update, &terminals).unwrap();
+        assert_eq!(tasks.len(), 2, "{tasks:?}");
+        assert_eq!(tasks[0].id, "term-1");
+        assert_eq!(tasks[0].description.as_deref(), Some("sleep 60"));
+        assert_eq!(tasks[1].id, "term-2");
+        assert_eq!(tasks[1].description, None);
+    }
+
+    #[test]
+    fn a_terminal_command_updates_a_roster_that_arrived_first() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut terminals = HashMap::new();
+        let mut tasks = Vec::new();
+        update_acp_background(
+            &json!({
+                "sessionUpdate": "state_update",
+                "background": [{ "type": "terminal", "terminalId": "term-1" }]
+            }),
+            &mut terminals,
+            &mut tasks,
+            &sender,
+        );
+        assert_eq!(tasks[0].description, None);
+        update_acp_background(
+            &json!({
+                "sessionUpdate": "terminal_update",
+                "terminalId": "term-1",
+                "command": "sleep 60"
+            }),
+            &mut terminals,
+            &mut tasks,
+            &sender,
+        );
+        assert_eq!(tasks[0].description.as_deref(), Some("sleep 60"));
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::BackgroundTasks { tasks }
+                    if tasks.first().and_then(|task| task.description.as_deref()) == Some("sleep 60")
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]

@@ -25889,6 +25889,22 @@ fn switch_targets(state: &TuiState) -> Vec<crate::types::ProviderKey> {
     targets
 }
 
+/// Pickers own one row per choice, so a long model or auth label must not be
+/// clipped at the border with no sign that it was cut. Keep the head and tail
+/// of the row so the provider and the auth hint both stay visible.
+fn fit_picker_row(line: Line<'static>, width: usize) -> Line<'static> {
+    let text = line_plain_text(&line);
+    if text.chars().count() <= width {
+        return line;
+    }
+    let style = line
+        .spans
+        .first()
+        .map(|span| span.style)
+        .unwrap_or_default();
+    Line::styled(elide_middle(&text, width), style)
+}
+
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -25960,6 +25976,11 @@ fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
         Style::default().fg(COLORS.muted),
     )];
     lines.extend(switch_target_lines(state, selected));
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -25977,6 +25998,11 @@ fn draw_model_provider_picker(
         Style::default().fg(COLORS.muted),
     )];
     lines.extend(switch_target_lines(state, selected));
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29763,6 +29789,11 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
             style,
         ));
     }
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -42936,6 +42967,37 @@ mod tests {
         )
         .unwrap();
         crate::policy::load_from(&path).unwrap()
+    }
+
+    #[test]
+    fn pickers_elide_long_rows_at_seventy_columns() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"model":"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SwitchPicker { selected: 1 };
+        let switch = buffer_lines(&render_state(&state, 70, 34)).join("\n");
+        let codex_row = switch
+            .lines()
+            .find(|line| line.contains("codex"))
+            .expect("codex row");
+        assert!(codex_row.contains('…'), "{codex_row}");
+        assert!(
+            codex_row.contains("api") || codex_row.contains("subscription"),
+            "{codex_row}"
+        );
+
+        state.overlay = Overlay::AuthPicker { selected: 0 };
+        let auth = buffer_lines(&render_state(&state, 70, 34)).join("\n");
+        let claude_row = auth
+            .lines()
+            .find(|line| line.contains("claude subscription"))
+            .expect("claude subscription row");
+        assert!(claude_row.contains('…'), "{claude_row}");
     }
 
     #[test]

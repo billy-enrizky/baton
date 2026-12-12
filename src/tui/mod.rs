@@ -26452,13 +26452,21 @@ fn draw_model_picker(
     } else {
         selected.min(filtered.len() - 1) + 1
     };
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "{provider} models | {position}/{} | {filter_label} | enter apply | esc close",
-            filtered.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "{provider} models | {position}/{} | {filter_label} | enter apply | esc close",
+                filtered.len()
+            ),
+            &format!(
+                "{provider} models | {position}/{} | enter | esc",
+                filtered.len()
+            ),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (offset, model_index) in filtered[start..end].iter().enumerate() {
         let index = start + offset;
         let model = &models[*model_index];
@@ -43033,6 +43041,20 @@ mod tests {
         };
         assert_eq!(*provider, ProviderId::Claude);
         assert!(!switch_mode, "/model must not change the session mode");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 32)).join("\n");
+        assert!(
+            narrow.contains("claude models |"),
+            "the model header names its harness at fifty columns: {narrow}"
+        );
+        assert!(
+            narrow.contains("enter | esc"),
+            "the compact model header keeps apply and close: {narrow}"
+        );
+        assert!(
+            !narrow.contains("enter ap\n") && !narrow.contains("enter ap "),
+            "the model header never clips the apply key: {narrow}"
+        );
     }
 
     #[test]

@@ -7204,10 +7204,7 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
     if start > 0 && !file_mention_boundary(chars[start - 1]) {
         return None;
     }
-    if chars[start + 1..cursor]
-        .iter()
-        .any(|ch| ch.is_whitespace())
-    {
+    if chars[start + 1..cursor].iter().any(|ch| ch.is_whitespace()) {
         return None;
     }
     Some((start, cursor, chars[start + 1..cursor].iter().collect()))

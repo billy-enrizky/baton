@@ -181,6 +181,12 @@ def banner_title_needle(title: str) -> str:
     return f"opened {title[:40]}"
 
 
+def thread_title_needle(title: str) -> str:
+    """The banner title row is unique per thread and cannot be satisfied by a
+    stale notice left in scrollback."""
+    return f"\n   {title}\n"
+
+
 def git(repo: Path, *args: str) -> None:
     subprocess.run(
         ["git", "-C", str(repo), *args],
@@ -394,70 +400,6 @@ def main() -> int:
         (evidence / "screen-dispatched.txt").write_text(
             read_screen()
         )
-        # Worker threads join the tab strip as they start. Click every worker
-        # tab and return to the orchestrator, then cycle the same set with Tab,
-        # Shift+Tab, and Alt+number. Every switch has the same budget.
-        tabs_ready = wait_until(
-            lambda text: any(
-                all(f"{index + 1}:" in line for index in range(1, len(titles) + 1))
-                for line in text.splitlines()
-            ),
-            min(args.timeout, 15.0),
-            "tabs",
-        )
-        assert tabs_ready, "not every worker tab joined the tab strip"
-        click_workers_ms: list[dict[str, object]] = []
-        click_orchestrators_ms: list[dict[str, object]] = []
-        worker_tab_seen = True
-        orchestrator_tab_seen = True
-        for worker_index, title in enumerate(titles, start=1):
-            tab_position = worker_index + 1  # the orchestrator is tab 1
-            lines = read_screen().splitlines()
-            tab_row, tab_line = next(
-                (index, line)
-                for index, line in enumerate(lines)
-                if f"{tab_position}:" in line
-            )
-            worker_column = tab_line.find(f"{tab_position}:")
-            click_worker_sent = time.time()
-            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
-            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
-            key = f"click_worker_{worker_index}"
-            seen = wait_for_keystroke(banner_title_needle(title), args.max_click_ms / 1000, key)
-            worker_tab_seen = worker_tab_seen and seen
-            click_workers_ms.append(
-                {
-                    "worker": worker_index,
-                    "ms": int((marks[key] - click_worker_sent) * 1000)
-                    if key in marks
-                    else None,
-                    "seen": seen,
-                }
-            )
-            (evidence / f"screen-tab-worker-{worker_index}.txt").write_text(read_screen())
-            lines = read_screen().splitlines()
-            tab_row, tab_line = next(
-                (index, line) for index, line in enumerate(lines) if "1:" in line
-            )
-            orchestrator_column = tab_line.find("1:")
-            click_orchestrator_sent = time.time()
-            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
-            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
-            key = f"click_orchestrator_{worker_index}"
-            back_seen = wait_for_keystroke(
-                "coordinator |", args.max_click_ms / 1000, key
-            )
-            orchestrator_tab_seen = orchestrator_tab_seen and back_seen
-            click_orchestrators_ms.append(
-                {
-                    "worker": worker_index,
-                    "ms": int((marks[key] - click_orchestrator_sent) * 1000)
-                    if key in marks
-                    else None,
-                    "seen": back_seen,
-                }
-            )
-        (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # Click the first worker's row in the live orchestration panel. The
         # row uses the same switch path as a tab and returns through tab 1.
         lines = read_screen().splitlines()
@@ -494,7 +436,7 @@ def main() -> int:
         os.write(master, sgr_mouse(0, row_back_column + 1, tab_row, True))
         os.write(master, sgr_mouse(0, row_back_column + 1, tab_row, False))
         row_back_seen = wait_for_keystroke(
-            "coordinator |",
+            thread_title_needle("dispatch probe"),
             args.max_click_ms / 1000,
             "click_worker_row_orchestrator",
         )
@@ -508,6 +450,70 @@ def main() -> int:
                 "seen": row_back_seen,
             }
         )
+        # Worker threads join the tab strip as they start. Click every worker
+        # tab and return to the orchestrator, then cycle the same set with Tab,
+        # Shift+Tab, and Alt+number. Every switch has the same budget.
+        tabs_ready = wait_until(
+            lambda text: any(
+                all(f"{index + 1}:" in line for index in range(1, len(titles) + 1))
+                for line in text.splitlines()
+            ),
+            min(args.timeout, 15.0),
+            "tabs",
+        )
+        assert tabs_ready, "not every worker tab joined the tab strip"
+        click_workers_ms: list[dict[str, object]] = []
+        click_orchestrators_ms: list[dict[str, object]] = []
+        worker_tab_seen = True
+        orchestrator_tab_seen = True
+        for worker_index, title in enumerate(titles, start=1):
+            tab_position = worker_index + 1  # the orchestrator is tab 1
+            lines = read_screen().splitlines()
+            tab_row, tab_line = next(
+                (index, line)
+                for index, line in enumerate(lines)
+                if f"{tab_position}:" in line
+            )
+            worker_column = tab_line.find(f"{tab_position}:")
+            click_worker_sent = time.time()
+            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, True))
+            os.write(master, sgr_mouse(0, worker_column + 1, tab_row, False))
+            key = f"click_worker_{worker_index}"
+            seen = wait_for_keystroke(thread_title_needle(title), args.max_click_ms / 1000, key)
+            worker_tab_seen = worker_tab_seen and seen
+            click_workers_ms.append(
+                {
+                    "worker": worker_index,
+                    "ms": int((marks[key] - click_worker_sent) * 1000)
+                    if key in marks
+                    else None,
+                    "seen": seen,
+                }
+            )
+            (evidence / f"screen-tab-worker-{worker_index}.txt").write_text(read_screen())
+            lines = read_screen().splitlines()
+            tab_row, tab_line = next(
+                (index, line) for index, line in enumerate(lines) if "1:" in line
+            )
+            orchestrator_column = tab_line.find("1:")
+            click_orchestrator_sent = time.time()
+            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, True))
+            os.write(master, sgr_mouse(0, orchestrator_column + 1, tab_row, False))
+            key = f"click_orchestrator_{worker_index}"
+            back_seen = wait_for_keystroke(
+                thread_title_needle("dispatch probe"), args.max_click_ms / 1000, key
+            )
+            orchestrator_tab_seen = orchestrator_tab_seen and back_seen
+            click_orchestrators_ms.append(
+                {
+                    "worker": worker_index,
+                    "ms": int((marks[key] - click_orchestrator_sent) * 1000)
+                    if key in marks
+                    else None,
+                    "seen": back_seen,
+                }
+            )
+        (evidence / "screen-tab-orchestrator.txt").write_text(read_screen())
         # An empty composer makes Tab cycle to the next open thread and
         # Shift+Tab walk the same ring backwards.
         tab_cycle_ms: list[dict[str, object]] = []
@@ -517,7 +523,7 @@ def main() -> int:
             os.write(master, b"\t")
             sent = time.time()
             key = f"tab_key_worker_{worker_index}"
-            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            seen = wait_for_keystroke(thread_title_needle(title), args.max_tab_ms / 1000, key)
             tab_key_worker_seen = tab_key_worker_seen and seen
             tab_cycle_ms.append(
                 {
@@ -526,11 +532,15 @@ def main() -> int:
                     "seen": seen,
                 }
             )
+        (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
         os.write(master, b"\t")
         sent = time.time()
         seen = wait_for_keystroke(
-            "coordinator |", args.max_tab_ms / 1000, "tab_key_orchestrator"
+            thread_title_needle("dispatch probe"),
+            args.max_tab_ms / 1000,
+            "tab_key_orchestrator",
         )
+        (evidence / "screen-tab-key-orchestrator.txt").write_text(read_screen())
         tab_key_orchestrator_seen = seen
         tab_cycle_ms.append(
             {
@@ -547,7 +557,7 @@ def main() -> int:
             os.write(master, b"\x1b[Z")
             sent = time.time()
             key = f"backtab_worker_{worker_index}"
-            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            seen = wait_for_keystroke(thread_title_needle(title), args.max_tab_ms / 1000, key)
             backtab_orchestrator_seen = backtab_orchestrator_seen and seen
             backtab_cycle_ms.append(
                 {
@@ -559,7 +569,7 @@ def main() -> int:
         os.write(master, b"\x1b[Z")
         sent = time.time()
         seen = wait_for_keystroke(
-            "coordinator |",
+            thread_title_needle("dispatch probe"),
             args.max_tab_ms / 1000,
             "backtab_orchestrator",
         )
@@ -573,8 +583,6 @@ def main() -> int:
                 "seen": seen,
             }
         )
-        (evidence / "screen-tab-key-worker.txt").write_text(read_screen())
-        (evidence / "screen-tab-key-orchestrator.txt").write_text(read_screen())
         # Alt plus a tab position jumps straight to it and back.
         alt_cycle_ms: list[dict[str, object]] = []
         alt_jump_seen = True
@@ -582,7 +590,7 @@ def main() -> int:
             sent = time.time()
             os.write(master, f"\x1b{worker_index + 1}".encode())
             key = f"alt_worker_{worker_index}"
-            seen = wait_for_keystroke(banner_title_needle(title), args.max_tab_ms / 1000, key)
+            seen = wait_for_keystroke(thread_title_needle(title), args.max_tab_ms / 1000, key)
             alt_jump_seen = alt_jump_seen and seen
             alt_cycle_ms.append(
                 {
@@ -594,7 +602,9 @@ def main() -> int:
         sent = time.time()
         os.write(master, b"\x1b1")
         seen = wait_for_keystroke(
-            "coordinator |", args.max_tab_ms / 1000, "alt_orchestrator"
+            thread_title_needle("dispatch probe"),
+            args.max_tab_ms / 1000,
+            "alt_orchestrator",
         )
         alt_jump_seen = alt_jump_seen and seen
         alt_cycle_ms.append(

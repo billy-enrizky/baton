@@ -419,17 +419,39 @@ fn write_executable(script: &Path, body: &str) {
 mod tests {
     use super::*;
 
+    /// A just-written executable can briefly return ETXTBSY on a loaded
+    /// overlay filesystem. The fake command is idempotent, so retry that
+    /// specific spawn race instead of failing the round trip.
+    fn retry_text_file_busy<T>(mut op: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut last = None;
+        for _ in 0..40 {
+            match op() {
+                Err(error) if format!("{error:#}").contains("Text file busy") => {
+                    last = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+        Err(last.expect("the loop ran at least once"))
+    }
+
     #[test]
     fn security_round_trips_a_secret_without_argv() {
         let root = tempfile::tempdir().unwrap();
         let keychain = Keychain::with_command(Kind::Security, fake_security(root.path()));
-        keychain.store("acct-1", "sk-secret").unwrap();
+        retry_text_file_busy(|| keychain.store("acct-1", "sk-secret")).unwrap();
         assert_eq!(
-            keychain.load("acct-1").unwrap().as_deref(),
+            retry_text_file_busy(|| keychain.load("acct-1"))
+                .unwrap()
+                .as_deref(),
             Some("sk-secret")
         );
-        keychain.delete("acct-1").unwrap();
-        assert_eq!(keychain.load("acct-1").unwrap(), None);
+        retry_text_file_busy(|| keychain.delete("acct-1")).unwrap();
+        assert_eq!(
+            retry_text_file_busy(|| keychain.load("acct-1")).unwrap(),
+            None
+        );
     }
 
     #[test]

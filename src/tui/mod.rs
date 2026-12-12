@@ -41344,6 +41344,24 @@ mod tests {
     }
 
     #[test]
+    fn every_slash_command_answers_after_a_space() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        for (command, _) in SLASH_COMMANDS {
+            state.input = format!("{command} ");
+            state.input_cursor = state.input.chars().count();
+            state.suggestion_index = 0;
+            let suggestions = suggestions_for(&state);
+            let usage = command_usage(&state.input);
+            assert!(
+                !suggestions.is_empty() || usage.is_some(),
+                "{command} answers with neither a choice nor a usage line"
+            );
+        }
+    }
+
+    #[test]
     fn free_form_commands_show_their_usage() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

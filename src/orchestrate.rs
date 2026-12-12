@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,7 +321,6 @@ fn read_stream_lines_polling<R: Read + std::os::unix::io::AsRawFd>(
     on_line: &(dyn Fn(&str) + Sync),
     last_activity: &Mutex<std::time::Instant>,
 ) -> Vec<u8> {
-    use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
     let mut buffer = Vec::new();
     let mut pending = Vec::new();
@@ -374,7 +373,6 @@ fn read_stream_bytes_polling<R: Read + std::os::unix::io::AsRawFd>(
     mut stream: R,
     stop: &AtomicBool,
 ) -> Vec<u8> {
-    use std::os::unix::io::AsRawFd;
     let fd = stream.as_raw_fd();
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -450,6 +448,7 @@ fn run_command_cancellable_streaming(
             }
             #[cfg(not(unix))]
             {
+                use std::io::BufRead;
                 let last_activity = last_activity.clone();
                 scope.spawn(move || {
                     let mut buffer = Vec::new();

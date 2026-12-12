@@ -4,6 +4,30 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.217 completes the narrow sweep
+
+Three follow-up 50-column quirks: `/auth` clipped its select hint to `↑… enter`,
+`/profile` dropped the word close, and `/files` clipped its action row to `es`
+and painted long paths into the border. Fixes: billing mode and profiles header
+tiers, a compact files action row and filter hint, and shared row fitting for
+file paths. 945 TUI tests; format debt 486 against 487; clippy debt 57 against
+59. PRs 1297, 1298, and 1299.
+
+Release `v0.4.217`, tag `5c62b468336a3a3e6a29b1c0761e8fb49cc24f3c`, run
+[48945000076](https://github.com/billy-enrizky/baton/actions/runs/48945000076)
+published in 7 minutes 52 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`49a444b6784107585d489b2fbf3cb437dad2aa20159452b218a92d2515b0e36a`; the
+installed binary SHA-256 is
+`4b9449d931120b5eb20e1763777c137c5e249b4c7ad7890f32aae862a773eebd`. Curl and
+Homebrew both report 0.4.217 at `5c62b468`, `brew test baton` passed, and the
+tap is at `934e7a7`.
+
+Installed 50-column probes passed with exit 0: `/auth`
+`verify-baton-1797059634-87856`, `/profile`
+`verify-baton-1797059634-87926`, and `/files`
+`verify-baton-1797059635-88004`.
+
 ## 2026-12-12 the second narrow sweep fixes thirteen clipping surfaces
 
 A 50-column dogfooding sweep of the TUI found thirteen user-visible clipping

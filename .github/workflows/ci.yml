@@ -553,6 +553,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.test_needed == 'true'
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     timeout-minutes: 15
     strategy:
       fail-fast: false

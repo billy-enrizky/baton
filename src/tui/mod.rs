@@ -2394,6 +2394,9 @@ pub struct TuiState {
     warmed_provider: Option<crate::types::ProviderKey>,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
+    /// Live reasoning from the active harness turn. Cleared when the turn
+    /// settles so the stored transcript stays answer-only.
+    reasoning_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
     background_tasks: Vec<BackgroundTask>,
@@ -2710,6 +2713,7 @@ pub fn run_tui(
         warmed_provider: None,
         queued_provider: None,
         streaming_text: String::new(),
+        reasoning_text: String::new(),
         tool_lines: Vec::new(),
         live_subagents: Vec::new(),
         background_tasks: Vec::new(),
@@ -3958,6 +3962,7 @@ fn apply_engine_event(
             state.provider_finished = false;
             state.queued_provider = None;
             state.streaming_text.clear();
+            state.reasoning_text.clear();
             state.tool_lines.clear();
             state.notice = None;
             clear_diff_views(state);
@@ -6025,6 +6030,10 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             state.provider_finished = false;
             push_text_delta(&mut state.streaming_text, &text);
         }
+        TurnEvent::ReasoningDelta { text } => {
+            state.provider_finished = false;
+            push_text_delta(&mut state.reasoning_text, &text);
+        }
         TurnEvent::AssistantText { .. } => {}
         TurnEvent::Notice { text } => state.notice = Some(text),
         TurnEvent::ToolStarted { id, tool, detail } => {
@@ -6078,6 +6087,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             }
             stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
+            state.reasoning_text.clear();
         }
         TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
             if state.running {
@@ -6086,6 +6096,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
             state.background_tasks.clear();
+            state.reasoning_text.clear();
         }
     }
 }
@@ -6244,7 +6255,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             run.live_subagents.clear();
             run.background_tasks.clear();
         }
-        TurnEvent::Notice { .. } => {}
+        TurnEvent::Notice { .. } | TurnEvent::ReasoningDelta { .. } => {}
         _ => {}
     }
 }
@@ -35021,6 +35032,19 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
     if !state.background_tasks.is_empty() {
         live.extend(background_task_rows(&state.background_tasks, width));
     }
+    if !state.reasoning_text.is_empty() {
+        live.push(Line::styled(
+            "thinking",
+            Style::default()
+                .fg(COLORS.muted)
+                .add_modifier(Modifier::BOLD),
+        ));
+        live.extend(
+            wrap_transcript_text(&state.reasoning_text, width)
+                .into_iter()
+                .map(|line| Line::styled(format!("  {line}"), Style::default().fg(COLORS.muted))),
+        );
+    }
     if !state.streaming_text.is_empty() && !streaming_is_persisted {
         let model =
             state.thread.current_model.clone().unwrap_or_else(|| {
@@ -38796,6 +38820,7 @@ mod tests {
             warmed_provider: None,
             queued_provider: None,
             streaming_text: String::new(),
+            reasoning_text: String::new(),
             tool_lines: Vec::new(),
             live_subagents: Vec::new(),
             background_tasks: Vec::new(),
@@ -44968,6 +44993,36 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(!text.contains("input needed"), "{text}");
         assert!(state.background_tasks.is_empty());
+    }
+
+    #[test]
+    fn a_reasoning_delta_renders_a_thinking_block_and_clears_on_completion() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ReasoningDelta {
+                text: "checking the parser".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("thinking"), "{text}");
+        assert!(text.contains("checking the parser"), "{text}");
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        assert!(state.reasoning_text.is_empty());
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(!text.contains("checking the parser"), "{text}");
     }
 
     #[test]

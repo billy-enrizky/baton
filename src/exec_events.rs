@@ -84,6 +84,10 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "type": "text_delta",
             "text": text,
         }),
+        TurnEvent::ReasoningDelta { text } => json!({
+            "type": "reasoning_delta",
+            "text": text,
+        }),
         TurnEvent::AssistantText { text } => json!({
             "type": "assistant_text",
             "text": text,

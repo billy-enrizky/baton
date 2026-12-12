@@ -23732,6 +23732,9 @@ fn draw_orchestration_report(
     state: &TuiState,
     report: &RunReport,
 ) {
+    // The report is a full-screen surface. Clear it first so the empty-state
+    // logo or a previous transcript cannot show through below its rows.
+    frame.render_widget(ratatui::widgets::Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.accent));
@@ -23847,12 +23850,20 @@ fn draw_orchestration_report(
             } else {
                 ""
             };
-            Line::styled(
-                format!(
-                    "↑↓ select | enter open | r review | i merge | p PRs | a archive{settle} | PgUp/PgDn scroll | esc closes"
-                ),
-                Style::default().fg(COLORS.muted),
-            )
+            let full = format!(
+                "↑↓ select | enter open | r review | i merge | p PRs | a archive{settle} | PgUp/PgDn scroll | esc closes"
+            );
+            let hint = if full.chars().count() <= width {
+                full
+            } else {
+                let compact = if settle.is_empty() {
+                    "↑↓ open | r review | i merge | p PRs | a archive | esc closes".to_string()
+                } else {
+                    "↑↓ open | r review | i merge | a archive | x settle | esc closes".to_string()
+                };
+                elide_end(&compact, width.max(1))
+            };
+            Line::styled(hint, Style::default().fg(COLORS.muted))
         });
     }
     if let Some(notice) = &state.notice {
@@ -71009,6 +71020,29 @@ exit 1
         assert_eq!(parsed.summary, plan.summary);
         assert_eq!(parsed.tasks.len(), plan.tasks.len());
         assert_eq!(parsed.tasks[0].title, plan.tasks[0].title);
+    }
+
+    #[test]
+    fn the_orchestration_report_clears_the_surface_and_fits_its_hint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let mut terminal = Terminal::new(TestBackend::new(70, 34)).unwrap();
+        // Draw the empty-state welcome first, so its logo is in the buffer
+        // when the report opens.
+        terminal.draw(|frame| draw(frame, &state, 0)).unwrap();
+        state.orchestration_report = Some(sample_report(None));
+        terminal.draw(|frame| draw(frame, &state, 0)).unwrap();
+        let text = buffer_lines(terminal.backend().buffer()).join("\n");
+        assert!(
+            !text.contains("████"),
+            "the report must clear the empty-state logo: {text}"
+        );
+        assert!(text.contains("r review"), "{text}");
+        assert!(
+            text.contains("esc closes"),
+            "the hint fits the width: {text}"
+        );
     }
 
     #[test]

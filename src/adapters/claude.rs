@@ -397,6 +397,29 @@ fn tool_input_summary(input: &Value) -> Option<String> {
     None
 }
 
+/// A Claude tool result carries the child's answer as a string or as text
+/// blocks. Keep one bounded line for the subagent row instead of the task title.
+fn tool_result_text(block: &Value) -> Option<String> {
+    let content = block.get("content")?;
+    let raw = if let Some(text) = content.as_str() {
+        text.to_string()
+    } else if let Some(parts) = content.as_array() {
+        parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        return None;
+    };
+    let text = crate::sanitize::sanitize_single_line(raw.trim());
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.chars().take(240).collect())
+    }
+}
+
 /// A Claude subagent question carries its parent Task tool-use id. Prefer the
 /// recorded subagent name, and fall back to the raw id when the Task block was
 /// not seen.
@@ -896,7 +919,7 @@ impl BatonAdapter for ClaudeAdapter {
                                             name,
                                             status: if is_error { "failed" } else { "done" }
                                                 .to_string(),
-                                            detail: detail.clone(),
+                                            detail: tool_result_text(block).or(detail.clone()),
                                         });
                                     }
                                     let _ = emit.send(TurnEvent::ToolCompleted {
@@ -1130,6 +1153,25 @@ mod tests {
         assert!(
             !adapter.apply_background_frame("thread", &notified),
             "a late notification is ignored"
+        );
+    }
+
+    #[test]
+    fn a_subagent_result_becomes_its_row_detail() {
+        assert_eq!(
+            tool_result_text(&json!({"content": "  found the owner  "})),
+            Some("found the owner".to_string())
+        );
+        assert_eq!(
+            tool_result_text(&json!({
+                "content": [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+            })),
+            Some("first second".to_string())
+        );
+        assert_eq!(tool_result_text(&json!({"content": ""})), None);
+        assert_eq!(
+            tool_result_text(&json!({"content": [{"type": "image"}]})),
+            None
         );
     }
 

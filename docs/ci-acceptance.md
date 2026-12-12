@@ -4,6 +4,26 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.223 leads a usage hint with its action
+
+A free-form command hint put the syntax first and the keys last, so at 50
+columns `/grep` wrapped before `enter runs it`. Usage hints now lead with the
+action: `enter runs it | /grep ...`. Suggestion hints keep `tab completes`
+first, and the native-rewind hint follows the same order. 950 TUI tests; format
+debt 486 against 487; clippy debt 57 against 59. PR 1320.
+
+Release `v0.4.223`, tag `5efd7a9f3919ff99bc7decd566dcc4c1ad04c5fb`, run
+[48961346014](https://github.com/billy-enrizky/baton/actions/runs/48961346014)
+published in 10 minutes 4 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`acaeb4e6d5365bc1b4dbf5c52015fc63211f57a2b4a9133624a25d461bb6ce9d`; the
+installed binary SHA-256 is
+`2c6d43d445d9be54bf2d891d5ec6e90f46454a761d1965ba64ef6414e5f4b07b`. Curl and
+Homebrew both report 0.4.223 at `5efd7a9f`, `brew test baton` passed, and the
+tap is at `4e02bf2`. The installed 50-column probe passed with exit 0, evidence
+`usage-hint-1797070726-6645`, rendering
+`enter runs it | /grep [--case|--case-sensitive]` on the first hint row.
+
 ## 2026-12-12 v0.4.222 keeps a failed coordinator text out of the summary
 
 A real dogfood run with a Claude coordinator that had no credit fell back to one

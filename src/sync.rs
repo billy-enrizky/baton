@@ -676,21 +676,72 @@ fn skill_description(path: &Path) -> Option<String> {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let mut lines = text.lines();
     if lines.next()?.trim() != "---" {
-        return None;
+        return skill_body_description(text.lines());
     }
     let mut front = Vec::new();
-    for line in lines.take(60) {
+    let mut closed = false;
+    for line in lines.by_ref().take(60) {
         if line.trim_end() == "---" {
+            closed = true;
             break;
         }
         front.push(line);
     }
-    let value = crate::frontmatter::value_from_lines(&front, "description")?;
-    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
-    if value.is_empty() {
+    if !closed {
         return None;
     }
-    Some(value.chars().take(160).collect())
+    if let Some(value) = crate::frontmatter::value_from_lines(&front, "description") {
+        let value = normalize_skill_description(&value);
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    skill_body_description(lines)
+}
+
+fn normalize_skill_description(value: &str) -> String {
+    let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    value.chars().take(160).collect()
+}
+
+/// A SKILL.md without a description falls back to its first paragraph outside
+/// a fenced code block. A heading is skipped, so the paragraph below it is the
+/// description rather than a restatement of the title.
+fn skill_body_description<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut in_fence = false;
+    let mut paragraph = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            if !paragraph.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if !paragraph.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !paragraph.is_empty() {
+                break;
+            }
+            continue;
+        }
+        paragraph.push(trimmed);
+    }
+    let value = normalize_skill_description(&paragraph.join(" "));
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<DiscoveredSkill>) {
@@ -1300,12 +1351,52 @@ mod tests {
             .unwrap()
             .description
             .is_none());
-        assert!(skills
-            .iter()
-            .find(|skill| skill.name == "no-frontmatter")
-            .unwrap()
-            .description
-            .is_none());
+        assert_eq!(
+            skills
+                .iter()
+                .find(|skill| skill.name == "no-frontmatter")
+                .unwrap()
+                .description
+                .as_deref(),
+            Some("body only")
+        );
+    }
+
+    #[test]
+    fn skill_description_falls_back_to_the_first_paragraph_outside_a_fence() {
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let heading = claude.path().join("heading");
+        std::fs::create_dir_all(&heading).unwrap();
+        std::fs::write(
+            heading.join("SKILL.md"),
+            "# Heading\n\nFirst paragraph\nwins.\n\n```sh\nnot this\n```\n\nSecond paragraph.\n",
+        )
+        .unwrap();
+        let fenced_first = claude.path().join("fenced-first");
+        std::fs::create_dir_all(&fenced_first).unwrap();
+        std::fs::write(
+            fenced_first.join("SKILL.md"),
+            "```sh\nnot this\n```\n\nAfter the fence.\n",
+        )
+        .unwrap();
+        let frontmatter_no_description = claude.path().join("frontmatter-no-description");
+        std::fs::create_dir_all(&frontmatter_no_description).unwrap();
+        std::fs::write(
+            frontmatter_no_description.join("SKILL.md"),
+            "---\nname: described-elsewhere\n---\n\nBody paragraph.\n",
+        )
+        .unwrap();
+
+        let skills = scan_skill_roots(claude.path(), codex.path());
+        for (name, expected) in [
+            ("heading", "First paragraph wins."),
+            ("fenced-first", "After the fence."),
+            ("frontmatter-no-description", "Body paragraph."),
+        ] {
+            let skill = skills.iter().find(|skill| skill.name == name).unwrap();
+            assert_eq!(skill.description.as_deref(), Some(expected), "{name}");
+        }
     }
 
     #[test]
@@ -1323,7 +1414,7 @@ mod tests {
         std::fs::create_dir_all(&sequence).unwrap();
         std::fs::write(
             sequence.join("SKILL.md"),
-            "---\nname: listed\ndescription:\n  - item\n---\nbody\n",
+            "---\nname: listed\ndescription:\n  - item\n---\n",
         )
         .unwrap();
 

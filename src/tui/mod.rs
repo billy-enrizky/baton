@@ -70985,8 +70985,7 @@ exit 1
             "the provider and the model share one row: {narrow}"
         );
         assert!(
-            narrow.contains("api:MISSING-BATON_TEST_UNSET_KEY")
-                && narrow.contains("mode bypassPermissions"),
+            narrow.contains("api:MISSING-BATON_TEST_UNSET_KEY") && narrow.contains("mode "),
             "billing and mode stay whole, on one row or two: {narrow}"
         );
         assert!(

@@ -5235,16 +5235,36 @@ impl BatonStore {
         let limit = limit.clamp(1, 500) as i64;
         let mut statement = match cwd {
             Some(_) => self.db.prepare(
-                "SELECT m.id, m.thread_id, t.title, m.turn, m.role, m.provider, m.model, m.text, m.created_at
-                 FROM messages m JOIN threads t ON t.id = m.thread_id
-                 WHERE t.cwd = ? AND (lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')
-                 ORDER BY (lower(t.title) LIKE ? ESCAPE '\\') DESC, m.id DESC LIMIT ?",
+                "SELECT message_id, thread_id, title, turn, role, provider, model, text, created_at, title_hit
+                 FROM (
+                   SELECT m.id AS message_id, m.thread_id AS thread_id, t.title AS title, m.turn AS turn,
+                          m.role AS role, m.provider AS provider, m.model AS model, m.text AS text,
+                          m.created_at AS created_at, (lower(t.title) LIKE ? ESCAPE '\\') AS title_hit
+                   FROM messages m JOIN threads t ON t.id = m.thread_id
+                   WHERE t.cwd = ? AND (lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')
+                   UNION ALL
+                   SELECT 0, t.id, t.title, 0, 'thread', NULL, NULL, '', t.created_at, 1
+                   FROM threads t
+                   WHERE t.cwd = ? AND lower(t.title) LIKE ? ESCAPE '\\'
+                     AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
+                 )
+                 ORDER BY title_hit DESC, message_id DESC LIMIT ?",
             )?,
             None => self.db.prepare(
-                "SELECT m.id, m.thread_id, t.title, m.turn, m.role, m.provider, m.model, m.text, m.created_at
-                 FROM messages m JOIN threads t ON t.id = m.thread_id
-                 WHERE lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\'
-                 ORDER BY (lower(t.title) LIKE ? ESCAPE '\\') DESC, m.id DESC LIMIT ?",
+                "SELECT message_id, thread_id, title, turn, role, provider, model, text, created_at, title_hit
+                 FROM (
+                   SELECT m.id AS message_id, m.thread_id AS thread_id, t.title AS title, m.turn AS turn,
+                          m.role AS role, m.provider AS provider, m.model AS model, m.text AS text,
+                          m.created_at AS created_at, (lower(t.title) LIKE ? ESCAPE '\\') AS title_hit
+                   FROM messages m JOIN threads t ON t.id = m.thread_id
+                   WHERE lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\'
+                   UNION ALL
+                   SELECT 0, t.id, t.title, 0, 'thread', NULL, NULL, '', t.created_at, 1
+                   FROM threads t
+                   WHERE lower(t.title) LIKE ? ESCAPE '\\'
+                     AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = t.id)
+                 )
+                 ORDER BY title_hit DESC, message_id DESC LIMIT ?",
             )?,
         };
         let map = |row: &rusqlite::Row| {
@@ -5262,10 +5282,13 @@ impl BatonStore {
         };
         let rows = match cwd {
             Some(cwd) => statement
-                .query_map(params![cwd, pattern, pattern, pattern, limit], map)?
+                .query_map(
+                    params![pattern, cwd, pattern, pattern, cwd, pattern, limit],
+                    map,
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
             None => statement
-                .query_map(params![pattern, pattern, pattern, limit], map)?
+                .query_map(params![pattern, pattern, pattern, pattern, limit], map)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)

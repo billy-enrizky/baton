@@ -3886,7 +3886,7 @@ fn apply_engine_event(
                 if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone())
                 {
                     state.history.push(MessageRow {
-                        id: -(turn as i64),
+                        id: -turn,
                         thread_id,
                         turn,
                         role: "user".into(),
@@ -5788,7 +5788,7 @@ fn push_worker_message(streaming_text: &mut String, text: &str) {
 
 /// A terminal turn owns no running tool after it settles. A provider that ends
 /// a turn without a completion would otherwise leave a spinner-like row behind.
-fn stop_running_tools(lines: &mut Vec<ToolLine>) {
+fn stop_running_tools(lines: &mut [ToolLine]) {
     for line in lines
         .iter_mut()
         .filter(|line| line.status == ToolStatus::Running)
@@ -29086,7 +29086,7 @@ fn tool_messages(state: &TuiState, turn: Option<i64>) -> Vec<&MessageRow> {
     state
         .history
         .iter()
-        .filter(|message| message.role == "tool" && turn.map_or(true, |turn| message.turn == turn))
+        .filter(|message| message.role == "tool" && turn.is_none_or(|turn| message.turn == turn))
         .collect()
 }
 

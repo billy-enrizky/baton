@@ -1075,12 +1075,36 @@ pub fn clean_managed_entry_with_hook(
         });
         return cleanup;
     };
+    let mut submodules_need_force = false;
+    if !force {
+        match submodule_removal_preflight(&entry.path) {
+            Ok(needs_force) => submodules_need_force = needs_force,
+            Err(error) => {
+                cleanup.skipped.push(WorktreeSkip {
+                    path: entry.path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: format!("submodule cleanup refused: {error:#}"),
+                });
+                return cleanup;
+            }
+        }
+    }
     if !run_before_remove(&mut cleanup, entry, before_remove) {
         return cleanup;
     }
+    if !force && submodules_need_force {
+        if let Err(error) = submodule_removal_preflight(&entry.path) {
+            cleanup.skipped.push(WorktreeSkip {
+                path: entry.path.clone(),
+                branch: entry.branch.clone(),
+                reason: format!("submodule cleanup refused: {error:#}"),
+            });
+            return cleanup;
+        }
+    }
     let path_text = entry.path.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
-    if force {
+    if force || submodules_need_force {
         args.push("--force");
     }
     args.push(&path_text);
@@ -1103,6 +1127,93 @@ pub fn clean_managed_entry_with_hook(
     }
     cleanup.removed.push(entry.clone());
     cleanup
+}
+
+/// Git refuses to remove a worktree that contains an initialized submodule
+/// unless it is forced. Inspect that work first so the force cannot discard it.
+fn submodule_removal_preflight(worktree: &Path) -> Result<bool> {
+    let parent_changes = git(
+        worktree,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !parent_changes.is_empty() {
+        bail!("worktree has uncommitted or untracked changes");
+    }
+    // The status marker is a leading space for an initialized checkout, so
+    // this call must not go through the trimming helper.
+    let listing = String::from_utf8_lossy(&git_raw(
+        worktree,
+        &["submodule", "status", "--recursive"],
+        &[],
+        None,
+    )?)
+    .to_string();
+    if listing.is_empty() {
+        return Ok(false);
+    }
+    for line in listing.lines() {
+        let relative = submodule_status_path(line)
+            .with_context(|| format!("cannot parse submodule status: {line}"))?;
+        let checkout = worktree.join(relative);
+        if let Ok(metadata) = std::fs::symlink_metadata(&checkout) {
+            if metadata.file_type().is_symlink() {
+                bail!("submodule {relative} is a symbolic link");
+            }
+        }
+        if line.starts_with('-') {
+            if checkout.exists() {
+                let mut entries = std::fs::read_dir(&checkout)
+                    .with_context(|| format!("cannot read submodule {relative}"))?;
+                if entries.next().is_some() {
+                    bail!("uninitialized submodule {relative} is not empty");
+                }
+            }
+            continue;
+        }
+        if !checkout.join(".git").exists() {
+            bail!("submodule {relative} has no readable checkout");
+        }
+        let changes = git(
+            &checkout,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+            ],
+        )
+        .with_context(|| format!("cannot inspect submodule {relative}"))?;
+        if !changes.is_empty() {
+            bail!("submodule {relative} has uncommitted or untracked changes");
+        }
+        let unpushed = git(
+            &checkout,
+            &["rev-list", "--count", "--all", "HEAD", "--not", "--remotes"],
+        )
+        .with_context(|| format!("cannot count unpushed commits in submodule {relative}"))?;
+        let unpushed: u64 = unpushed.parse().with_context(|| {
+            format!("invalid commit count for submodule {relative}: {unpushed}")
+        })?;
+        if unpushed > 0 {
+            bail!("submodule {relative} has {unpushed} unpushed commit(s)");
+        }
+    }
+    Ok(true)
+}
+
+fn submodule_status_path(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix(' ')
+        .or_else(|| line.strip_prefix('+'))
+        .or_else(|| line.strip_prefix('-'))
+        .or_else(|| line.strip_prefix('U'))?;
+    let (_, rest) = rest.split_once(' ')?;
+    Some(rest.split(" (").next().unwrap_or(rest))
 }
 
 fn run_before_remove(
@@ -1810,6 +1921,70 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         init_repo(&root);
         root
+    }
+
+    fn submodule_source_with_remote(parent: &Path, name: &str) -> PathBuf {
+        let source = repo_in(parent, name);
+        let remote = parent.join(format!("{name}-remote.git"));
+        git(parent, &["init", "--bare", "-q", remote.to_str().unwrap()]).unwrap();
+        let branch = git(&source, &["branch", "--show-current"]).unwrap();
+        git(
+            &source,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        )
+        .unwrap();
+        git(
+            &source,
+            &[
+                "push",
+                "-q",
+                "-u",
+                "origin",
+                &format!("HEAD:refs/heads/{branch}"),
+            ],
+        )
+        .unwrap();
+        source
+    }
+
+    fn add_submodule(parent_repo: &Path, source: &Path) {
+        git(
+            parent_repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                "deps/sub",
+            ],
+        )
+        .unwrap();
+        git(parent_repo, &["commit", "-q", "-am", "add submodule"]).unwrap();
+    }
+
+    fn init_submodule(checkout: &Path) {
+        git(
+            checkout,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--recursive",
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn submodule_status_paths_follow_the_repository_object_format() {
+        let sha1 = " abcdefabcdefabcdefabcdefabcdefabcdefabcd deps/sub (heads/main)";
+        let sha256 = format!(" {hash} deps/sub (heads/main)", hash = "a".repeat(64));
+        assert_eq!(submodule_status_path(sha1), Some("deps/sub"));
+        assert_eq!(submodule_status_path(&sha256), Some("deps/sub"));
     }
 
     fn aged(path: &Path, now: std::time::SystemTime, age: std::time::Duration) {
@@ -2942,6 +3117,80 @@ mod tests {
         assert_eq!(forced.removed.len(), 1);
         assert!(!dirty_wt.path.exists());
         assert!(list_managed(home.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clean_managed_forces_removal_of_a_clean_initialized_submodule() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "sub-source");
+        let parent = repo_in(temp.path(), "parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(&parent).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-sub", "submodule task").unwrap();
+        init_submodule(&worktree.path);
+
+        let listed = list_managed(home.path()).unwrap();
+        let entry = listed.iter().find(|entry| entry.run == "run-sub").unwrap();
+        assert!(!entry.dirty, "{entry:?}");
+
+        let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(cleanup.skipped.is_empty(), "{cleanup:?}");
+        assert!(!worktree.path.exists());
+    }
+
+    #[test]
+    fn submodule_removal_preflight_rejects_a_dirty_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "sub-source");
+        let parent = repo_in(temp.path(), "parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(&parent).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-sub", "submodule task").unwrap();
+        init_submodule(&worktree.path);
+        std::fs::write(worktree.path.join("deps/sub/a.txt"), "local edit\n").unwrap();
+
+        let error = submodule_removal_preflight(&worktree.path).unwrap_err();
+        assert!(
+            error.to_string().contains("uncommitted"),
+            "unexpected preflight error: {error:#}"
+        );
+        assert!(worktree.path.join("deps/sub/a.txt").exists());
+    }
+
+    #[test]
+    fn unpushed_submodule_branch_blocks_clean_worktree_removal() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = submodule_source_with_remote(temp.path(), "sub-source");
+        let parent = repo_in(temp.path(), "parent");
+        add_submodule(&parent, &source);
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(&parent).unwrap();
+        let worktree = create(home.path(), &repo_root, "run-sub", "submodule task").unwrap();
+        init_submodule(&worktree.path);
+        let submodule = worktree.path.join("deps/sub");
+        let recorded = git(&submodule, &["rev-parse", "HEAD"]).unwrap();
+        git(&submodule, &["config", "user.email", "test@test"]).unwrap();
+        git(&submodule, &["config", "user.name", "test"]).unwrap();
+        git(&submodule, &["switch", "-q", "-c", "local-only"]).unwrap();
+        std::fs::write(submodule.join("local.txt"), "local commit\n").unwrap();
+        git(&submodule, &["add", "local.txt"]).unwrap();
+        git(&submodule, &["commit", "-q", "-m", "local only"]).unwrap();
+        git(&submodule, &["switch", "--detach", "-q", &recorded]).unwrap();
+        assert!(git(&submodule, &["status", "--porcelain"])
+            .unwrap()
+            .is_empty());
+
+        let cleanup = clean_managed(home.path(), None, false, &[]).unwrap();
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert_eq!(cleanup.skipped.len(), 1, "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("unpushed commit"),
+            "{cleanup:?}"
+        );
+        assert!(worktree.path.exists());
     }
 
     #[test]

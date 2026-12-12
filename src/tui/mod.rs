@@ -35911,7 +35911,16 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         .clone()
         .unwrap_or_else(|| provider_config.model.clone());
     let billing = if state.thread.provider_key.builtin().is_some() {
-        describe_auth(provider_config)
+        let billing = describe_auth(provider_config);
+        // The composer wraps at spaces, so `api (KEY)` can split across two
+        // rows and leave a dangling `api`. Keep the provider mode and the key
+        // name as one word in the composer only; the banner keeps the
+        // human-readable form.
+        if let Some(rest) = billing.strip_prefix("api (") {
+            format!("api:{}", rest.trim_end_matches(')'))
+        } else {
+            billing
+        }
     } else {
         "configured agent".to_string()
     };
@@ -70457,6 +70466,30 @@ exit 1
         assert!(text.contains("single"), "{text}");
         assert!(text.contains("codex") || text.contains("claude"), "{text}");
         assert!(text.contains("billing:"), "{text}");
+    }
+
+    #[test]
+    fn the_composer_keeps_the_api_key_name_whole() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"CODEX_ICA_API_KEY"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.provider_key = ProviderId::Codex.into();
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.current_model = Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017".into());
+        let text = buffer_lines(&render_state(&state, 60, 30)).join("\n");
+        assert!(
+            text.contains("api:CODEX_ICA_API_KEY"),
+            "the key name stays one word: {text}"
+        );
+        assert!(
+            !text.lines().any(|line| line.trim_end().ends_with("| api")),
+            "the mode does not dangle: {text}"
+        );
     }
 
     #[test]

@@ -1695,17 +1695,25 @@ fn run_coordinator(
         anyhow::bail!(CANCELLED_ERROR);
     }
     let parsed = parse_exec_output(&output.stdout, &output.stderr);
-    if !output.status.success() && parsed.text.is_none() {
-        anyhow::bail!(
-            "coordinator failed: {}",
-            parsed
-                .error
-                .unwrap_or_else(|| "no output from baton exec".to_string())
-        );
+    coordinator_output_text(output.status.success(), parsed.text, parsed.error)
+}
+
+/// A failed `baton exec` is a failed coordinator even when it printed an
+/// assistant message. A provider that reports `turn failed: Credit balance is
+/// too low` must not have that line stored as the run summary.
+fn coordinator_output_text(
+    success: bool,
+    text: Option<String>,
+    error: Option<String>,
+) -> Result<String> {
+    if !success {
+        let detail = error
+            .or_else(|| text.map(|text| text.trim().to_string()))
+            .filter(|detail| !detail.is_empty())
+            .unwrap_or_else(|| "no output from baton exec".to_string());
+        anyhow::bail!("coordinator failed: {detail}");
     }
-    parsed
-        .text
-        .ok_or_else(|| anyhow::anyhow!("coordinator returned no text"))
+    text.ok_or_else(|| anyhow::anyhow!("coordinator returned no text"))
 }
 
 const MAX_ORCHESTRATOR_ANSWER_BYTES: usize = 4_000;
@@ -9960,6 +9968,29 @@ printf 'worker\n' > worker.txt",
             "{prompt}"
         );
         assert!(prompt.contains("Never claim a review passed"), "{prompt}");
+    }
+
+    #[test]
+    fn a_failed_coordinator_never_stores_its_text_as_the_answer() {
+        let error = coordinator_output_text(
+            false,
+            Some("turn failed: Credit balance is too low".to_string()),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("turn failed: Credit balance is too low"),
+            "{error}"
+        );
+        assert!(
+            coordinator_output_text(true, Some("shipped".to_string()), None).is_ok(),
+            "a successful turn keeps its text"
+        );
+        assert!(
+            coordinator_output_text(true, None, None).is_err(),
+            "a successful turn with no text is still a failure"
+        );
     }
 
     #[test]

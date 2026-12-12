@@ -20,6 +20,10 @@ import termios
 import time
 from pathlib import Path
 
+def unique_suffix() -> str:
+    """Parallel probes in the same second must not share an evidence folder."""
+    return f"{int(time.time())}-{os.getpid()}"
+
 
 def binary_identity(binary: Path) -> dict[str, str | bool | None]:
     identity: dict[str, str | bool | None] = {
@@ -342,7 +346,7 @@ def main() -> int:
     workdir = args.cwd or tempfile.mkdtemp(prefix="baton-verify-cwd-")
     Path(home).mkdir(parents=True, exist_ok=True)
     Path(workdir).mkdir(parents=True, exist_ok=True)
-    evidence = Path(args.evidence_dir) / f"verify-baton-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"verify-baton-{unique_suffix()}"
     evidence.mkdir(parents=True, exist_ok=True)
 
     pid, master = pty.fork()

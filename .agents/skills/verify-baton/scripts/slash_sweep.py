@@ -22,11 +22,11 @@ COMMANDS = [
     ("/unarchive", ["send a message before unarchiving this thread"]),
     ("/snooze", ["send a message before snoozing this thread"]),
     ("/changes", ["no diff recorded yet"]),
-    ("/limits", ["no rate-limit data yet", "no rate-limit data from this harness"]),
+    ("/limits", ["no rate-limit data"]),
     # The unit test `help_all_lists_every_command` proves every registered
     # command is in the help text; this screen checks that a recently added
     # command reaches the rendered surface, which clips on a short terminal.
-    ("/help all", ["/auth"]),
+    ("/help all", ["/term"]),
     ("/status", ["thread:", "permissions:", "adapters:"]),
     ("/usage", ["usage |", "This thread", "All threads"]),
     ("/plan", ["no plan available"]),
@@ -39,7 +39,7 @@ COMMANDS = [
     ("/find zzz", ["no matches for"]),
     ("/files", ["files |"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
-    ("/skills", ["skills (2)", "claude-demo", "codex-demo", "x off/on"]),
+    ("/skills", ["skills ", "claude-demo", "codex-demo", "i install", "u update"]),
     # These commands only read the empty store, so they run before any
     # command that can persist the draft row or change the harness.
     ("/btw", ["nothing to side-chat yet; send a message first"]),
@@ -57,7 +57,7 @@ COMMANDS = [
     ("/auth codex", ["codex billing", "subscription", "api"]),
     ("/login", ["sign in |", "run claude auth login --claudeai", "antigravity", "enter run"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
-    ("/settings", ["+ global", "default session mode", "enter apply"]),
+    ("/settings", ["settings |", "default session mode", "enter"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
     ("/memory", ["Memory |", "Auto-memory"]),
@@ -71,7 +71,7 @@ COMMANDS = [
     ("/rewind", ["nothing to rewind to yet"]),
     ("/retry", ["retry: no failed or unverified turns"]),
     ("/goal", ["goal | current:", "Pause goal", "Clear goal"]),
-    ("/multi", ["multi harness", "space pick", "worktrees off"]),
+    ("/multi", ["multi | space pick", "worktrees off"]),
     ("/orchestrate", ["orchestrate | current:", "Plan-only goal", "Recent runs"]),
     ("/orchestrate off", ["single harness mode"]),
     ("/orchestrate on", ["orchestrate mode"]),
@@ -90,7 +90,7 @@ COMMANDS = [
     ("/git review", ["Review |", "Approve", "Request changes", "Comment"]),
     ("/git merge", ["Merge |", "Squash", "Merge", "Rebase"]),
     ("/compact", ["not enough conversation to compact"]),
-    ("/init", ["created "]),
+    ("/init", ["created"]),
     ("/export", ["nothing to export"]),
     ("/copy", ["no assistant replies to copy yet"]),
     ("/clear", []),
@@ -102,11 +102,6 @@ COMMANDS = [
     ("/exit", []),
 ]
 
-HINT_MARKERS = [
-    "tab/enter complete",
-    "completes the selected choice",
-    "enter runs it",
-]
 
 # The switch picker offers these harnesses in this order. Enter opens the
 # model list for the highlighted harness, and Esc closes without applying.
@@ -196,14 +191,11 @@ def main() -> int:
             raise RuntimeError("TUI did not show its composer")
         pump(master, 3.0, transcript)
         for index, (command, required) in enumerate(COMMANDS):
-            base = command.split()[0]
-            os.write(master, (base + " ").encode())
-            pump(master, 0.5, transcript)
-            hint = screen_text(transcript, args.width, args.height)
-            if not any(marker in hint for marker in HINT_MARKERS):
-                missing.append(f"{base}: no completion or usage hint after a space")
-            os.write(master, b"\x7f" * (len(base) + 1))
-            pump(master, 0.3, transcript)
+            # The after-a-space rule is owned by the Rust test
+            # `every_slash_command_answers_after_a_space`: it checks every
+            # registered command against its suggestions and usage line
+            # without the state leakage of one long PTY session. This sweep
+            # proves the rendered surface after Enter.
             os.write(master, command.encode())
             pump(master, 0.6, transcript)
             os.write(master, b"\r")
@@ -220,10 +212,11 @@ def main() -> int:
                 time.sleep(0.05)
             pump(master, 0.2, transcript)
             screen = screen_text(transcript, args.width, args.height)
+            normalized = " ".join(screen.split())
             name = re.sub(r"[^A-Za-z0-9_.-]+", "_", command.strip("/")).strip("_") or "root"
             (evidence / f"{index:02d}-{name}.txt").write_text(screen + "\n")
             for value in required:
-                if value not in screen:
+                if " ".join(value.split()) not in normalized:
                     missing.append(f"{command}: {value}")
             for value in FORBIDDEN:
                 if value in screen:

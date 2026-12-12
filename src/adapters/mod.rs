@@ -291,6 +291,9 @@ pub enum TurnEvent {
         rollout_path: Option<String>,
     },
     TextDelta { text: String },
+    /// A harness reasoning summary or trace. The transcript shows it as a dim
+    /// thinking block while the turn runs and clears it when the turn settles.
+    ReasoningDelta { text: String },
     AssistantText { text: String },
     /// A harness warning the user should see without failing the turn, such as
     /// a permission-mode fallback.

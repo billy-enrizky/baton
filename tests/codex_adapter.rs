@@ -78,6 +78,15 @@ async fn fake_server_full_turn(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "item/reasoning/summaryTextDelta",
+                        "params": { "threadId": "native-t1", "delta": "checking" }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "method": "item/agentMessage/delta",
                         "params": { "threadId": "native-t1", "delta": "hel" }
                     }),
@@ -723,6 +732,14 @@ async fn codex_adapter_runs_a_full_turn() {
         })
         .collect();
     assert_eq!(deltas, "hel");
+    let reasoning: String = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::ReasoningDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "checking");
     let provider_turn = events.iter().find_map(|event| match event {
         baton::adapters::TurnEvent::ProviderTurnId { id } => Some(id.clone()),
         _ => None,

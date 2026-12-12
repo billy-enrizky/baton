@@ -7330,7 +7330,9 @@ fn apply_suggestion(state: &mut TuiState, suggestion: &CommandSuggestion) {
 }
 
 fn compute_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
-    let input = state.input.as_str();
+    // A paste can carry leading whitespace. The send path trims it, so the
+    // suggestion list must recognize the same command instead of disappearing.
+    let input = state.input.trim_start();
     if !input.starts_with('/') {
         return file_reference_suggestions(state);
     }
@@ -61440,6 +61442,24 @@ exit 1
 
         assert_eq!(state.input, "/auth claude api ");
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn leading_whitespace_keeps_slash_suggestions() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = " /mod".to_string();
+        let suggestions = suggestions_for(&state);
+        assert_eq!(suggestions[0].insert, "/model", "{suggestions:?}");
+        apply_suggestion(&mut state, &suggestions[0]);
+        assert_eq!(state.input, "/model ");
+        state.input = " /auth ".to_string();
+        let choices = argument_suggestions(&state, "/auth");
+        assert!(
+            choices.iter().any(|row| row.insert.starts_with("/auth codex")),
+            "{choices:?}"
+        );
     }
 
     #[test]

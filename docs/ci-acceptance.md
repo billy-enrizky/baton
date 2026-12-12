@@ -4,6 +4,57 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 dogfooding the narrow TUI fixes a batch of clipping quirks
+
+A 70-column dogfooding sweep of the installed TUI found seven user-visible
+defects. The `/memory` header clipped `esc close` to `esc clos` and rows cut
+long paths with no ellipsis. `/switch` and `/model` cut the codex auth to
+`api (CODEX_I`; `/auth` cut `opens browser` and `(loopback)`. `/roles` cut
+`prompt default` and the config file path, and `/login` had no width budget.
+The composer split `api` from `(CODEX_ICA_API_KEY)`. A settled orchestration
+report clipped its hint at `Pg` and let the empty-state Baton logo show through
+below its rows. Opening a worker from a finished run produced an ordinary tab
+with no pinned header.
+
+Fixes: a shared `fit_picker_row` keeps the head and tail of switch, model,
+auth, roles, login, and logout rows; the memory header falls back to a compact
+hint and elides its rows; the composer renders `api:KEY` (and
+`api:MISSING-KEY`) as one token; the report clears its rectangle, uses a
+compact hint, and assigns a task-root slot to a worker opened from a settled
+report. Tests: `pickers_elide_long_rows_at_seventy_columns` with a
+deterministic unset key, the extended memory picker narrow render, the roles
+narrow render, `the_composer_keeps_the_api_key_name_whole`,
+`the_orchestration_report_clears_the_surface_and_fits_its_hint`, and the
+extended `orchestration_report_enter_opens_worker_thread`. The TUI suite
+finished at 942 tests; fmt debt 486 and clippy debt 57.
+
+Probe integrity also improved. Evidence folders now include the probe pid, so
+parallel probes cannot overwrite each other. Tab switches are proved by the
+unique banner title row, not the `opened` notice that stays in scrollback. The
+live panel row click runs before the tab cycles, so a fast real worker cannot
+settle and remove the row first.
+
+Releases:
+
+- `v0.4.213`, tag `143f85bc`, run
+  [48934096165](https://github.com/billy-enrizky/baton/actions/runs/48934096165)
+  published in 8 minutes 10 seconds; tap `b0a3895`; aarch64 macOS SHA-256
+  `690ff078e4295883bf72576b6e0ff3ddd7463c973ca19e8fb8799e5d61a85e17`.
+  Installed 70-column probes for `/memory`, `/switch`, `/auth`, `/roles`, and
+  `/status` verified the fixes.
+- `v0.4.214`, tag `320587c3`, run
+  [48935339995](https://github.com/billy-enrizky/baton/actions/runs/48935339995)
+  published in 7 minutes 10 seconds with the report clear and compact hint.
+  The tap moved straight to 0.4.215, so it has no separate formula commit.
+- `v0.4.215`, tag `175798f8`, run
+  [48936263382](https://github.com/billy-enrizky/baton/actions/runs/48936263382)
+  published in 6 minutes 56 seconds; tap `5e823d6`; aarch64 macOS SHA-256
+  `27ba1d70611e038d5ddb6e4bcd73344bcac0f8c79e667b815fa3616e426b60c2`.
+  The installed binary at 70 columns showed the report hint `↑↓ open | r review
+  | i merge | p PRs | a archive | esc closes` with no logo bleed, and the worker
+  opened from the report pinned `>_ baton v`, the folder, harness, and
+  permissions.
+
 ## 2026-12-11 v0.4.212 harness matrix on the installed binary
 
 The installed v0.4.212 binary (`c44455ae`) ran

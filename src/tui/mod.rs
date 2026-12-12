@@ -35917,7 +35917,13 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
         // name as one word in the composer only; the banner keeps the
         // human-readable form.
         if let Some(rest) = billing.strip_prefix("api (") {
-            format!("api:{}", rest.trim_end_matches(')'))
+            let rest = rest.trim_end_matches(')');
+            let rest = rest
+                .strip_prefix("MISSING ")
+                .or_else(|| rest.strip_prefix("missing "))
+                .map(|key| format!("MISSING-{key}"))
+                .unwrap_or_else(|| rest.to_string());
+            format!("api:{rest}")
         } else {
             billing
         }
@@ -70473,7 +70479,7 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.json"),
-            r#"{"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"CODEX_ICA_API_KEY"}}},"activeProfiles":{"codex":"work"}}"#,
+            r#"{"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"BATON_TEST_UNSET_KEY"}}},"activeProfiles":{"codex":"work"}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -70483,7 +70489,7 @@ exit 1
         state.thread.current_model = Some("rits/deepseek-ai/DeepSeek-V4.1-Flash-1017".into());
         let text = buffer_lines(&render_state(&state, 60, 30)).join("\n");
         assert!(
-            text.contains("api:CODEX_ICA_API_KEY"),
+            text.contains("api:MISSING-BATON_TEST_UNSET_KEY"),
             "the key name stays one word: {text}"
         );
         assert!(

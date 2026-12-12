@@ -1506,6 +1506,24 @@ fn auto_memory_policy_env(
     ))
 }
 
+/// Claude's built-in reset commands switch the native session id mid-stream.
+/// A later turn can then wait forever for frames from the session it replaced.
+fn claude_builtin_reset(prompt: &str) -> Option<&'static str> {
+    let prompt = prompt.trim_start();
+    let rest = prompt.strip_prefix('/')?;
+    for command in ["clear", "reset", "new"] {
+        if rest == command {
+            return Some(command);
+        }
+        if let Some(tail) = rest.strip_prefix(command) {
+            if tail.chars().next().is_some_and(char::is_whitespace) {
+                return Some(command);
+            }
+        }
+    }
+    None
+}
+
 async fn execute_turn(
     store: &SharedStore,
     home: &std::path::PathBuf,
@@ -1645,6 +1663,13 @@ async fn execute_turn(
             project_root.as_deref(),
         ))?;
     let expanded_prompt = crate::memory::expand_memories(&memories, text);
+    if builtin == Some(ProviderId::Claude) {
+        if let Some(command) = claude_builtin_reset(&expanded_prompt) {
+            anyhow::bail!(
+                "Claude /{command} resets the native session and cannot be sent as a prompt; start a new thread instead"
+            );
+        }
+    }
     let (prompt_text, dispatch_prompt) = match thread_role.as_deref() {
         Some(role) => (
             format!("{}\n\n{expanded_prompt}", role_prompt(home, role)?),
@@ -1774,6 +1799,13 @@ async fn execute_turn(
                     dispatch_prompt.as_deref().unwrap_or(&prompt_text),
                 )),
                 std::path::Path::new(&cwd),
+            );
+        }
+    }
+    if builtin == Some(ProviderId::Claude) {
+        if let Some(command) = claude_builtin_reset(&prompt) {
+            anyhow::bail!(
+                "Claude /{command} resets the native session and cannot be sent as a prompt; start a new thread instead"
             );
         }
     }
@@ -3825,6 +3857,66 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("\n\nnext"), "{prompt}");
+    }
+
+    #[tokio::test]
+    async fn a_claude_reset_prompt_is_refused_before_the_provider_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let cwd = home.path().to_string_lossy().to_string();
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "claude reset".into(),
+                cwd,
+                provider_key: None,
+                current_provider: ProviderId::Claude,
+                current_model: Some("m".into()),
+            })
+            .unwrap();
+        let captured = Arc::new(Mutex::new(None));
+        let adapters: Vec<SharedAdapter> = vec![Arc::new(tokio::sync::Mutex::new(Box::new(
+            CapturingAdapter {
+                provider: ProviderId::Claude,
+                prompt: captured.clone(),
+                session_id: None,
+            },
+        )
+            as Box<dyn BatonAdapter>))];
+        let adapter_indices =
+            HashMap::from([(crate::types::ProviderKey::from(ProviderId::Claude), 0)]);
+        for text in ["/clear", "/clear now", "/reset", "/new topic", " /clear"] {
+            let error = run_capture_turn(
+                &store,
+                home.path(),
+                &adapters,
+                &adapter_indices,
+                &thread.id,
+                text,
+            )
+            .await
+            .expect_err("a Claude reset prompt is refused");
+            assert!(
+                error.to_string().contains("resets the native session"),
+                "{text}: {error}"
+            );
+            assert!(captured.lock().unwrap().is_none(), "{text}: provider started");
+        }
+        run_capture_turn(
+            &store,
+            home.path(),
+            &adapters,
+            &adapter_indices,
+            &thread.id,
+            "please explain /clear",
+        )
+        .await
+        .expect("a normal prompt still starts");
+        assert_eq!(
+            captured.lock().unwrap().as_deref(),
+            Some("please explain /clear")
+        );
     }
 
     #[tokio::test]

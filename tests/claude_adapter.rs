@@ -339,6 +339,56 @@ async fn start_claude_with_result(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_bypass_refusal_emits_a_default_mode_hint() {
+    let result = json!({
+        "type": "result",
+        "subtype": "error_during_execution",
+        "is_error": true,
+        "result": "Cannot use bypassPermissions because it is disabled by settings",
+        "session_id": "s-refused"
+    });
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_result_error(
+                server_read,
+                server_write,
+                result.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::BypassPermissions,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the refused turn returns");
+    assert!(outcome.is_err(), "the refused turn still fails");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::Notice { text } if text.contains("/mode default")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_claude_conversation_is_a_typed_failure() {
     let (outcome, events) = start_claude_with_result(json!({
         "type": "result",

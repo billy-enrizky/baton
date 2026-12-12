@@ -567,6 +567,19 @@ fn question_response(tool_input: &Value, answers: &[QuestionAnswer]) -> Value {
     })
 }
 
+/// Claude's own refusal of a bypass launch or switch, when its settings or a
+/// host policy disable it. The message is matched as a whole phrase so a
+/// normal answer that mentions the setting is not treated as a refusal.
+fn claude_permission_refusal(text: &str) -> bool {
+    [
+        "bypassPermissions because it is disabled by settings",
+        "bypassPermissions not supported in restricted mode",
+        "session was not launched with --dangerously-skip",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 #[async_trait]
 impl BatonAdapter for ClaudeAdapter {
     fn id(&self) -> crate::types::ProviderKey {
@@ -970,6 +983,14 @@ impl BatonAdapter for ClaudeAdapter {
                         break;
                     }
                     if message.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        if input.permission_mode == PermissionMode::BypassPermissions
+                            && claude_permission_refusal(&final_text)
+                        {
+                            let _ = emit.send(TurnEvent::Notice {
+                                text: "claude refused bypass permissions; retry with /mode default"
+                                    .into(),
+                            });
+                        }
                         result = Err(anyhow::anyhow!(if final_text.is_empty() {
                             "claude turn ended with an error".to_string()
                         } else {

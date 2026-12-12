@@ -8,6 +8,8 @@ fields and the probe fails if any raw key reaches the screen or the transcript.
 It spends no tokens and never touches the real store.
 """
 
+from __future__ import annotations
+
 import argparse
 import importlib.util
 import json

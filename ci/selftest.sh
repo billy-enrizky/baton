@@ -514,10 +514,10 @@ if [[ "$clippy_a" != "2" ]]; then
 fi
 
 nextest_log=$(mktemp)
-printf '\033[1m        PASS [   0.038s] (   1/2) baton alpha::tests::one\033[0m\n        PASS [   1.250s] (   2/2) baton beta::tests::two\n' > "$nextest_log"
+printf '\033[1m        PASS [   0.038s] (   1/3) baton alpha::tests::one\033[0m\n\033[33;1m        LEAK [   0.259s] (   2/3) baton beta::tests::leaky\033[0m\n        PASS [   1.250s] (   3/3) baton gamma::tests::three\n' > "$nextest_log"
 nextest_out=$(mktemp)
 python3 "$root/nextest-timings.py" "$nextest_log" "$nextest_out" >/dev/null
-if [[ "$(cat "$nextest_out")" != "$(printf 'alpha::tests::one\t0.038\nbeta::tests::two\t1.250')" ]]; then
+if [[ "$(cat "$nextest_out")" != "$(printf 'alpha::tests::one\t0.038\nbeta::tests::leaky\t0.259\ngamma::tests::three\t1.250')" ]]; then
   echo "nextest timings did not parse the sample log" >&2
   cat "$nextest_out" >&2
   exit 1

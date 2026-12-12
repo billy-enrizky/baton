@@ -36130,25 +36130,66 @@ fn composer_meta_lines(state: &TuiState, width: usize) -> Vec<Line<'static>> {
             ),
         ]
     } else {
-        vec![
-            Span::styled(
-                state.thread.provider_key.to_string(),
+        let provider = state.thread.provider_key.to_string();
+        let mode =
+            effective_permission_mode(state.permission_mode, provider_config.permission_mode);
+        let effort = state
+            .thread
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| format!("effort {effort}"))
+            .unwrap_or_default();
+        let effort_suffix = if effort.is_empty() {
+            String::new()
+        } else {
+            format!(" | {effort}")
+        };
+        let full =
+            format!("{provider} | {effective_model} | {billing} | mode {mode}{effort_suffix}");
+        if full.chars().count() > width.max(1) {
+            // The long model word wraps onto its own row and leaves a lone
+            // `provider |` row above it. Put the provider and an elided model
+            // on one row, then billing and mode on the next, so every row
+            // carries a label and a value.
+            let model_budget = width.max(1).saturating_sub(provider.chars().count() + 3);
+            let model = if model_budget >= 8 {
+                elide_middle(&effective_model, model_budget)
+            } else {
+                String::new()
+            };
+            let mut first_spans = vec![Span::styled(
+                provider.clone(),
                 Style::default().fg(COLORS.secondary),
-            ),
+            )];
+            if !model.is_empty() {
+                first_spans.push(Span::styled(
+                    format!(" | {model}"),
+                    Style::default().fg(COLORS.muted),
+                ));
+            }
+            let mut lines = vec![Line::from(first_spans)];
+            let second = format!("{billing} | mode {mode}");
+            if second.chars().count() <= width.max(1) {
+                lines.push(Line::styled(second, Style::default().fg(COLORS.muted)));
+            } else {
+                lines.push(Line::styled(
+                    elide_middle(&billing, width.max(1)),
+                    Style::default().fg(COLORS.muted),
+                ));
+                lines.push(Line::styled(
+                    elide_middle(&format!("mode {mode}"), width.max(1)),
+                    Style::default().fg(COLORS.muted),
+                ));
+            }
+            if !effort.is_empty() {
+                lines.push(Line::styled(effort, Style::default().fg(COLORS.muted)));
+            }
+            return lines;
+        }
+        vec![
+            Span::styled(provider, Style::default().fg(COLORS.secondary)),
             Span::styled(
-                format!(
-                    " | {effective_model} | {billing} | mode {}{}",
-                    effective_permission_mode(
-                        state.permission_mode,
-                        provider_config.permission_mode
-                    ),
-                    state
-                        .thread
-                        .reasoning_effort
-                        .as_deref()
-                        .map(|effort| format!(" | effort {effort}"))
-                        .unwrap_or_default()
-                ),
+                format!(" | {effective_model} | {billing} | mode {mode}{effort_suffix}"),
                 Style::default().fg(COLORS.muted),
             ),
         ]
@@ -70801,6 +70842,23 @@ exit 1
         assert!(
             !text.lines().any(|line| line.trim_end().ends_with("| api")),
             "the mode does not dangle: {text}"
+        );
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("codex | rits/deepseek-ai/"),
+            "the provider and the model share one row: {narrow}"
+        );
+        assert!(
+            narrow.contains("api:MISSING-BATON_TEST_UNSET_KEY")
+                && narrow.contains("mode bypassPermissions"),
+            "billing and mode stay whole, on one row or two: {narrow}"
+        );
+        assert!(
+            !narrow
+                .lines()
+                .any(|line| line.trim_end_matches('│').trim_end().ends_with("codex |")),
+            "the provider never dangles above its model: {narrow}"
         );
     }
 

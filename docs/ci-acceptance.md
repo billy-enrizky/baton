@@ -4,6 +4,33 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.220 scans sessions off the event loop
+
+`/sessions` walked every harness history inside the key handler and held the
+store lock, so the picker did not appear inside a 1.3 second capture window on
+v0.4.219. `native_session_keys` now snapshots imported native session ids in
+one query; `recent_sessions_with_imported` scans against that snapshot; and
+`/sessions` opens a loading view immediately, spawns the scan on a worker, and
+applies the result on the event loop, ignoring a stale result for another
+provider. Session, thread, pin, and pane headers and rows also fit the border.
+2265 lib tests; format debt 486 against 487; clippy debt 57 against 59. PRs
+1310 and 1311.
+
+Release `v0.4.220`, tag `5191bc372a05ca62dfde9cfbcfcf45e4a4ebba82`, run
+[48951161868](https://github.com/billy-enrizky/baton/actions/runs/48951161868)
+published in 7 minutes 37 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`21d0137c3b3c935e18ee6a9ea23ac457a8fbfee314ab728a3f48238ebe90f77b`; the
+installed binary SHA-256 is
+`e8e70a7351fde2af36192fbe79d156a2618a4f626463e0b5d99bc5342b9bba97`. Curl and
+Homebrew both report 0.4.220 at `5191bc37`, `brew test baton` passed, and the
+tap is at `c5a811f`.
+
+Installed probes passed with exit 0: the loading view at 70 columns
+`verify-baton-1797063874-17006`, the completed 50-session picker at 70 columns
+`verify-baton-1797063875-17102`, and the threads picker at 50 columns
+`verify-baton-1797063875-17155`.
+
 ## 2026-12-12 v0.4.219 fits the inbox rows
 
 At 50 columns an inbox row painted `worker n` into the border, hiding the

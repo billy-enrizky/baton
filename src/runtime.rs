@@ -532,6 +532,7 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
     }
     match event {
         TurnEvent::TextDelta { text } | TurnEvent::AssistantText { text } => scrub(text, secrets),
+        TurnEvent::Notice { text } => scrub(text, secrets),
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {
             scrub(tool, secrets);

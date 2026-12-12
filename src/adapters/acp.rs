@@ -968,6 +968,21 @@ fn request_timed_out(error: &anyhow::Error) -> bool {
     error.to_string().contains("acp request timed out:")
 }
 
+fn request_refused(error: &anyhow::Error) -> bool {
+    error.to_string().starts_with("acp error:")
+}
+
+#[derive(Debug)]
+enum ModeAttempt {
+    Applied,
+    Failed {
+        /// Both ACP shapes answered with an explicit provider error.
+        refused: bool,
+        config_problem: String,
+        set_mode_problem: String,
+    },
+}
+
 fn reported_mode_id(value: &Value) -> Option<&str> {
     value
         .get("modes")
@@ -1664,9 +1679,82 @@ impl AcpAdapter {
         runtime: &Arc<AcpRuntime>,
         session_id: &str,
         mode: PermissionMode,
+    ) -> Result<Option<PermissionMode>> {
+        let attempt = self.apply_mode(runtime, session_id, mode).await;
+        match attempt {
+            ModeAttempt::Applied => Ok(None),
+            ModeAttempt::Failed { refused: true, .. } if mode == PermissionMode::AcceptEdits => {
+                self.fallback_to_default(runtime, session_id).await
+            }
+            ModeAttempt::Failed {
+                config_problem,
+                set_mode_problem,
+                ..
+            } => {
+                self.fail_mode(session_id, mode, &config_problem, &set_mode_problem)?;
+                Ok(None)
+            }
+        }
+    }
+
+    async fn fallback_to_default(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        session_id: &str,
+    ) -> Result<Option<PermissionMode>> {
+        match self
+            .apply_mode(runtime, session_id, PermissionMode::Default)
+            .await
+        {
+            ModeAttempt::Applied => Ok(Some(PermissionMode::Default)),
+            ModeAttempt::Failed {
+                config_problem,
+                set_mode_problem,
+                ..
+            } => anyhow::bail!(
+                "{} cannot enter {} mode: default fallback failed: {config_problem}; set_mode: {set_mode_problem}",
+                self.key,
+                PermissionMode::AcceptEdits
+            ),
+        }
+    }
+
+    fn fail_mode(
+        &self,
+        session_id: &str,
+        mode: PermissionMode,
+        config_problem: &str,
+        set_mode_problem: &str,
     ) -> Result<()> {
+        let previous = remembered_mode(&self.session_modes, session_id);
+        if mode == PermissionMode::Default && matches!(previous.as_deref(), None | Some("default"))
+        {
+            return Ok(());
+        }
+        if mode == PermissionMode::Default {
+            anyhow::bail!(
+                "{} cannot reset from {} to default mode: {config_problem}; set_mode: {set_mode_problem}",
+                self.key,
+                previous.as_deref().unwrap_or("an unknown mode")
+            );
+        }
+        anyhow::bail!(
+            "{} cannot enter {} mode: {config_problem}; set_mode: {set_mode_problem}",
+            self.key,
+            mode
+        )
+    }
+
+    /// Tries the ACP config option, then set_mode. One explicit provider
+    /// error counts as a refusal; a silent shape stays unknown, so two
+    /// timeouts never trigger a fallback.
+    async fn apply_mode(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        session_id: &str,
+        mode: PermissionMode,
+    ) -> ModeAttempt {
         let mode_id = acp_mode_id(self.builtin, mode);
-        let default = mode == PermissionMode::Default;
         // Config options are ACP's preferred shape, but a successful RPC is
         // only proof when it reports the requested value. The set_mode
         // fallback gets a longer local timeout.
@@ -1675,7 +1763,6 @@ impl AcpAdapter {
             "configId": "mode",
             "value": mode_id,
         });
-        let set_mode = json!({ "sessionId": session_id, "modeId": mode_id });
         let config = self
             .request_with_timeout(
                 runtime,
@@ -1684,11 +1771,12 @@ impl AcpAdapter {
                 std::time::Duration::from_millis(250),
             )
             .await;
+        let config_refused = config.as_ref().err().is_some_and(request_refused);
         let config_problem = match &config {
             Ok(response) => match reported_mode_id(response) {
                 Some(current) if current == mode_id => {
                     remember_mode(&self.session_modes, session_id, Some(mode_id));
-                    return Ok(());
+                    return ModeAttempt::Applied;
                 }
                 Some(current) => {
                     remember_mode(&self.session_modes, session_id, Some(current));
@@ -1706,43 +1794,30 @@ impl AcpAdapter {
                 error.to_string()
             }
         };
-        let mode_result = self
+        let set_mode = json!({ "sessionId": session_id, "modeId": mode_id });
+        let mode_error = match self
             .request_with_timeout(
                 runtime,
                 "session/set_mode",
                 set_mode,
                 std::time::Duration::from_millis(500),
             )
-            .await;
-        if mode_result.is_ok() {
-            remember_mode(&self.session_modes, session_id, Some(mode_id));
-            return Ok(());
+            .await
+        {
+            Ok(_) => {
+                remember_mode(&self.session_modes, session_id, Some(mode_id));
+                return ModeAttempt::Applied;
+            }
+            Err(error) => error,
+        };
+        if request_timed_out(&mode_error) {
+            remember_mode(&self.session_modes, session_id, Some("unknown"));
         }
-        let mode_problem = mode_result
-            .err()
-            .map(|error| {
-                if request_timed_out(&error) {
-                    remember_mode(&self.session_modes, session_id, Some("unknown"));
-                }
-                error.to_string()
-            })
-            .unwrap_or_else(|| "mode request failed".to_string());
-        let previous = remembered_mode(&self.session_modes, session_id);
-        if default && matches!(previous.as_deref(), None | Some("default")) {
-            return Ok(());
+        ModeAttempt::Failed {
+            refused: config_refused || request_refused(&mode_error),
+            set_mode_problem: mode_error.to_string(),
+            config_problem,
         }
-        if default {
-            anyhow::bail!(
-                "{} cannot reset from {} to default mode: {config_problem}; set_mode: {mode_problem}",
-                self.key,
-                previous.as_deref().unwrap_or("an unknown mode")
-            );
-        }
-        anyhow::bail!(
-            "{} cannot enter {} mode: {config_problem}; set_mode: {mode_problem}",
-            self.key,
-            mode
-        )
     }
 
     async fn select_model(&self, runtime: &Arc<AcpRuntime>, session_id: &str, model: &str) -> Result<()> {
@@ -1962,8 +2037,17 @@ impl BatonAdapter for AcpAdapter {
         });
         self.select_model(&runtime, &session_id, &input.model)
             .await?;
-        self.select_mode(&runtime, &session_id, input.permission_mode)
-            .await?;
+        if let Some(_fallback) = self
+            .select_mode(&runtime, &session_id, input.permission_mode)
+            .await?
+        {
+            let _ = emit.send(TurnEvent::Notice {
+                text: format!(
+                    "{} refused auto-accept edits; this turn runs in default mode",
+                    self.key
+                ),
+            });
+        }
         if self.lifecycle.state() == AdapterState::Cancelling {
             *runtime.active_session.lock().await = None;
             let _ = emit.send(TurnEvent::TurnInterrupted {

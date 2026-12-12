@@ -2364,6 +2364,7 @@ struct ModeAgentOptions {
     resume_mode: Option<&'static str>,
     silent_config_option: bool,
     silent_set_mode: bool,
+    refuse_values: &'static [&'static str],
     response: ModeResponse,
 }
 
@@ -2375,6 +2376,7 @@ fn mode_options(set_mode: bool, config_option: bool, response: ModeResponse) -> 
         resume_mode: None,
         silent_config_option: false,
         silent_set_mode: false,
+        refuse_values: &[],
         response,
     }
 }
@@ -2474,6 +2476,18 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if options.refuse_values.contains(&value.as_str()) {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "mode rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 if let Some(started) = &started {
                     started.notify_one();
                 }
@@ -2533,6 +2547,18 @@ async fn fake_acp_mode_agent(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
+                if options.refuse_values.contains(&value.as_str()) {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "mode rejected" }
+                        }),
+                    )
+                    .await;
+                    continue;
+                }
                 if let Some(started) = &started {
                     started.notify_one();
                 }
@@ -2817,6 +2843,104 @@ async fn grok_explicit_mode_fails_closed_when_refused() {
     .expect_err("an explicit mode that cannot be applied is refused");
     assert!(
         error.to_string().contains("cannot enter acceptEdits mode"),
+        "{error}"
+    );
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn auto_mode_falls_back_to_default_with_a_notice() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.refuse_values = &["acceptEdits"];
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::AcceptEdits), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect("the fallback turn completes");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["config:default", "prompt"]
+    );
+    let events = event_receiver.try_iter().collect::<Vec<_>>();
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            TurnEvent::Notice { text } if text.contains("default mode")
+        )),
+        "{events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })));
+}
+
+#[tokio::test]
+async fn auto_mode_falls_back_when_only_set_mode_refuses() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = mode_options(true, false, ModeResponse::Echo);
+    options.refuse_values = &["acceptEdits"];
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::AcceptEdits), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect("the fallback turn completes through set_mode");
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        ["set_mode:default", "prompt"]
+    );
+}
+
+#[tokio::test]
+async fn auto_mode_fails_closed_when_default_is_also_refused() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.refuse_values = &["acceptEdits", "default"];
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(mode_input(PermissionMode::AcceptEdits), None, event_sender),
+    )
+    .await
+    .expect("the turn returns")
+    .expect_err("a refused fallback is reported as the original mode failure");
+    assert!(
+        error.to_string().contains("cannot enter acceptEdits mode"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn bypass_mode_does_not_fall_back() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut options = accepted_mode_options();
+    options.refuse_values = &["bypassPermissions"];
+    let mut adapter = mode_adapter(ProviderId::Grok, events.clone(), options);
+    let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        adapter.start_turn(
+            mode_input(PermissionMode::BypassPermissions),
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the turn returns")
+    .expect_err("a refused bypass mode fails closed");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot enter bypassPermissions mode"),
         "{error}"
     );
     assert!(events.lock().unwrap().is_empty());

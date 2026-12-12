@@ -1,8 +1,8 @@
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::types::ProviderId;
 
@@ -780,6 +780,222 @@ fn collect_skill_dirs(path: &Path, source: &str, depth: usize, skills: &mut Vec<
     }
 }
 
+const MAX_PLUGIN_JSON_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClaudePluginSettings {
+    #[serde(default)]
+    enabled_plugins: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct InstalledPlugins {
+    #[serde(default)]
+    plugins: BTreeMap<String, Vec<InstalledPlugin>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstalledPlugin {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    project_path: Option<String>,
+    #[serde(default)]
+    install_path: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KnownMarketplace {
+    #[serde(default)]
+    source: Option<KnownMarketplaceSource>,
+    #[serde(default)]
+    install_location: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct KnownMarketplaceSource {
+    #[serde(default)]
+    source: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MarketplaceManifest {
+    #[serde(default)]
+    plugins: Vec<MarketplacePlugin>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MarketplacePlugin {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    source: Option<Value>,
+}
+
+fn read_plugin_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    if std::fs::metadata(path).ok()?.len() > MAX_PLUGIN_JSON_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn plugin_key_parts(key: &str) -> (&str, Option<&str>) {
+    match key.rsplit_once('@') {
+        Some((name, marketplace)) if !name.is_empty() && !marketplace.is_empty() => {
+            (name, Some(marketplace))
+        }
+        _ => (key, None),
+    }
+}
+
+fn plugin_record_applies(record: &InstalledPlugin, cwd: Option<&Path>) -> bool {
+    match record.scope.as_str() {
+        "user" | "managed" => true,
+        "project" => cwd.is_some_and(|cwd| {
+            record
+                .project_path
+                .as_deref()
+                .is_some_and(|project| Path::new(project) == cwd)
+        }),
+        _ => false,
+    }
+}
+
+fn resolve_install_path(value: Option<&str>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let value = value?;
+    if value.trim().is_empty() {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        cwd.map(|cwd| cwd.join(path))
+    }
+}
+
+fn choose_plugin_record(records: &[InstalledPlugin], cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut first = None;
+    for record in records {
+        if !plugin_record_applies(record, cwd) {
+            continue;
+        }
+        let Some(install_path) = resolve_install_path(record.install_path.as_deref(), cwd) else {
+            continue;
+        };
+        if first.is_none() {
+            first = Some(install_path.clone());
+        }
+        if install_path.is_dir() {
+            return Some(install_path);
+        }
+    }
+    first
+}
+
+fn contained_relative_path(value: &str) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut contained = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => contained.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(contained)
+}
+
+fn live_plugin_path(
+    marketplaces: &BTreeMap<String, KnownMarketplace>,
+    marketplace_name: &str,
+    plugin_name: &str,
+) -> Option<PathBuf> {
+    let marketplace = marketplaces.get(marketplace_name)?;
+    if marketplace.source.as_ref()?.source != "directory" {
+        return None;
+    }
+    let install_location = Path::new(marketplace.install_location.as_deref()?);
+    if install_location.as_os_str().is_empty() {
+        return None;
+    }
+    let manifest = read_plugin_json::<MarketplaceManifest>(
+        &install_location
+            .join(".claude-plugin")
+            .join("marketplace.json"),
+    )?;
+    let source = manifest
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == plugin_name)?
+        .source
+        .as_ref()?
+        .as_str()?;
+    let relative = contained_relative_path(source)?;
+    Some(install_location.join(relative))
+}
+
+fn collect_plugin_skills(plugin_root: &Path, skills: &mut Vec<DiscoveredSkill>) {
+    let skills_root = plugin_root.join("skills");
+    if skills_root.is_dir() {
+        collect_skill_dirs(&skills_root, "claude", 0, skills);
+    } else if is_skill_dir(plugin_root) {
+        collect_skill_dirs(plugin_root, "claude", 0, skills);
+    }
+}
+
+fn plugin_skills(settings_dir: &Path, cwd: Option<&Path>) -> Vec<DiscoveredSkill> {
+    let mut skills = Vec::new();
+    let Some(settings) =
+        read_plugin_json::<ClaudePluginSettings>(&settings_dir.join("settings.json"))
+    else {
+        return skills;
+    };
+    let installed = read_plugin_json::<InstalledPlugins>(
+        &settings_dir.join("plugins").join("installed_plugins.json"),
+    )
+    .unwrap_or_default();
+    let marketplaces = read_plugin_json::<BTreeMap<String, KnownMarketplace>>(
+        &settings_dir.join("plugins").join("known_marketplaces.json"),
+    )
+    .unwrap_or_default();
+
+    let mut enabled = settings
+        .enabled_plugins
+        .into_iter()
+        .filter(|(_, enabled)| *enabled)
+        .collect::<Vec<_>>();
+    enabled.sort_by(|left, right| left.0.cmp(&right.0));
+    for (key, _) in enabled {
+        let Some(records) = installed.plugins.get(&key) else {
+            continue;
+        };
+        let Some(install_path) = choose_plugin_record(records, cwd) else {
+            continue;
+        };
+        let (plugin_name, marketplace_name) = plugin_key_parts(&key);
+        let plugin_root = marketplace_name
+            .and_then(|marketplace| live_plugin_path(&marketplaces, marketplace, plugin_name))
+            .filter(|path| path.is_dir())
+            .unwrap_or(install_path);
+        collect_plugin_skills(&plugin_root, &mut skills);
+    }
+    skills.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    skills.dedup_by(|left, right| left.name == right.name);
+    skills
+}
+
 fn scan_skill_root(root: &Path, source: &str) -> Vec<DiscoveredSkill> {
     let mut skills = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root) {
@@ -806,7 +1022,32 @@ pub fn global_skill_root(harness: &str) -> Result<PathBuf> {
 }
 
 pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
+    scan_skill_roots_with_settings(
+        claude_root,
+        codex_root,
+        &crate::paths::claude_global_settings_dir(),
+        None,
+    )
+}
+
+fn scan_skill_roots_with_settings(
+    claude_root: &Path,
+    codex_root: &Path,
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+) -> Vec<DiscoveredSkill> {
     let mut skills = scan_skill_root(claude_root, "claude");
+    for skill in plugin_skills(settings_dir, cwd) {
+        if !skills.iter().any(|existing| existing.name == skill.name) {
+            skills.push(skill);
+        }
+    }
+    skills.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    skills.dedup_by(|left, right| left.name == right.name);
     for skill in scan_skill_root(codex_root, "codex") {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
@@ -853,13 +1094,27 @@ pub fn scan_skills_in(cwd: &Path) -> Vec<DiscoveredSkill> {
 }
 
 fn scan_skills_with(cwd: &Path, claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
+    scan_skills_with_settings(
+        cwd,
+        claude_root,
+        codex_root,
+        &crate::paths::claude_global_settings_dir(),
+    )
+}
+
+fn scan_skills_with_settings(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    settings_dir: &Path,
+) -> Vec<DiscoveredSkill> {
     let mut skills = scan_skill_root(&cwd.join(".claude").join("skills"), "claude");
     for skill in scan_skill_root(&cwd.join(".codex").join("skills"), "codex") {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
     }
-    for skill in scan_skill_roots(claude_root, codex_root) {
+    for skill in scan_skill_roots_with_settings(claude_root, codex_root, settings_dir, Some(cwd)) {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
@@ -1318,6 +1573,38 @@ mod tests {
         std::fs::write(path.join(file), "---\nname: test\n---\n").unwrap();
     }
 
+    fn skill_with_description(root: &Path, name: &str, description: &str) -> PathBuf {
+        let path = root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn write_json_file(path: &Path, value: Value) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    fn scan_roots_without_plugins(claude: &Path, codex: &Path) -> Vec<DiscoveredSkill> {
+        let settings = tempfile::tempdir().unwrap();
+        scan_skill_roots_with_settings(claude, codex, settings.path(), None)
+    }
+
+    fn scan_project_without_plugins(
+        cwd: &Path,
+        claude: &Path,
+        codex: &Path,
+    ) -> Vec<DiscoveredSkill> {
+        let settings = tempfile::tempdir().unwrap();
+        scan_skills_with_settings(cwd, claude, codex, settings.path())
+    }
+
     #[test]
     fn skill_descriptions_come_from_frontmatter() {
         let claude = tempfile::tempdir().unwrap();
@@ -1336,7 +1623,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("SKILL.md"), "body only\n").unwrap();
 
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let described = skills
             .iter()
             .find(|skill| skill.name == "described")
@@ -1388,7 +1675,7 @@ mod tests {
         )
         .unwrap();
 
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         for (name, expected) in [
             ("heading", "First paragraph wins."),
             ("fenced-first", "After the fence."),
@@ -1418,7 +1705,7 @@ mod tests {
         )
         .unwrap();
 
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let skill = skills
             .iter()
             .find(|skill| skill.name == "cli-flags")
@@ -1453,7 +1740,7 @@ mod tests {
             "---\ndescription: |\n  Summarize a change\n  quickly\n---\nbody\n",
         )
         .unwrap();
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         for name in ["folded", "literal"] {
             let skill = skills.iter().find(|skill| skill.name == name).unwrap();
             assert_eq!(
@@ -1475,7 +1762,7 @@ mod tests {
             "---\ndescription: Summarize a change quickly # keep it short\n---\nbody\n",
         )
         .unwrap();
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let commented = skills
             .iter()
             .find(|skill| skill.name == "commented")
@@ -1497,7 +1784,7 @@ mod tests {
             format!("---\ndescription: {}\n---\n", "x".repeat(200)),
         )
         .unwrap();
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let description = skills[0].description.as_ref().unwrap();
         assert_eq!(description.chars().count(), 160);
     }
@@ -1521,7 +1808,7 @@ mod tests {
         )
         .unwrap();
 
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let names = skills
             .iter()
             .map(|skill| (skill.name.as_str(), skill.source.as_str()))
@@ -1555,7 +1842,7 @@ mod tests {
         skill(claude.path(), "shared", "SKILL.md");
         skill(claude.path(), "global-only", "SKILL.md");
 
-        let skills = scan_skills_with(cwd.path(), claude.path(), codex.path());
+        let skills = scan_project_without_plugins(cwd.path(), claude.path(), codex.path());
         let names = skills
             .iter()
             .map(|skill| (skill.name.as_str(), skill.source.as_str()))
@@ -1587,7 +1874,7 @@ mod tests {
             "SKILL.md",
         );
 
-        let skills = scan_skills_with(cwd.path(), claude.path(), codex.path());
+        let skills = scan_project_without_plugins(cwd.path(), claude.path(), codex.path());
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "project");
         assert_eq!(skills[0].source, "codex");
@@ -1643,7 +1930,7 @@ mod tests {
         skill(codex.path(), "codex-only", "SKILL.md");
         skill(&codex.path().join(".system"), "built-in", "SKILL.md");
 
-        let skills = scan_skill_roots(claude.path(), codex.path());
+        let skills = scan_roots_without_plugins(claude.path(), codex.path());
         let names = skills
             .iter()
             .map(|skill| (skill.name.as_str(), skill.source.as_str()))
@@ -1656,5 +1943,253 @@ mod tests {
                 ("shared", "claude"),
             ]
         );
+    }
+
+    #[test]
+    fn directory_marketplace_plugin_uses_the_live_folder() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+
+        let live_plugin = marketplace.path().join("plugins").join("demo");
+        let live_shared =
+            skill_with_description(&live_plugin.join("skills"), "shared", "live copy");
+        skill_with_description(&live_plugin.join("skills"), "live-only", "live only");
+        let cached_plugin = cache.path().join("demo");
+        skill_with_description(&cached_plugin.join("skills"), "shared", "stale copy");
+        skill_with_description(&cached_plugin.join("skills"), "stale-only", "stale only");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": cached_plugin.to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("known_marketplaces.json"),
+            serde_json::json!({
+                "market": {
+                    "source": {"source": "directory"},
+                    "installLocation": marketplace.path().to_str().unwrap()
+                }
+            }),
+        );
+        write_json_file(
+            &marketplace
+                .path()
+                .join(".claude-plugin")
+                .join("marketplace.json"),
+            serde_json::json!({
+                "plugins": [{"name": "demo", "source": "./plugins/demo"}]
+            }),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        let names = skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["live-only", "shared"]);
+        let shared = skills.iter().find(|skill| skill.name == "shared").unwrap();
+        assert_eq!(shared.path, live_shared);
+        assert_eq!(shared.description.as_deref(), Some("live copy"));
+        assert_eq!(shared.source, "claude");
+    }
+
+    #[test]
+    fn marketplace_source_that_escapes_the_install_root_falls_back_to_the_install() {
+        let root = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let marketplace = root.path().join("marketplace");
+        let escape = root.path().join("escape");
+        let cached_plugin = root.path().join("cache").join("demo");
+
+        skill_with_description(&escape.join("skills"), "escaped", "escaped copy");
+        let cached_skill =
+            skill_with_description(&cached_plugin.join("skills"), "installed", "installed copy");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": cached_plugin.to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("known_marketplaces.json"),
+            serde_json::json!({
+                "market": {
+                    "source": {"source": "directory"},
+                    "installLocation": marketplace.to_str().unwrap()
+                }
+            }),
+        );
+        write_json_file(
+            &marketplace.join(".claude-plugin").join("marketplace.json"),
+            serde_json::json!({
+                "plugins": [{"name": "demo", "source": "../escape"}]
+            }),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "installed");
+        assert_eq!(skills[0].path, cached_skill);
+    }
+
+    #[test]
+    fn a_disabled_plugin_is_hidden() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        skill_with_description(&plugin.path().join("skills"), "hidden", "hidden copy");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": false}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert!(skills.is_empty());
+    }
+
+    #[test]
+    fn a_plugin_without_a_marketplace_record_lists_its_installed_skills() {
+        let settings = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        let installed_skill =
+            skill_with_description(&plugin.path().join("skills"), "installed", "installed copy");
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@missing": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@missing": [{
+                        "scope": "user",
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let skills =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "installed");
+        assert_eq!(skills[0].path, installed_skill);
+    }
+
+    #[test]
+    fn a_project_plugin_record_is_only_listed_for_the_matching_workspace() {
+        let settings = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let plugin = tempfile::tempdir().unwrap();
+        let installed_skill = skill_with_description(
+            &plugin.path().join("skills"),
+            "project-plugin",
+            "project copy",
+        );
+
+        write_json_file(
+            &settings.path().join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"demo@market": true}}),
+        );
+        write_json_file(
+            &settings
+                .path()
+                .join("plugins")
+                .join("installed_plugins.json"),
+            serde_json::json!({
+                "version": 2,
+                "plugins": {
+                    "demo@market": [{
+                        "scope": "project",
+                        "projectPath": cwd.path().to_str().unwrap(),
+                        "installPath": plugin.path().to_str().unwrap()
+                    }]
+                }
+            }),
+        );
+
+        let matching =
+            scan_skills_with_settings(cwd.path(), claude.path(), codex.path(), settings.path());
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].name, "project-plugin");
+        assert_eq!(matching[0].path, installed_skill);
+
+        let other_skills =
+            scan_skills_with_settings(other.path(), claude.path(), codex.path(), settings.path());
+        assert!(other_skills.is_empty());
+
+        let global =
+            scan_skill_roots_with_settings(claude.path(), codex.path(), settings.path(), None);
+        assert!(global.is_empty());
     }
 }

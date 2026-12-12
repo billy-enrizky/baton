@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, binary_identity, pump, read_available, set_size, wait_for
+from tui_probe import Screen, binary_identity, pump, read_available, set_size, unique_suffix, wait_for
 
 COMMANDS = [
     ("/help", ["Type what you want to do"]),
@@ -171,7 +171,7 @@ def main() -> int:
     subprocess.run(["git", "add", "."], cwd=workdir, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=workdir, check=True)
 
-    evidence = Path(args.evidence_dir) / f"slash-sweep-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"slash-sweep-{unique_suffix()}"
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
     if pid == 0:

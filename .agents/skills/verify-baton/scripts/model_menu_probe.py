@@ -24,6 +24,7 @@ from tui_probe import (  # noqa: E402
     read_available,
     reap,
     set_size,
+    unique_suffix,
 )
 
 PROVIDERS = ("codex", "claude", "cursor", "grok", "opencode", "antigravity")
@@ -48,7 +49,7 @@ def main() -> int:
     home = root / "home"
     repo = root / "repo"
     fake_bin = root / "bin"
-    evidence = Path(args.evidence_dir) / f"model-menu-probe-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"model-menu-probe-{unique_suffix()}"
     for directory in (home, repo, fake_bin, evidence):
         directory.mkdir(parents=True, exist_ok=True)
 

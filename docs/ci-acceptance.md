@@ -4,6 +4,53 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.239 keeps the Claude refusal hint in the failure text
+
+The adapter emitted a `/mode default` notice before a live bypass refusal, but
+the turn-failure notice replaced it, so the hint was timing-dependent.
+Follow-up 1380 appends the hint to the returned error as well, so the failure
+row and the notice both name the retry. 15 Claude tests; format debt 486
+against 487; clippy debt 53 against 59.
+
+Release `v0.4.239`, tag `a5dfc76b6dc3b67354050476b2f18570174788fe`, run
+[49007603722](https://github.com/billy-enrizky/baton/actions/runs/49007603722)
+published in 7 minutes 45 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `488808b01817e1b2d13a34611c14d1bdf68a73ea9d2013313c5adb3f7faa0933`,
+x86_64 macOS `1969be7aa1a212249e3a67a85007948b4e3ab11a588336cc5dcbd5b6218a2013`,
+aarch64 Linux `34b242e5d0e2fe7281b58df14ff5aa0029df30cabb7aa1a567740182faa46570`,
+x86_64 Linux `81ad73ed16c656a948b22d1870dc6eea116a236574a61d9a614871a0836e0697`.
+Installed binary SHA-256 is
+`af257d144e6ad25b4f483bb71fc596fc477d9b4e75a12ff9f4e95a5c93e6d47b`. Curl and
+Homebrew both report 0.4.239 at `a5dfc76b`, `brew test baton` passed, and the
+tap is at `abfc887`. Installed probes: the fake refusal shows `retry with
+/mode` in the transcript (`verify-baton-1797099199-30535`); the fake Claude
+thinking stream shows the thinking block (`verify-baton-1797099154-30046`).
+
+## 2026-12-12 v0.4.238 shows Claude thinking and names a live bypass refusal
+
+Claude stream-json emits thinking deltas and thinking blocks, and Baton
+dropped them. The adapter now sends `ReasoningDelta` for both, so the dim
+`thinking` block that covers Codex also covers Claude and clears when the turn
+settles. A live Claude bypass refusal also shows a notice naming `/mode
+default` before the turn fails; the turn still fails closed. 15 Claude tests;
+format debt 486 against 487; clippy debt 53 against 59. PRs 1377 and 1378.
+
+Release `v0.4.238`, tag `e4a3980199f90a3571d4ae125aa1883552138473`, run
+[49005998385](https://github.com/billy-enrizky/baton/actions/runs/49005998385)
+published in 8 minutes 52 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `b11f1e6ee3cb280e62e8167764a5e706bd02d4e258266d8e12ad4588e8840a4f`,
+x86_64 macOS `2a3fb160b37d62613d6764373f84f2c8cf18aff80f88c57e3c5112c8de1cf23b`,
+aarch64 Linux `04ae9eed3d430646081f561763086da072186b912245f419d499fe358329f10e`,
+x86_64 Linux `39872e880f2355da019f9b4ab1127fe9a13423b10ed7ce1d47e8d5b8e40fdcf1`.
+Installed binary SHA-256 is
+`19fb0fd872ae9533d7906c9bb734b0c54d9e34a14076cd73f027bc292edf74f8`. Curl and
+Homebrew both report 0.4.238 at `e4a39801`, `brew test baton` passed, and the
+tap is at `ef8a244`. Installed probes: the fake Claude thinking stream showed
+the `thinking` block and its text (`verify-baton-1797098297-22045`); the fake
+refusal showed the `/mode default` notice
+(`verify-baton-1797098303-22150`). Follow-up 1380 moved the hint into the
+failure text because the failure notice replaced it.
+
 ## 2026-12-12 v0.4.237 maps ACP goals and shows more Codex item rows
 
 ACP agents report an active, paused, or cleared goal on `session_info_update`

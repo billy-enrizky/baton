@@ -682,6 +682,68 @@ impl CodexAdapter {
                             }
                         }
                     }
+                    "dynamicToolCall" => {
+                        let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                        let namespace = item.get("namespace").and_then(Value::as_str).unwrap_or("");
+                        let name = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                        let tool = if namespace.is_empty() {
+                            format!("tool {name}")
+                        } else {
+                            format!("tool {namespace}/{name}")
+                        };
+                        if completed {
+                            let success = item.get("success").and_then(Value::as_bool);
+                            let exit_code = Some(if success == Some(false) { 1 } else { 0 });
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool,
+                                detail: None,
+                                exit_code,
+                            });
+                        } else {
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool,
+                                detail: None,
+                            });
+                        }
+                    }
+                    "imageView" => {
+                        let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                        let path = item
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(|path| path.chars().take(120).collect::<String>());
+                        if completed {
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool: "image".into(),
+                                detail: path,
+                                exit_code: Some(0),
+                            });
+                        } else {
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool: "image".into(),
+                                detail: path,
+                            });
+                        }
+                    }
+                    "enteredReviewMode" => {
+                        let _ = emit.send(TurnEvent::ToolStarted {
+                            id: None,
+                            tool: "review".into(),
+                            detail: Some("code review".into()),
+                        });
+                    }
+                    "exitedReviewMode" => {
+                        let _ = emit.send(TurnEvent::ToolCompleted {
+                            id: None,
+                            tool: "review".into(),
+                            detail: Some("code review".into()),
+                            exit_code: Some(0),
+                        });
+                    }
                     "webSearch" => {
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         let query = item

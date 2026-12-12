@@ -4,6 +4,26 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.219 fits the inbox rows
+
+At 50 columns an inbox row painted `worker n` into the border, hiding the
+reason a user needs to decide whether to open it. The worker question inbox had
+the same fixed-row pattern. Both pickers now fit every row to the inner width
+with the shared middle elision. 946 TUI tests; format debt 486 against 487;
+clippy debt 57 against 59. PR 1306.
+
+Release `v0.4.219`, tag `ed5cccb2902b154e23dd23946f894d2cd1f13e61`, run
+[48948568177](https://github.com/billy-enrizky/baton/actions/runs/48948568177)
+published in 6 minutes 31 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`df6d37b8a65a11117c75fb8e980ee6ca2fdf70bdc75fd863b242761dc66108ed`; the
+installed binary SHA-256 is
+`892f204d313202c385ce874b5eb9846b0f20c4fd3ce95aa15279b23e408dd270`. Curl and
+Homebrew both report 0.4.219 at `ed5cccb2`, `brew test baton` passed, and the
+tap is at `7c21c4d`. The installed 50-column inbox probe passed with exit 0,
+evidence `verify-baton-1797061991-72461`, rendering
+`worker needs input` whole.
+
 ## 2026-12-12 v0.4.218 fits the run report and run picker
 
 A real dogfood turn at 70 columns exposed the settled report's worktree row as

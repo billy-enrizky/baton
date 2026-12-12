@@ -4,6 +4,42 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.231 reads Claude plugin skills, honors disabled bypass, and filters skills
+
+An ACP provider that does not offer the acceptEdits (auto-accept edits) mode
+failed the whole send. `select_mode` now treats one explicit provider error
+from either ACP shape as a refusal, retries default with both shapes, and
+returns a fallback that emits `TurnEvent::Notice`. Silent timeouts, plan, and
+bypass still fail closed. `/skills` now reads enabled Claude plugins from
+`installed_plugins.json` and `known_marketplaces.json` with a 1 MiB bound,
+prefers a local-directory marketplace's live plugin folder with lexical
+containment over a stale cache copy, and lists project-scoped installs only for
+the matching workspace. The Claude adapter reads the global, project, and local
+settings layers and runs in default mode with a notice when any layer disables
+`bypassPermissions`. `/skills <filter>` ranks name prefixes, then name
+substrings, then description and source matches. 2282 lib, 42 ACP, and 14
+Claude tests; format debt 486 against 487; clippy debt 57 against 59. PRs 1347,
+1348, 1349, and 1350.
+
+Release `v0.4.231`, tag `5efd09b70c3d0f1037ee4231d1eaf3eeef93fdc2`, run
+[48983443182](https://github.com/billy-enrizky/baton/actions/runs/48983443182)
+published in 7 minutes 57 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `058b0fd38d7864a055ca81b058b48d72bb748447f07bbf61428fda8ee60d6620`,
+x86_64 macOS `284978145b79a39abadf1457294ddf6f59ca6b4b5e62bc8b9b66951a20ce0fbb`,
+aarch64 Linux `4c50467b54c5ad2590d51466d7632e5f1028d8ae0b68f0c0d390b5519ec00246`,
+x86_64 Linux `24f1ab18392ae19f3647f36db2af155e805f1f5d2a398ba523756175a285cc04`.
+Installed binary SHA-256 is
+`8429c9ebe59fa473186a66d8784b8552e6e55754054246de1818aa554a2e5f65`. Curl and
+Homebrew both report 0.4.231 at `5efd09b7`, `brew test baton` passed, and the
+tap is at `707727c`. Installed probes: ACP fallback
+`verify-baton-1797085145-57009`; marketplace `verify-baton-1797085156-57292`;
+filter `verify-baton-1797085162-57495`; no-match
+`verify-baton-1797085168-57630`; Claude bypass `verify-baton-1797085178-57823`;
+the 67-command slash sweep passed at 70 columns
+(`slash-sweep-1797085221-58372`) and 50 columns
+(`slash-sweep-1797085354-60345`) after PR 1352 replaced the stale switch
+header expectation.
+
 ## 2026-12-12 v0.4.230 separates the narrow status bar fields
 
 At 50 columns the status bar left and right halves ran together, and at 40 the

@@ -5953,6 +5953,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             push_text_delta(&mut state.streaming_text, &text);
         }
         TurnEvent::AssistantText { .. } => {}
+        TurnEvent::Notice { text } => state.notice = Some(text),
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
             track_tool_started(&mut state.tool_lines, id, tool, detail)
@@ -6170,6 +6171,7 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             run.live_subagents.clear();
             run.background_tasks.clear();
         }
+        TurnEvent::Notice { .. } => {}
         _ => {}
     }
 }
@@ -44729,6 +44731,24 @@ mod tests {
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(!text.contains("input needed"), "{text}");
         assert!(state.background_tasks.is_empty());
+    }
+
+    #[test]
+    fn a_turn_notice_reaches_the_composer_notice_line() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        apply_turn_event(
+            &mut state,
+            TurnEvent::Notice {
+                text: "grok refused auto-accept edits; this turn runs in default mode".into(),
+            },
+        );
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("grok refused auto-accept edits; this turn runs in default mode"),
+            "{text}"
+        );
     }
 
     #[test]

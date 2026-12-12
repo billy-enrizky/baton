@@ -368,7 +368,7 @@ pub fn diff_checkpoint_against_worktree(cwd: &Path, reference: &str) -> Result<S
 }
 
 pub fn diff_checkpoints(cwd: &Path, ref_a: &str, ref_b: &str) -> Result<String> {
-    Ok(git(cwd, &["--no-pager", "diff", ref_a, ref_b], &[])?)
+    git(cwd, &["--no-pager", "diff", ref_a, ref_b], &[])
 }
 
 pub const SHARED_RESTORE_MESSAGE: &str =

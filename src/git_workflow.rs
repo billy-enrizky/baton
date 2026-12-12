@@ -1707,21 +1707,26 @@ pub(crate) fn plan_pr_with_forge(
                     "--repo",
                     &repo,
                     "--json",
-                    "url,number,state",
+                    "url,number,state,baseRefName",
                 ],
             )? {
                 let existing: Value = serde_json::from_slice(&existing)
                     .context("gh pr view returned invalid JSON")?;
-                let url = string_field(&existing, "url");
-                bail!(
-                    "a pull request already exists for {}: {}",
-                    status.branch,
-                    if url.is_empty() {
-                        "see gh pr view"
-                    } else {
-                        &url
-                    }
-                );
+                let state = string_field(&existing, "state");
+                let existing_base = string_field(&existing, "baseRefName");
+                let same_base = existing_base.is_empty() || existing_base == base;
+                if state != "CLOSED" && state != "MERGED" && same_base {
+                    let url = string_field(&existing, "url");
+                    bail!(
+                        "a pull request already exists for {}: {}",
+                        status.branch,
+                        if url.is_empty() {
+                            "see gh pr view"
+                        } else {
+                            &url
+                        }
+                    );
+                }
             }
         }
         Forge::GitLab => {
@@ -1748,7 +1753,10 @@ pub(crate) fn plan_pr_with_forge(
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string());
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        // A restricted fetch refspec can publish the branch without creating
+        // the remote-tracking ref. Ask the remote directly before refusing.
+        .or_else(|| remote_branch_head(&root, &status.branch));
     let Some(remote_head) = remote_head else {
         bail!(
             "branch {} is not on origin; push it before opening a pull request",
@@ -2322,6 +2330,22 @@ fn head_sha(root: &Path) -> Result<Option<String>> {
         Ok(sha) if !sha.trim().is_empty() => Ok(Some(sha.trim().to_string())),
         _ => Ok(None),
     }
+}
+
+fn remote_branch_head(root: &Path, branch: &str) -> Option<String> {
+    let output = Command::new("git")
+        .args(["ls-remote", "origin", &format!("refs/heads/{branch}")])
+        .current_dir(root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .next()
+        .filter(|sha| sha.len() == 40)
+        .map(str::to_string)
 }
 
 fn current_head(root: &Path) -> Result<Option<String>> {
@@ -3491,6 +3515,23 @@ exit 1"#,
         )
     }
 
+    fn pr_existing_gh(repo: &Path, base: &str, state: &str) -> PathBuf {
+        let script = r#"if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+  printf '%s
+' '{"defaultBranchRef":{"name":"main"},"nameWithOwner":"example/repo"}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  printf '%s
+' '{"number":7,"url":"https://github.com/example/repo/pull/7","state":"__STATE__","baseRefName":"__BASE__"}'
+  exit 0
+fi
+exit 1"#
+            .replace("__STATE__", state)
+            .replace("__BASE__", base);
+        fake_gh(repo, "fake-gh-existing", &script)
+    }
+
     fn review_gh(repo: &Path, head_oid: &str, state: &str, draft: bool) -> PathBuf {
         let script = r#"if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   printf '%s\n' '{"number":42,"title":"Add review","url":"https://github.com/example/repo/pull/42","state":"__STATE__","headRefName":"feat/pr","headRefOid":"__HEAD__","isDraft":__DRAFT__}'
@@ -3710,6 +3751,46 @@ exit 1"#
     }
 
     #[test]
+    fn plan_pr_allows_an_open_pr_into_another_base() {
+        let repo = pr_repo();
+        let gh = pr_existing_gh(repo.path(), "release", "OPEN");
+        let plan = plan_pr_with(repo.path(), None, &gh).unwrap();
+        assert_eq!(plan.branch, "feat/pr");
+        assert_eq!(plan.base, "main");
+    }
+
+    #[test]
+    fn plan_pr_blocks_an_open_pr_into_the_same_base() {
+        let repo = pr_repo();
+        let gh = pr_existing_gh(repo.path(), "main", "OPEN");
+        let error = plan_pr_with(repo.path(), None, &gh).unwrap_err();
+        assert!(
+            error.to_string().contains("a pull request already exists"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn plan_pr_accepts_a_merged_pr_into_the_same_base() {
+        let repo = pr_repo();
+        let gh = pr_existing_gh(repo.path(), "main", "MERGED");
+        let plan = plan_pr_with(repo.path(), None, &gh).unwrap();
+        assert_eq!(plan.branch, "feat/pr");
+    }
+
+    #[test]
+    fn plan_pr_uses_ls_remote_when_the_tracking_ref_is_missing() {
+        let repo = pr_repo();
+        git(
+            repo.path(),
+            &["update-ref", "-d", "refs/remotes/origin/feat/pr"],
+        );
+        let gh = pr_gh(repo.path());
+        let plan = plan_pr_with(repo.path(), None, &gh).unwrap();
+        assert_eq!(plan.branch, "feat/pr");
+    }
+
+    #[test]
     fn plan_pr_builds_the_base_title_and_body() {
         let repo = pr_repo();
         let gh = pr_gh(repo.path());
@@ -3781,13 +3862,6 @@ exit 1"#,
         );
 
         let gh = pr_gh(repo.path());
-        git(
-            repo.path(),
-            &["update-ref", "-d", "refs/remotes/origin/feat/pr"],
-        );
-        let error = plan_pr_with(repo.path(), None, &gh).unwrap_err();
-        assert!(error.to_string().contains("not on origin"), "{error}");
-
         let head = git_text(repo.path(), &["rev-parse", "HEAD"]).unwrap();
         git(
             repo.path(),

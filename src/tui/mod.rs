@@ -7175,16 +7175,36 @@ fn suggestions_for(state: &TuiState) -> Vec<CommandSuggestion> {
     suggestions
 }
 
-/// The `@` token ending at the caret, when it is a file mention. A mention
-/// must start the token, so an address such as `a@b` never opens the picker.
+/// A CJK character or full-width punctuation ends a word for a file mention,
+/// so `看看@ma` opens the picker while an address such as `a@b` does not.
+fn file_mention_boundary(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch as u32,
+            0x3000..=0x303f
+                | 0x3040..=0x30ff
+                | 0x3400..=0x4dbf
+                | 0x4e00..=0x9fff
+                | 0xac00..=0xd7af
+                | 0xf900..=0xfaff
+                | 0xff00..=0xffef
+        )
+}
+
+/// The `@` token ending at the caret, when it is a file mention. The nearest
+/// `@` must follow a boundary, so `看看@ma` opens the picker while an address
+/// such as `a@b` does not.
 fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, String)> {
     let chars = input.chars().collect::<Vec<_>>();
     let cursor = cursor.min(chars.len());
-    let mut start = cursor;
-    while start > 0 && !chars[start - 1].is_whitespace() {
-        start -= 1;
+    let start = (0..cursor).rev().find(|index| chars[*index] == '@')?;
+    if cursor - start < 2 {
+        return None;
     }
-    if chars.get(start) != Some(&'@') || cursor - start < 2 {
+    if start > 0 && !file_mention_boundary(chars[start - 1]) {
+        return None;
+    }
+    if chars[start + 1..cursor].iter().any(|ch| ch.is_whitespace()) {
         return None;
     }
     Some((start, cursor, chars[start + 1..cursor].iter().collect()))
@@ -65663,6 +65683,15 @@ exit 1
             file_reference_token("see @浙", 6),
             Some((4, 6, "浙".to_string()))
         );
+        assert_eq!(
+            file_reference_token("帮我看看@ma", 7),
+            Some((4, 7, "ma".to_string()))
+        );
+        assert_eq!(
+            file_reference_token("文件，@ma", 6),
+            Some((3, 6, "ma".to_string()))
+        );
+        assert_eq!(file_reference_token("mail a@b", 8), None);
     }
 
     #[test]

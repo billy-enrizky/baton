@@ -1,8 +1,42 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-11. Sections dated before this status are historical.
+Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-12 v0.4.242 gives a silent worker one bounded follow-up
+
+A worker that produces no tool, message, or text event for 180 seconds is
+stopped once and re-run on the same thread with a status-and-continue prompt,
+then failed if the second window is also silent. `BATON_WORKER_QUIET_SECS`
+changes the window, and `0` disables the follow-up. 128 orchestrate tests;
+format debt 485 against 487; clippy debt 54 against 59. PR 1391; the parity row
+is Equivalent and the orchestration guide documents the follow-up.
+
+Release `v0.4.242`, tag `c56aa31526b970de5cf0f85f8e87a1dd1b3c2f04`, run
+[49017195432](https://github.com/billy-enrizky/baton/actions/runs/49017195432)
+completed in 15 minutes 3 seconds and is immutable; the aarch64 macOS job
+waited 8 minutes 22 seconds in the runner queue before it started. Archive
+SHA-256 values: aarch64 macOS
+`a67dbc495daa5e8dd75edb49a9c19f05795010737fb9aa69f5f03d103f2a7d06`, x86_64
+macOS `7129156939f339a8d335a37ac729362eb1fdf30c53e59b1d1d684bba2e929c66`,
+aarch64 Linux `09dba0baaa35696ed7ab8801a6ff3de3fd2aa0012a52b9c1e9a06d100f30614`,
+x86_64 Linux `f8547a22ea795e34ce262d9ad9bbe00055bf5415b006c75b35dead2362ddc775`,
+x86_64 Windows
+`2fb2dec118f5524e1603e0cd7e68e421ce0b940860fd45fe04c9d9a452fed2f3`.
+Installed binary SHA-256 is
+`45c7828859058694742467a2c562729fa0d532894dea8b0a6c425cc35d0e1eb1`. Curl and
+Homebrew both report 0.4.242 at `c56aa315`, `brew test baton` passed, and the
+tap is at `dea890a`.
+
+The installed slash sweep `slash-sweep-1797105367-21466` passed all 67 commands
+at 70 columns with zero missing expectations and zero forbidden lines. The
+installed reply-sync probe passed all four fake-provider cases: codex, Claude,
+ACP, and OpenCode showed a reply in 94 to 150 ms after emit, the spinner in 115
+to 118 ms, and a tool row in 116 to 127 ms, all under the 1000 ms sync and
+500 ms spinner limits. The installed model-menu probe opened the six-harness
+picker in 10 ms and each harness model list in 24 ms, with all six providers
+reached and no missing screen.
 
 ## 2026-12-12 v0.4.241 trusts a Claude worktree before the first turn
 

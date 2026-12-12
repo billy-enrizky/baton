@@ -23998,14 +23998,20 @@ fn draw_orchestration_report(
             ),
         ]));
         if let Some(worktree) = &task.worktree {
+            // Give the branch tag up to a third of the row and middle-elide
+            // both sides, so the path keeps its tail and the branch keeps its
+            // name instead of one side being cut to a single letter.
+            let branch = format!("({})", worktree.branch);
+            let branch_budget = branch.chars().count().min((width / 3).max(8));
+            let label_budget = width.saturating_sub(4 + 2 + branch_budget).max(1);
             lines.push(Line::styled(
-                truncate_chars(
-                    &format!(
-                        "    worktree: {} ({})",
-                        worktree.path.display(),
-                        worktree.branch
+                format!(
+                    "    {}  {}",
+                    elide_middle(
+                        &format!("worktree: {}", worktree.path.display()),
+                        label_budget
                     ),
-                    width,
+                    elide_middle(&branch, branch_budget)
                 ),
                 Style::default().fg(COLORS.muted),
             ));
@@ -74512,6 +74518,16 @@ exit 1
         assert!(text.contains("commit: 01234567"), "{text}");
         assert!(text.contains("esc closes"), "{text}");
         assert!(text.contains("boom"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 70, 30)).join("\n");
+        assert!(
+            narrow.contains("(baton/run/worker-one)"),
+            "the branch tag stays whole at seventy columns: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 70),
+            "no report row paints past the border: {narrow}"
+        );
     }
     #[test]
     fn queue_send_edit_and_move_control_the_durable_queue() {

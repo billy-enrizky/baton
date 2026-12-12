@@ -42989,7 +42989,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.json"),
-            r#"{"codex":{"model":"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"}}"#,
+            r#"{"profiles":{"codex":{"work":{"mode":"api","apiKeyEnv":"BATON_TEST_UNSET_KEY"}}},"activeProfiles":{"codex":"work"},"defaultModels":{"codex/work":"rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"}}"#,
         )
         .unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -43002,8 +43002,8 @@ mod tests {
             .expect("codex row");
         assert!(codex_row.contains('…'), "{codex_row}");
         assert!(
-            codex_row.contains("api") || codex_row.contains("subscription"),
-            "{codex_row}"
+            codex_row.contains("UNSET_KEY"),
+            "the auth tail survives the elision: {codex_row}"
         );
 
         state.overlay = Overlay::AuthPicker { selected: 0 };

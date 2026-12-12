@@ -4,6 +4,34 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.228 ranks title matches and retries an ETXTBSY test race
+
+`baton search` and the MCP search tool matched thread titles and message text
+but ordered every hit by message id, so a newer message-only hit could appear
+above a thread whose title matched. `search_messages` now orders by
+`(lower(t.title) LIKE ?) DESC, m.id DESC` for project-scoped and all-project
+queries. Upstream Orca `2d902ec2bc` ranks title matches first; evidence
+`src/main/ai-vault-search/query/session-search-hit-ranking.ts`. New test
+`store_search_ranks_title_matches_above_newer_message_hits`. The title-only-row
+half remains Partial. PR 1337.
+
+The release PR also exposed a test-only ETXTBSY race in
+`security_round_trips_a_secret_without_argv`: the just-written fake `security`
+script could fail to spawn on the loaded overlay filesystem. The test now
+retries store, load, and delete for up to one second on `Text file busy`,
+preserving every assertion. PR 1339. 2274 lib tests; format debt 486 against
+487; clippy debt 57 against 59.
+
+Release `v0.4.228`, tag `b8bb6c8c2125c8c75b192cf9f77a602e37bee03a`, run
+[48974283329](https://github.com/billy-enrizky/baton/actions/runs/48974283329)
+published in 7 minutes 29 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`726cc5f66119d0158a49e0896664d084ff8d98376a4df7b0c1ffa51fc4cfaa3b`; the
+installed binary SHA-256 is
+`60a819772d1c91cd765cb3db5215707c7a217b19578702a03a4a00630298e1ae`. Curl and
+Homebrew both report 0.4.228 at `b8bb6c8c`, `brew test baton` passed, and the
+tap is at `db32ce9`.
+
 ## 2026-12-12 v0.4.227 opens a PR from a published branch and checks the base
 
 Two upstream T3 Code fixes exposed gaps in `/git pr`: a restricted fetch

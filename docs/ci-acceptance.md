@@ -4,6 +4,30 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.240 retries a live Claude bypass refusal in Ask
+
+A host policy can refuse bypass at runtime even when the Claude settings
+files do not disable it. The adapter now re-runs the same turn once in default
+mode and shows a notice instead of failing with only a hint. The retry input
+is default, so it cannot loop; a second failure reports the provider error.
+The troubleshooting guide now says the retry runs automatically in Ask. 16
+Claude tests; format debt 486 against 487; clippy debt 53 against 59. PR 1385;
+the parity row is Equivalent.
+
+Release `v0.4.240`, tag `b4f5a6d922a3ab7771acd41e45dab60989d3cd28`, run
+[49011499816](https://github.com/billy-enrizky/baton/actions/runs/49011499816)
+published in 8 minutes 48 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `1434e08d98159e73f18ae61adf8050cae88b21fc39d6f1618d9353f81d0e0e81`,
+x86_64 macOS `35ddf1b72819b79ff6cf30f5fe0b2a58196f29c3618f4538dd41249cbdab7027`,
+aarch64 Linux `b78f1d3f0b3c455aced7e8bcea6209f7d1b718a6860976af99257fdcb9e3e446`,
+x86_64 Linux `24d6d33471c0a48c10bf59880f7769df255fff1a69dbb88e205ae3e191b4d057`.
+Installed binary SHA-256 is
+`435f72b248cf7403b11a36c334d2ab3b164358b68c0bbd56044cc32879f93082`. Curl and
+Homebrew both report 0.4.240 at `b4f5a6d9`, `brew test baton` passed, and the
+tap is at `016f00f`. The installed probe with a stateful fake Claude showed
+the `retrying in default mode` notice and `RETRY_OK`
+(`verify-baton-1797101508-55266`).
+
 ## 2026-12-12 CI timing after v0.4.239
 
 The code PR run [49007158840](https://github.com/billy-enrizky/baton/actions/runs/49007158840)

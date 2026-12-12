@@ -4,6 +4,32 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.241 trusts a Claude worktree before the first turn
+
+A linked worktree under `BATON_HOME/worktrees` has no Claude trust entry, so
+Claude can skip project settings there. Before a Claude turn whose canonical
+cwd is under that root, the adapter now writes
+`projects[cwd].hasTrustDialogAccepted` in `.claude.json`. Unknown fields and
+other projects are preserved, an existing trust entry is left unchanged, a
+malformed config is refused untouched, and the write is atomic mode 0600.
+Non-worktree cwds are untouched. 33 sync tests and 16 Claude tests; format
+debt 484 against 487; clippy debt 53 against 59. PR 1388; the parity row is
+Equivalent.
+
+Release `v0.4.241`, tag `24eece5e362572a804a3cf7a0ff18968676f3fff`, run
+[49014395214](https://github.com/billy-enrizky/baton/actions/runs/49014395214)
+published in 8 minutes 15 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `e6fe870663b528bea532960e0ac7b5e66feea9e50a95f48e59abd7b99362dd3a`,
+x86_64 macOS `cfc8d9a800b1d9a9d21055b3ea9501c0887a96ec32ac26daa17c829501922d4c`,
+aarch64 Linux `768b3a885d1254cf2b9707f2508cea9ce0089b8c185cc4f19351b9bbb9c57163`,
+x86_64 Linux `2e5cbc1aac93decb1a00ecbbc39e993165c1c7b0004c1f9f5b4c1e74c9939319`.
+Installed binary SHA-256 is
+`7753b34b86fdb8a7fc608053232370820ee3ad2f6b5e649530808e6b059cdff4`. Curl and
+Homebrew both report 0.4.241 at `24eece5e`, `brew test baton` passed, and the
+tap is at `313ed7f`. The installed probe with a temp `BATON_HOME` and
+`CLAUDE_CONFIG_DIR` wrote the worktree trust entry
+(`verify-baton-1797103209-76882`). The harness guide documents the behavior.
+
 ## 2026-12-12 v0.4.240 retries a live Claude bypass refusal in Ask
 
 A host policy can refuse bypass at runtime even when the Claude settings

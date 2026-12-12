@@ -2262,6 +2262,9 @@ pub struct TuiState {
     /// The secondary terminal's drawn size, so the event loop can forward a
     /// resize without recomputing the layout.
     terminal_area: std::cell::Cell<(u16, u16)>,
+    /// Largest help scroll offset from the last painted frame, so the key
+    /// handler clamps against the wrapped rows the user actually sees.
+    help_max_scroll: std::cell::Cell<usize>,
     /// Whether the transcript area can show a secondary pane.
     secondary_pane_fits: std::cell::Cell<bool>,
     /// The last drawn edge between the primary and secondary panes.
@@ -2590,6 +2593,7 @@ pub fn run_tui(
         file_preview: None,
         file_preview_scroll_max: std::cell::Cell::new(0),
         terminal_area: std::cell::Cell::new((0, 0)),
+        help_max_scroll: std::cell::Cell::new(0),
         secondary_pane_fits: std::cell::Cell::new(false),
         secondary_divider: std::cell::Cell::new(None),
         nested_divider: std::cell::Cell::new(None),
@@ -11007,7 +11011,7 @@ fn handle_key(
         // before the overlay is taken.
         Overlay::Terminal { .. } => {}
         Overlay::Help { mut scroll } => {
-            let max = help_lines().len().saturating_sub(HELP_VIEW_ROWS);
+            let max = state.help_max_scroll.get();
             let mut keep = true;
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => keep = false,
@@ -25136,7 +25140,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 draw_orchestration_preview(frame, chunks[2], state, preview)
             }
             Overlay::HandoffPreview { pending } => draw_handoff_preview(frame, chunks[2], pending),
-            Overlay::Help { scroll } => draw_help(frame, chunks[2], *scroll),
+            Overlay::Help { scroll } => {
+                draw_help(frame, chunks[2], *scroll, &state.help_max_scroll)
+            }
             Overlay::UsagePicker { selected } => draw_usage_picker(frame, chunks[2], *selected),
             Overlay::UsageReport {
                 title,
@@ -25942,6 +25948,42 @@ fn fit_picker_header(tiers: &[&str], width: usize) -> String {
         }
     }
     elide_middle(tiers.last().copied().unwrap_or_default(), width)
+}
+
+/// Fit a cursor, a path label, and a short right-hand tag into one row.
+/// When the row is too long, a short tag stays whole and the label yields,
+/// so a row never ends in a fragment such as `Us...le`.
+fn fit_labeled_row(cursor: &str, label: &str, detail: &str, width: usize) -> String {
+    let head = format!("{cursor} ");
+    let separator = "  ";
+    let natural = head.chars().count()
+        + label.chars().count()
+        + separator.chars().count()
+        + detail.chars().count();
+    if natural <= width {
+        return format!("{head}{label}{separator}{detail}");
+    }
+    let head_len = head.chars().count();
+    let separator_len = separator.chars().count();
+    let detail_len = detail.chars().count();
+    if !detail.is_empty() && detail_len <= 16 {
+        let label_budget = width.saturating_sub(head_len + separator_len + detail_len);
+        if label_budget >= 12 {
+            return format!(
+                "{head}{}{separator}{detail}",
+                elide_middle(label, label_budget)
+            );
+        }
+    }
+    let label = elide_middle(label, width.saturating_sub(head_len).max(1));
+    let available = width.saturating_sub(head_len + label.chars().count() + separator_len);
+    if detail.is_empty() || available < 4 {
+        return format!("{head}{label}");
+    }
+    format!(
+        "{head}{label}{separator}{}",
+        elide_middle(detail, available)
+    )
 }
 
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
@@ -27375,20 +27417,11 @@ fn draw_memory_picker(
         let cursor = if index == selected { "❯" } else { " " };
         let label = crate::sanitize::sanitize_terminal_text(&row.label);
         let detail = crate::sanitize::sanitize_terminal_text(&row.detail);
-        // The overlay owns one row per entry, so a long path must not be
-        // clipped at the border with no sign that it was cut. Keep the label
-        // and the action, and elide the middle of the detail so the path tail
-        // that identifies the file stays visible.
         let inner_width = area.width.saturating_sub(2) as usize;
-        let label = elide_end(&label, inner_width.saturating_sub(3).max(1));
-        let prefix = format!("{cursor} {label}  ");
-        let detail_budget = inner_width.saturating_sub(prefix.chars().count());
-        let detail = if detail_budget == 0 {
-            String::new()
-        } else {
-            elide_middle(&detail, detail_budget)
-        };
-        lines.push(Line::styled(format!("{prefix}{detail}"), style));
+        lines.push(Line::styled(
+            fit_labeled_row(cursor, &label, &detail, inner_width),
+            style,
+        ));
     }
     for warning in listing.warnings.iter().take(3) {
         let warning = crate::sanitize::sanitize_terminal_text(warning);
@@ -31644,6 +31677,7 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         "usage | enter view | esc close",
         Style::default().fg(COLORS.muted),
     )];
+    let inner_width = area.width.saturating_sub(2) as usize;
     for (index, (label, detail)) in USAGE_CHOICES.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -31653,11 +31687,8 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.text)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{cursor} "), Style::default().fg(COLORS.accent)),
-            Span::styled((*label).to_string(), style),
-            Span::styled(format!("  {detail}"), Style::default().fg(COLORS.muted)),
-        ]));
+        let row = Line::styled(format!("{cursor} {label}  {detail}"), style);
+        lines.push(fit_picker_row(row, inner_width));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -32068,12 +32099,99 @@ fn draw_worktree_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_help(frame: &mut ratatui::Frame, area: Rect, scroll: usize) {
-    let lines = help_lines();
+/// Length of the name or indentation column that stays on the first row of
+/// a help entry. Command rows put the description after the padded name;
+/// prose rows keep their leading spaces.
+fn help_prefix_len(line: &str) -> usize {
+    if line.starts_with('/') || line.starts_with('-') {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b' ' && bytes.get(index + 1) == Some(&b' ') {
+                let mut end = index;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                return end;
+            }
+            index += 1;
+        }
+        0
+    } else {
+        line.len() - line.trim_start().len()
+    }
+}
+
+/// Word-wrap a help line so a narrow terminal never cuts a description
+/// mid-word. Continuations keep the description column of the first row.
+fn wrap_help_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(16);
+    if line.chars().count() <= width {
+        return vec![line.to_string()];
+    }
+    let prefix_len = help_prefix_len(line).min(line.len());
+    let prefix = &line[..prefix_len];
+    let body = line[prefix_len..].trim_start();
+    let indent = " ".repeat(prefix.chars().count());
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in body.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        let budget = if rows.is_empty() {
+            width.saturating_sub(prefix.chars().count())
+        } else {
+            width.saturating_sub(indent.chars().count())
+        };
+        if !current.is_empty() && candidate > budget {
+            rows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        return vec![line.to_string()];
+    }
+    let mut wrapped: Vec<String> = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index == 0 {
+            wrapped.push(format!("{prefix}{row}"));
+        } else {
+            wrapped.push(format!("{indent}{row}"));
+        }
+    }
+    wrapped
+}
+
+fn wrap_help_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut wrapped = Vec::with_capacity(lines.len());
+    for line in lines {
+        wrapped.extend(wrap_help_line(line, width));
+    }
+    wrapped
+}
+
+fn draw_help(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    scroll: usize,
+    max_scroll: &std::cell::Cell<usize>,
+) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines = wrap_help_lines(help_lines(), inner_width);
     let visible = (area.height as usize)
         .saturating_sub(3)
         .clamp(1, HELP_VIEW_ROWS);
     let max = lines.len().saturating_sub(visible);
+    max_scroll.set(max);
     let scroll = scroll.min(max);
     let mut rendered: Vec<Line> = vec![Line::styled(
         format!(
@@ -36152,7 +36270,13 @@ fn draw_composer(
         let mut spans: Vec<Span> = Vec::new();
         if state.input.is_empty() {
             let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
-                "Ask anything; baton will split the work across harnesses"
+                if input_width >= 56 {
+                    "Ask anything; baton will split the work across harnesses"
+                } else if input_width >= 36 {
+                    "Ask anything; baton splits the work"
+                } else {
+                    "Ask anything..."
+                }
             } else {
                 "Ask anything..."
             };
@@ -38041,6 +38165,7 @@ mod tests {
             file_preview: None,
             file_preview_scroll_max: std::cell::Cell::new(0),
             terminal_area: std::cell::Cell::new((0, 0)),
+            help_max_scroll: std::cell::Cell::new(0),
             secondary_pane_fits: std::cell::Cell::new(true),
             secondary_divider: std::cell::Cell::new(None),
             nested_divider: std::cell::Cell::new(None),
@@ -55057,6 +55182,12 @@ exit 1
 
         state.overlay = Overlay::UsagePicker { selected: 1 };
         check(&mut state, "usage", "All threads");
+        let usage_narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            !usage_narrow.contains("alphabetical model total\n")
+                && !usage_narrow.contains("alphabetical provider\n"),
+            "usage rows never clip their last character: {usage_narrow}"
+        );
 
         state.overlay = Overlay::ModelPicker {
             provider: state.thread.current_provider,
@@ -61956,6 +62087,25 @@ exit 1
     }
 
     #[test]
+    fn a_labeled_picker_row_keeps_a_short_tag_whole() {
+        let row = fit_labeled_row(
+            "❯",
+            "~/.claude/rules/check-tracking-files.md",
+            "User rule",
+            48,
+        );
+        assert!(row.chars().count() <= 48, "{row:?}");
+        assert!(row.ends_with("  User rule"), "{row:?}");
+        assert!(row.contains(".md"), "the path tail survives: {row:?}");
+        assert!(!row.contains("Us…le"), "{row:?}");
+
+        let long_detail =
+            fit_labeled_row(" ", "User instructions", "Saved in ~/.claude/CLAUDE.md", 48);
+        assert!(long_detail.contains("CLAUDE.md"), "{long_detail:?}");
+        assert!(long_detail.chars().count() <= 48, "{long_detail:?}");
+    }
+
+    #[test]
     fn memory_picker_toggles_auto_memory_and_persists_the_user_setting() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -63554,6 +63704,54 @@ exit 1
         assert!(
             text.contains("enter on an empty composer sends the next queued message"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn help_wraps_long_lines_at_word_boundaries() {
+        for width in [40usize, 56, 72] {
+            for line in help_lines() {
+                for row in wrap_help_line(line, width) {
+                    assert!(
+                        row.chars().count() <= width || row.split_whitespace().count() == 1,
+                        "width {width} row overflows: {row:?}"
+                    );
+                }
+            }
+        }
+        let wrapped = wrap_help_line(
+            "/term          open an interactive terminal in the project directory: /term [command...]",
+            60,
+        );
+        assert!(wrapped.len() > 1, "{wrapped:?}");
+        assert!(
+            wrapped[0].starts_with("/term          open an interactive"),
+            "{wrapped:?}"
+        );
+        assert!(
+            wrapped
+                .last()
+                .is_some_and(|row| row.contains("/term [command...]")),
+            "the tail stays whole: {wrapped:?}"
+        );
+    }
+
+    #[test]
+    fn help_all_shows_wrapped_descriptions_at_eighty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/help all");
+        let first = buffer_lines(&render_state(&state, 80, 34)).join("\n");
+        assert!(
+            first.contains("open an interactive terminal in the project directory:")
+                && first.contains("[command...]"),
+            "the terminal description wraps instead of clipping: {first}"
+        );
+        assert!(
+            !first.contains("/term [c\n") && !first.contains("/term [c "),
+            "no row ends in a cut word: {first}"
         );
     }
 
@@ -70675,6 +70873,16 @@ exit 1
         let text = buffer_lines(&buffer).join("\n");
         assert!(text.contains("orchestrate"), "{text}");
         assert!(text.contains("baton will split the work"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("Ask anything; baton splits the work"),
+            "the placeholder uses its compact tier: {narrow}"
+        );
+        assert!(
+            !narrow.contains("across h\n"),
+            "the placeholder never clips mid-word: {narrow}"
+        );
 
         state.thread.session_mode = SessionMode::Single;
         let buffer = render_state(&state, 120, 30);

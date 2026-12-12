@@ -26276,10 +26276,16 @@ fn draw_multi_picker(
 ) {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "multi harness | space pick | w worktrees | enter continue | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "multi harness | space pick | w worktrees | enter continue | esc cancel",
+            "multi | space pick | w worktrees | enter | esc",
+            "multi | space | w | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, provider) in PROVIDERS.iter().enumerate() {
         let provider_config = if *provider == state.thread.current_provider {
             &current_config
@@ -26336,6 +26342,10 @@ fn draw_multi_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -32017,9 +32027,9 @@ fn draw_usage_report(
     )];
     for line in lines.iter().skip(start).take(visible) {
         let safe = crate::sanitize::sanitize_terminal_text(line);
-        rendered.push(Line::styled(
-            safe.into_owned(),
-            Style::default().fg(COLORS.text),
+        rendered.push(fit_picker_row(
+            Line::styled(safe.into_owned(), Style::default().fg(COLORS.text)),
+            inner.width as usize,
         ));
     }
     frame.render_widget(Paragraph::new(rendered), inner);
@@ -45125,6 +45135,16 @@ mod tests {
             let label = provider_label(provider);
             assert!(text.contains(label.as_str()), "{text}");
         }
+
+        let narrow = buffer_lines(&render_state(&state, 50, 34)).join("\n");
+        assert!(
+            narrow.contains("multi | space pick | w worktrees | enter | esc"),
+            "the compact header keeps pick, worktrees, continue, and close: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no harness row paints past the border: {narrow}"
+        );
     }
 
     #[test]
@@ -67043,6 +67063,16 @@ exit 1
         assert!(report.contains("total"), "{report}");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("usage | this thread | by model"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("usage | this thread | by model"),
+            "{narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no report row paints past the border: {narrow}"
+        );
     }
 
     #[test]

@@ -29953,10 +29953,15 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
         selected.saturating_sub(visible / 2).min(count - visible)
     };
     let position = format!(" | {}/{}", selected + 1, count);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!("billing mode{position} | ↑↓ select | enter apply | esc close"),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!("billing mode{position} | ↑↓ select | enter apply | esc close"),
+            &format!("billing mode{position} | ↑↓ | enter | esc"),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, (provider, mode)) in auth_choices().enumerate().skip(start).take(visible) {
         let config = if provider == state.thread.current_provider {
             &current_config
@@ -29992,7 +29997,6 @@ fn draw_auth_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, se
             style,
         ));
     }
-    let inner_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -58628,6 +58632,16 @@ exit 1
             })
             .count();
         assert_eq!(selected, 1, "{first}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 40)).join("\n");
+        assert!(
+            narrow.contains("billing mode | 1/12 | ↑↓ | enter | esc"),
+            "the compact auth header keeps select, apply, and close: {narrow}"
+        );
+        assert!(
+            !narrow.contains("↑… enter"),
+            "the auth header never clips its select hint: {narrow}"
+        );
 
         state.overlay = Overlay::AuthPicker { selected: 11 };
         let last = buffer_lines(&render_state(&state, 120, 40)).join("\n");

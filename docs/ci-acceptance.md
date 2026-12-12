@@ -4,6 +4,58 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.246 ships the subagent row and the submodule cleanup preflight
+
+Release `v0.4.246`, tag `2c2719b256adcddfb32997f7ec12d21e60243d78`, run
+[49035810311](https://github.com/billy-enrizky/baton/actions/runs/49035810311)
+completed in 8 minutes 29 seconds and is immutable. It carries the Claude
+subagent result fix from PR 1409: a `tool_result` string or text block now
+becomes the row detail in `/agents` instead of the task name. Archive SHA-256
+values: aarch64 macOS
+`78ac03f7faa35319aa52457f6aa532508a54b0b1001e88e273875cc6c8560b2e`, x86_64
+macOS `ff144b90b1a4c6db0809a0f1e33c51c3a26427638898f99b477dfb32acab711c`,
+aarch64 Linux `34c9cff7f26533178a2633684add2902035881d608f1546851d83db3eae49257`,
+x86_64 Linux `21d5d4720948866147f47ad4d7a34e8a14ea506c2e057d1b6b60ce8698afe93a`,
+x86_64 Windows
+`7c2febceb04523007204955ec3a4b4164422da188aac04b7533acd3a021d2a81`.
+Installed binary SHA-256 is
+`f295147b16e732313e360d08db5318f328d9fe2c46c86eddb06c6f7b2ea6298f`. Curl and
+Homebrew both report 0.4.246 at `2c2719b2`, `brew test baton` passed, and the
+tap is at `6a311e1`.
+
+The installed 70-column slash sweep `slash-sweep-1797115881-60750` passed all
+67 commands with zero missing and zero forbidden. Its provenance check reports
+a mismatch because the repository already carried the next merged fix while
+the installed binary is the immutable 0.4.246 release. The first installed
+harness matrix run, `harness-matrix-1797115879-6f14f325`, passed Codex at 1.2
+seconds, Claude at 4.2 seconds, Grok at 12.3 seconds, and Antigravity at 18.0
+seconds, but OpenCode produced no reply before the 180 second timeout and the
+recorded result is failed, not green. An isolated OpenCode rerun,
+`opencode-isolate-1797116110`, passed in 2.1 seconds with no tracked process.
+The full matrix rerun, `harness-matrix-1797116129-7b653853`, then passed Codex
+at 1.3 seconds, Claude at 4.0 seconds, Grok at 3.7 seconds, OpenCode at 2.3
+seconds, and Antigravity at 2.2 seconds over API. Cursor remains blocked on its
+native login requirement.
+
+PR 1411 adds the next worktree safety slice after the release, merged at
+`c3d2cbca`. A managed single-repository worktree with initialized submodules
+used to be skipped unless force was passed. The cleanup preflight now requires
+every checked-out submodule to be clean and every submodule repository to have
+no commits outside its remote-tracking refs, then uses Git's forced removal for
+that exact worktree. Missing, unreadable, symlinked, dirty, unpushed, and
+non-empty uninitialized submodule states still refuse and become the skip
+reason. The check runs before the trusted teardown and again before removal.
+The parser reads untrimmed submodule status because an initialized marker is a
+leading space, and it handles SHA-1 and SHA-256 object ids. The 36 worktree
+tests passed, including the new clean, dirty, unpushed, and object-format cases.
+The real TUI probe `worktree-cleanup-tui-1797115368` initialized a clean
+submodule in a real orchestration worktree, showed `cleaning` at 108 ms,
+answered a filter toggle at 188 ms, removed the worktree at 985 ms, and wrote
+the teardown marker. Format debt stayed at 487 and Clippy debt at 55. Push CI
+run 49036475524 passed every job including the Windows cross-check in 1 minute
+57 seconds. The fix is on main after v0.4.246 and is not yet in an installed
+release.
+
 ## 2026-12-12 v0.4.245 strips escape prefixes and bounds a killed child's wait
 
 Two robustness fixes. The shared child and duplex line readers now strip

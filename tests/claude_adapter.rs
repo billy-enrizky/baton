@@ -397,7 +397,11 @@ async fn a_claude_bypass_refusal_emits_a_default_mode_hint() {
     )
     .await
     .expect("the refused turn returns");
-    assert!(outcome.is_err(), "the refused turn still fails");
+    let error = outcome.expect_err("the refused turn still fails");
+    assert!(
+        error.to_string().contains("retry with /mode default"),
+        "{error}"
+    );
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
     assert!(events.iter().any(|event| matches!(
         event,

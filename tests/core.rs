@@ -4437,6 +4437,47 @@ fn store_search_is_project_scoped_and_matches_titles_or_text() {
 }
 
 #[test]
+fn store_search_ranks_title_matches_above_newer_message_hits() {
+    let store = BatonStore::memory().unwrap();
+    let title_match = store
+        .create_thread(NewThread {
+            title: "login redesign".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    let message_match = store
+        .create_thread(NewThread {
+            title: "unrelated thread".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+    store
+        .add_message(&title_match.id, 1, "assistant", None, None, "nothing here")
+        .unwrap();
+    store
+        .add_message(
+            &message_match.id,
+            1,
+            "assistant",
+            None,
+            None,
+            "login details are here",
+        )
+        .unwrap();
+
+    let results = store.search_messages(None, "login", 20).unwrap();
+    assert_eq!(results[0].thread_id, title_match.id);
+    assert_eq!(results[0].title, "login redesign");
+    assert_eq!(results[1].thread_id, message_match.id);
+}
+
+#[test]
 fn store_review_notes_track_sent_state_and_rewind() {
     let store = BatonStore::memory().unwrap();
     let thread = store

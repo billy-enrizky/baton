@@ -231,7 +231,7 @@ impl ClaudeAdapter {
     }
 
     pub fn real_spawner() -> ClaudeSpawner {
-        Arc::new(|input, session| Self::spawn_halves(input, session))
+        Arc::new(Self::spawn_halves)
     }
 
     pub fn real_spawner_with_recorder(recorder: ProcessRecorder) -> ClaudeSpawner {

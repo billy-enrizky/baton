@@ -283,26 +283,53 @@ pub struct BackgroundTask {
 
 #[derive(Debug)]
 pub enum TurnEvent {
-    ProviderTurnId { id: String },
+    ProviderTurnId {
+        id: String,
+    },
     /// The provider session id as soon as the adapter knows it, even if the
     /// turn later fails. The engine persists it for resume, fork, and rewind.
     ProviderSession {
         native_session_id: String,
         rollout_path: Option<String>,
     },
-    TextDelta { text: String },
+    TextDelta {
+        text: String,
+    },
     /// A harness reasoning summary or trace. The transcript shows it as a dim
     /// thinking block while the turn runs and clears it when the turn settles.
-    ReasoningDelta { text: String },
-    AssistantText { text: String },
+    ReasoningDelta {
+        text: String,
+    },
+    AssistantText {
+        text: String,
+    },
     /// A harness warning the user should see without failing the turn, such as
     /// a permission-mode fallback.
-    Notice { text: String },
-    ToolStarted { id: Option<String>, tool: String, detail: Option<String> },
-    ToolCompleted { id: Option<String>, tool: String, detail: Option<String>, exit_code: Option<i64> },
+    Notice {
+        text: String,
+    },
+    /// A harness-reported thread goal. A null goal clears it; paused keeps the
+    /// objective but stops the harness from working toward it.
+    ThreadGoal {
+        goal: Option<String>,
+        paused: bool,
+    },
+    ToolStarted {
+        id: Option<String>,
+        tool: String,
+        detail: Option<String>,
+    },
+    ToolCompleted {
+        id: Option<String>,
+        tool: String,
+        detail: Option<String>,
+        exit_code: Option<i64>,
+    },
     /// The current background command and monitor roster for a turn. The
     /// adapter sends a replacement level on every roster change.
-    BackgroundTasks { tasks: Vec<BackgroundTask> },
+    BackgroundTasks {
+        tasks: Vec<BackgroundTask>,
+    },
     ApprovalRequest {
         id: String,
         kind: String,

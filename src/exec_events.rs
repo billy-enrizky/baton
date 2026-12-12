@@ -96,6 +96,11 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "type": "notice",
             "text": text,
         }),
+        TurnEvent::ThreadGoal { goal, paused } => json!({
+            "type": "thread_goal",
+            "goal": goal,
+            "paused": paused,
+        }),
         TurnEvent::SubagentStarted { id, name, detail } => json!({
             "type": "subagent_started",
             "id": id,

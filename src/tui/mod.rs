@@ -27211,11 +27211,8 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             .unwrap_or_else(|| command.template.lines().next().unwrap_or_default());
         let prefix = format!("{cursor} {:<18} {:<14} ", command.name, scope);
         let preview_budget = inner_width.saturating_sub(prefix.chars().count());
-        let preview: String = if preview_budget >= 4 {
-            crate::sanitize::sanitize_single_line(text)
-                .chars()
-                .take(preview_budget)
-                .collect()
+        let preview = if preview_budget >= 4 {
+            truncate_chars(&crate::sanitize::sanitize_single_line(text), preview_budget)
         } else {
             String::new()
         };
@@ -53454,6 +53451,10 @@ exit 1
         assert!(
             narrow.contains("a add | d remove"),
             "the action row keeps add and remove discoverable: {narrow}"
+        );
+        assert!(
+            narrow.contains("ship {{args…"),
+            "a truncated snippet preview ends in an ellipsis: {narrow}"
         );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert_eq!(state.input, "/deploy ");

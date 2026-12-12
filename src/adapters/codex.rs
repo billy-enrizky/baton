@@ -673,6 +673,23 @@ impl CodexAdapter {
                             }
                         }
                     }
+                    "contextCompaction" => {
+                        let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                        if completed {
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool: "compact".into(),
+                                detail: Some("context compacted".into()),
+                                exit_code: Some(0),
+                            });
+                        } else {
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool: "compact".into(),
+                                detail: Some("compacting context".into()),
+                            });
+                        }
+                    }
                     "subAgentActivity" => {
                         let id = item
                             .get("agentThreadId")

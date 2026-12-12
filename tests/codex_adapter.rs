@@ -87,6 +87,30 @@ async fn fake_server_full_turn(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "contextCompaction", "id": "compact-1" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "contextCompaction", "id": "compact-1" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "method": "turn/completed",
                         "params": {
                             "threadId": "native-t1",
@@ -704,6 +728,18 @@ async fn codex_adapter_runs_a_full_turn() {
         _ => None,
     });
     assert_eq!(provider_turn.as_deref(), Some("turn-1"));
+    let compacted = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolStarted { tool, detail, .. } if tool == "compact" => {
+            Some(detail.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(compacted, Some(Some("compacting context".to_string())));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
+            if tool == "compact" && *exit_code == Some(0)
+    )));
     adapter.dispose().await.unwrap();
 }
 

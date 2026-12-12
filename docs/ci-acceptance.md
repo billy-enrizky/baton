@@ -4,6 +4,34 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.233 ranks a skills abbreviation and names the filter keys
+
+A skills filter matched only contiguous substrings, so an abbreviation such as
+`fd` missed `frontend-design`. A name subsequence now ranks below a source
+match, so it is a last-resort hit that never outranks exact prefixes,
+substrings, descriptions, or sources. While a filter is active the picker
+footer switches to `type to filter | esc clear` with Enter insert, because
+`i`, `u`, `d`, `p`, and `x` would edit the query. The unfiltered 100-column
+tier trades `x off/on` for `/ filter`; the long tier keeps both. 2291 lib
+tests and 21 skills tests; format debt 486 against 487; clippy debt 57 against
+59. PRs 1357 and 1358.
+
+Release `v0.4.233`, tag `b2e218f8e5cb2de0b336620bf23f07e13b9fae96`, run
+[48989830666](https://github.com/billy-enrizky/baton/actions/runs/48989830666)
+published in 8 minutes 14 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `a727d0e098afb4f9a60e24347a3d4ccce4297e81d6516307aeaba74a82fbab4b`,
+x86_64 macOS `690c0d76aa16fa3c8d639f062b0c234b5bc7129c8e83ca89477097e525a537de`,
+aarch64 Linux `31bfd40c0caf54835e7b45989ed00144a5a66b5fe954d808789fa9b7405e60b0`,
+x86_64 Linux `49219c4c4689908db294247b5b865f95bfee62e0850c270b6c66ad8bdc96867c`.
+Installed binary SHA-256 is
+`8b89aa0a23c6eb554a4a0d8bd5d34105478c2dad3048e8f887db9c956506a942`. Curl and
+Homebrew both report 0.4.233 at `b2e218f8`, `brew test baton` passed, and the
+tap is at `0bf09a8`. Installed probes: fuzzy `lo` with an empty Codex home
+`verify-baton-1797088919-9689`; unfiltered `/ filter` hint
+`verify-baton-1797088846-8871`; filter-mode footer
+`verify-baton-1797088852-9076`; the 67-command slash sweep passed at 70
+columns (`slash-sweep-1797088932-9818`).
+
 ## 2026-12-12 v0.4.232 filters the skills picker in place
 
 `/skills <text>` only narrowed the list when the picker opened. The picker now

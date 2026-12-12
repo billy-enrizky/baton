@@ -4,6 +4,32 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.218 fits the run report and run picker
+
+A real dogfood turn at 70 columns exposed the settled report's worktree row as
+`... (b…`, and `/runs` at 50 columns painted `dispatch pro` at the border. The
+worker picker header also clipped, and a truncated snippet preview looked like
+a complete value. Fixes: the worktree row gives the branch tag a third of the
+width and middle-elides both sides; run, worker, inbox, and worker-question
+rows use the shared fitter; the worker picker header has a compact tier; and a
+cut snippet preview ends in an ellipsis. 946 TUI tests; format debt 486 against
+487; clippy debt 57 against 59. PRs 1301, 1303, 1304, and 1306.
+
+Release `v0.4.218`, tag `0e99e8fcc00dec944865806706574087fdfb09a8`, run
+[48947020515](https://github.com/billy-enrizky/baton/actions/runs/48947020515)
+published in 8 minutes 33 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`3f9ac602d70764da0ec88280b1319030b2a621a755fa9818d27ea668e912606e`; the
+installed binary SHA-256 is
+`6cc2be43637323476dcf6e7e4f69c3e2b817d5987c94cd3ab0cdc8b02edc82cc`. Curl and
+Homebrew both report 0.4.218 at `0e99e8fc`, `brew test baton` passed, and the
+tap is at `ed94aba`.
+
+Installed probes passed with exit 0: the run report at 70 columns
+`verify-baton-1797061054-59877`, `/runs` at 50 columns
+`verify-baton-1797061055-59952`, and the snippet preview at 50 columns
+`verify-baton-1797061055-59975`.
+
 ## 2026-12-12 v0.4.217 completes the narrow sweep
 
 Three follow-up 50-column quirks: `/auth` clipped its select hint to `↑… enter`,

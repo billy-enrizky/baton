@@ -25944,6 +25944,42 @@ fn fit_picker_header(tiers: &[&str], width: usize) -> String {
     elide_middle(tiers.last().copied().unwrap_or_default(), width)
 }
 
+/// Fit a cursor, a path label, and a short right-hand tag into one row.
+/// When the row is too long, a short tag stays whole and the label yields,
+/// so a row never ends in a fragment such as `Us...le`.
+fn fit_labeled_row(cursor: &str, label: &str, detail: &str, width: usize) -> String {
+    let head = format!("{cursor} ");
+    let separator = "  ";
+    let natural = head.chars().count()
+        + label.chars().count()
+        + separator.chars().count()
+        + detail.chars().count();
+    if natural <= width {
+        return format!("{head}{label}{separator}{detail}");
+    }
+    let head_len = head.chars().count();
+    let separator_len = separator.chars().count();
+    let detail_len = detail.chars().count();
+    if !detail.is_empty() && detail_len <= 16 {
+        let label_budget = width.saturating_sub(head_len + separator_len + detail_len);
+        if label_budget >= 12 {
+            return format!(
+                "{head}{}{separator}{detail}",
+                elide_middle(label, label_budget)
+            );
+        }
+    }
+    let label = elide_middle(label, width.saturating_sub(head_len).max(1));
+    let available = width.saturating_sub(head_len + label.chars().count() + separator_len);
+    if detail.is_empty() || available < 4 {
+        return format!("{head}{label}");
+    }
+    format!(
+        "{head}{label}{separator}{}",
+        elide_middle(detail, available)
+    )
+}
+
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -27354,20 +27390,11 @@ fn draw_memory_picker(
         let cursor = if index == selected { "❯" } else { " " };
         let label = crate::sanitize::sanitize_terminal_text(&row.label);
         let detail = crate::sanitize::sanitize_terminal_text(&row.detail);
-        // The overlay owns one row per entry, so a long path must not be
-        // clipped at the border with no sign that it was cut. Keep the label
-        // and the action, and elide the middle of the detail so the path tail
-        // that identifies the file stays visible.
         let inner_width = area.width.saturating_sub(2) as usize;
-        let label = elide_end(&label, inner_width.saturating_sub(3).max(1));
-        let prefix = format!("{cursor} {label}  ");
-        let detail_budget = inner_width.saturating_sub(prefix.chars().count());
-        let detail = if detail_budget == 0 {
-            String::new()
-        } else {
-            elide_middle(&detail, detail_budget)
-        };
-        lines.push(Line::styled(format!("{prefix}{detail}"), style));
+        lines.push(Line::styled(
+            fit_labeled_row(cursor, &label, &detail, inner_width),
+            style,
+        ));
     }
     for warning in listing.warnings.iter().take(3) {
         let warning = crate::sanitize::sanitize_terminal_text(warning);
@@ -61918,6 +61945,25 @@ exit 1
             tiny.contains("esc"),
             "the close key survives the narrowest header: {tiny}"
         );
+    }
+
+    #[test]
+    fn a_labeled_picker_row_keeps_a_short_tag_whole() {
+        let row = fit_labeled_row(
+            "❯",
+            "~/.claude/rules/check-tracking-files.md",
+            "User rule",
+            48,
+        );
+        assert!(row.chars().count() <= 48, "{row:?}");
+        assert!(row.ends_with("  User rule"), "{row:?}");
+        assert!(row.contains(".md"), "the path tail survives: {row:?}");
+        assert!(!row.contains("Us…le"), "{row:?}");
+
+        let long_detail =
+            fit_labeled_row(" ", "User instructions", "Saved in ~/.claude/CLAUDE.md", 48);
+        assert!(long_detail.contains("CLAUDE.md"), "{long_detail:?}");
+        assert!(long_detail.chars().count() <= 48, "{long_detail:?}");
     }
 
     #[test]

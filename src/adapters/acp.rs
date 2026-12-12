@@ -1072,6 +1072,11 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
 /// user can retry instead of reading the notice as an answer.
 fn antigravity_failure_notice(text: &str) -> Option<&str> {
     let notice = text.trim();
+    if notice.starts_with(
+        "Agent connection was lost and could not be re-established: Failed to rebuild agent:",
+    ) {
+        return Some(notice);
+    }
     let body = notice.strip_prefix('\u{26a0}')?.strip_prefix(' ')?;
     if notice.lines().any(|line| line.trim().is_empty()) {
         return None;
@@ -3664,6 +3669,7 @@ mod tests {
             "\u{26a0} request failed (code 429): quota",
             "\u{26a0} request failed with status 503: unavailable",
             "\u{26a0} request failed with empty body (code 500)",
+            "Agent connection was lost and could not be re-established: Failed to rebuild agent: missing plan",
         ] {
             assert!(antigravity_failure_notice(notice).is_some(), "{notice:?}");
         }
@@ -3678,6 +3684,7 @@ mod tests {
             "\u{26a0} request failed with status 5: not an HTTP status",
             "\u{26a0} request failed (code 5): not an HTTP status",
             "\u{26a0} NOT_FOUND (code 404): first line\n \nsecond paragraph",
+            "The agent wrote: Agent connection was lost and could not be re-established: Failed to rebuild agent: missing",
         ] {
             assert!(antigravity_failure_notice(reply).is_none(), "{reply:?}");
         }

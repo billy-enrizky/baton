@@ -27218,10 +27218,20 @@ fn draw_memory_picker(
     } else {
         "↑↓ select | ←→ toggle | enter open/toggle | esc close"
     };
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!("Memory{position} | {action_hint}"),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let mut header = format!("Memory{position} | {action_hint}");
+    if header.chars().count() > inner_width {
+        // A narrow picker keeps the key actions and the close hint instead of
+        // clipping the last word at the border.
+        let compact = if read_only_toggle {
+            "↑↓ select | read-only | enter open | esc close"
+        } else {
+            "↑↓ select | ←→ toggle | enter | esc close"
+        };
+        header = format!("Memory{position} | {compact}");
+    }
+    let header = elide_end(&header, inner_width);
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let mut current_section = "";
     for (index, (section, row)) in rows.enumerate().skip(start).take(visible) {
         if section.title != current_section {
@@ -27243,7 +27253,20 @@ fn draw_memory_picker(
         let cursor = if index == selected { "❯" } else { " " };
         let label = crate::sanitize::sanitize_terminal_text(&row.label);
         let detail = crate::sanitize::sanitize_terminal_text(&row.detail);
-        lines.push(Line::styled(format!("{cursor} {label}  {detail}"), style));
+        // The overlay owns one row per entry, so a long path must not be
+        // clipped at the border with no sign that it was cut. Keep the label
+        // and the action, and elide the middle of the detail so the path tail
+        // that identifies the file stays visible.
+        let inner_width = area.width.saturating_sub(2) as usize;
+        let label = elide_end(&label, inner_width.saturating_sub(3).max(1));
+        let prefix = format!("{cursor} {label}  ");
+        let detail_budget = inner_width.saturating_sub(prefix.chars().count());
+        let detail = if detail_budget == 0 {
+            String::new()
+        } else {
+            elide_middle(&detail, detail_budget)
+        };
+        lines.push(Line::styled(format!("{prefix}{detail}"), style));
     }
     for warning in listing.warnings.iter().take(3) {
         let warning = crate::sanitize::sanitize_terminal_text(warning);
@@ -61678,6 +61701,23 @@ exit 1
         }
         let short = buffer_lines(&render_state(&state, 120, 15)).join("\n");
         assert!(short.contains("Open auto-memory folder"), "{short}");
+        let narrow = buffer_lines(&render_state(&state, 70, 34)).join("\n");
+        assert!(
+            narrow.contains("User instructions"),
+            "the label survives a narrow picker: {narrow}"
+        );
+        assert!(
+            narrow.contains("Missing: enter creates"),
+            "the action survives a narrow picker: {narrow}"
+        );
+        assert!(
+            narrow.contains('…'),
+            "a long memory path is elided, not clipped: {narrow}"
+        );
+        assert!(
+            narrow.contains("esc close"),
+            "the close hint survives a narrow header: {narrow}"
+        );
     }
 
     #[test]

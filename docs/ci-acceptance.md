@@ -4,6 +4,35 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.237 maps ACP goals and shows more Codex item rows
+
+ACP agents report an active, paused, or cleared goal on `session_info_update`
+metadata. The adapter now parses `_meta["opencode/goal"]`, emits
+`TurnEvent::ThreadGoal`, redacts the objective, serializes it for exec as
+`{"type":"thread_goal",...}`, and the TUI updates and persists the thread goal.
+The parsing lives in `handle_session_update`, so a goal is not lost when the
+prompt reply drains queued notifications first. Codex `dynamicToolCall`,
+`imageView`, and `enteredReviewMode`/`exitedReviewMode` items now render as
+tool rows with the namespace and tool, the image path, or one review row.
+2295 lib, 43 ACP, and 13 codex adapter tests; format debt 485 against 487;
+clippy debt 53 against 59. PRs 1372 and 1373; a test-only follow-up in 1375
+asserts the completed dynamic row.
+
+Release `v0.4.237`, tag `b010143a4fcbcc65e0175773cd866dce0a906b50`, run
+[49002515813](https://github.com/billy-enrizky/baton/actions/runs/49002515813)
+published in 9 minutes 32 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `1e8bf027bd524239bf06a16d330e1c62a41b345d0f108d4e2b9ffcb6af9e0936`,
+x86_64 macOS `f44022cdd8aa44f3853a26acfae83cd39abb80aae0fa5cbdce1af7bb83c3ad64`,
+aarch64 Linux `e0cbd4d33a33e4faf4ee0616167cbbd6a9dd43d332c6e076eb3b95b9dd936260`,
+x86_64 Linux `5507efb47809f411316a548e174e2f958c94d9de88725204f3c6f868e288c488`.
+Installed binary SHA-256 is
+`e9ff7d09369b070d3302303aa067424c7f8b9c659c321f4839ffc1b5ed560d47`. Curl and
+Homebrew both report 0.4.237 at `b010143a`, `brew test baton` passed, and the
+tap is at `c334c3b`. Installed probes: a fake ACP agent set `ship it` and
+`/goal` showed it (`verify-baton-1797096387-94194`); the fake app-server's
+image, web search, and MCP rows were visible
+(`verify-baton-1797096746-98693`).
+
 ## 2026-12-12 v0.4.236 keeps worker reasoning and shows web and MCP calls
 
 A background worker's reasoning deltas were dropped while its text and tools

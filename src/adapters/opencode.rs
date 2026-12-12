@@ -1190,8 +1190,11 @@ pub async fn wait_for_server_url(child_stdout: tokio::process::ChildStdout) -> R
         if bytes == 0 {
             anyhow::bail!("opencode server exited before listening");
         }
+        let line = super::without_terminal_escape_prefix(&line);
         if let Some(index) = line.find("server listening on ") {
-            let url = line[index + "server listening on ".len()..].trim().to_string();
+            let url = line[index + "server listening on ".len()..]
+                .trim()
+                .to_string();
             if url.starts_with("http") {
                 return Ok(url);
             }

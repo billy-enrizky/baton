@@ -179,7 +179,7 @@ In this documentation, a harness is a command-line coding agent. The supported h
 | OpenCode | The open-source coding agent |
 | Antigravity | Google's Antigravity agent |
 
-Baton starts the harness, sends the prompt, reads its structured events, and records the turn. The harness still uses its own subscription or API key. Cursor, Grok, and Antigravity speak ACP; Baton gives them read-only file access inside the thread working directory and does not advertise file writes. If an ACP turn reports idle before its prompt call returns, Baton keeps that session's workspace readable until the call settles.
+Baton starts the harness, sends the prompt, reads its structured events, and records the turn. The harness still uses its own subscription or API key. Cursor, Grok, and Antigravity speak ACP; Baton gives them read-only file access inside the thread working directory and does not advertise file writes. If an ACP turn reports idle before its prompt call returns, Baton keeps that session's workspace readable until the call settles. An Antigravity turn that ends with a missing plan model, an unknown placeholder model, a failed agent rebuild, or a corrupted thought signature fails and retires that isolated child, so the next turn starts a fresh session; a network notice or a transient provider status does not retire it.
 
 ### 1.4 What Baton is not
 

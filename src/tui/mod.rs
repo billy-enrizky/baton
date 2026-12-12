@@ -35411,6 +35411,7 @@ fn draw_approval(
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.warning));
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = approval_summary_rows(approval, state, area.width as usize)
         .into_iter()
         .take(6)
@@ -35448,12 +35449,17 @@ fn draw_approval(
         } else {
             Style::default().fg(COLORS.muted)
         };
-        lines.push(Line::styled(text, style));
+        lines.push(fit_picker_row(Line::styled(text, style), inner_width));
     }
-    lines.push(Line::styled(
-        "[y] once | [a] session | [n] deny | up/down select | enter choose",
-        Style::default().fg(COLORS.muted),
-    ));
+    let footer = fit_picker_header(
+        &[
+            "[y] once | [a] session | [n] deny | up/down select | enter choose",
+            "[y] once | [a] session | [n] deny | enter",
+            "[y] once | [a] session | [n] deny",
+        ],
+        inner_width,
+    );
+    lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -41195,6 +41201,14 @@ mod tests {
         assert!(
             text.contains("TAIL"),
             "the approval command was clipped: {text}"
+        );
+        assert!(
+            text.contains("[y] once | [a] session | [n] deny | enter"),
+            "the approval keys survive at fifty columns: {text}"
+        );
+        assert!(
+            !text.contains("enter cho"),
+            "the approval footer never clips mid-word: {text}"
         );
     }
 

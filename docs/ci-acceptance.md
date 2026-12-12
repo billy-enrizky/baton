@@ -4,6 +4,33 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.236 keeps worker reasoning and shows web and MCP calls
+
+A background worker's reasoning deltas were dropped while its text and tools
+stayed in the tab. `ThreadRunState` now keeps `reasoning_text`, the background
+event path fills it, save and restore carry it across tab switches, the worker
+report renders a dim `thinking` block, and a terminal event clears it. Codex
+`webSearch` and `mcpToolCall` items were also dropped; each now renders as a
+tool row, with the search query or the MCP server and tool name
+(`mcp docs/search`), and completes with the item status. 2294 lib and 13 codex
+adapter tests; format debt 486 against 487; clippy debt 57 against 59. PRs
+1368 and 1369.
+
+Release `v0.4.236`, tag `227eda4c54aff2acbb8ab4180d616ac9af8c78e2`, run
+[48998568122](https://github.com/billy-enrizky/baton/actions/runs/48998568122)
+published in 8 minutes 12 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `c5923085f873dbfcd9c9106a0eb7f934e9cc6f663dee3d45d1c1efde895231d6`,
+x86_64 macOS `2c12f17c4ef396b69c2fb80c14035b0f56090180c04789f26e20264e6f599bc9`,
+aarch64 Linux `0bf4f44d759ea2083c794567629ec83dea883ef49afe19ad49ecc7793bb6b705`,
+x86_64 Linux `c7369f65c9cbffca234f825d867ea3c272b6b93c3df695be3008b1ec95a085ab`.
+Installed binary SHA-256 is
+`657d95e9e13e65b9d908e650b36ed7feb60a4a44c1e2e38738775e687f549785`. Curl and
+Homebrew both report 0.4.236 at `227eda4c`, `brew test baton` passed, and the
+tap is at `b57a615`. Installed fake app-server probes showed the web search
+query, `docs/search`, the live thinking text, the compaction row, and the
+final answer (`verify-baton-1797093979-87836`,
+`verify-baton-1797093985-87942`).
+
 ## 2026-12-12 v0.4.235 reads managed policy and shows live reasoning
 
 The Claude bypass fallback read the global, project, and local settings but

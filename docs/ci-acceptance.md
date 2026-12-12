@@ -4,6 +4,30 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.234 shows a Codex compaction row
+
+Codex reports a `contextCompaction` turn item during native auto-compaction
+and Baton dropped it, so a compaction looked like a silent pause. The adapter
+now renders the item as one `compact` tool row that starts with
+`compacting context` and completes with `context compacted` and exit 0. 13
+codex adapter tests; format debt 486 against 487; clippy debt 57 against 59.
+PR 1360. The parity row stays Partial with the delivered row and the remaining
+on-demand native compaction gap.
+
+Release `v0.4.234`, tag `c0206ee0000eaab9ea45d270a8d59fddb658ae3a`, run
+[48991763861](https://github.com/billy-enrizky/baton/actions/runs/48991763861)
+published in 8 minutes 3 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `0498f12294f29b2af959008ff249b1c1741ab859e49bfae17770a2fe80aa4e68`,
+x86_64 macOS `a72af2c3fafca4d5efa80291a6dd7e70f998f1edf08997a837123e4bb31ff26f`,
+aarch64 Linux `0411e4d665033292e6262c08ce9d5d71768bf58914652d7e604b034638fc3b94`,
+x86_64 Linux `7ac8d1c48f33a5f579f629fe807d538aed5136722dad7f622abd43cdb03e0fee`.
+Installed binary SHA-256 is
+`d831d750c5f77b08674524afbceb74c1dae553f143ab522c4119d62ad5f8d70f`. Curl and
+Homebrew both report 0.4.234 at `c0206ee0`, `brew test baton` passed, and the
+tap is at `65f6f27`. The installed fake app-server probe showed `compacting
+context`, `context compacted`, and the final message
+(`verify-baton-1797089981-25115`).
+
 ## 2026-12-12 v0.4.233 ranks a skills abbreviation and names the filter keys
 
 A skills filter matched only contiguous substrings, so an abbreviation such as

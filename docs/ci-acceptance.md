@@ -4,6 +4,30 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.230 separates the narrow status bar fields
+
+At 50 columns the status bar left and right halves ran together, and at 40 the
+left path/title budget forced a 12-character path and an 8-character title even
+when the column was smaller, leaving a dangling `|` and clipping the cache
+badge. The bar now uses a measured `59% / 1 / remainder` layout with a muted
+`│` divider from 40 columns, fits the left path and title to the actual column,
+omits the title below four characters, and measures the right usage tiers
+against the actual right column. Real PTY screens: 50 columns
+`codex | /…/answer | answ…    │cache 90% | 29.1k in`; 40 columns
+`codex | /…/…wer        │        29.1k in`. 951 TUI tests; format debt 486
+against 487; clippy debt 57 against 59. PR 1344.
+
+Release `v0.4.230`, tag `3ff656ea4e799104bcd4d63833038e16bbaa0cf6`, run
+[48978331899](https://github.com/billy-enrizky/baton/actions/runs/48978331899)
+published in 7 minutes 2 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`7aa09ff9355568e4be4807288069707a383a73e4cbb28a59993c23a52ba71804`; the
+installed binary SHA-256 is
+`2df8da0261325a702483629a6998cb0cbce7d78f517bf1b4b165aec98f1fe64d`. Curl and
+Homebrew both report 0.4.230 at `3ff656ea`, `brew test baton` passed, and the
+tap is at `e352f22`. Installed 50- and 40-column probes passed with evidence
+`verify-baton-1797081689-27800` and `verify-baton-1797081695-27948`.
+
 ## 2026-12-12 v0.4.229 returns a title-only thread without messages
 
 Search joined messages to threads, so a thread with no messages could never

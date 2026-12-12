@@ -18852,20 +18852,37 @@ fn handle_orchestration_key(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>
             }
         }
         KeyCode::Enter => {
+            let selected = state.orchestration_selected;
             let thread_id = state
                 .orchestration_report
                 .as_ref()
-                .and_then(|report| report.tasks.get(state.orchestration_selected))
+                .and_then(|report| report.tasks.get(selected))
                 .and_then(|task| task.thread_id.clone());
             match thread_id {
                 Some(thread_id) => {
                     let thread = store.lock().unwrap().get_thread(&thread_id).unwrap_or(None);
                     match thread {
                         Some(thread) => {
+                            // A worker opened from a settled report still gets
+                            // a task-root slot, so its tab pins the compact
+                            // header and closes back to the thread that opened
+                            // the report.
+                            let source = state.thread.id.clone();
                             state.orchestration_report = None;
                             state.orchestration_scroll = 0;
                             state.orchestration_selected = 0;
                             load_thread_state(state, store, thread);
+                            if let Some(tab) =
+                                state.open_tabs.iter_mut().find(|tab| tab.id() == thread_id)
+                            {
+                                if tab.worker_slot.is_none() {
+                                    tab.worker_slot = Some(WorkerTabSlot {
+                                        generation: state.orchestration_generation,
+                                        source,
+                                        index: selected + 1,
+                                    });
+                                }
+                            }
                         }
                         None => {
                             state.notice =
@@ -71307,6 +71324,7 @@ exit 1
             })
             .unwrap();
         state.orchestration_report = Some(sample_report(Some(worker.id.clone())));
+        let opener = state.thread.id.clone();
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let enter = KeyEvent {
             code: KeyCode::Enter,
@@ -71321,6 +71339,20 @@ exit 1
             "enter switches to the worker thread"
         );
         assert_eq!(state.thread.current_provider, ProviderId::Codex);
+        let tab = state
+            .open_tabs
+            .iter()
+            .find(|tab| tab.id() == worker.id)
+            .expect("worker tab");
+        let slot = tab
+            .worker_slot
+            .as_ref()
+            .expect("a settled worker tab keeps a task-root slot");
+        assert_eq!(slot.source, opener);
+        assert_eq!(slot.index, 1);
+        let text = buffer_lines(&render_state(&state, 80, 30)).join("\n");
+        assert!(text.contains(">_ baton v"), "{text}");
+        assert!(text.contains("permissions:"), "{text}");
     }
 
     #[test]

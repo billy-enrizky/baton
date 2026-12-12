@@ -70,12 +70,19 @@ def main() -> int:
     parser.add_argument("--binary", required=True)
     parser.add_argument("--max-clean-ms", type=int, default=2000)
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
+    parser.add_argument(
+        "--submodule",
+        action="store_true",
+        help="initialize a clean submodule in the managed worktree before cleanup",
+    )
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
 
     home = Path(tempfile.mkdtemp(prefix="baton-cleanup-home-"))
     repo = Path(tempfile.mkdtemp(prefix="baton-cleanup-repo-"))
     fake_bin = Path(tempfile.mkdtemp(prefix="baton-cleanup-bin-"))
+    submodule_source = Path(tempfile.mkdtemp(prefix="baton-cleanup-submodule-"))
+    submodule_remote = Path(tempfile.mkdtemp(prefix="baton-cleanup-submodule-remote-"))
     marker = Path(tempfile.mkdtemp(prefix="baton-cleanup-marker-")) / "teardown.txt"
     evidence = Path(args.evidence_dir) / f"worktree-cleanup-tui-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -105,6 +112,44 @@ def main() -> int:
         }}))
         git("add", "README.md", "baton.json")
         git("commit", "-qm", "init")
+        if args.submodule:
+            source_git = ["git", "-C", str(submodule_source)]
+            remote_git = ["git", "-C", str(submodule_remote)]
+            for command in (
+                ["init", "-q", "-b", "main"],
+                ["config", "user.email", "probe@example.com"],
+                ["config", "user.name", "probe"],
+                ["config", "commit.gpgsign", "false"],
+            ):
+                subprocess.run([*source_git, *command], check=True, capture_output=True)
+            (submodule_source / "sub.txt").write_text("submodule\n")
+            subprocess.run([*source_git, "add", "sub.txt"], check=True, capture_output=True)
+            subprocess.run(
+                [*source_git, "commit", "-qm", "submodule init"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run([*remote_git, "init", "--bare", "-q"], check=True, capture_output=True)
+            subprocess.run(
+                [*source_git, "remote", "add", "origin", str(submodule_remote)],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                [*source_git, "push", "-q", "-u", "origin", "main"],
+                check=True,
+                capture_output=True,
+            )
+            git(
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                str(submodule_source),
+                "deps/sub",
+            )
+            git("commit", "-qm", "add submodule")
 
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
@@ -122,6 +167,24 @@ def main() -> int:
         assert len(worktrees) == 1, worktrees
         worktree = worktrees[0]
         metrics["worktree"] = str(worktree)
+        if args.submodule:
+            initialized = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(worktree),
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "update",
+                    "--init",
+                    "--recursive",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            assert initialized.returncode == 0, initialized.stderr
+            metrics["submodule_initialized"] = (worktree / "deps/sub/.git").exists()
 
         tui_pid, master = pty.fork()
         if tui_pid == 0:
@@ -181,7 +244,7 @@ def main() -> int:
                 pass
         if tui_pid is not None:
             reap(tui_pid, 5)
-        for path in (home, repo, fake_bin, marker.parent):
+        for path in (home, repo, fake_bin, marker.parent, submodule_source, submodule_remote):
             shutil.rmtree(path, ignore_errors=True)
 
     (evidence / "summary.json").write_text(json.dumps(metrics, indent=2))
@@ -195,6 +258,7 @@ def main() -> int:
         and metrics.get("removed_seen") is True
         and metrics.get("worktree_gone") is True
         and metrics.get("teardown_marker") is True
+        and (not args.submodule or metrics.get("submodule_initialized") is True)
     )
     return 0 if ok else 1
 

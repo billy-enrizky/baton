@@ -49,14 +49,31 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `e05d775a4fbaea203a9eb6d4daaf19de16b56c66` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `d5a7292bbd0ced24cfd3504dcc220720a6ec4856` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `640a5d9e2442628656617620ff45059c2c2aacc2` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `5d4a71de82a1674ddd28de861a89c60c496d427a` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `96f5c6575732f9ccfff4a897409a9eae4e64bedc` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `cebc616ece1ce17e3dd56722191ece41df6c5fa6` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `d2843febf99d23ee3974a2bad7e995a72ba6c4cb` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `0f481e1c` |
 
 The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-12. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
 
 The 2026-12-12 refresh covered 183 T3 commits, 573 Orca commits, and 34 Codex commits from the prior pins. The failed-turn checkpoint, the SKILL.md body fallback, the restricted-refspec PR open, and session search are delivered as Equivalent rows in PRs #1328, #1331, #1334, and #1341. The remaining terminal-relevant changes are Partial rows with a named first slice, or recorded with a reason where the upstream behavior depends on Cloud, plan data, or a runtime model Baton does not have. The 2026-12-12 disposition table follows.
+
+The 2026-12-12 second refresh moved T3 from `e05d775a4` to `96f5c65757` (91 commits), Orca from `d5a7292b` to `cebc616ece` (196 commits), and Codex from `640a5d9e24` to `d2843febf9` (8 commits). The Codex window is covered by the existing per-thread permission, fork, and resume paths: `fork_thread_through_turn_inner` copies cwd, permission mode, provider, model, effort, and profile rows, and `load_thread_state`/`activate_thread` adopt the saved permission mode. Codex stdin prompts and multi-root workspace tracking remain future features, not parity fixes. The T3 and Orca windows produced these adopt slices, recorded here before implementation:
+
+| Source | Commit | Adopt slice | Evidence at the new pin |
+|---|---|---|---|
+| T3 | `cdc1f9ebde` | Keep a turn unsettled while ACP background terminals still run. | `T3:packages/provider-acp/src/server/adapter.ts`, `T3:packages/effect-acp/src/protocol.ts`, `T3:packages/effect-acp/src/compat.ts` |
+| T3 | `d264d9ce06` | Persist worktree setup-pending after a failed post-checkout hook so a later turn retries setup. | `T3:apps/server/src/workspace/restoreMissingWorktree.ts`, `T3:apps/server/src/orchestration-v2/ProviderTurnStartService.ts` |
+| T3 | `e9eb84cf3f` | Stop waiting forever when a killed child survives SIGKILL in uninterruptible sleep. | `T3:apps/server/src/processRunner.ts` |
+| T3 | `344483e7d1` | Show a forked Claude skill subagent's result, not only its task name. | `T3:apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` |
+| T3 | `38bf07b487` | Keep the slash suggestion list after leading whitespace. | Implemented in PR 1398; `T3:packages/shared/src/composerTrigger.ts` |
+| Orca | `57e122f138`, `61882bdd7e` | Strip terminal escape prefixes before parsing a harness NDJSON or JSON-RPC frame. | `Orca:src/shared/json-stream/terminal-escape-prefix.ts`, `Orca:src/shared/json-stream/main-process-ndjson-framer.ts` |
+| Orca | `e1eb21f920` | Accept `persistent` Codex effort only where the model catalog supports it; the API gateway rejects it for the configured DeepSeek model. | `Orca:src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-claude-codex.ts` |
+| Orca | `8985ef1d85` | Define how a cross-agent worker inherits or is capped by its own agent permission setting. | `Orca:src/main/runtime/rpc/methods/orchestration/worker/start/worker-chat-permission.ts` |
+| Orca | `5b1d152db9` | Preflight worktree removal when submodules are present instead of refusing every initialized submodule. | `Orca:src/main/git/worktrees/removal/worktree-removal-preflight.ts` |
+| Orca | `755025b5cb` | Refuse a built-in Claude `/clear`, `/reset`, or `/new` at the CLI and MCP submit boundary. | Implemented in PR 1399; `Orca:src/main/claude/structured/dispatch/claude-structured-dispatch-content.ts` |
+| Orca | `9bd7677054` | Open `@` file suggestions after CJK text and punctuation without treating emails or scoped packages as mentions. | `Orca:src/shared/native-chat/input/composer/native-chat-composer-autocomplete.ts` |
+| Orca | `bceb1d4038` | Retire an Antigravity child after a wakeup turn reports session loss. | `Orca:src/main/acp/journal/acp-agent-turn-quiet.ts` |
 
 The 2026-11-24 refresh covered 66 T3 commits, 74 Orca commits, and 17 Codex commits from the prior pins. Most new work is web, mobile, browser, bot, i18n, and release cleanup with no honest terminal form. The terminal-relevant additions are the degraded model listing row below, T3's provider startup step (Baton already reports adapter lifecycle and turn phase), Orca's batched open questions (now covered by `/questions` and the worker-thread answer path), and Orca's Kitty Ctrl+Space fix (Baton is not a terminal emulator). No other new terminal-relevant capability was found in this window.
 

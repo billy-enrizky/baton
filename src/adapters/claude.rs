@@ -1,16 +1,26 @@
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
-use crate::adapters::{child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BackgroundTask, BackgroundTaskKind, BatonAdapter, LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput};
+use crate::adapters::{
+    child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn,
+    AdapterLifecycle, AdapterTurnGuard, BackgroundTask, BackgroundTaskKind, BatonAdapter,
+    LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent,
+    TurnEventSender, TurnStartInput,
+};
 use crate::process::{self, ProcessRecorder};
-use crate::types::{ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer, QuestionOption, QuestionPrompt, TurnUsage};
+use crate::types::{
+    ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer, QuestionOption,
+    QuestionPrompt, TurnUsage,
+};
 
-pub type ClaudeSpawner = Arc<dyn Fn(&TurnStartInput, Option<&NativeSessionRef>) -> Result<TransportHalves> + Send + Sync>;
+pub type ClaudeSpawner = Arc<
+    dyn Fn(&TurnStartInput, Option<&NativeSessionRef>) -> Result<TransportHalves> + Send + Sync,
+>;
 
 type SharedWriter = Arc<AsyncMutex<Option<Box<dyn LineWriter>>>>;
 
@@ -656,6 +666,14 @@ impl BatonAdapter for ClaudeAdapter {
             );
         if bypass_disabled {
             input.permission_mode = PermissionMode::Default;
+        }
+        let worktrees = std::fs::canonicalize(crate::paths::baton_home().join("worktrees"))
+            .unwrap_or_else(|_| crate::paths::baton_home().join("worktrees"));
+        let cwd = std::fs::canonicalize(&input.cwd).unwrap_or_else(|_| PathBuf::from(&input.cwd));
+        if cwd.starts_with(&worktrees) {
+            // A linked worktree has no Claude trust entry yet; the native
+            // loader reads the global config before the first turn.
+            let _ = crate::sync::trust_claude_workspace(&cwd);
         }
         let user_message = Self::user_message(&input.prompt)?;
         let thread_id = input.thread_id.clone();

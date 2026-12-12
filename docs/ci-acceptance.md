@@ -4,6 +4,50 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.245 strips escape prefixes and bounds a killed child's wait
+
+Two robustness fixes. The shared child and duplex line readers now strip
+complete leading terminal escape sequences before returning a line, so a shell
+wrapper that sets a tab title or color and then starts a harness no longer
+loses the first JSON frame. The parser handles CSI, OSC with BEL or ST,
+DCS/SOS/PM/APC strings, intermediates, two-byte escapes, and multiple leading
+escapes, and only cuts when the escape run ends at `{`. `ChildReader` and
+`DuplexReader` use it, and the OpenCode server URL probe applies the same rule.
+PR 1404.
+
+The orchestrator now waits at most two seconds for a killed child to report an
+exit. If it does not, the streaming readers stop polling and the scope joins;
+the non-streaming path drops its reader handles. A quiet worker that cannot
+confirm the kill fails with `worker survived SIGKILL after the quiet window;
+stopped waiting` and is not retried. PR 1405. The first release build of the
+tag failed the Windows cross-check with E0382 because the non-Unix reader moved
+the `last_activity` Arc while the quiet loop still used it. PR 1407 clones the
+Arc inside that branch. The push CI Windows cross-check then passed, and the
+tag was recreated on the fixed commit. No release was published from the failed
+run.
+
+Release `v0.4.245`, tag `283e602467cba75bdd200b0b016af660c6b6ee64`, run
+[49032316914](https://github.com/billy-enrizky/baton/actions/runs/49032316914)
+completed in 6 minutes 45 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS
+`ae033bd76fb60d8087b3008c75a553a79c89ce29269ad7b6bb84212b2238602a`, x86_64
+macOS `03ba4876219b4ee964d7b53599dbe4042d72ec6a37aaa96bc569ed8c49b292ee`,
+aarch64 Linux `9809ad1937bb7a373edc99f39719c1bb6d50ff788c03a0e7bf7cc2218faad7d2`,
+x86_64 Linux `15eb1bafeb71ffaf16c38e1cd05782ce59f1fc6fafdb79e4c86bb0bf84f0bc3b`,
+x86_64 Windows
+`d4d715c83fe679fc4c36a6295e881ddd407b00ea617f11648f36890054092421`.
+Installed binary SHA-256 is
+`fd66dab1f29145bb31789d632c6a2263e82779a3eddf2f159f34498eef9c6aa2`. Curl and
+Homebrew both report 0.4.245 at `283e6024`, `brew test baton` passed, and the
+tap is at `beb5926`.
+
+The installed 0.4.245 harness matrix `harness-matrix-1797113687-33b89f6f`
+passed codex (1.3 s), Claude (4.2 s), Grok (5.0 s), OpenCode (3.2 s), and
+Antigravity (1.8 s) over API; Cursor remains login-blocked. The installed 70-column slash sweep
+`slash-sweep-1797113714-39409` passed all 67 commands with zero missing, zero
+forbidden, and a provenance match. Push CI run 49032131312 passed, including the Windows
+cross-check in 36 seconds and every test shard.
+
 ## 2026-12-12 v0.4.244 keeps slash choices, refuses Claude resets, and finds CJK mentions
 
 Three small fixes. A leading space before a slash command now keeps the

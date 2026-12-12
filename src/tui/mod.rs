@@ -25939,6 +25939,53 @@ fn fit_picker_row(line: Line<'static>, width: usize) -> Line<'static> {
     Line::styled(elide_middle(&text, width), style)
 }
 
+/// Pick the first header tier that fits. When none fits, elide the middle of
+/// the last tier so the narrowest terminal still sees how to close.
+fn fit_picker_header(tiers: &[&str], width: usize) -> String {
+    for tier in tiers {
+        if tier.chars().count() <= width {
+            return (*tier).to_string();
+        }
+    }
+    elide_middle(tiers.last().copied().unwrap_or_default(), width)
+}
+
+/// Fit a cursor, a path label, and a short right-hand tag into one row.
+/// When the row is too long, a short tag stays whole and the label yields,
+/// so a row never ends in a fragment such as `Us...le`.
+fn fit_labeled_row(cursor: &str, label: &str, detail: &str, width: usize) -> String {
+    let head = format!("{cursor} ");
+    let separator = "  ";
+    let natural = head.chars().count()
+        + label.chars().count()
+        + separator.chars().count()
+        + detail.chars().count();
+    if natural <= width {
+        return format!("{head}{label}{separator}{detail}");
+    }
+    let head_len = head.chars().count();
+    let separator_len = separator.chars().count();
+    let detail_len = detail.chars().count();
+    if !detail.is_empty() && detail_len <= 16 {
+        let label_budget = width.saturating_sub(head_len + separator_len + detail_len);
+        if label_budget >= 12 {
+            return format!(
+                "{head}{}{separator}{detail}",
+                elide_middle(label, label_budget)
+            );
+        }
+    }
+    let label = elide_middle(label, width.saturating_sub(head_len).max(1));
+    let available = width.saturating_sub(head_len + label.chars().count() + separator_len);
+    if detail.is_empty() || available < 4 {
+        return format!("{head}{label}");
+    }
+    format!(
+        "{head}{label}{separator}{}",
+        elide_middle(detail, available)
+    )
+}
+
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -26005,12 +26052,17 @@ fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> 
 }
 
 fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness | a add | s registry | enter select | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
-    lines.extend(switch_target_lines(state, selected));
     let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "switch harness | a add | s registry | enter select | esc cancel",
+            "switch | a add | s registry | enter | esc",
+            "switch | a add | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    lines.extend(switch_target_lines(state, selected));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -26027,12 +26079,16 @@ fn draw_model_provider_picker(
     state: &TuiState,
     selected: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "model | choose harness | enter next | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
-    lines.extend(switch_target_lines(state, selected));
     let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "model | choose harness | enter next | esc cancel",
+            "model | harness | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    lines.extend(switch_target_lines(state, selected));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -26352,12 +26408,17 @@ fn draw_settings_picker(
     category_index: usize,
     value_index: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let full = format!(
+        "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
+    );
+    let header = if full.chars().count() <= inner_width {
+        full
+    } else {
+        let compact = format!("settings | {provider} + global | ↑↓ ←→ enter esc");
+        elide_end(&compact, inner_width)
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let visible = categories.len().min(5);
     let start = if category_index < visible {
         0
@@ -26653,13 +26714,21 @@ fn draw_roles_picker(
     selected: usize,
 ) {
     let selected_role = roles.get(selected);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
-            roles.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let full = format!(
+        "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
+        roles.len()
+    );
+    let compact = format!(
+        "roles ({}) | ↑↓ enter | e prompt | h hooks | esc",
+        roles.len()
+    );
+    let minimal = format!("roles ({}) | ↑↓ enter | esc", roles.len());
+    let header = fit_picker_header(
+        &[full.as_str(), compact.as_str(), minimal.as_str()],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, role) in roles.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -26694,7 +26763,6 @@ fn draw_roles_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
-    let inner_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -27295,6 +27363,16 @@ fn draw_memory_picker(
         };
         header = format!("Memory{position} | {compact}");
     }
+    if header.chars().count() > inner_width {
+        // The narrowest tier keeps the selection, toggle, apply, and close
+        // keys instead of losing `esc` to an ellipsis.
+        let minimal = if read_only_toggle {
+            "↑↓ | enter | esc"
+        } else {
+            "↑↓ | ←→ | enter | esc"
+        };
+        header = format!("Memory{position} | {minimal}");
+    }
     let header = elide_end(&header, inner_width);
     let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let mut current_section = "";
@@ -27318,20 +27396,11 @@ fn draw_memory_picker(
         let cursor = if index == selected { "❯" } else { " " };
         let label = crate::sanitize::sanitize_terminal_text(&row.label);
         let detail = crate::sanitize::sanitize_terminal_text(&row.detail);
-        // The overlay owns one row per entry, so a long path must not be
-        // clipped at the border with no sign that it was cut. Keep the label
-        // and the action, and elide the middle of the detail so the path tail
-        // that identifies the file stays visible.
         let inner_width = area.width.saturating_sub(2) as usize;
-        let label = elide_end(&label, inner_width.saturating_sub(3).max(1));
-        let prefix = format!("{cursor} {label}  ");
-        let detail_budget = inner_width.saturating_sub(prefix.chars().count());
-        let detail = if detail_budget == 0 {
-            String::new()
-        } else {
-            elide_middle(&detail, detail_budget)
-        };
-        lines.push(Line::styled(format!("{prefix}{detail}"), style));
+        lines.push(Line::styled(
+            fit_labeled_row(cursor, &label, &detail, inner_width),
+            style,
+        ));
     }
     for warning in listing.warnings.iter().take(3) {
         let warning = crate::sanitize::sanitize_terminal_text(warning);
@@ -31587,6 +31656,7 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         "usage | enter view | esc close",
         Style::default().fg(COLORS.muted),
     )];
+    let inner_width = area.width.saturating_sub(2) as usize;
     for (index, (label, detail)) in USAGE_CHOICES.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -31596,11 +31666,8 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.text)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{cursor} "), Style::default().fg(COLORS.accent)),
-            Span::styled((*label).to_string(), style),
-            Span::styled(format!("  {detail}"), Style::default().fg(COLORS.muted)),
-        ]));
+        let row = Line::styled(format!("{cursor} {label}  {detail}"), style);
+        lines.push(fit_picker_row(row, inner_width));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -36182,7 +36249,13 @@ fn draw_composer(
         let mut spans: Vec<Span> = Vec::new();
         if state.input.is_empty() {
             let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
-                "Ask anything; baton will split the work across harnesses"
+                if input_width >= 56 {
+                    "Ask anything; baton will split the work across harnesses"
+                } else if input_width >= 36 {
+                    "Ask anything; baton splits the work"
+                } else {
+                    "Ask anything..."
+                }
             } else {
                 "Ask anything..."
             };
@@ -40241,6 +40314,13 @@ mod tests {
         assert!(text.contains("options: orchestrate | [single]"), "{text}");
         assert!(text.contains("permission mode | read-only"), "{text}");
         assert!(text.contains("api key | read-only"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(narrow.contains("settings |"), "{narrow}");
+        assert!(
+            narrow.contains("enter") && narrow.contains("esc"),
+            "the narrow header keeps the apply and close keys: {narrow}"
+        );
     }
 
     #[test]
@@ -54997,6 +55077,27 @@ exit 1
             );
             assert!(text.contains(needle), "{label} missing {needle}: {text}");
         };
+        let check_narrow_header = |state: &mut TuiState, label: &str, width: u16, needle: &str| {
+            let text = buffer_lines(&render_state(state, width, 30)).join("\n");
+            let header = text
+                .lines()
+                .skip_while(|line| !line.starts_with('┌'))
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                header.contains(needle),
+                "{label} narrow header missing {needle}: {text}"
+            );
+            assert!(
+                !header.contains('…'),
+                "{label} narrow header clipped mid-word: {header}"
+            );
+            assert!(
+                header.contains("esc"),
+                "{label} narrow header hides the close key: {header}"
+            );
+        };
 
         state.overlay = Overlay::SwitchPicker { selected: 1 };
         check(
@@ -55004,6 +55105,10 @@ exit 1
             "switch",
             "switch harness | a add | s registry | enter select",
         );
+        check_narrow_header(&mut state, "switch", 50, "switch | a add");
+
+        state.overlay = Overlay::ModelProviderPicker { selected: 1 };
+        check_narrow_header(&mut state, "model harness", 46, "model | harness");
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
         check(&mut state, "profiles", "profiles | 2/6");
@@ -55042,6 +55147,12 @@ exit 1
 
         state.overlay = Overlay::UsagePicker { selected: 1 };
         check(&mut state, "usage", "All threads");
+        let usage_narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            !usage_narrow.contains("alphabetical model total\n")
+                && !usage_narrow.contains("alphabetical provider\n"),
+            "usage rows never clip their last character: {usage_narrow}"
+        );
 
         state.overlay = Overlay::ModelPicker {
             provider: state.thread.current_provider,
@@ -55086,6 +55197,7 @@ exit 1
             ],
         };
         check(&mut state, "roles", "reviewer");
+        check_narrow_header(&mut state, "roles", 50, "roles (2) | ↑↓ enter");
 
         state.overlay = Overlay::ModePicker { selected: 1 };
         check(&mut state, "mode", "acceptEdits");
@@ -61932,6 +62044,30 @@ exit 1
             narrow.contains("esc close"),
             "the close hint survives a narrow header: {narrow}"
         );
+        let tiny = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            tiny.contains("esc"),
+            "the close key survives the narrowest header: {tiny}"
+        );
+    }
+
+    #[test]
+    fn a_labeled_picker_row_keeps_a_short_tag_whole() {
+        let row = fit_labeled_row(
+            "❯",
+            "~/.claude/rules/check-tracking-files.md",
+            "User rule",
+            48,
+        );
+        assert!(row.chars().count() <= 48, "{row:?}");
+        assert!(row.ends_with("  User rule"), "{row:?}");
+        assert!(row.contains(".md"), "the path tail survives: {row:?}");
+        assert!(!row.contains("Us…le"), "{row:?}");
+
+        let long_detail =
+            fit_labeled_row(" ", "User instructions", "Saved in ~/.claude/CLAUDE.md", 48);
+        assert!(long_detail.contains("CLAUDE.md"), "{long_detail:?}");
+        assert!(long_detail.chars().count() <= 48, "{long_detail:?}");
     }
 
     #[test]
@@ -70703,6 +70839,16 @@ exit 1
         assert!(text.contains("orchestrate"), "{text}");
         assert!(text.contains("baton will split the work"), "{text}");
 
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("Ask anything; baton splits the work"),
+            "the placeholder uses its compact tier: {narrow}"
+        );
+        assert!(
+            !narrow.contains("across h\n"),
+            "the placeholder never clips mid-word: {narrow}"
+        );
+
         state.thread.session_mode = SessionMode::Single;
         let buffer = render_state(&state, 120, 30);
         let text = buffer_lines(&buffer).join("\n");
@@ -74551,8 +74697,8 @@ exit 1
             "long role rows and the config path are elided: {narrow}"
         );
         assert!(
-            narrow.contains("esc close"),
-            "the close hint survives the narrow header: {narrow}"
+            narrow.contains("roles (4) | ↑↓ enter | e prompt | h hooks | esc"),
+            "the compact header keeps every action at seventy columns: {narrow}"
         );
         assert!(
             narrow.contains("config file:") && narrow.contains("roles.json"),

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -629,12 +630,20 @@ impl BatonAdapter for ClaudeAdapter {
 
     async fn start_turn(
         &mut self,
-        input: TurnStartInput,
+        mut input: TurnStartInput,
         session: Option<NativeSessionRef>,
         emit: TurnEventSender,
     ) -> Result<()> {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting(&input.thread_id);
+        let bypass_disabled = input.permission_mode == PermissionMode::BypassPermissions
+            && crate::harness_config::claude_bypass_disabled(
+                &crate::paths::claude_global_settings_dir(),
+                Some(Path::new(&input.cwd)),
+            );
+        if bypass_disabled {
+            input.permission_mode = PermissionMode::Default;
+        }
         let user_message = Self::user_message(&input.prompt)?;
         let thread_id = input.thread_id.clone();
         let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
@@ -655,6 +664,13 @@ impl BatonAdapter for ClaudeAdapter {
                 let _ = writer.shutdown().await;
             }
             return Err(error);
+        }
+        if bypass_disabled {
+            let notice =
+                "claude settings disable bypass permissions; this turn runs in default mode";
+            let _ = emit.send(TurnEvent::Notice {
+                text: notice.to_string(),
+            });
         }
 
         let (interrupt_sender, interrupt_receiver) = tokio::sync::watch::channel(false);

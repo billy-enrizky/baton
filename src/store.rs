@@ -4,7 +4,7 @@ use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, Transaction,
     TransactionBehavior,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -3767,6 +3767,25 @@ impl BatonStore {
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    /// Every imported native session key. A discovery scan can snapshot this
+    /// set and run without holding the store lock.
+    pub fn native_session_keys(&self) -> Result<HashSet<(ProviderId, String)>> {
+        let mut statement = self
+            .db
+            .prepare("SELECT provider, native_session_id FROM provider_sessions")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut keys = HashSet::new();
+        for row in rows {
+            let (provider, native_session_id) = row?;
+            if let Some(provider) = ProviderId::parse(&provider) {
+                keys.insert((provider, native_session_id));
+            }
+        }
+        Ok(keys)
     }
 
     pub fn next_turn_number(&self, thread_id: &str) -> Result<i64> {

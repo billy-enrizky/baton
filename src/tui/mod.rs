@@ -31650,6 +31650,7 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
         "usage | enter view | esc close",
         Style::default().fg(COLORS.muted),
     )];
+    let inner_width = area.width.saturating_sub(2) as usize;
     for (index, (label, detail)) in USAGE_CHOICES.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -31659,11 +31660,8 @@ fn draw_usage_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             Style::default().fg(COLORS.text)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{cursor} "), Style::default().fg(COLORS.accent)),
-            Span::styled((*label).to_string(), style),
-            Span::styled(format!("  {detail}"), Style::default().fg(COLORS.muted)),
-        ]));
+        let row = Line::styled(format!("{cursor} {label}  {detail}"), style);
+        lines.push(fit_picker_row(row, inner_width));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -55055,6 +55053,12 @@ exit 1
 
         state.overlay = Overlay::UsagePicker { selected: 1 };
         check(&mut state, "usage", "All threads");
+        let usage_narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            !usage_narrow.contains("alphabetical model total\n")
+                && !usage_narrow.contains("alphabetical provider\n"),
+            "usage rows never clip their last character: {usage_narrow}"
+        );
 
         state.overlay = Overlay::ModelPicker {
             provider: state.thread.current_provider,

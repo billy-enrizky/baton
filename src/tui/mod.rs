@@ -660,6 +660,45 @@ struct SkillChoice {
     global_root: Option<std::path::PathBuf>,
 }
 
+/// Ranks `/skills <filter>` rows by where the query matches. A name prefix
+/// beats a name substring, then a description or source match; ties keep the
+/// source grouping the picker renders.
+fn filtered_skill_choices(skills: Vec<SkillChoice>, filter: &str) -> Vec<SkillChoice> {
+    let query = filter.trim().to_lowercase();
+    if query.is_empty() {
+        return skills;
+    }
+    let mut ranked = skills
+        .into_iter()
+        .filter_map(|skill| {
+            let name = skill.name.to_lowercase();
+            let score = if name.starts_with(&query) {
+                0
+            } else if name.contains(&query) {
+                1
+            } else if skill
+                .description
+                .as_deref()
+                .is_some_and(|description| description.to_lowercase().contains(&query))
+            {
+                2
+            } else if skill.source.to_lowercase().contains(&query) {
+                3
+            } else {
+                return None;
+            };
+            Some((score, skill))
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_by(|(left_score, left), (right_score, right)| {
+        left_score.cmp(right_score).then_with(|| {
+            (left.source.as_str(), left.name.as_str())
+                .cmp(&(right.source.as_str(), right.name.as_str()))
+        })
+    });
+    ranked.into_iter().map(|(_, skill)| skill).collect()
+}
+
 fn thread_project_root(thread: &ThreadRow) -> String {
     if let Some(root) = &thread.project_root {
         return root.clone();
@@ -7529,9 +7568,9 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/export", _) => Some("export (no arguments)"),
         ("/settings", _) => Some("settings (no arguments)"),
         ("/keymap", _) => Some("keymap (no arguments; opens the keymap picker)"),
-        ("/skills", _) => {
-            Some("skills (enter insert | i install | u update | d remove | p publish | x off/on)")
-        }
+        ("/skills", _) => Some(
+            "skills [filter] (enter insert | i install | u update | d remove | p publish | x off/on)",
+        ),
         ("/rename", _) => Some("rename <title>"),
         ("/snippets", _) => Some(
             "snippets [list|add [--global] <name> <template>|remove [--global] <name>]",
@@ -21615,14 +21654,27 @@ fn handle_command(
             skills.sort_by(|a, b| {
                 (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
             });
+            let filter = args.join(" ");
+            if !filter.trim().is_empty() {
+                skills = filtered_skill_choices(skills, &filter);
+            }
             if skills.is_empty() {
-                state.notice = Some(match &repaired {
-                    Some(outcome) => format!(
+                state.notice = Some(match (&repaired, filter.trim()) {
+                    (Some(outcome), filter) if !filter.is_empty() => format!(
+                        "no skills match {filter}; repaired {} interrupted skill operation(s)",
+                        outcome.repaired()
+                    ),
+                    (Some(outcome), _) => format!(
                         "no skills found in the configured Claude or Codex skill directories; repaired {} interrupted skill operation(s)",
                         outcome.repaired()
                     ),
-                    None => "no skills found in the configured Claude or Codex skill directories"
-                        .into(),
+                    (None, filter) if !filter.is_empty() => {
+                        format!("no skills match {filter}")
+                    }
+                    (None, _) => {
+                        "no skills found in the configured Claude or Codex skill directories"
+                            .into()
+                    }
                 });
             } else {
                 state.overlay = Overlay::SkillsPicker {
@@ -46110,6 +46162,48 @@ mod tests {
                 .any(|skill| skill.name == "project-skill" && skill.source == "claude"),
             "project skill missing: {skills:?}"
         );
+    }
+
+    fn filter_choice(name: &str, source: &str, description: Option<&str>) -> SkillChoice {
+        SkillChoice {
+            name: name.into(),
+            source: source.into(),
+            description: description.map(str::to_string),
+            path: std::path::PathBuf::from("/skill"),
+            project: false,
+            disabled: false,
+            global_root: None,
+        }
+    }
+
+    #[test]
+    fn skills_filter_ranks_name_prefix_then_description_then_source() {
+        let filtered = filtered_skill_choices(
+            vec![
+                filter_choice("run-tests", "codex", Some("Run the suite")),
+                filter_choice("tac-data-refresh", "claude", Some("Refresh data")),
+                filter_choice("report", "claude", Some("TAC variance report")),
+                filter_choice("tac-pl-v11", "claude", None),
+                filter_choice("unrelated", "codex", None),
+            ],
+            "TAC",
+        );
+        let names = filtered
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, vec!["tac-data-refresh", "tac-pl-v11", "report"]);
+        assert!(filtered_skill_choices(Vec::new(), "tac").is_empty());
+        let by_source = filtered_skill_choices(
+            vec![filter_choice("anything", "claude", None)],
+            "claude",
+        );
+        assert_eq!(by_source.len(), 1);
+        assert!(filtered_skill_choices(
+            vec![filter_choice("anything", "codex", None)],
+            "missing"
+        )
+        .is_empty());
     }
 
     #[test]

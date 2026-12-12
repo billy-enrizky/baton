@@ -292,6 +292,9 @@ pub enum TurnEvent {
     },
     TextDelta { text: String },
     AssistantText { text: String },
+    /// A harness warning the user should see without failing the turn, such as
+    /// a permission-mode fallback.
+    Notice { text: String },
     ToolStarted { id: Option<String>, tool: String, detail: Option<String> },
     ToolCompleted { id: Option<String>, tool: String, detail: Option<String>, exit_code: Option<i64> },
     /// The current background command and monitor roster for a turn. The

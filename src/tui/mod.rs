@@ -699,6 +699,25 @@ fn filtered_skill_choices(skills: Vec<SkillChoice>, filter: &str) -> Vec<SkillCh
     ranked.into_iter().map(|(_, skill)| skill).collect()
 }
 
+/// Returns from the remove confirmation to the picker with the filter and
+/// the cursor on the row that opened the confirmation.
+fn skills_picker_back(
+    state: &mut TuiState,
+    skill: &SkillChoice,
+    skills: Vec<SkillChoice>,
+    filter: Option<String>,
+) {
+    let selected = filtered_skill_choices(skills.clone(), filter.as_deref().unwrap_or(""))
+        .iter()
+        .position(|row| row.name == skill.name)
+        .unwrap_or(0);
+    state.overlay = Overlay::SkillsPicker {
+        selected,
+        skills,
+        filter,
+    };
+}
+
 fn thread_project_root(thread: &ThreadRow) -> String {
     if let Some(root) = &thread.project_root {
         return root.clone();
@@ -1406,10 +1425,14 @@ enum Overlay {
     SkillsPicker {
         selected: usize,
         skills: Vec<SkillChoice>,
+        /// Some when `/skills <text>` opened the picker or `/` started
+        /// filtering. While Some, printable keys edit the filter.
+        filter: Option<String>,
     },
     SkillRemoveConfirm {
-        selected: usize,
+        skill: SkillChoice,
         skills: Vec<SkillChoice>,
+        filter: Option<String>,
     },
     SnippetsPicker {
         selected: usize,
@@ -12978,164 +13001,274 @@ fn handle_key(
         Overlay::SkillsPicker {
             selected,
             mut skills,
-        } => match key.code {
-            KeyCode::Esc => {}
-            KeyCode::Up => {
-                if !skills.is_empty() {
-                    let new_selected = (selected + skills.len() - 1) % skills.len();
+            mut filter,
+        } => {
+            let visible = filtered_skill_choices(skills.clone(), filter.as_deref().unwrap_or(""));
+            let count = visible.len();
+            let chord = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {
+                    if filter.is_some() {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected: 0,
+                            skills,
+                            filter: None,
+                        };
+                    }
+                }
+                KeyCode::Char('/') if filter.is_none() && !chord => {
                     state.overlay = Overlay::SkillsPicker {
-                        selected: new_selected,
+                        selected: 0,
                         skills,
+                        filter: Some(String::new()),
                     };
                 }
-            }
-            KeyCode::Down => {
-                if !skills.is_empty() {
-                    let new_selected = (selected + 1) % skills.len();
+                KeyCode::Backspace if filter.is_some() => {
+                    if let Some(text) = filter.as_mut() {
+                        text.pop();
+                    }
                     state.overlay = Overlay::SkillsPicker {
-                        selected: new_selected,
+                        selected: 0,
                         skills,
+                        filter,
                     };
                 }
-            }
-            KeyCode::Enter => {
-                if let Some(skill) = skills.get(selected).filter(|skill| skill.disabled) {
-                    state.notice = Some(format!(
-                        "skill {} is disabled for this project; press x to enable it",
-                        skill.name
-                    ));
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                    return;
+                KeyCode::Up => {
+                    let next = if count > 0 {
+                        (selected + count - 1) % count
+                    } else {
+                        selected
+                    };
+                    state.overlay = Overlay::SkillsPicker {
+                        selected: next,
+                        skills,
+                        filter,
+                    };
                 }
-                let inserted = skills
-                    .get(selected)
-                    .map(|skill| insert_skill(state, &skill.name, &skill.source))
-                    .unwrap_or(false);
-                if !inserted {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
+                KeyCode::Down => {
+                    let next = if count > 0 {
+                        (selected + 1) % count
+                    } else {
+                        selected
+                    };
+                    state.overlay = Overlay::SkillsPicker {
+                        selected: next,
+                        skills,
+                        filter,
+                    };
                 }
-            }
-            KeyCode::Char('i') | KeyCode::Char('I') => {
-                let installed = skills
-                    .get(selected)
-                    .map(|skill| {
-                        install_selected_skill(
-                            state,
-                            skill,
-                            crate::skills::SkillInstallMode::Install,
-                        )
-                    })
-                    .unwrap_or(false);
-                if !installed {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                }
-            }
-            KeyCode::Char('u') | KeyCode::Char('U') => {
-                let updated = skills
-                    .get(selected)
-                    .map(|skill| {
-                        install_selected_skill(
-                            state,
-                            skill,
-                            crate::skills::SkillInstallMode::Update,
-                        )
-                    })
-                    .unwrap_or(false);
-                if !updated {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                }
-            }
-            KeyCode::Char('p') | KeyCode::Char('P') => {
-                let published = skills
-                    .get(selected)
-                    .map(|skill| publish_selected_skill(state, skill))
-                    .unwrap_or(false);
-                if !published {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                }
-            }
-            KeyCode::Char('x') | KeyCode::Char('X') => {
-                let Some((name, disabled)) = skills
-                    .get(selected)
-                    .map(|skill| (skill.name.clone(), skill.disabled))
-                else {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                    return;
-                };
-                let project_root = skills_project_root(state);
-                let next = !disabled;
-                let result = crate::audit::event(
-                    crate::audit::TUI_ACTOR,
-                    &crate::claim::installation_id(&state.home)
-                        .unwrap_or_else(|| "unclaimed".into()),
-                    Some(&name),
-                    None,
-                    crate::audit::AuditAction::SkillToggle,
-                    &serde_json::json!({
-                        "project_root": project_root,
-                        "disabled": next,
-                    }),
-                )
-                .and_then(|event| {
-                    store.lock().unwrap().set_skill_disabled_with_audit(
-                        &project_root,
-                        &name,
-                        next,
-                        &event,
-                    )
-                });
-                match result {
-                    Ok(()) => {
-                        if let Some(skill) = skills.get_mut(selected) {
-                            skill.disabled = next;
-                        }
+                KeyCode::Enter => {
+                    let Some(skill) = visible.get(selected) else {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                        return;
+                    };
+                    if skill.disabled {
                         state.notice = Some(format!(
-                            "skill {name} {} for this project",
-                            if next { "disabled" } else { "enabled" }
-                        ));
-                        state.overlay = Overlay::SkillsPicker { selected, skills };
-                    }
-                    Err(error) => {
-                        state.notice = Some(format!("cannot update skill setting: {error}"));
-                        state.overlay = Overlay::SkillsPicker { selected, skills };
-                    }
-                }
-            }
-            KeyCode::Char('d') | KeyCode::Char('D') => {
-                let refusal = skills.get(selected).and_then(|skill| {
-                    (!skill.project).then(|| {
-                        format!(
-                            "${} is a global skill; remove it from its source directory",
+                            "skill {} is disabled for this project; press x to enable it",
                             skill.name
+                        ));
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                        return;
+                    }
+                    if !insert_skill(state, &skill.name, &skill.source) {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    }
+                }
+                KeyCode::Char('i') | KeyCode::Char('I') if filter.is_none() && !chord => {
+                    let installed = visible
+                        .get(selected)
+                        .map(|skill| {
+                            install_selected_skill(
+                                state,
+                                skill,
+                                crate::skills::SkillInstallMode::Install,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !installed {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    }
+                }
+                KeyCode::Char('u') | KeyCode::Char('U') if filter.is_none() && !chord => {
+                    let updated = visible
+                        .get(selected)
+                        .map(|skill| {
+                            install_selected_skill(
+                                state,
+                                skill,
+                                crate::skills::SkillInstallMode::Update,
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !updated {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    }
+                }
+                KeyCode::Char('p') | KeyCode::Char('P') if filter.is_none() && !chord => {
+                    let published = visible
+                        .get(selected)
+                        .map(|skill| publish_selected_skill(state, skill))
+                        .unwrap_or(false);
+                    if !published {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    }
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') if filter.is_none() && !chord => {
+                    let Some((name, disabled)) = visible
+                        .get(selected)
+                        .map(|skill| (skill.name.clone(), skill.disabled))
+                    else {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                        return;
+                    };
+                    let project_root = skills_project_root(state);
+                    let next = !disabled;
+                    let result = crate::audit::event(
+                        crate::audit::TUI_ACTOR,
+                        &crate::claim::installation_id(&state.home)
+                            .unwrap_or_else(|| "unclaimed".into()),
+                        Some(&name),
+                        None,
+                        crate::audit::AuditAction::SkillToggle,
+                        &serde_json::json!({
+                            "project_root": project_root,
+                            "disabled": next,
+                        }),
+                    )
+                    .and_then(|event| {
+                        store.lock().unwrap().set_skill_disabled_with_audit(
+                            &project_root,
+                            &name,
+                            next,
+                            &event,
                         )
-                    })
-                });
-                if let Some(notice) = refusal {
-                    state.notice = Some(notice);
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
-                } else {
-                    state.overlay = Overlay::SkillRemoveConfirm { selected, skills };
+                    });
+                    match result {
+                        Ok(()) => {
+                            if let Some(skill) = skills.iter_mut().find(|skill| skill.name == name)
+                            {
+                                skill.disabled = next;
+                            }
+                            state.notice = Some(format!(
+                                "skill {name} {} for this project",
+                                if next { "disabled" } else { "enabled" }
+                            ));
+                            state.overlay = Overlay::SkillsPicker {
+                                selected,
+                                skills,
+                                filter,
+                            };
+                        }
+                        Err(error) => {
+                            state.notice = Some(format!("cannot update skill setting: {error}"));
+                            state.overlay = Overlay::SkillsPicker {
+                                selected,
+                                skills,
+                                filter,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') if filter.is_none() && !chord => {
+                    let refusal = visible.get(selected).and_then(|skill| {
+                        (!skill.project).then(|| {
+                            format!(
+                                "${} is a global skill; remove it from its source directory",
+                                skill.name
+                            )
+                        })
+                    });
+                    if let Some(notice) = refusal {
+                        state.notice = Some(notice);
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    } else if let Some(skill) = visible.get(selected).cloned() {
+                        state.overlay = Overlay::SkillRemoveConfirm {
+                            skill,
+                            skills,
+                            filter,
+                        };
+                    } else {
+                        state.overlay = Overlay::SkillsPicker {
+                            selected,
+                            skills,
+                            filter,
+                        };
+                    }
+                }
+                KeyCode::Char(character)
+                    if filter.is_some() && !chord && !character.is_control() =>
+                {
+                    if let Some(text) = filter.as_mut() {
+                        text.push(character);
+                    }
+                    state.overlay = Overlay::SkillsPicker {
+                        selected: 0,
+                        skills,
+                        filter,
+                    };
+                }
+                _ => {
+                    state.overlay = Overlay::SkillsPicker {
+                        selected,
+                        skills,
+                        filter,
+                    };
                 }
             }
-            _ => {
-                state.overlay = Overlay::SkillsPicker { selected, skills };
-            }
-        },
-        Overlay::SkillRemoveConfirm { selected, skills } => match key.code {
+        }
+        Overlay::SkillRemoveConfirm {
+            skill,
+            skills,
+            filter,
+        } => match key.code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                state.overlay = Overlay::SkillsPicker { selected, skills };
+                skills_picker_back(state, &skill, skills, filter);
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                let removed = skills
-                    .get(selected)
-                    .map(|skill| remove_selected_skill(state, skill))
-                    .unwrap_or(false);
-                if !removed {
-                    state.overlay = Overlay::SkillsPicker { selected, skills };
+                if !remove_selected_skill(state, &skill) {
+                    skills_picker_back(state, &skill, skills, filter);
                 }
             }
             _ => {
-                state.overlay = Overlay::SkillRemoveConfirm { selected, skills };
+                state.overlay = Overlay::SkillRemoveConfirm {
+                    skill,
+                    skills,
+                    filter,
+                };
             }
         },
         Overlay::SnippetsPicker { mut selected } => {
@@ -21655,31 +21788,21 @@ fn handle_command(
                 (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
             });
             let filter = args.join(" ");
-            if !filter.trim().is_empty() {
-                skills = filtered_skill_choices(skills, &filter);
-            }
+            let filter = filter.trim().to_string();
             if skills.is_empty() {
-                state.notice = Some(match (&repaired, filter.trim()) {
-                    (Some(outcome), filter) if !filter.is_empty() => format!(
-                        "no skills match {filter}; repaired {} interrupted skill operation(s)",
-                        outcome.repaired()
-                    ),
-                    (Some(outcome), _) => format!(
+                state.notice = Some(match &repaired {
+                    Some(outcome) => format!(
                         "no skills found in the configured Claude or Codex skill directories; repaired {} interrupted skill operation(s)",
                         outcome.repaired()
                     ),
-                    (None, filter) if !filter.is_empty() => {
-                        format!("no skills match {filter}")
-                    }
-                    (None, _) => {
-                        "no skills found in the configured Claude or Codex skill directories"
-                            .into()
-                    }
+                    None => "no skills found in the configured Claude or Codex skill directories"
+                        .into(),
                 });
             } else {
                 state.overlay = Overlay::SkillsPicker {
                     selected: 0,
                     skills,
+                    filter: (!filter.is_empty()).then_some(filter),
                 };
                 if let Some(outcome) = &repaired {
                     state.notice = Some(format!(
@@ -24814,11 +24937,17 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 let choices = worker_choices(state);
                 draw_worker_picker(frame, chunks[2], &choices, *selected)
             }
-            Overlay::SkillsPicker { selected, skills } => {
-                draw_skills_picker(frame, chunks[2], skills, *selected)
+            Overlay::SkillsPicker {
+                selected,
+                skills,
+                filter,
+            } => {
+                let visible =
+                    filtered_skill_choices(skills.clone(), filter.as_deref().unwrap_or(""));
+                draw_skills_picker(frame, chunks[2], &visible, *selected, filter.as_deref())
             }
-            Overlay::SkillRemoveConfirm { selected, skills } => {
-                draw_skill_remove_confirm(frame, chunks[2], skills.get(*selected))
+            Overlay::SkillRemoveConfirm { skill, .. } => {
+                draw_skill_remove_confirm(frame, chunks[2], Some(skill))
             }
             Overlay::SnippetsPicker { selected } => {
                 draw_snippets_picker(frame, chunks[2], state, *selected)
@@ -27429,10 +27558,21 @@ fn draw_skills_picker(
     area: Rect,
     skills: &[SkillChoice],
     selected: usize,
+    filter: Option<&str>,
 ) {
+    let filter_line = filter.map(|text| {
+        if text.is_empty() {
+            "filter: type to narrow | esc clear".to_string()
+        } else {
+            format!("filter: {text} | backspace edit | esc clear")
+        }
+    });
+    let empty_line = skills.is_empty() && filter.is_some();
     let header_count = skill_header_count(skills);
     let visible = (area.height.saturating_sub(3) as usize)
         .saturating_sub(header_count)
+        .saturating_sub(usize::from(filter_line.is_some()))
+        .saturating_sub(usize::from(empty_line))
         .min(8);
     let selected = selected.min(skills.len().saturating_sub(1));
     let start = if visible == 0 || skills.len() <= visible {
@@ -27449,7 +27589,7 @@ fn draw_skills_picker(
     };
     let inner_width = area.width.saturating_sub(2) as usize;
     let long_footer = format!(
-        "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | p publish | x off/on | esc close",
+        "skills ({}){position} | ↑↓ | enter insert | / filter | i install | u update | d remove | p publish | x off/on | esc close",
         skills.len()
     );
     let medium_footer = format!(
@@ -27477,6 +27617,18 @@ fn draw_skills_picker(
         inner_width,
     );
     let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
+    if let Some(filter_line) = filter_line {
+        lines.push(Line::styled(
+            filter_line,
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    if empty_line {
+        lines.push(Line::styled(
+            format!("no skills match {}", filter.unwrap_or("")),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
     let mut current_source = "";
     for (index, skill) in skills.iter().enumerate().skip(start).take(visible) {
         // A window that starts inside a group still names its source, so the
@@ -46194,16 +46346,115 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["tac-data-refresh", "tac-pl-v11", "report"]);
         assert!(filtered_skill_choices(Vec::new(), "tac").is_empty());
-        let by_source = filtered_skill_choices(
-            vec![filter_choice("anything", "claude", None)],
-            "claude",
-        );
+        let by_source =
+            filtered_skill_choices(vec![filter_choice("anything", "claude", None)], "claude");
         assert_eq!(by_source.len(), 1);
-        assert!(filtered_skill_choices(
-            vec![filter_choice("anything", "codex", None)],
-            "missing"
-        )
-        .is_empty());
+        assert!(
+            filtered_skill_choices(vec![filter_choice("anything", "codex", None)], "missing")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn skills_picker_filter_mode_narrows_and_esc_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![
+                filter_choice("review", "claude", None),
+                filter_choice("run", "codex", None),
+                filter_choice("docs", "claude", None),
+            ],
+            filter: None,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('/')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('r')));
+        match &state.overlay {
+            Overlay::SkillsPicker { filter, .. } => assert_eq!(filter.as_deref(), Some("r")),
+            _ => panic!("expected skills picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("filter: r"), "{text}");
+        assert!(text.contains("review (claude | global)"), "{text}");
+        assert!(text.contains("run (codex | global)"), "{text}");
+        assert!(!text.contains("docs (claude | global)"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        match &state.overlay {
+            Overlay::SkillsPicker { filter, .. } => assert!(filter.is_none()),
+            _ => panic!("expected the picker to stay open"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("docs (claude | global)"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn skills_picker_filter_types_action_letters_and_enter_inserts() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut choice = filter_choice("xylophone", "claude", None);
+        choice.project = true;
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![choice, filter_choice("review", "claude", None)],
+            filter: None,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('/')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('x')));
+        match &state.overlay {
+            Overlay::SkillsPicker { filter, skills, .. } => {
+                assert_eq!(filter.as_deref(), Some("x"));
+                assert!(!skills[0].disabled, "x typed into the filter, not a toggle");
+            }
+            _ => panic!("expected skills picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("xylophone (claude | project)"), "{text}");
+        assert!(!text.contains("review (codex | global)"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "$xylophone ");
+    }
+
+    #[test]
+    fn skills_command_opens_with_the_argument_filter() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = home
+            .path()
+            .join(".claude")
+            .join("skills")
+            .join("zzfilter-alpha");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::write(alpha.join("SKILL.md"), "---\nname: zzfilter-alpha\n---\n").unwrap();
+        let beta = home
+            .path()
+            .join(".codex")
+            .join("skills")
+            .join("zzfilter-beta");
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(beta.join("SKILL.md"), "---\nname: zzfilter-beta\n---\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/skills zzfilter-alpha");
+        match &state.overlay {
+            Overlay::SkillsPicker { filter, .. } => {
+                assert_eq!(filter.as_deref(), Some("zzfilter-alpha"))
+            }
+            _ => panic!("expected skills picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("zzfilter-alpha"), "{text}");
+        assert!(!text.contains("zzfilter-beta"), "{text}");
     }
 
     #[test]
@@ -46242,6 +46493,7 @@ mod tests {
                     global_root: None,
                 },
             ],
+            filter: None,
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("Claude (2)"), "{text}");
@@ -46311,6 +46563,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("review", "codex")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46328,6 +46581,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("brainstorm", "claude")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46355,6 +46609,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("brainstorm", "claude")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46373,6 +46628,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("review", "codex")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46398,6 +46654,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("memories", "codex")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46415,6 +46672,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("bad\n\u{1b}]0;spoof", "codex")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46443,6 +46701,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("demo", "codex")],
+            filter: None,
         };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
@@ -46517,6 +46776,7 @@ mod tests {
                     global_root: None,
                 },
             ],
+            filter: None,
         };
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(
@@ -46571,6 +46831,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice.clone()],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46594,6 +46855,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46635,6 +46897,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46672,6 +46935,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46709,6 +46973,7 @@ mod tests {
                 disabled: false,
                 global_root: None,
             }],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46737,6 +47002,7 @@ mod tests {
                 disabled: false,
                 global_root: None,
             }],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46775,6 +47041,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice.clone()],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46797,6 +47064,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![choice],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -46831,6 +47099,7 @@ mod tests {
         state.overlay = Overlay::SkillsPicker {
             selected: 0,
             skills: vec![skill_choice("demo", "codex")],
+            filter: None,
         };
         handle_key(
             &mut state,
@@ -47604,6 +47873,7 @@ JSON
                     global_root: None,
                 })
                 .collect(),
+            filter: None,
         };
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("skills 10/10"), "{text}");
@@ -47648,6 +47918,7 @@ JSON
                     global_root: None,
                 })
                 .collect(),
+            filter: None,
         };
         let text = buffer_lines(&render_state(&state, 80, 16)).join("\n");
         assert!(text.contains("skill-9 (codex | global)"), "{text}");

@@ -457,6 +457,81 @@ pub enum SteerOutcome {
 pub type SteerFuture = std::pin::Pin<Box<dyn std::future::Future<Output = SteerOutcome> + Send>>;
 pub type SteerHandle = std::sync::Arc<dyn Fn(SteerRequest) -> SteerFuture + Send + Sync>;
 
+const TERMINAL_ESCAPE: u8 = 0x1b;
+const JSON_OBJECT: u8 = b'{';
+const MAX_ESCAPE_PREFIX_BYTES: usize = 64 * 1024;
+
+/// A shell wrapper can set its tab title or color and then start the harness
+/// with no newline, gluing the escape sequence to the first JSON line. Strip
+/// only complete leading escape sequences and only when they end at `{`.
+fn terminal_escape_end(bytes: &[u8], start: usize) -> Option<usize> {
+    match *bytes.get(start + 1)? {
+        b'[' => {
+            let mut index = start + 2;
+            while index < bytes.len() {
+                if (0x40..=0x7e).contains(&bytes[index]) {
+                    return Some(index + 1);
+                }
+                index += 1;
+            }
+            None
+        }
+        b']' => {
+            let mut index = start + 2;
+            while index < bytes.len() {
+                if bytes[index] == 0x07 {
+                    return Some(index + 1);
+                }
+                if bytes[index] == TERMINAL_ESCAPE && bytes.get(index + 1) == Some(&b'\\') {
+                    return Some(index + 2);
+                }
+                index += 1;
+            }
+            None
+        }
+        b'P' | b'X' | b'^' | b'_' => {
+            let mut index = start + 2;
+            while index + 1 < bytes.len() {
+                if bytes[index] == TERMINAL_ESCAPE && bytes[index + 1] == b'\\' {
+                    return Some(index + 2);
+                }
+                index += 1;
+            }
+            None
+        }
+        0x20..=0x2f => {
+            let mut index = start + 1;
+            while index < bytes.len() && (0x20..=0x2f).contains(&bytes[index]) {
+                index += 1;
+            }
+            if index < bytes.len() && (0x30..=0x7e).contains(&bytes[index]) {
+                Some(index + 1)
+            } else {
+                None
+            }
+        }
+        0x00..=0x1f | 0x7f => None,
+        _ => Some(start + 2),
+    }
+}
+
+pub(crate) fn without_terminal_escape_prefix(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let limit = bytes.len().min(MAX_ESCAPE_PREFIX_BYTES);
+    let mut end = 0;
+    while end < limit && bytes[end] == TERMINAL_ESCAPE {
+        match terminal_escape_end(&bytes[..limit], end) {
+            Some(next) => end = next,
+            None => return line,
+        }
+    }
+    if bytes.get(end) == Some(&JSON_OBJECT) {
+        &line[end..]
+    } else {
+        line
+    }
+}
+
 #[async_trait]
 pub trait LineReader: Send {
     async fn read_line(&mut self) -> Result<Option<String>>;
@@ -482,7 +557,8 @@ impl LineReader for ChildReader {
         if bytes == 0 {
             return Ok(None);
         }
-        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+        let line = line.trim_end_matches(['\r', '\n']);
+        Ok(Some(without_terminal_escape_prefix(line).to_string()))
     }
 }
 
@@ -567,7 +643,8 @@ impl LineReader for DuplexReader {
         if bytes == 0 {
             return Ok(None);
         }
-        Ok(Some(line.trim_end_matches(['\r', '\n']).to_string()))
+        let line = line.trim_end_matches(['\r', '\n']);
+        Ok(Some(without_terminal_escape_prefix(line).to_string()))
     }
 }
 
@@ -747,6 +824,48 @@ mod tests {
         lifecycle.disposed();
         drop(guard);
         assert_eq!(lifecycle.state(), AdapterState::Disposed);
+    }
+
+    #[test]
+    fn terminal_escape_prefixes_are_stripped_before_json() {
+        assert_eq!(
+            without_terminal_escape_prefix(r#"{"ok":true}"#),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            without_terminal_escape_prefix("\u{1b}]0;{title}\u{7}{\"ok\":true}"),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            without_terminal_escape_prefix("\u{1b}[31m\u{1b}[0m{\"ok\":true}"),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            without_terminal_escape_prefix("\u{1b}P1;2;3\u{1b}\\{\"ok\":true}"),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            without_terminal_escape_prefix("\u{1b}[31mplain"),
+            "\u{1b}[31mplain"
+        );
+        assert_eq!(without_terminal_escape_prefix("plain {"), "plain {");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_reader_strips_a_terminal_title_escape() {
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg("printf '\\033]0;baton\\007{\"ok\":true}\\n'")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped());
+        let child = command.spawn().unwrap();
+        let (mut reader, _writer) = child_halves(child).unwrap();
+        assert_eq!(
+            reader.read_line().await.unwrap().as_deref(),
+            Some(r#"{"ok":true}"#)
+        );
     }
 
     #[tokio::test]

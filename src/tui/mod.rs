@@ -26346,12 +26346,17 @@ fn draw_settings_picker(
     category_index: usize,
     value_index: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let full = format!(
+        "settings | {provider} + global | ↑↓ categories | ←→ values | enter apply | esc close"
+    );
+    let header = if full.chars().count() <= inner_width {
+        full
+    } else {
+        let compact = format!("settings | {provider} + global | ↑↓ ←→ enter esc");
+        elide_end(&compact, inner_width)
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let visible = categories.len().min(5);
     let start = if category_index < visible {
         0
@@ -27288,6 +27293,16 @@ fn draw_memory_picker(
             "↑↓ select | ←→ toggle | enter | esc close"
         };
         header = format!("Memory{position} | {compact}");
+    }
+    if header.chars().count() > inner_width {
+        // The narrowest tier keeps the selection, toggle, apply, and close
+        // keys instead of losing `esc` to an ellipsis.
+        let minimal = if read_only_toggle {
+            "↑↓ | enter | esc"
+        } else {
+            "↑↓ | ←→ | enter | esc"
+        };
+        header = format!("Memory{position} | {minimal}");
     }
     let header = elide_end(&header, inner_width);
     let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
@@ -40147,6 +40162,13 @@ mod tests {
         assert!(text.contains("options: orchestrate | [single]"), "{text}");
         assert!(text.contains("permission mode | read-only"), "{text}");
         assert!(text.contains("api key | read-only"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(narrow.contains("settings |"), "{narrow}");
+        assert!(
+            narrow.contains("enter") && narrow.contains("esc"),
+            "the narrow header keeps the apply and close keys: {narrow}"
+        );
     }
 
     #[test]
@@ -61837,6 +61859,11 @@ exit 1
         assert!(
             narrow.contains("esc close"),
             "the close hint survives a narrow header: {narrow}"
+        );
+        let tiny = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            tiny.contains("esc"),
+            "the close key survives the narrowest header: {tiny}"
         );
     }
 

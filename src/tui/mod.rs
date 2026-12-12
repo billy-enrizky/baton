@@ -36265,7 +36265,7 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             state.thread.provider_key
         ))
     } else if command == "/rewind" && !state.thread.current_provider.supports_native_rewind() {
-        Some("/rewind [turn] | native rewind is Codex/OpenCode only | enter runs it".to_string())
+        Some("enter runs it | /rewind [turn] | native rewind is Codex/OpenCode only".to_string())
     } else if let Some(usage) = command_usage(&state.input) {
         let available = suggestions_for(state);
         let suffix = if available.is_empty() {
@@ -36275,7 +36275,9 @@ fn composer_hint(state: &TuiState) -> Option<String> {
         } else {
             "tab completes | enter runs it"
         };
-        Some(format!("/{usage} | {suffix}"))
+        // Put the action first, so a narrow composer never wraps the keys
+        // behind the syntax.
+        Some(format!("{suffix} | /{usage}"))
     } else {
         context_warning(state)
     }
@@ -41349,16 +41351,43 @@ mod tests {
         state.input = "/find ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
-            Some("/find <text> | enter runs it"),
+            Some("enter runs it | /find <text>"),
             "a free-form command has no choice to complete"
         );
         state.input = "/mcp add ".to_string();
         assert_eq!(
             composer_hint(&state).as_deref(),
             Some(
-                "/mcp add <name> <command> [args...] | --url <url> [--header Name=value]... | enter runs it"
+                "enter runs it | /mcp add <name> <command> [args...] | --url <url> [--header Name=value]..."
             )
         );
+
+        state.input = "/grep ".to_string();
+        let lines = composer_hint_lines(&state, 50);
+        let first = lines
+            .first()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        assert!(
+            first.contains("enter runs it"),
+            "the action stays on the first hint row at fifty columns: {first:?}"
+        );
+        let all = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(all.contains("/grep"), "the syntax is still named: {all:?}");
     }
 
     #[test]

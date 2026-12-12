@@ -4,6 +4,53 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.226 describes a SKILL.md from its body
+
+`/skills` read a description only from frontmatter, so a SKILL.md with a
+heading and paragraph but no `description` showed a bare name. The parser now
+falls back to the first paragraph outside a fenced code block, skipping the
+heading. Upstream Orca `3a4077de3e` does the same in
+`src/shared/skills/discovery/skill-metadata.ts`. 2270 lib tests; format debt
+486 against 487; clippy debt 57 against 59. PR 1331.
+
+Release `v0.4.226`, tag `88f9a20a5f93288222ae2ba2619587ea8734dd20`, run
+[48969627140](https://github.com/billy-enrizky/baton/actions/runs/48969627140)
+published in 8 minutes 9 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`3a89171c12909e78e0d9e02bf0277b4a818d9bc67fa459bf7c424f6fe43ab9c2`; the
+installed binary SHA-256 is
+`03c8aa546a3130b4989365a13e027805d86e21bf09036591d2167095d7bb3623`. Curl and
+Homebrew both report 0.4.226 at `88f9a20a`, `brew test baton` passed, and the
+tap is at `75ce173`. The installed 70-column probe passed with exit 0,
+evidence `verify-baton-1797076023-3954`, rendering
+`plain (claude | global) | A plain skill paragraph.`
+
+## 2026-12-12 v0.4.225 keeps a failed turn's checkpoint
+
+Baton captured a checkpoint only on completed turns. A provider failure,
+interrupt, missing terminal event, or ledger persistence error returned before
+the capture, so the files a failed turn changed could not be reached from
+`/checkpoints` or `/rewind`. `record_turn_checkpoint` now owns the end snapshot,
+checkpoint, and diff write, and every failure path calls it before returning.
+The scripted `a_failed_turn_keeps_its_checkpoint` test writes `partial.txt` and
+fails the provider, then asserts the checkpoint and stored diff exist. Upstream
+T3 `67ca9ea` made checkpoint capture unconditional for settled runs. 2269 lib
+tests; format debt 486 against 487; clippy debt 57 against 59; the turn-state
+TLA gate found 169 distinct states with no queue and the broken variant failed.
+PR 1328. The parity ledger is refreshed to T3 `e05d775a4f` (183 commits), Orca
+`d5a7292bbd` (573), and Codex `640a5d9e24` (34) with 17 disposition rows and
+195 checked upstream paths in PR 1329.
+
+Release `v0.4.225`, tag `bba1c303a8a5f9419a473af2481ba16b64f685af`, run
+[48968484328](https://github.com/billy-enrizky/baton/actions/runs/48968484328)
+published in 8 minutes 21 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`520e55aae37b340f3f0d194f03db21a7c709f324be42feab102a479716c75eb6`; the
+installed binary SHA-256 is
+`9065481bdaebec39849e3874541773990db85a872e1754ff1c22594fc25f361e`. Curl and
+Homebrew both report 0.4.225 at `bba1c303`, `brew test baton` passed, and the
+tap is at `288298d`.
+
 ## 2026-12-12 v0.4.224 fits the model header and the sweep passes at both widths
 
 At 50 columns the model list header clipped the apply key at the border:

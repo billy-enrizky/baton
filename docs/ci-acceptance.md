@@ -4,6 +4,34 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.227 opens a PR from a published branch and checks the base
+
+Two upstream T3 Code fixes exposed gaps in `/git pr`: a restricted fetch
+refspec can publish a branch without creating `refs/remotes/origin/<branch>`,
+and `gh pr view <branch>` blocked on any existing PR for the head, including
+one into another base or a closed or merged PR. Evidence at T3
+`e05d775a4f`: `apps/server/src/git/GitManager.ts`, `verifyPublishedPrHead` and
+`findOpenPr(..., baseBranch)`, commits `75c6377` and `dc87ace`.
+
+`remote_branch_head` now asks `git ls-remote origin refs/heads/<branch>` when
+the tracking ref is missing and accepts the exact head. The existing-PR check
+reads `state` and `baseRefName` and blocks only an open PR into the same base.
+Four new tests cover the ls-remote fallback, an open PR into another base, an
+open PR into the same base, and a merged PR into the same base. 2274 lib tests;
+format debt 486 against 487; clippy debt 57 against 59. PR 1334. The parity
+ledger now marks the restricted-refspec PR open and the SKILL.md body fallback
+as Equivalent.
+
+Release `v0.4.227`, tag `e355037f652c03639bc0e1a77dbbce766feb73ff`, run
+[48971484223](https://github.com/billy-enrizky/baton/actions/runs/48971484223)
+published in 8 minutes 9 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`0669500e855bdaa2267790167dc3505d4c68a3ce51f48cbc315844d5ceab0357`; the
+installed binary SHA-256 is
+`a77a8da8012af7b34f04a88077f633aec667b90a5fee4edc84b33206842533f3`. Curl and
+Homebrew both report 0.4.227 at `e355037f`, `brew test baton` passed, and the
+tap is at `0fb2779`.
+
 ## 2026-12-12 v0.4.226 describes a SKILL.md from its body
 
 `/skills` read a description only from frontmatter, so a SKILL.md with a

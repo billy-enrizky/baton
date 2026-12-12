@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, binary_identity, pump, reap, set_size
+from tui_probe import Screen, binary_identity, pump, reap, set_size, unique_suffix
 
 
 def screen_text(transcript: bytearray, width: int, height: int) -> str:
@@ -247,7 +247,7 @@ def main() -> int:
     auto_memory.mkdir(parents=True)
     (auto_memory / "MEMORY.md").write_text("# Memory\n\n- probe index\n")
     (auto_memory / "topic.md").write_text("# Topic\n\n- probe topic\n")
-    evidence = Path(args.evidence_dir) / f"slash-probe-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"slash-probe-{unique_suffix()}"
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
     if pid == 0:

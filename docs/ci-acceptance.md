@@ -4,6 +4,31 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.229 returns a title-only thread without messages
+
+Search joined messages to threads, so a thread with no messages could never
+appear even when its title matched. `search_messages` now adds one synthetic
+row per matching message-less thread through a UNION: `message_id 0`, `turn 0`,
+`role "thread"`, empty text, and the thread creation time. Title matches still
+rank first and message ids still order descending. `baton search` prints
+`thread  <title>` for that row, and the CLI and MCP JSON add
+`"kind": "thread" | "message"`. Upstream Orca `2d902ec2bc`; evidence
+`src/main/ai-vault-search/query/session-search-title-retrieval.ts`. New test
+`store_search_returns_a_title_only_thread_without_messages` covers the scoped
+and all-project queries. 2274 lib and 3 focused core tests; format debt 486
+against 487; clippy debt 57 against 59. PR 1341. The parity ledger now marks
+session search Equivalent.
+
+Release `v0.4.229`, tag `5d4a71de82a1674ddd28de861a89c60c496d427a`, run
+[48976352788](https://github.com/billy-enrizky/baton/actions/runs/48976352788)
+published in 8 minutes 31 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`240e77ee0ada4e8bb2df5448589f96bf9a4ba75d38774ecdfce440c4d324d779`; the
+installed binary SHA-256 is
+`5a78c81e62a2770efdc5ab1f9f67ee9154c698540b24a641a169b68b74d4300b`. Curl and
+Homebrew both report 0.4.229 at `5d4a71de`, `brew test baton` passed, and the
+tap is at `a3d9262`.
+
 ## 2026-12-12 v0.4.228 ranks title matches and retries an ETXTBSY test race
 
 `baton search` and the MCP search tool matched thread titles and message text

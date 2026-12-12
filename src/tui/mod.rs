@@ -31438,13 +31438,18 @@ fn draw_sessions_picker(
     sessions: &[crate::scanner::DiscoveredSession],
     selected: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "sessions ({}) | ↑↓ select | enter import and open | esc close",
-            sessions.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "sessions ({}) | ↑↓ select | enter import and open | esc close",
+                sessions.len()
+            ),
+            &format!("sessions ({}) | ↑↓ | enter | esc", sessions.len()),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let visible = 8;
     let start = if sessions.len() <= visible {
         0
@@ -31470,15 +31475,18 @@ fn draw_sessions_picker(
             .and_then(|cwd| std::path::Path::new(cwd).file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "-".to_string());
-        lines.push(Line::styled(
-            format!(
-                "{cursor} {}  {}  {}  {}",
-                session.provider,
-                title,
-                cwd,
-                session_age(session.last_active_ms)
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {}  {}  {}  {}",
+                    session.provider,
+                    title,
+                    cwd,
+                    session_age(session.last_active_ms)
+                ),
+                style,
             ),
-            style,
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -31494,11 +31502,22 @@ fn draw_thread_picker(
     selected: usize,
     action: ThreadPickerAction,
 ) {
-    let heading = match action {
-        ThreadPickerAction::Open => "threads | enter open | r rename | esc close",
-        ThreadPickerAction::Pin => "pin | ctrl+↑/↓ move | enter toggle | r rename | esc close",
-        ThreadPickerAction::Pane => "pane | enter show | r rename | esc close",
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let (heading, compact) = match action {
+        ThreadPickerAction::Open => (
+            "threads | enter open | r rename | esc close",
+            "threads | enter | r | esc",
+        ),
+        ThreadPickerAction::Pin => (
+            "pin | ctrl+↑/↓ move | enter toggle | r rename | esc close",
+            "pin | ctrl+↑/↓ | enter | r | esc",
+        ),
+        ThreadPickerAction::Pane => (
+            "pane | enter show | r rename | esc close",
+            "pane | enter | r | esc",
+        ),
     };
+    let heading = fit_picker_header(&[heading, compact], inner_width);
     let mut lines: Vec<Line> = vec![Line::styled(heading, Style::default().fg(COLORS.muted))];
     let visible = 8;
     let start = if threads.len() <= visible {
@@ -31525,12 +31544,15 @@ fn draw_thread_picker(
         };
         let archived = if choice.archived { "  archived" } else { "" };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(
-            format!(
-                "{cursor} {}  {}  [{}]{}{}{}",
-                choice.full_id, choice.title, choice.status, pinned, snoozed, archived,
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {}  {}  [{}]{}{}{}",
+                    choice.full_id, choice.title, choice.status, pinned, snoozed, archived,
+                ),
+                style,
             ),
-            style,
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -47031,6 +47053,16 @@ mod tests {
         assert!(text.contains("esc close"), "{text}");
         assert!(text.contains("parser work"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("sessions (2) | ↑↓ | enter | esc"),
+            "the compact sessions header keeps select, import, and close: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no session row paints past the border: {narrow}"
+        );
     }
 
     #[test]

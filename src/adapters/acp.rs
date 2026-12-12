@@ -176,6 +176,12 @@ fn fail_runtime(runtime: &Arc<AcpRuntime>, message: &str) {
     }
 }
 
+async fn retire_runtime(runtime: &Arc<AcpRuntime>, message: &str) {
+    fail_runtime(runtime, message);
+    let mut writer = runtime.writer.lock().await;
+    let _ = writer.shutdown().await;
+}
+
 /// A permission request often names only a tool-call id. The title alone can
 /// be generic, so add the command or path the tool call carries when it is
 /// available. The TUI wraps the result, so a long value stays readable.
@@ -1187,6 +1193,17 @@ fn antigravity_failure_notice(text: &str) -> Option<&str> {
         }
     }
     None
+}
+
+/// Antigravity can end a failed prompt normally after reporting that its
+/// session cannot be resumed. Retire that child so the next turn starts a
+/// fresh session instead of writing to the same wedged agent.
+fn antigravity_session_loss_notice(notice: &str) -> bool {
+    let body = notice.trim().trim_start_matches('\u{26a0}').trim_start();
+    body.starts_with("failed to construct executor: plan model not specified")
+        || body.contains("unknown model key MODEL_PLACEHOLDER_")
+        || body.contains("Failed to rebuild agent: ")
+        || body.contains("Corrupted thought signature")
 }
 
 fn antigravity_session_database(profile: &Path, session_id: &str) -> Option<PathBuf> {
@@ -2265,9 +2282,7 @@ impl BatonAdapter for AcpAdapter {
         *runtime.current_emit.lock().await = None;
         *runtime.active_session.lock().await = None;
         if silent_recovered {
-            fail_runtime(&runtime, "acp runtime retired after a silent turn");
-            let mut writer = runtime.writer.lock().await;
-            let _ = writer.shutdown().await;
+            retire_runtime(&runtime, "acp runtime retired after a silent turn").await;
         }
 
         match result {
@@ -2280,6 +2295,13 @@ impl BatonAdapter for AcpAdapter {
                 }
                 if self.builtin == Some(ProviderId::Antigravity) {
                     if let Some(notice) = antigravity_failure_notice(&final_text) {
+                        if antigravity_session_loss_notice(notice) {
+                            retire_runtime(
+                                &runtime,
+                                "acp runtime retired after Antigravity session loss",
+                            )
+                            .await;
+                        }
                         let error = anyhow::anyhow!(notice.to_string());
                         let _ = emit.send(TurnEvent::TurnFailed {
                             error: error.to_string(),
@@ -2341,11 +2363,12 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 mod tests {
     use super::{
         antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
-        antigravity_question_response, approval_decision_or_cancel, approval_summary,
-        handle_session_update, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, retained_prompt_cwd,
-        xai_question_prompts, xai_question_response, AcpAdapter, HalvesSpawner, OpenPrompt,
-        TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        antigravity_question_response, antigravity_session_loss_notice,
+        approval_decision_or_cancel, approval_summary, handle_session_update, permission_choices,
+        pick_permission_option, prompt_content, question_answers_or_cancel,
+        read_acp_client_text_file, retained_prompt_cwd, xai_question_prompts,
+        xai_question_response, AcpAdapter, HalvesSpawner, OpenPrompt, TurnEvent,
+        ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -2452,6 +2475,91 @@ mod tests {
                                 "sessionId": "silent-session",
                                 "update": { "sessionUpdate": "usage_update", "used": 9000, "size": 1048576 }
                             }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn fake_antigravity_session_loss_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: serde_json::Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "loss-session" }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "loss-session",
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": "\n\u{26a0} failed to construct executor: plan model not specified; you must specify a valid model\n"
+                                    }
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "stopReason": "end_turn" }
                         }),
                     )
                     .await;
@@ -2654,6 +2762,84 @@ mod tests {
             "usage_update alone must not complete a turn without native proof"
         );
         adapter.dispose().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_antigravity_session_loss_notice_retires_the_child() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawns_for = spawns.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_antigravity_session_loss_agent(
+                server_read,
+                server_write,
+            ));
+            Ok(halves)
+        });
+        let mut adapter = AcpAdapter::new_antigravity(
+            spawner,
+            std::path::PathBuf::from("agy"),
+            std::path::PathBuf::from("/missing-profile"),
+        );
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let turn = tokio::time::timeout(
+            Duration::from_secs(3),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "gemini".into(),
+                    effort: None,
+                    prompt: "hello".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("the failure notice ends the turn")
+        .expect_err("a session-loss notice fails the turn");
+        assert!(
+            turn.to_string().contains("plan model not specified"),
+            "{turn:#}"
+        );
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::TurnFailed { .. })),
+            "{events:?}"
+        );
+        let runtime = adapter.runtime.lock().await.clone().unwrap();
+        assert!(!runtime.alive.load(Ordering::Acquire));
+
+        adapter.ensure_runtime(&[]).await.unwrap();
+        assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn antigravity_session_loss_notices_are_narrow() {
+        for notice in [
+            "\u{26a0} failed to construct executor: plan model not specified; you must specify a valid model",
+            "\u{26a0} failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found",
+            "Agent connection was lost and could not be re-established: Failed to rebuild agent: missing",
+            "\u{26a0} INVALID_ARGUMENT (code 400): Corrupted thought signature",
+        ] {
+            assert!(antigravity_session_loss_notice(notice), "{notice:?}");
+        }
+        for notice in [
+            "\u{26a0} There was a network issue connecting to the server, please try again.",
+            "\u{26a0} UNAVAILABLE (code 14)",
+        ] {
+            assert!(!antigravity_session_loss_notice(notice), "{notice:?}");
+        }
     }
 
     #[test]

@@ -1115,6 +1115,7 @@ impl McpServer {
                     "all": all,
                     "count": results.len(),
                     "results": results.iter().map(|result| json!({
+                        "kind": if result.role == "thread" { "thread" } else { "message" },
                         "thread_id": result.thread_id,
                         "title": result.title,
                         "message_id": result.message_id,

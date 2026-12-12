@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, pump, read_available, reap, set_size  # noqa: E402
+from tui_probe import Screen, pump, read_available, reap, set_size, unique_suffix  # noqa: E402
 
 DEFAULT_MODEL = "rits/deepseek-ai/DeepSeek-V4.1-Flash-1017"
 FAKE_PROMPT = "Reply with a short confirmation. Do not use tools."
@@ -258,7 +258,7 @@ def main() -> int:
     plan = home / "plan.json"
     plan.write_text(json.dumps({"tasks": tasks}))
 
-    evidence = Path(args.evidence_dir) / f"orchestrate-worker-probe-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"orchestrate-worker-probe-{unique_suffix()}"
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
     if pid == 0:

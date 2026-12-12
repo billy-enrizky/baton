@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from orchestrate_worker_probe import FAKE_CODEX  # noqa: E402
-from tui_probe import Screen, binary_identity, pump, read_available, reap, set_size  # noqa: E402
+from tui_probe import Screen, binary_identity, pump, read_available, reap, set_size, unique_suffix  # noqa: E402
 
 
 def sgr_mouse(button: int, column: int, row: int, pressed: bool) -> bytes:
@@ -43,7 +43,7 @@ def main() -> int:
     home = root / "home"
     repo = root / "repo"
     fake_bin = root / "bin"
-    evidence = Path(args.evidence_dir) / f"planner-feed-probe-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"planner-feed-probe-{unique_suffix()}"
     for directory in (home, repo, fake_bin, evidence):
         directory.mkdir(parents=True, exist_ok=True)
     agent = fake_bin / "fake_codex.py"

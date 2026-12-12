@@ -22,6 +22,7 @@ from tui_probe import (  # noqa: E402
     read_available,
     reap,
     set_size,
+    unique_suffix,
 )
 
 
@@ -64,7 +65,7 @@ def main() -> int:
     root = Path(tempfile.mkdtemp(prefix="baton-tabs-"))
     home = root / "home"
     workdir = root / "work"
-    evidence = Path(args.evidence_dir) / f"tabs-probe-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"tabs-probe-{unique_suffix()}"
     home.mkdir(parents=True, exist_ok=True)
     workdir.mkdir(parents=True, exist_ok=True)
     evidence.mkdir(parents=True, exist_ok=True)

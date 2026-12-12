@@ -598,6 +598,15 @@ impl CodexAdapter {
                     }
                 }
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(delta) = params.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
+                        let _ = emit.send(TurnEvent::ReasoningDelta {
+                            text: delta.to_string(),
+                        });
+                    }
+                }
+            }
             "item/started" | "item/completed" => {
                 let item = params.get("item").cloned().unwrap_or(Value::Null);
                 let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");

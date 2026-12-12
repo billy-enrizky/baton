@@ -19,6 +19,8 @@ A harness is the coding agent CLI that performs a turn. Baton does not bundle a 
 
 Antigravity can end a failed prompt normally after reporting that its own session can no longer continue. When the notice names a missing plan model, an unknown placeholder model, a failed agent rebuild, or a corrupted thought signature, Baton fails the turn and retires that isolated `agy` child. The next turn starts a fresh session instead of writing to the same child. Network notices and transient provider statuses leave the child in place.
 
+An ACP agent can also list background terminals while it works. Baton remembers each terminal command from the agent's terminal update, shows the current command roster in the transcript, and keeps the turn open until the agent reports an empty list. A cancelled turn settles immediately even if a background list remains. Unknown background entry types are ignored rather than shown as a guessed task.
+
 `baton doctor` lists the harnesses it finds on `PATH` and the auth source for each one. To switch inside a thread, run `/switch`.
 
 ## What Baton adds

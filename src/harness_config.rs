@@ -127,18 +127,53 @@ fn claude_settings_layers(global_dir: &Path, project_root: Option<&Path>) -> Vec
     layers
 }
 
+/// The platform's managed policy settings file, when it defines one.
+pub fn claude_managed_settings_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(PathBuf::from(
+            "/Library/Application Support/ClaudeCode/managed-settings.json",
+        ))
+    } else if cfg!(target_os = "linux") {
+        Some(PathBuf::from("/etc/claude-code/managed-settings.json"))
+    } else if cfg!(windows) {
+        std::env::var_os("ProgramData").map(|dir| {
+            PathBuf::from(dir)
+                .join("ClaudeCode")
+                .join("managed-settings.json")
+        })
+    } else {
+        None
+    }
+}
+
 /// True when any Claude settings layer disables bypass permissions. Later
 /// layers cannot re-enable a mode an earlier layer disabled.
 pub fn claude_bypass_disabled(global_dir: &Path, project_root: Option<&Path>) -> bool {
-    claude_settings_layers(global_dir, project_root)
-        .iter()
-        .any(|layer| {
-            layer
-                .get("permissions")
-                .and_then(|permissions| permissions.get("disableBypassPermissionsMode"))
-                .and_then(Value::as_str)
-                == Some("disable")
-        })
+    claude_bypass_disabled_with(
+        global_dir,
+        project_root,
+        claude_managed_settings_path().as_deref(),
+    )
+}
+
+fn claude_bypass_disabled_with(
+    global_dir: &Path,
+    project_root: Option<&Path>,
+    managed_path: Option<&Path>,
+) -> bool {
+    let mut layers = claude_settings_layers(global_dir, project_root);
+    if let Some(path) = managed_path {
+        if let Some(value) = read_json_if_exists(path) {
+            layers.push(value);
+        }
+    }
+    layers.iter().any(|layer| {
+        layer
+            .get("permissions")
+            .and_then(|permissions| permissions.get("disableBypassPermissionsMode"))
+            .and_then(Value::as_str)
+            == Some("disable")
+    })
 }
 
 fn claude_model_id(entry: &Value) -> Option<&str> {
@@ -605,6 +640,29 @@ mod tests {
         );
 
         assert!(claude_bypass_disabled(global.path(), Some(project.path())));
+    }
+
+    #[test]
+    fn a_managed_policy_disable_turns_off_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let path = managed.path().join("managed-settings.json");
+        std::fs::write(
+            &path,
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        )
+        .unwrap();
+
+        assert!(claude_bypass_disabled_with(
+            global.path(),
+            None,
+            Some(&path)
+        ));
+        assert!(!claude_bypass_disabled_with(
+            global.path(),
+            None,
+            Some(&managed.path().join("missing.json"))
+        ));
     }
 
     #[test]

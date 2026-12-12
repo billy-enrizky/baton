@@ -37171,6 +37171,11 @@ fn compact_path(path: &str, max: usize) -> String {
 }
 
 fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
+    let divider = u16::from(area.width >= 40);
+    let left_width = (area.width as usize * 59 / 100).max(1);
+    let right_width = (area.width as usize)
+        .saturating_sub(left_width)
+        .saturating_sub(divider as usize);
     let left = if state.esc_primed {
         Line::styled(
             "esc again to edit previous message",
@@ -37219,7 +37224,6 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
-        let left_width = (area.width as usize * 60 / 100).max(1);
         let pressure_len = state
             .host_pressure
             .as_ref()
@@ -37231,15 +37235,24 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             .unwrap_or(0);
         let fixed = mode_width + pressure_len + background_len + 6;
         let available = left_width.saturating_sub(fixed);
-        let path_cap = (available * 3 / 5).max(12);
-        let path_budget = path_cap.min(location.chars().count());
-        let title_budget = available.saturating_sub(path_budget + 3).max(8);
-        let location = compact_path(&location, path_budget);
-        let title = elide_end(&state.thread.title, title_budget);
-        spans.push(Span::styled(
-            format!(" | {location} | {title}"),
-            Style::default().fg(COLORS.muted),
-        ));
+        if available >= 6 {
+            let path_cap = (available * 3 / 5).max(1);
+            let path_budget = path_cap.min(location.chars().count());
+            let location = compact_path(&location, path_budget);
+            let title_budget = available.saturating_sub(path_budget + 3);
+            if title_budget >= 4 {
+                let title = elide_end(&state.thread.title, title_budget);
+                spans.push(Span::styled(
+                    format!(" | {location} | {title}"),
+                    Style::default().fg(COLORS.muted),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    format!(" | {location}"),
+                    Style::default().fg(COLORS.muted),
+                ));
+            }
+        }
         Line::from(spans)
     };
 
@@ -37267,7 +37280,6 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         None => ("cache n/a".to_string(), COLORS.muted, 0),
     };
 
-    let right_width = area.width as usize * 40 / 100;
     let usage = format_token_count(total_input);
     let mut right_spans = vec![Span::styled(cache_badge, Style::default().fg(cache_color))];
     if right_width >= 24 {
@@ -37275,23 +37287,36 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
             format!(" | {usage} input"),
             Style::default().fg(COLORS.muted),
         ));
-    } else if right_width >= 14 {
+    } else if right_width >= 20 {
         right_spans.push(Span::styled(
             format!(" | {usage} in"),
             Style::default().fg(COLORS.muted),
         ));
     } else if right_width >= 8 {
-        right_spans = vec![Span::styled(usage, Style::default().fg(COLORS.muted))];
+        right_spans = vec![Span::styled(
+            format!("{usage} in"),
+            Style::default().fg(COLORS.muted),
+        )];
     }
     let right = Line::from(right_spans);
 
     frame.render_widget(ratatui::widgets::Clear, area);
-    let chunks =
-        Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).split(area);
+    let chunks = Layout::horizontal([
+        Constraint::Length(left_width as u16),
+        Constraint::Length(divider),
+        Constraint::Min(0),
+    ])
+    .split(area);
     frame.render_widget(Paragraph::new(left), chunks[0]);
+    if divider > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::styled("│", Style::default().fg(COLORS.border))),
+            chunks[1],
+        );
+    }
     frame.render_widget(
         Paragraph::new(right).alignment(ratatui::layout::Alignment::Right),
-        chunks[1],
+        chunks[2],
     );
 }
 
@@ -44279,12 +44304,26 @@ mod tests {
             .unwrap();
         let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
         assert!(
-            text.contains("cache 90% | 29.1k in"),
-            "the narrow status bar keeps the usage unit whole: {text}"
+            text.contains("│cache 90% | 29.1k in"),
+            "the divider separates the fields and the usage unit stays whole: {text}"
         );
         assert!(
             !text.contains("29.1k input"),
             "the full unit does not fit at fifty columns: {text}"
+        );
+
+        let narrow = buffer_lines(&render_state(&state, 40, 30)).join("\n");
+        assert!(
+            narrow.contains("│") && narrow.contains("29.1k in"),
+            "the smallest status bar keeps the divider, token count, and unit: {narrow}"
+        );
+        assert!(
+            !narrow.contains("cache 90%"),
+            "the cache badge yields before the count clips: {narrow}"
+        );
+        assert!(
+            !narrow.contains("|│"),
+            "the left status never ends on a dangling separator: {narrow}"
         );
     }
 

@@ -782,6 +782,11 @@ enum FilesPickerEvent {
     },
 }
 
+struct SessionsPickerEvent {
+    provider: Option<ProviderId>,
+    result: Result<Vec<crate::scanner::DiscoveredSession>, String>,
+}
+
 enum RegistryPickerEvent {
     Loaded {
         request: u64,
@@ -1568,6 +1573,9 @@ enum Overlay {
     SessionsPicker {
         selected: usize,
         sessions: Vec<crate::scanner::DiscoveredSession>,
+    },
+    SessionsLoading {
+        provider: Option<ProviderId>,
     },
     RemoteThreadsPicker {
         selected: usize,
@@ -2405,6 +2413,8 @@ pub struct TuiState {
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
+    sessions_picker_sender: std::sync::mpsc::Sender<SessionsPickerEvent>,
+    sessions_picker_receiver: std::sync::mpsc::Receiver<SessionsPickerEvent>,
     files_picker_include_ignored: bool,
     /// True while the files picker stages attachments instead of inserting a path.
     files_picker_attach: bool,
@@ -2529,6 +2539,7 @@ pub fn run_tui(
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+    let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
     let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
@@ -2700,6 +2711,8 @@ pub fn run_tui(
         files_picker_sender,
         files_picker_receiver,
         files_picker_request: 0,
+        sessions_picker_sender,
+        sessions_picker_receiver,
         files_picker_include_ignored: false,
         files_picker_attach: false,
         files_picker_preview: std::cell::RefCell::new(None),
@@ -2923,6 +2936,10 @@ pub fn run_tui(
         }
         for event in files_events {
             apply_files_picker_event(&mut state, event);
+        }
+        while let Ok(event) = state.sessions_picker_receiver.try_recv() {
+            apply_sessions_picker_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = state.registry_picker_receiver.try_recv() {
             apply_registry_picker_event(&mut state, event);
@@ -14872,6 +14889,11 @@ fn handle_key(
                 }
             }
         }
+        Overlay::SessionsLoading { provider } => {
+            if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                state.overlay = Overlay::SessionsLoading { provider };
+            }
+        }
         Overlay::SessionsPicker { selected, sessions } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
@@ -16619,6 +16641,31 @@ fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent)
                 }
                 Err(message) => *error = Some(message),
             }
+        }
+    }
+}
+
+fn apply_sessions_picker_event(state: &mut TuiState, event: SessionsPickerEvent) {
+    if !matches!(
+        &state.overlay,
+        Overlay::SessionsLoading { provider } if *provider == event.provider
+    ) {
+        return;
+    }
+    match event.result {
+        Ok(sessions) if sessions.is_empty() => {
+            state.overlay = Overlay::None;
+            state.notice = Some("no unimported sessions".into());
+        }
+        Ok(sessions) => {
+            state.overlay = Overlay::SessionsPicker {
+                selected: 0,
+                sessions,
+            };
+        }
+        Err(error) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("session scan failed: {error}"));
         }
     }
 }
@@ -22733,11 +22780,17 @@ fn handle_command(
             let cursor_home = state.cursor_home.clone();
             let grok_home = state.grok_home.clone();
             let gemini_home = crate::paths::gemini_global_home();
-            let scanned = {
-                let guard = store.lock().unwrap();
+            let imported = store
+                .lock()
+                .unwrap()
+                .native_session_keys()
+                .unwrap_or_default();
+            let sender = state.sessions_picker_sender.clone();
+            state.overlay = Overlay::SessionsLoading { provider };
+            std::thread::spawn(move || {
                 let opencode = crate::scanner::opencode_binary();
-                crate::scanner::recent_sessions_with_native(
-                    &guard,
+                let result = crate::scanner::recent_sessions_with_imported(
+                    &imported,
                     crate::scanner::SessionSources {
                         claude_projects: &claude_projects,
                         codex_sessions: &codex_sessions,
@@ -22749,19 +22802,9 @@ fn handle_command(
                     provider,
                     SESSIONS_PICKER_LIMIT,
                 )
-            };
-            match scanned {
-                Ok(sessions) if sessions.is_empty() => {
-                    state.notice = Some("no unimported sessions".into());
-                }
-                Ok(sessions) => {
-                    state.overlay = Overlay::SessionsPicker {
-                        selected: 0,
-                        sessions,
-                    };
-                }
-                Err(error) => state.notice = Some(format!("session scan failed: {error}")),
-            }
+                .map_err(|error| error.to_string());
+                let _ = sender.send(SessionsPickerEvent { provider, result });
+            });
         }
         "/remote" => match (args.first(), args.len()) {
             (Some(url), 1) => request_remote_threads(state, url),
@@ -24458,6 +24501,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::InboxPicker { items, .. } => items.len().min(8) + 4,
             Overlay::SessionsPicker { sessions, .. } => sessions.len().min(8) + 4,
+            Overlay::SessionsLoading { .. } => 5,
             Overlay::RemoteThreadsPicker { threads, .. } => threads.len().min(8) + 4,
             Overlay::RemoteView { .. } => 14,
             Overlay::ProjectsPicker { projects, .. } => projects.len().min(8) + 6,
@@ -24887,6 +24931,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SessionsPicker { selected, sessions } => {
                 draw_sessions_picker(frame, chunks[2], sessions, *selected)
+            }
+            Overlay::SessionsLoading { provider } => {
+                draw_sessions_loading(frame, chunks[2], *provider)
             }
             Overlay::RemoteThreadsPicker {
                 selected,
@@ -31430,6 +31477,41 @@ fn draw_remote_view(
             .wrap(ratatui::widgets::Wrap { trim: false }),
         area,
     );
+}
+
+fn draw_sessions_loading(frame: &mut ratatui::Frame, area: Rect, provider: Option<ProviderId>) {
+    let scope = provider.map_or_else(
+        || "Claude, Codex, Cursor, Grok, Antigravity, and OpenCode".to_string(),
+        |provider| provider_label(provider).to_string(),
+    );
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = vec![
+        Line::styled(
+            fit_picker_header(
+                &[
+                    "sessions | scanning harness history | esc close",
+                    "sessions | scanning | esc",
+                ],
+                inner_width,
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!("reading {scope} history"),
+            Style::default().fg(COLORS.text),
+        ),
+        Line::styled(
+            "the scan runs in the background; esc closes this view",
+            Style::default().fg(COLORS.muted),
+        ),
+    ]
+    .into_iter()
+    .map(|line| fit_picker_row(line, inner_width))
+    .collect();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_sessions_picker(
@@ -38322,6 +38404,7 @@ mod tests {
             .list_queued_messages(&thread.id)
             .unwrap_or_default();
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+        let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
         let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
@@ -38494,6 +38577,8 @@ mod tests {
             files_picker_sender,
             files_picker_receiver,
             files_picker_request: 0,
+            sessions_picker_sender,
+            sessions_picker_receiver,
             files_picker_include_ignored: false,
             files_picker_attach: false,
             files_picker_preview: std::cell::RefCell::new(None),
@@ -47063,6 +47148,71 @@ mod tests {
             narrow.lines().all(|line| line.chars().count() <= 50),
             "no session row paints past the border: {narrow}"
         );
+    }
+
+    #[test]
+    fn the_sessions_scan_shows_a_loading_picker_first() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsLoading { provider: None };
+        let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            text.contains("sessions | scanning harness history | esc close"),
+            "the loading view names the scan and the close key: {text}"
+        );
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 50),
+            "no loading row paints past the border: {text}"
+        );
+    }
+
+    #[test]
+    fn a_finished_session_scan_replaces_the_loading_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsLoading {
+            provider: Some(ProviderId::Codex),
+        };
+        apply_sessions_picker_event(
+            &mut state,
+            SessionsPickerEvent {
+                provider: Some(ProviderId::Codex),
+                result: Ok(vec![discovered_session(
+                    "session-late",
+                    "finished scan",
+                    ProviderId::Codex,
+                )]),
+            },
+        );
+        let Overlay::SessionsPicker { sessions, .. } = &state.overlay else {
+            panic!("the finished scan opens the picker");
+        };
+        assert_eq!(sessions[0].title, "finished scan");
+    }
+
+    #[test]
+    fn a_stale_session_scan_event_keeps_the_current_loading_view() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SessionsLoading {
+            provider: Some(ProviderId::Claude),
+        };
+        apply_sessions_picker_event(
+            &mut state,
+            SessionsPickerEvent {
+                provider: Some(ProviderId::Codex),
+                result: Ok(Vec::new()),
+            },
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::SessionsLoading {
+                provider: Some(ProviderId::Claude)
+            }
+        ));
     }
 
     #[test]

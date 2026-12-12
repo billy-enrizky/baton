@@ -1186,6 +1186,19 @@ pub fn recent_sessions_with_native(
     provider: Option<ProviderId>,
     limit: usize,
 ) -> anyhow::Result<Vec<DiscoveredSession>> {
+    let imported = store.native_session_keys()?;
+    recent_sessions_with_imported(&imported, sources, provider, limit)
+}
+
+/// Scan for sessions that are not in `imported`. The caller can snapshot the
+/// store's native session keys first and run the scan on a worker without
+/// holding the store lock.
+pub fn recent_sessions_with_imported(
+    imported: &HashSet<(ProviderId, String)>,
+    sources: SessionSources<'_>,
+    provider: Option<ProviderId>,
+    limit: usize,
+) -> anyhow::Result<Vec<DiscoveredSession>> {
     let all = provider.is_none();
     let mut sessions = Vec::new();
     if all || provider == Some(ProviderId::Claude) {
@@ -1222,10 +1235,7 @@ pub fn recent_sessions_with_native(
     }
     let mut unimported = Vec::with_capacity(sessions.len());
     for session in sessions {
-        if store
-            .find_thread_by_native_session(session.provider, &session.native_session_id)?
-            .is_none()
-        {
+        if !imported.contains(&(session.provider, session.native_session_id.clone())) {
             unimported.push(session);
         }
     }

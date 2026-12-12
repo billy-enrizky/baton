@@ -2262,6 +2262,9 @@ pub struct TuiState {
     /// The secondary terminal's drawn size, so the event loop can forward a
     /// resize without recomputing the layout.
     terminal_area: std::cell::Cell<(u16, u16)>,
+    /// Largest help scroll offset from the last painted frame, so the key
+    /// handler clamps against the wrapped rows the user actually sees.
+    help_max_scroll: std::cell::Cell<usize>,
     /// Whether the transcript area can show a secondary pane.
     secondary_pane_fits: std::cell::Cell<bool>,
     /// The last drawn edge between the primary and secondary panes.
@@ -2590,6 +2593,7 @@ pub fn run_tui(
         file_preview: None,
         file_preview_scroll_max: std::cell::Cell::new(0),
         terminal_area: std::cell::Cell::new((0, 0)),
+        help_max_scroll: std::cell::Cell::new(0),
         secondary_pane_fits: std::cell::Cell::new(false),
         secondary_divider: std::cell::Cell::new(None),
         nested_divider: std::cell::Cell::new(None),
@@ -11007,7 +11011,7 @@ fn handle_key(
         // before the overlay is taken.
         Overlay::Terminal { .. } => {}
         Overlay::Help { mut scroll } => {
-            let max = help_lines().len().saturating_sub(HELP_VIEW_ROWS);
+            let max = state.help_max_scroll.get();
             let mut keep = true;
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => keep = false,
@@ -25136,7 +25140,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 draw_orchestration_preview(frame, chunks[2], state, preview)
             }
             Overlay::HandoffPreview { pending } => draw_handoff_preview(frame, chunks[2], pending),
-            Overlay::Help { scroll } => draw_help(frame, chunks[2], *scroll),
+            Overlay::Help { scroll } => {
+                draw_help(frame, chunks[2], *scroll, &state.help_max_scroll)
+            }
             Overlay::UsagePicker { selected } => draw_usage_picker(frame, chunks[2], *selected),
             Overlay::UsageReport {
                 title,
@@ -32135,12 +32141,99 @@ fn draw_worktree_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-fn draw_help(frame: &mut ratatui::Frame, area: Rect, scroll: usize) {
-    let lines = help_lines();
+/// Length of the name or indentation column that stays on the first row of
+/// a help entry. Command rows put the description after the padded name;
+/// prose rows keep their leading spaces.
+fn help_prefix_len(line: &str) -> usize {
+    if line.starts_with('/') || line.starts_with('-') {
+        let bytes = line.as_bytes();
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b' ' && bytes.get(index + 1) == Some(&b' ') {
+                let mut end = index;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                return end;
+            }
+            index += 1;
+        }
+        0
+    } else {
+        line.len() - line.trim_start().len()
+    }
+}
+
+/// Word-wrap a help line so a narrow terminal never cuts a description
+/// mid-word. Continuations keep the description column of the first row.
+fn wrap_help_line(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(16);
+    if line.chars().count() <= width {
+        return vec![line.to_string()];
+    }
+    let prefix_len = help_prefix_len(line).min(line.len());
+    let prefix = &line[..prefix_len];
+    let body = line[prefix_len..].trim_start();
+    let indent = " ".repeat(prefix.chars().count());
+    let mut rows: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in body.split_whitespace() {
+        let candidate = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        let budget = if rows.is_empty() {
+            width.saturating_sub(prefix.chars().count())
+        } else {
+            width.saturating_sub(indent.chars().count())
+        };
+        if !current.is_empty() && candidate > budget {
+            rows.push(std::mem::take(&mut current));
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        current.push_str(word);
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        return vec![line.to_string()];
+    }
+    let mut wrapped: Vec<String> = Vec::new();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index == 0 {
+            wrapped.push(format!("{prefix}{row}"));
+        } else {
+            wrapped.push(format!("{indent}{row}"));
+        }
+    }
+    wrapped
+}
+
+fn wrap_help_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut wrapped = Vec::with_capacity(lines.len());
+    for line in lines {
+        wrapped.extend(wrap_help_line(line, width));
+    }
+    wrapped
+}
+
+fn draw_help(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    scroll: usize,
+    max_scroll: &std::cell::Cell<usize>,
+) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines = wrap_help_lines(help_lines(), inner_width);
     let visible = (area.height as usize)
         .saturating_sub(3)
         .clamp(1, HELP_VIEW_ROWS);
     let max = lines.len().saturating_sub(visible);
+    max_scroll.set(max);
     let scroll = scroll.min(max);
     let mut rendered: Vec<Line> = vec![Line::styled(
         format!(
@@ -38114,6 +38207,7 @@ mod tests {
             file_preview: None,
             file_preview_scroll_max: std::cell::Cell::new(0),
             terminal_area: std::cell::Cell::new((0, 0)),
+            help_max_scroll: std::cell::Cell::new(0),
             secondary_pane_fits: std::cell::Cell::new(true),
             secondary_divider: std::cell::Cell::new(None),
             nested_divider: std::cell::Cell::new(None),
@@ -63661,6 +63755,54 @@ exit 1
         assert!(
             text.contains("enter on an empty composer sends the next queued message"),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn help_wraps_long_lines_at_word_boundaries() {
+        for width in [40usize, 56, 72] {
+            for line in help_lines() {
+                for row in wrap_help_line(line, width) {
+                    assert!(
+                        row.chars().count() <= width || row.split_whitespace().count() == 1,
+                        "width {width} row overflows: {row:?}"
+                    );
+                }
+            }
+        }
+        let wrapped = wrap_help_line(
+            "/term          open an interactive terminal in the project directory: /term [command...]",
+            60,
+        );
+        assert!(wrapped.len() > 1, "{wrapped:?}");
+        assert!(
+            wrapped[0].starts_with("/term          open an interactive"),
+            "{wrapped:?}"
+        );
+        assert!(
+            wrapped
+                .last()
+                .is_some_and(|row| row.contains("/term [command...]")),
+            "the tail stays whole: {wrapped:?}"
+        );
+    }
+
+    #[test]
+    fn help_all_shows_wrapped_descriptions_at_eighty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/help all");
+        let first = buffer_lines(&render_state(&state, 80, 34)).join("\n");
+        assert!(
+            first.contains("open an interactive terminal in the project directory:")
+                && first.contains("[command...]"),
+            "the terminal description wraps instead of clipping: {first}"
+        );
+        assert!(
+            !first.contains("/term [c\n") && !first.contains("/term [c "),
+            "no row ends in a cut word: {first}"
         );
     }
 

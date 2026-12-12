@@ -3371,6 +3371,7 @@ fn main_result(started: Instant) -> Result<()> {
                     .map(|result| {
                         serde_json::json!({
                             "schema_version": status::SCHEMA_VERSION,
+                            "kind": if result.role == "thread" { "thread" } else { "message" },
                             "thread_id": result.thread_id,
                             "title": result.title,
                             "message_id": result.message_id,
@@ -3398,13 +3399,21 @@ fn main_result(started: Instant) -> Result<()> {
             println!("query: {query}");
             println!("results: {}", results.len());
             for result in results {
-                println!(
-                    "{}  turn {}  {}  {}",
-                    &result.thread_id[..8.min(result.thread_id.len())],
-                    result.turn,
-                    result.role,
-                    search_snippet(&result.text, &query)
-                );
+                if result.role == "thread" {
+                    println!(
+                        "{}  thread  {}",
+                        &result.thread_id[..8.min(result.thread_id.len())],
+                        result.title
+                    );
+                } else {
+                    println!(
+                        "{}  turn {}  {}  {}",
+                        &result.thread_id[..8.min(result.thread_id.len())],
+                        result.turn,
+                        result.role,
+                        search_snippet(&result.text, &query)
+                    );
+                }
             }
             Ok(())
         }

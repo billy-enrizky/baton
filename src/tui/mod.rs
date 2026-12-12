@@ -660,9 +660,18 @@ struct SkillChoice {
     global_root: Option<std::path::PathBuf>,
 }
 
+/// True when every query character appears in order. A fuzzy hit costs one
+/// rank below a source match so `fd` still reaches `frontend-design`.
+fn is_subsequence(query: &str, value: &str) -> bool {
+    let mut characters = value.chars();
+    query
+        .chars()
+        .all(|wanted| characters.any(|candidate| candidate == wanted))
+}
+
 /// Ranks `/skills <filter>` rows by where the query matches. A name prefix
-/// beats a name substring, then a description or source match; ties keep the
-/// source grouping the picker renders.
+/// beats a name substring, then a description or source match, then a
+/// subsequence of the name; ties keep the source grouping the picker renders.
 fn filtered_skill_choices(skills: Vec<SkillChoice>, filter: &str) -> Vec<SkillChoice> {
     let query = filter.trim().to_lowercase();
     if query.is_empty() {
@@ -684,6 +693,8 @@ fn filtered_skill_choices(skills: Vec<SkillChoice>, filter: &str) -> Vec<SkillCh
                 2
             } else if skill.source.to_lowercase().contains(&query) {
                 3
+            } else if is_subsequence(&query, &name) {
+                4
             } else {
                 return None;
             };
@@ -46345,6 +46356,21 @@ mod tests {
             .map(|skill| skill.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(names, vec!["tac-data-refresh", "tac-pl-v11", "report"]);
+        let fuzzy = filtered_skill_choices(
+            vec![
+                filter_choice("frontend-design", "claude", None),
+                filter_choice("tac-data-refresh", "claude", None),
+                filter_choice("unrelated", "codex", None),
+            ],
+            "fd",
+        );
+        assert_eq!(fuzzy.len(), 1);
+        assert_eq!(fuzzy[0].name, "frontend-design");
+        assert!(filtered_skill_choices(
+            vec![filter_choice("frontend-design", "claude", None)],
+            "fz"
+        )
+        .is_empty());
         assert!(filtered_skill_choices(Vec::new(), "tac").is_empty());
         let by_source =
             filtered_skill_choices(vec![filter_choice("anything", "claude", None)], "claude");

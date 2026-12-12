@@ -142,7 +142,15 @@ def main() -> int:
         )
         settled = wait_for_screen(
             master,
-            lambda screen: "plan ready:" in screen or "planner failed" in screen,
+            lambda screen: (
+                "plan ready:" in screen
+                or "planner failed" in screen
+                or (
+                    "orchestration" in screen
+                    and "completed" in screen
+                    and "summary:" in screen
+                )
+            ),
             args.timeout,
             args.width,
             args.height,

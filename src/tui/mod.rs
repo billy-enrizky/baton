@@ -24332,7 +24332,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
-            Overlay::WorktreePicker { entries, .. } => entries.len().min(9) + 5,
+            Overlay::WorktreePicker { entries, .. } => entries.len().min(9) + 7,
             Overlay::WorktreeRename { .. } => 6,
             Overlay::PlanView { .. } => current_plan(state)
                 .map(|plan| plan_preview_rows(plan) + 4 + usize::from(plan.explanation.is_some()))
@@ -24373,7 +24373,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
             Overlay::SkillRemoveConfirm { .. } => 5,
-            Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 4,
+            Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 5,
             Overlay::SnippetRemoveConfirm { .. } => 5,
             Overlay::MemoryPicker { listing, .. } => {
                 let warning_lines =
@@ -25980,6 +25980,28 @@ fn fit_labeled_row(cursor: &str, label: &str, detail: &str, width: usize) -> Str
     )
 }
 
+/// Choose the first header tier that fits. When even the minimal tier cannot
+/// hold every action, add one row that names the secondary keys.
+fn fit_header_rows(
+    full: &str,
+    compact: &str,
+    minimal: &str,
+    actions: &str,
+    width: usize,
+) -> Vec<String> {
+    if full.chars().count() <= width {
+        return vec![full.to_string()];
+    }
+    if compact.chars().count() <= width {
+        return vec![compact.to_string()];
+    }
+    let mut rows = vec![fit_picker_header(&[minimal], width)];
+    if !actions.is_empty() && actions.chars().count() <= width {
+        rows.push(actions.to_string());
+    }
+    rows
+}
+
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -27134,15 +27156,28 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
     } else {
         String::new()
     };
-    let footer = if commands.is_empty() {
-        "snippets | no snippets yet | a add | esc close".to_string()
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let mut header_rows: Vec<String> = if commands.is_empty() {
+        vec!["snippets | no snippets yet | a add | esc close".to_string()]
     } else {
-        format!(
-            "snippets ({}){position} | ↑↓ select | enter insert | a add | d remove | esc close",
-            commands.len()
+        fit_header_rows(
+            &format!(
+                "snippets ({}){position} | ↑↓ select | enter insert | a add | d remove | esc close",
+                commands.len()
+            ),
+            &format!(
+                "snippets ({}){position} | ↑↓ | enter | a add | d remove | esc",
+                commands.len()
+            ),
+            &format!("snippets ({}){position} | ↑↓ | enter | esc", commands.len()),
+            "a add | d remove",
+            inner_width,
         )
     };
-    let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
+    let mut lines: Vec<Line> = header_rows
+        .drain(..)
+        .map(|row| Line::styled(row, Style::default().fg(COLORS.muted)))
+        .collect();
     for (index, command) in commands.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
             Style::default()
@@ -27158,21 +27193,28 @@ fn draw_snippets_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState
             .label
             .as_deref()
             .unwrap_or_else(|| command.template.lines().next().unwrap_or_default());
-        let preview: String = crate::sanitize::sanitize_single_line(text)
-            .chars()
-            .take(60)
-            .collect();
-        lines.push(Line::styled(
-            format!("{cursor} {:<18} {:<14} {preview}", command.name, scope),
-            style,
-        ));
+        let prefix = format!("{cursor} {:<18} {:<14} ", command.name, scope);
+        let preview_budget = inner_width.saturating_sub(prefix.chars().count());
+        let preview: String = if preview_budget >= 4 {
+            crate::sanitize::sanitize_single_line(text)
+                .chars()
+                .take(preview_budget)
+                .collect()
+        } else {
+            String::new()
+        };
+        lines.push(Line::styled(format!("{prefix}{preview}"), style));
     }
     if commands.is_empty() {
         lines.push(Line::styled(
-            "press a to add a project snippet under .baton/commands",
+            "press a to add one under .baton/commands",
             Style::default().fg(COLORS.muted),
         ));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -32009,13 +32051,23 @@ fn draw_worktree_picker(
         (Some(_), false) => "all projects | p project".to_string(),
         (None, _) => "all projects".to_string(),
     };
-    let mut lines = vec![Line::styled(
-        format!(
+    let header_rows = fit_header_rows(
+        &format!(
             "worktrees | {} | {scope} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close",
             entries.len()
         ),
-        Style::default().fg(COLORS.muted),
-    )];
+        &format!(
+            "worktrees | {} | {scope} | ↑↓ | enter | s switch | n rename | r restore | c clean | esc",
+            entries.len()
+        ),
+        &format!("worktrees | {} | {scope} | ↑↓ | enter | esc", entries.len()),
+        "s switch | n rename | r restore | c clean",
+        width,
+    );
+    let mut lines: Vec<Line> = header_rows
+        .into_iter()
+        .map(|row| Line::styled(row, Style::default().fg(COLORS.muted)))
+        .collect();
     if entries.is_empty() {
         lines.push(Line::styled(
             if project.is_some() && project_only {
@@ -32025,14 +32077,25 @@ fn draw_worktree_picker(
             },
             Style::default().fg(COLORS.text),
         ));
-        lines.push(Line::styled(
-            if project.is_some() && project_only {
-                "press p to show every project, or create one with /worktree <title>"
-            } else {
-                "create one with /worktree <title> or baton worktrees create <title> --repo <path>"
-            },
-            Style::default().fg(COLORS.muted),
-        ));
+        if project.is_some() && project_only {
+            lines.push(Line::styled(
+                "press p to show every project",
+                Style::default().fg(COLORS.muted),
+            ));
+            lines.push(Line::styled(
+                "or create one with /worktree <title>",
+                Style::default().fg(COLORS.muted),
+            ));
+        } else {
+            lines.push(Line::styled(
+                "create one with /worktree <title>",
+                Style::default().fg(COLORS.muted),
+            ));
+            lines.push(Line::styled(
+                "or baton worktrees create <title>",
+                Style::default().fg(COLORS.muted),
+            ));
+        }
     }
     let (start, visible) = picker_window(entries.len(), selected, 8);
     for (index, entry) in entries.iter().enumerate().skip(start).take(visible) {
@@ -51769,6 +51832,20 @@ exit 1
         );
         assert!(text.contains(&managed.display().to_string()), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("worktrees | 1 | all projects | ↑↓ | enter | esc"),
+            "the compact header keeps selection, open, and close: {narrow}"
+        );
+        assert!(
+            narrow.contains("s switch | n rename | r restore | c clean"),
+            "the action row keeps every worktree action discoverable: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no worktree row paints past the border: {narrow}"
+        );
     }
 
     fn drain_worktree_cleanup(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
@@ -53099,6 +53176,15 @@ exit 1
 
         handle_command(&mut state, &store, &sender, "/snippets");
         assert!(matches!(state.overlay, Overlay::SnippetsPicker { .. }));
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("snippets (1) | ↑↓ | enter | esc"),
+            "the compact header keeps selection, insert, and close: {narrow}"
+        );
+        assert!(
+            narrow.contains("a add | d remove"),
+            "the action row keeps add and remove discoverable: {narrow}"
+        );
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         assert_eq!(state.input, "/deploy ");
         assert!(matches!(state.overlay, Overlay::None));

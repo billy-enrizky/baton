@@ -1948,6 +1948,15 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
+            let _ = record_turn_checkpoint(
+                store,
+                thread_id,
+                turn,
+                &cwd_for_checkpoint,
+                start_clean,
+                start_head.as_deref(),
+                start_reference.as_deref(),
+            );
             return Err(error);
         }
     }
@@ -1960,17 +1969,44 @@ async fn execute_turn(
         };
         if let Err(error) = result {
             turn_ledger.settle(TurnPhase::Failed, Some(&error.to_string()));
+            let _ = record_turn_checkpoint(
+                store,
+                thread_id,
+                turn,
+                &cwd_for_checkpoint,
+                start_clean,
+                start_head.as_deref(),
+                start_reference.as_deref(),
+            );
             return Err(error);
         }
     }
 
     if let Some(reason) = interrupted_slot.lock().unwrap().take() {
         turn_ledger.settle(TurnPhase::Interrupted, Some(&reason));
+        let _ = record_turn_checkpoint(
+            store,
+            thread_id,
+            turn,
+            &cwd_for_checkpoint,
+            start_clean,
+            start_head.as_deref(),
+            start_reference.as_deref(),
+        );
         return Err(anyhow::anyhow!(reason));
     }
 
     if let Some(error) = failure_slot.lock().unwrap().take() {
         turn_ledger.settle(phase_for_error(&error), Some(&error));
+        let _ = record_turn_checkpoint(
+            store,
+            thread_id,
+            turn,
+            &cwd_for_checkpoint,
+            start_clean,
+            start_head.as_deref(),
+            start_reference.as_deref(),
+        );
         return Err(anyhow::anyhow!("{error}"));
     }
 
@@ -1991,6 +2027,15 @@ async fn execute_turn(
                 ),
             };
             turn_ledger.settle(phase, Some(&message));
+            let _ = record_turn_checkpoint(
+                store,
+                thread_id,
+                turn,
+                &cwd_for_checkpoint,
+                start_clean,
+                start_head.as_deref(),
+                start_reference.as_deref(),
+            );
             return Err(anyhow::anyhow!(message));
         }
     };
@@ -2021,45 +2066,15 @@ async fn execute_turn(
                 store.mark_provider_session_covered(thread_id, &key, turn)?;
             }
         }
-        let cwd_path = std::path::PathBuf::from(&cwd_for_checkpoint);
-        if cwd_path.exists() && crate::worktree::has_git_marker(&cwd_path) {
-            let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
-                .ok()
-                .or_else(|| crate::checkpoints::full_scan_snapshot(&cwd_path).ok());
-            let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
-            if !turn_unchanged(start_clean, start_head.as_deref(), end_state) {
-                let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);
-                if let Some(snapshot) = end_snapshot.as_ref() {
-                    if capture_checkpoint_from_snapshot(
-                        &cwd_path,
-                        &reference,
-                        &format!("baton checkpoint {thread_id} turn {turn}"),
-                        snapshot,
-                    )
-                    .is_ok()
-                    {
-                        store
-                            .lock()
-                            .unwrap()
-                            .add_checkpoint(thread_id, turn, &reference)?;
-                        // The turn's own changes, kept in the conversation as a diff.
-                        if let Some(start) = start_reference.as_deref() {
-                            if let Ok(diff) =
-                                crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference)
-                            {
-                                if !diff.trim().is_empty() {
-                                    let capped = cap_diff(&diff);
-                                    let _ = store
-                                        .lock()
-                                        .unwrap()
-                                        .add_message(thread_id, turn, "diff", None, None, &capped);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        record_turn_checkpoint(
+            store,
+            thread_id,
+            turn,
+            &cwd_for_checkpoint,
+            start_clean,
+            start_head.as_deref(),
+            start_reference.as_deref(),
+        )?;
     }
     turn_ledger.settle(TurnPhase::Completed, None);
     // Non-TUI consumers (baton exec) read the final text from the engine
@@ -2070,6 +2085,57 @@ async fn execute_turn(
         native_session_id: outcome.native_session_id,
         rollout_path: outcome.rollout_path,
     }));
+    Ok(())
+}
+
+/// Capture the turn's own changes, including a failed or interrupted turn.
+/// A checkpoint is the only way back to the files a failed turn left behind.
+fn record_turn_checkpoint(
+    store: &SharedStore,
+    thread_id: &str,
+    turn: i64,
+    cwd: &str,
+    start_clean: bool,
+    start_head: Option<&str>,
+    start_reference: Option<&str>,
+) -> Result<()> {
+    let cwd_path = std::path::PathBuf::from(cwd);
+    if !cwd_path.exists() || !crate::worktree::has_git_marker(&cwd_path) {
+        return Ok(());
+    }
+    let end_snapshot = crate::checkpoints::worktree_snapshot(&cwd_path)
+        .ok()
+        .or_else(|| crate::checkpoints::full_scan_snapshot(&cwd_path).ok());
+    let end_state = end_snapshot.as_ref().map(|snapshot| &snapshot.state);
+    if turn_unchanged(start_clean, start_head, end_state) {
+        return Ok(());
+    }
+    let Some(snapshot) = end_snapshot.as_ref() else {
+        return Ok(());
+    };
+    let reference = crate::checkpoints::checkpoint_ref(thread_id, turn);
+    capture_checkpoint_from_snapshot(
+        &cwd_path,
+        &reference,
+        &format!("baton checkpoint {thread_id} turn {turn}"),
+        snapshot,
+    )?;
+    store
+        .lock()
+        .unwrap()
+        .add_checkpoint(thread_id, turn, &reference)?;
+    // The turn's own changes, kept in the conversation as a diff.
+    if let Some(start) = start_reference {
+        if let Ok(diff) = crate::checkpoints::diff_checkpoints(&cwd_path, start, &reference) {
+            if !diff.trim().is_empty() {
+                let capped = cap_diff(&diff);
+                let _ = store
+                    .lock()
+                    .unwrap()
+                    .add_message(thread_id, turn, "diff", None, None, &capped);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2708,6 +2774,7 @@ mod tests {
         Silent,
         Complete,
         Fail,
+        FailAfterEdit,
         Interrupt,
         Slow,
         Panic,
@@ -2730,7 +2797,7 @@ mod tests {
 
         async fn start_turn(
             &mut self,
-            _input: TurnStartInput,
+            input: TurnStartInput,
             _session: Option<crate::types::NativeSessionRef>,
             emit: TurnEventSender,
         ) -> Result<()> {
@@ -2754,6 +2821,16 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnFailed {
                         error: "provider died".into(),
+                    });
+                }
+                AdapterMode::FailAfterEdit => {
+                    std::fs::write(
+                        std::path::Path::new(&input.cwd).join("partial.txt"),
+                        "partial work\n",
+                    )
+                    .unwrap();
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: "provider died after edits".into(),
                     });
                 }
                 AdapterMode::Interrupt => {
@@ -2806,8 +2883,17 @@ mod tests {
 
     async fn run_scripted_turn(mode: AdapterMode) -> (SharedStore, String, Result<()>) {
         let home = tempfile::tempdir().unwrap();
+        let result = run_scripted_turn_in(mode, home.path()).await;
+        result
+    }
+
+    async fn run_scripted_turn_in(
+        mode: AdapterMode,
+        cwd: &std::path::Path,
+    ) -> (SharedStore, String, Result<()>) {
+        let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let cwd = home.path().to_string_lossy().to_string();
+        let cwd = cwd.to_string_lossy().to_string();
         let thread = store
             .lock()
             .unwrap()
@@ -5936,6 +6022,51 @@ mod tests {
             .expect("turn record");
         assert_eq!(turn.phase, TurnPhase::Interrupted);
         assert_eq!(turn.error.as_deref(), Some("stopped by user"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_keeps_its_checkpoint() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "checkpoint@example.com"]);
+        git(&["config", "user.name", "checkpoint"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.path().join("README.md"), "# repo\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        let (store, thread_id, result) =
+            run_scripted_turn_in(AdapterMode::FailAfterEdit, repo.path()).await;
+        assert!(result.is_err(), "the scripted provider fails");
+        let checkpoint = store
+            .lock()
+            .unwrap()
+            .get_checkpoint(&thread_id, 1)
+            .unwrap()
+            .expect("a failed turn keeps the files it left behind");
+        assert!(
+            checkpoint.git_ref.contains("checkpoints"),
+            "{}",
+            checkpoint.git_ref
+        );
+        let diff = store
+            .lock()
+            .unwrap()
+            .list_messages(&thread_id)
+            .unwrap()
+            .into_iter()
+            .find(|message| message.role == "diff")
+            .map(|message| message.text)
+            .unwrap_or_default();
+        assert!(diff.contains("partial.txt"), "{diff}");
     }
 
     #[tokio::test]

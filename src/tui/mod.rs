@@ -23998,14 +23998,20 @@ fn draw_orchestration_report(
             ),
         ]));
         if let Some(worktree) = &task.worktree {
+            // Give the branch tag up to a third of the row and middle-elide
+            // both sides, so the path keeps its tail and the branch keeps its
+            // name instead of one side being cut to a single letter.
+            let branch = format!("({})", worktree.branch);
+            let branch_budget = branch.chars().count().min((width / 3).max(8));
+            let label_budget = width.saturating_sub(4 + 2 + branch_budget).max(1);
             lines.push(Line::styled(
-                truncate_chars(
-                    &format!(
-                        "    worktree: {} ({})",
-                        worktree.path.display(),
-                        worktree.branch
+                format!(
+                    "    {}  {}",
+                    elide_middle(
+                        &format!("worktree: {}", worktree.path.display()),
+                        label_budget
                     ),
-                    width,
+                    elide_middle(&branch, branch_budget)
                 ),
                 Style::default().fg(COLORS.muted),
             ));
@@ -26816,6 +26822,7 @@ fn picker_window(len: usize, selected: usize, max_visible: usize) -> (usize, usi
 }
 
 fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], selected: usize) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "orchestration runs ({}) | enter opens | esc close",
@@ -26833,7 +26840,10 @@ fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], s
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(format!("{cursor} {}", run.label), style));
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {}", run.label), style),
+            inner_width,
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -26847,13 +26857,18 @@ fn draw_worker_picker(
     choices: &[WorkerChoice],
     selected: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "workers ({}) | enter opens the harness thread | esc close",
-            choices.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "workers ({}) | enter opens the harness thread | esc close",
+                choices.len()
+            ),
+            &format!("workers ({}) | enter | esc", choices.len()),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let (start, visible) = picker_window(choices.len(), selected, 8);
     for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
@@ -26874,12 +26889,15 @@ fn draw_worker_picker(
         } else {
             format!("{}/{}", choice.provider, choice.model)
         };
-        lines.push(Line::styled(
-            format!(
-                "{cursor} {} [{}] {} | {}{thread}",
-                choice.index, choice.status, choice.title, model
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {} [{}] {} | {}{thread}",
+                    choice.index, choice.status, choice.title, model
+                ),
+                style,
             ),
-            style,
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -74464,6 +74482,30 @@ exit 1
     }
 
     #[test]
+    fn run_picker_rows_fit_fifty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::RunPicker {
+            selected: 0,
+            runs: vec![RunChoice {
+                id: "d793752b".into(),
+                label: "d793752b  needs_input             dispatch probe with a long goal".into(),
+            }],
+        };
+        let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(text.contains("h probe with a long goal"), "{text}");
+        assert!(
+            !text.contains("dispatch pro\n"),
+            "the goal never clips its last word: {text}"
+        );
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 50),
+            "no run row paints past the border: {text}"
+        );
+    }
+
+    #[test]
     fn orchestration_report_renders_workers_and_hints() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -74477,6 +74519,16 @@ exit 1
         assert!(text.contains("commit: 01234567"), "{text}");
         assert!(text.contains("esc closes"), "{text}");
         assert!(text.contains("boom"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 70, 30)).join("\n");
+        assert!(
+            narrow.contains("(baton/run/worker-one)"),
+            "the branch tag stays whole at seventy columns: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 70),
+            "no report row paints past the border: {narrow}"
+        );
     }
     #[test]
     fn queue_send_edit_and_move_control_the_durable_queue() {

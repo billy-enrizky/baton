@@ -4,6 +4,52 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.222 keeps a failed coordinator text out of the summary
+
+A real dogfood run with a Claude coordinator that had no credit fell back to one
+direct worker and completed. The report still showed `summary: Credit balance is
+too low` because `run_coordinator` accepted printed text from a `baton exec`
+that exited nonzero, and that text replaced the planner summary. `baton exec`
+printed `turn failed: Credit balance is too low` and exited 1, reproducing the
+path. `coordinator_output_text` now treats a nonzero exit as a failed
+coordinator, so the planner summary survives and a failed synthesis leaves the
+stored summary unchanged. 2267 lib tests; format debt 486 against 487; clippy
+debt 57 against 59. PR 1317.
+
+Release `v0.4.222`, tag `9b884a62bdb411a37e878fc8610ebc79a6d225a6`, run
+[48955119468](https://github.com/billy-enrizky/baton/actions/runs/48955119468)
+published in 8 minutes 26 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`6c819cd9369a12e3984823f637c14cf799caae8d5e3d0feb3dbb05041642c93a`; the
+installed binary SHA-256 is
+`b7ad3e9355fe8239528d10ca9c8364678a2f4e91183f484274f225eefbf763f1`. Curl and
+Homebrew both report 0.4.222 at `9b884a62`, `brew test baton` passed, and the
+tap is at `1205ba5`. The installed default-coordinator failure probe passed with
+exit 0, evidence `verify-baton-1797066508-9702`: summary `direct task`, no
+`Credit balance is too low`. The debug before and after are
+`verify-baton-1797064100-19854` and `verify-baton-1797065438-30457`.
+
+## 2026-12-12 v0.4.221 fits the activity header and status usage
+
+At 70 columns `/activity` clipped its header at `d` and lost the review and
+close keys. At 50 columns the status bar rendered `29.1k in` by clipping the
+word `input` rather than choosing a shorter unit. Fixes: the activity header
+has full, compact, and minimal tiers; the status bar picks `input`, `in`, or
+the bare token count from the measured right chunk. 950 TUI tests; format debt
+486 against 487; clippy debt 57 against 59. PRs 1313 and 1314.
+
+Release `v0.4.221`, tag `f4e4bb2b759145793ddefa7b540baf4053c77747`, run
+[48952350864](https://github.com/billy-enrizky/baton/actions/runs/48952350864)
+published in 7 minutes 26 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`0046fec48325ca327c9ace49490a9464889892ee8df79e20f13164dd7199443e`; the
+installed binary SHA-256 is
+`7282365ddfaa1f09278428547796a988d1c90eab097f960783e084b999408dce`. Curl and
+Homebrew both report 0.4.221 at `f4e4bb2b`, `brew test baton` passed, and the
+tap is at `fc31e65`. Installed probes passed with exit 0: the activity header
+at 70 columns `verify-baton-1797065660-820` and the status usage unit at 50
+columns `verify-baton-1797065660-946`.
+
 ## 2026-12-12 v0.4.220 scans sessions off the event loop
 
 `/sessions` walked every harness history inside the key handler and held the

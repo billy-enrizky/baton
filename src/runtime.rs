@@ -535,6 +535,11 @@ pub(crate) fn redact_turn_event(event: &mut TurnEvent, secrets: &[String]) {
         | TurnEvent::ReasoningDelta { text }
         | TurnEvent::AssistantText { text } => scrub(text, secrets),
         TurnEvent::Notice { text } => scrub(text, secrets),
+        TurnEvent::ThreadGoal { goal, .. } => {
+            if let Some(goal) = goal {
+                scrub(goal, secrets);
+            }
+        }
         TurnEvent::ToolStarted { tool, detail, .. }
         | TurnEvent::ToolCompleted { tool, detail, .. } => {
             scrub(tool, secrets);

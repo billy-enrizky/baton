@@ -696,6 +696,7 @@ impl BatonAdapter for ClaudeAdapter {
             .unwrap_or_else(|| mint_session_id.clone());
         let mut final_text = String::new();
         let mut usage: Option<TurnUsage> = None;
+        let mut bypass_refused = false;
         let mut saw_stream_events = false;
         let mut interrupted = false;
         let mut result: Result<()> = Ok(());
@@ -1003,20 +1004,14 @@ impl BatonAdapter for ClaudeAdapter {
                         break;
                     }
                     if message.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        let refused = input.permission_mode == PermissionMode::BypassPermissions
+                        bypass_refused = input.permission_mode == PermissionMode::BypassPermissions
                             && claude_permission_refusal(&final_text);
-                        if refused {
-                            let _ = emit.send(TurnEvent::Notice {
-                                text: "claude refused bypass permissions; retry with /mode default"
-                                    .into(),
-                            });
-                        }
                         let mut error = if final_text.is_empty() {
                             "claude turn ended with an error".to_string()
                         } else {
                             final_text.clone()
                         };
-                        if refused {
+                        if bypass_refused {
                             error.push_str(" | retry with /mode default");
                         }
                         result = Err(anyhow::anyhow!(error));
@@ -1040,6 +1035,14 @@ impl BatonAdapter for ClaudeAdapter {
         self.background.remove(&thread_id);
         let _ = emit.send(TurnEvent::BackgroundTasks { tasks: Vec::new() });
 
+        if bypass_refused {
+            let mut retry = input.clone();
+            retry.permission_mode = PermissionMode::Default;
+            let _ = emit.send(TurnEvent::Notice {
+                text: "claude refused bypass permissions; retrying in default mode".into(),
+            });
+            return Box::pin(self.start_turn(retry, session, emit)).await;
+        }
         match result {
             Ok(()) => {
                 let _ = emit.send(TurnEvent::TurnCompleted {

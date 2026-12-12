@@ -356,7 +356,7 @@ async fn start_claude_with_result(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_claude_bypass_refusal_emits_a_default_mode_hint() {
+async fn a_live_claude_bypass_refusal_that_fails_again_reports_the_provider_error() {
     let result = json!({
         "type": "result",
         "subtype": "error_during_execution",
@@ -397,15 +397,87 @@ async fn a_claude_bypass_refusal_emits_a_default_mode_hint() {
     )
     .await
     .expect("the refused turn returns");
-    let error = outcome.expect_err("the refused turn still fails");
+    let error = outcome.expect_err("the retried turn still fails");
     assert!(
-        error.to_string().contains("retry with /mode default"),
+        error.to_string().contains("disabled by settings"),
         "{error}"
     );
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
     assert!(events.iter().any(|event| matches!(
         event,
-        baton::adapters::TurnEvent::Notice { text } if text.contains("/mode default")
+        baton::adapters::TurnEvent::Notice { text } if text.contains("retrying in default mode")
+    )));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_claude_bypass_refusal_retries_in_default_mode() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let modes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spawner: baton::adapters::claude::ClaudeSpawner = {
+        let calls = calls.clone();
+        let modes = modes.clone();
+        Arc::new(
+            move |input: &baton::adapters::TurnStartInput,
+                  _session: Option<&baton::types::NativeSessionRef>| {
+                modes.lock().unwrap().push(input.permission_mode);
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let result = if call == 0 {
+                    json!({
+                        "type": "result",
+                        "subtype": "error_during_execution",
+                        "is_error": true,
+                        "result": "Cannot use bypassPermissions because it is disabled by settings",
+                        "session_id": "s-refused"
+                    })
+                } else {
+                    json!({
+                        "type": "result",
+                        "subtype": "success",
+                        "result": "RETRIED_OK",
+                        "session_id": "s-retried",
+                        "usage": { "input_tokens": 1, "output_tokens": 1 }
+                    })
+                };
+                let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(fake_claude_result_error(server_read, server_write, result));
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::BypassPermissions,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("the retried turn returns")
+    .expect("the retried turn succeeds");
+    assert_eq!(
+        modes.lock().unwrap().as_slice(),
+        &[PermissionMode::BypassPermissions, PermissionMode::Default]
+    );
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::Notice { text } if text.contains("retrying in default mode")
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::TurnCompleted { final_text, .. } if final_text == "RETRIED_OK"
     )));
 }
 

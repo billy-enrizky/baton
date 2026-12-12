@@ -37248,13 +37248,23 @@ fn draw_status(frame: &mut ratatui::Frame, state: &TuiState, area: Rect) {
         None => ("cache n/a".to_string(), COLORS.muted, 0),
     };
 
-    let right = Line::from(vec![
-        Span::styled(cache_badge, Style::default().fg(cache_color)),
-        Span::styled(
-            format!(" | {} input", format_token_count(total_input)),
+    let right_width = area.width as usize * 40 / 100;
+    let usage = format_token_count(total_input);
+    let mut right_spans = vec![Span::styled(cache_badge, Style::default().fg(cache_color))];
+    if right_width >= 24 {
+        right_spans.push(Span::styled(
+            format!(" | {usage} input"),
             Style::default().fg(COLORS.muted),
-        ),
-    ]);
+        ));
+    } else if right_width >= 14 {
+        right_spans.push(Span::styled(
+            format!(" | {usage} in"),
+            Style::default().fg(COLORS.muted),
+        ));
+    } else if right_width >= 8 {
+        right_spans = vec![Span::styled(usage, Style::default().fg(COLORS.muted))];
+    }
+    let right = Line::from(right_spans);
 
     frame.render_widget(ratatui::widgets::Clear, area);
     let chunks =
@@ -44163,6 +44173,40 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("! mem 6% | !! disk 4.0G")),
             "pressure badge missing from the status bar: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_keeps_its_usage_unit_at_fifty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .add_usage(
+                &thread_id,
+                1,
+                ProviderId::Codex,
+                Some("gpt-test"),
+                &crate::types::TurnUsage {
+                    input_tokens: 2_910,
+                    output_tokens: 10,
+                    cache_read_tokens: 26_190,
+                    cache_creation_tokens: 0,
+                    cost_usd: None,
+                },
+            )
+            .unwrap();
+        let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            text.contains("cache 90% | 29.1k in"),
+            "the narrow status bar keeps the usage unit whole: {text}"
+        );
+        assert!(
+            !text.contains("29.1k input"),
+            "the full unit does not fit at fifty columns: {text}"
         );
     }
 

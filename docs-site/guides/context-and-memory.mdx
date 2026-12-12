@@ -58,7 +58,7 @@ The memory picker lists user instructions, project instructions, rule files, and
 | `/turns` | List durable turn phases |
 | `/activity` | Every turn, tool call, diff, and usage |
 
-`/compact` refuses when there is not enough conversation to compact. When a harness compacts its own context automatically, the transcript shows one `compact` row instead of a silent pause: it starts with `compacting context` and completes with `context compacted`. While a harness reports reasoning, a dim `thinking` block above the answer shows it live and clears when the turn settles, so the stored transcript stays answer-only.
+`/compact` refuses when there is not enough conversation to compact. When a harness compacts its own context automatically, the transcript shows one `compact` row instead of a silent pause: it starts with `compacting context` and completes with `context compacted`. While a harness reports reasoning, a dim `thinking` block above the answer shows it live, including in a worker tab, and clears when the turn settles, so the stored transcript stays answer-only. Web searches and MCP calls appear as their own tool rows with the query or server and tool name.
 
 ## Skills and MCP
 

@@ -27599,25 +27599,47 @@ fn draw_skills_picker(
         String::new()
     };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let long_footer = format!(
-        "skills ({}){position} | ↑↓ | enter insert | / filter | i install | u update | d remove | p publish | x off/on | esc close",
-        skills.len()
-    );
-    let medium_footer = format!(
-        "skills {}/{} | ↑↓ | enter | i install | u update | d remove | p publish | x off/on | esc",
-        selected + 1,
-        skills.len()
-    );
-    let compact_footer = format!(
-        "skills {}/{} | ↑↓ | enter | i install | u update",
-        selected + 1,
-        skills.len()
-    );
-    let minimal_footer = format!(
-        "skills {}/{} | ↑↓ | enter | esc",
-        selected + 1,
-        skills.len()
-    );
+    let (long_footer, medium_footer, compact_footer, minimal_footer) = if filter.is_some() {
+        (
+            format!(
+                "skills ({}){position} | ↑↓ | enter insert | type to filter | esc clear",
+                skills.len()
+            ),
+            format!(
+                "skills {}/{} | ↑↓ | enter | type filter | esc clear",
+                selected + 1,
+                skills.len()
+            ),
+            format!(
+                "skills {}/{} | enter | esc clear",
+                selected + 1,
+                skills.len()
+            ),
+            format!("skills {}/{} | esc", selected + 1, skills.len()),
+        )
+    } else {
+        (
+            format!(
+                "skills ({}){position} | ↑↓ | enter insert | / filter | i install | u update | d remove | p publish | x off/on | esc close",
+                skills.len()
+            ),
+            format!(
+                "skills {}/{} | ↑↓ | enter | / filter | i install | u update | d remove | p publish | esc",
+                selected + 1,
+                skills.len()
+            ),
+            format!(
+                "skills {}/{} | ↑↓ | enter | i install | u update",
+                selected + 1,
+                skills.len()
+            ),
+            format!(
+                "skills {}/{} | ↑↓ | enter | esc",
+                selected + 1,
+                skills.len()
+            ),
+        )
+    };
     let footer = fit_picker_header(
         &[
             long_footer.as_str(),
@@ -46404,6 +46426,8 @@ mod tests {
         }
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("filter: r"), "{text}");
+        assert!(text.contains("type to filter"), "{text}");
+        assert!(!text.contains("i install"), "{text}");
         assert!(text.contains("review (claude | global)"), "{text}");
         assert!(text.contains("run (codex | global)"), "{text}");
         assert!(!text.contains("docs (claude | global)"), "{text}");
@@ -46415,6 +46439,7 @@ mod tests {
         }
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(text.contains("docs (claude | global)"), "{text}");
+        assert!(text.contains("i install"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         assert!(matches!(state.overlay, Overlay::None));

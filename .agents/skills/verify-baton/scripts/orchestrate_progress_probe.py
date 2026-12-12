@@ -128,6 +128,15 @@ def main() -> int:
             transcript,
         )
         checks.append(("coordinator row", coordinator))
+        banner = wait_for_screen(
+            master,
+            lambda screen: "   orchestrating |" in screen,
+            5.0,
+            args.width,
+            args.height,
+            transcript,
+        )
+        checks.append(("banner orchestrating", banner))
         phase = wait_for_screen(
             master,
             lambda screen: "planner attempt 1" in screen,

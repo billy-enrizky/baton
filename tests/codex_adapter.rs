@@ -887,6 +887,11 @@ async fn codex_adapter_runs_a_full_turn() {
     )));
     assert!(events.iter().any(|event| matches!(
         event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
+            if tool == "tool kb/lookup" && *exit_code == Some(0)
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
         baton::adapters::TurnEvent::ToolCompleted { tool, detail, .. }
             if tool == "image" && detail.as_deref() == Some("/tmp/shot.png")
     )));

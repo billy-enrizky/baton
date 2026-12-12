@@ -4,6 +4,46 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 the second narrow sweep fixes thirteen clipping surfaces
+
+A 50-column dogfooding sweep of the TUI found thirteen user-visible clipping
+defects. `/settings`, `/memory`, `/switch`, the `/model` harness step, `/roles`,
+snippets, worktrees, `/multi`, `/git`, `/git status`, approvals, and questions
+all lost keys or words to the border. `/help all` cut descriptions mid-word.
+Memory rows squeezed a short tag into `Us…le`. The orchestrate placeholder
+ended at `across h`. Usage, skills, multi, limits, usage reports, and git rows
+painted into the border with no signal. The composer produced a lone `codex |`
+row when the model word did not fit, and the approval and question footers cut
+their last key.
+
+Fixes: shared header tiers (`fit_picker_header`) and action rows
+(`fit_header_rows`) keep every key visible; `fit_picker_row` now covers usage,
+skills, multi, report, git, and interaction rows; help word-wraps with the
+description column preserved; memory rows reserve a short tag whole; the
+composer placeholder has three tiers and the meta block puts the provider and
+an elided model on one row with billing and mode below. Tests: 945 TUI tests,
+format debt 486 against the 487 ratchet, clippy debt 57 against 59. PRs 1282,
+1283, 1284, 1285, 1286, 1287, 1288, 1289, 1290, 1291, 1292, 1293, and 1294.
+
+Release `v0.4.216`, tag `15775f017646a95efe742bc810776df476955e92`, run
+[48942550389](https://github.com/billy-enrizky/baton/actions/runs/48942550389)
+published in 8 minutes 33 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`160296f83decb4a486121932ec56ac24a63c283367be0c1266fcb36aca98e46f`; the
+installed binary SHA-256 is
+`efa81742e5cbb0b155c02aaa56b40b4ad65a28731ad2ca2eb76625522692c227`. Curl and
+Homebrew both report 0.4.216 at `15775f01`, `brew test baton` passed, and the
+tap is at `8c4a5b7`.
+
+Installed 50-column probes passed with exit 0: `/switch`
+`verify-baton-1797058021-57083`, `/memory` `verify-baton-1797058022-57158`
+with no `Us…le`, `/help all` at 80 columns `verify-baton-1797058023-57240`,
+`/skills` `verify-baton-1797058024-57312`, `/status`
+`verify-baton-1797058034-57571` for the compact placeholder and composer meta,
+`/git` `verify-baton-1797058035-57647`, `/multi`
+`verify-baton-1797058036-57720`, and `/settings`
+`verify-baton-1797058038-57897`.
+
 ## 2026-12-12 dogfooding the narrow TUI fixes a batch of clipping quirks
 
 A 70-column dogfooding sweep of the installed TUI found seven user-visible

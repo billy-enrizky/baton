@@ -30582,10 +30582,15 @@ fn draw_profile_provider_picker(
         selected.saturating_sub(visible / 2).min(count - visible)
     };
     let position = format!(" | {}/{}", selected + 1, count);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!("profiles{position} | ↑↓ select | enter choose | esc close"),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!("profiles{position} | ↑↓ select | enter choose | esc close"),
+            &format!("profiles{position} | ↑↓ | enter | esc"),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, provider) in PROVIDERS.iter().enumerate().skip(start).take(visible) {
         let active = effective_profile_choice(state, &file, *provider);
         let marker = if active.is_some() { "●" } else { " " };
@@ -30606,6 +30611,10 @@ fn draw_profile_provider_picker(
             style,
         ));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -55350,6 +55359,12 @@ exit 1
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
         check(&mut state, "profiles", "profiles | 2/6");
+        check_narrow_header(
+            &mut state,
+            "profiles",
+            50,
+            "profiles | 2/6 | ↑↓ | enter | esc",
+        );
 
         std::fs::write(
             home.path().join("config.json"),

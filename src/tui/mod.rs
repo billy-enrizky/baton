@@ -45124,6 +45124,35 @@ mod tests {
     }
 
     #[test]
+    fn a_dynamic_tool_row_completes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolStarted {
+                id: Some("dyn-1".into()),
+                tool: "tool kb/lookup".into(),
+                detail: None,
+            },
+        );
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ToolCompleted {
+                id: Some("dyn-1".into()),
+                tool: "tool kb/lookup".into(),
+                detail: None,
+                exit_code: Some(0),
+            },
+        );
+        assert_eq!(state.tool_lines.len(), 1);
+        assert_eq!(state.tool_lines[0].status, ToolStatus::Done);
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("tool  kb/lookup"), "{text}");
+    }
+
+    #[test]
     fn a_turn_notice_reaches_the_composer_notice_line() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

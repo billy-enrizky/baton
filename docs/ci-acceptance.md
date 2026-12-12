@@ -4,6 +4,29 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 CI timing after v0.4.239
+
+The code PR run [49007158840](https://github.com/billy-enrizky/baton/actions/runs/49007158840)
+is a current sample of the six-shard test job:
+
+| Shard | Job | List compile | Run |
+| --- | --- | --- | --- |
+| lib-1 | 63s | 36.6s | 8.2s |
+| lib-2 | 58s | not sampled | not sampled |
+| lib-3 | 75s | not sampled | not sampled |
+| lib-4 | 81s | 49.2s | 15.2s |
+| integration-1 | 44s | n/a | n/a |
+| integration-2 | 40s | n/a | n/a |
+
+The critical path is the lib test binary compile at 36 to 49 seconds, made
+slower by four lib shards compiling the same crate in parallel on four-core
+runners. The p95 stays under two minutes; the median job remains about 80
+seconds against the under-60-second target. The remaining measured levers are
+a build-once test-binary artifact shared by the shards, which needs a
+maintainer-owned workflow change because pull requests may not change job
+wiring, or a larger hosted or self-hosted runner, which is a spend item and
+has not been purchased. No check was weakened and no retry was hidden.
+
 ## 2026-12-12 v0.4.239 keeps the Claude refusal hint in the failure text
 
 The adapter emitted a `/mode default` notice before a live bypass refusal, but

@@ -4,6 +4,29 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.224 fits the model header and the sweep passes at both widths
+
+At 50 columns the model list header clipped the apply key at the border:
+`codex models | 12/12 | type to filter | enter ap`. The model header now has a
+compact tier, `{provider} models | n/m | enter | esc`. 951 TUI tests; format
+debt 486 against 487; clippy debt 57 against 59. PR 1324.
+
+Release `v0.4.224`, tag `57bbe44df4fc8a3bced5ff488f5547ba6716a99b`, run
+[48965055841](https://github.com/billy-enrizky/baton/actions/runs/48965055841)
+published in 7 minutes 26 seconds and is immutable. The aarch64 macOS archive
+SHA-256 is
+`463a16b7c3280937b6954584c0d605d1e1de2f42dd5e1b10f2bf565d61f2372a`; the
+installed binary SHA-256 is
+`3f20a0164ce435c762dcedfddd817ce12916b16798da5392c5fdf5ffa2c273da`. Curl and
+Homebrew both report 0.4.224 at `57bbe44d`, `brew test baton` passed, and the
+tap is at `2d5718e`.
+
+The 67-command rendered sweep now passes on the installed binary at both
+widths: 70 columns, evidence `slash-sweep-1797072960-36295`, and 50 columns,
+evidence `slash-sweep-1797073168-39458`, with 0 missing and 0 forbidden at
+each. The after-a-space rule remains owned by the Rust test
+`every_slash_command_answers_after_a_space`. Sweep verifier PRs 1323 and 1325.
+
 ## 2026-12-12 every slash command answers after a space
 
 The rule that every registered command must answer a trailing space with a

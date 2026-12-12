@@ -3886,7 +3886,7 @@ fn apply_engine_event(
                 if !adopt_pending_user_message(state, &text, turn, provider.clone(), model.clone())
                 {
                     state.history.push(MessageRow {
-                        id: -(turn as i64),
+                        id: -turn,
                         thread_id,
                         turn,
                         role: "user".into(),
@@ -5788,7 +5788,7 @@ fn push_worker_message(streaming_text: &mut String, text: &str) {
 
 /// A terminal turn owns no running tool after it settles. A provider that ends
 /// a turn without a completion would otherwise leave a spinner-like row behind.
-fn stop_running_tools(lines: &mut Vec<ToolLine>) {
+fn stop_running_tools(lines: &mut [ToolLine]) {
     for line in lines
         .iter_mut()
         .filter(|line| line.status == ToolStatus::Running)
@@ -6037,6 +6037,19 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
         }
         TurnEvent::AssistantText { .. } => {}
         TurnEvent::Notice { text } => state.notice = Some(text),
+        TurnEvent::ThreadGoal { goal, paused } => {
+            state.goal = goal;
+            state.goal_paused = paused;
+            state.thread.goal = state.goal.clone();
+            state.thread.goal_paused = paused;
+            if let Ok(store) = state.store.lock() {
+                let _ = store.set_thread_goal(
+                    &state.thread.id,
+                    state.goal.as_deref(),
+                    state.goal_paused,
+                );
+            }
+        }
         TurnEvent::ToolStarted { id, tool, detail } => {
             state.provider_finished = false;
             track_tool_started(&mut state.tool_lines, id, tool, detail)
@@ -29073,7 +29086,7 @@ fn tool_messages(state: &TuiState, turn: Option<i64>) -> Vec<&MessageRow> {
     state
         .history
         .iter()
-        .filter(|message| message.role == "tool" && turn.map_or(true, |turn| message.turn == turn))
+        .filter(|message| message.role == "tool" && turn.is_none_or(|turn| message.turn == turn))
         .collect()
 }
 
@@ -45048,6 +45061,66 @@ mod tests {
         assert!(state.reasoning_text.is_empty());
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
         assert!(!text.contains("checking the parser"), "{text}");
+    }
+
+    #[test]
+    fn a_harness_goal_updates_the_thread_and_store() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ThreadGoal {
+                goal: Some("ship it".into()),
+                paused: false,
+            },
+        );
+        assert_eq!(state.goal.as_deref(), Some("ship it"));
+        assert!(!state.goal_paused);
+        let stored = store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.goal.as_deref(), Some("ship it"));
+        assert!(!stored.goal_paused);
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ThreadGoal {
+                goal: Some("ship it".into()),
+                paused: true,
+            },
+        );
+        assert!(state.goal_paused);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&thread_id)
+                .unwrap()
+                .unwrap()
+                .goal_paused
+        );
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::ThreadGoal {
+                goal: None,
+                paused: false,
+            },
+        );
+        assert!(state.goal.is_none());
+        assert!(store
+            .lock()
+            .unwrap()
+            .get_thread(&thread_id)
+            .unwrap()
+            .unwrap()
+            .goal
+            .is_none());
     }
 
     #[test]

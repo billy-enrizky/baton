@@ -127,6 +127,20 @@ fn claude_settings_layers(global_dir: &Path, project_root: Option<&Path>) -> Vec
     layers
 }
 
+/// True when any Claude settings layer disables bypass permissions. Later
+/// layers cannot re-enable a mode an earlier layer disabled.
+pub fn claude_bypass_disabled(global_dir: &Path, project_root: Option<&Path>) -> bool {
+    claude_settings_layers(global_dir, project_root)
+        .iter()
+        .any(|layer| {
+            layer
+                .get("permissions")
+                .and_then(|permissions| permissions.get("disableBypassPermissionsMode"))
+                .and_then(Value::as_str)
+                == Some("disable")
+        })
+}
+
 fn claude_model_id(entry: &Value) -> Option<&str> {
     entry
         .as_str()
@@ -508,5 +522,96 @@ mod tests {
         let value = read_json_if_exists(&path).unwrap();
 
         assert_eq!(value["model"], "opus");
+    }
+
+    fn write_settings(root: &Path, relative: &str, body: &str) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn a_global_disable_turns_off_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        write_settings(
+            global.path(),
+            "settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        );
+
+        assert!(claude_bypass_disabled(global.path(), None));
+    }
+
+    #[test]
+    fn a_project_disable_turns_off_bypass_with_a_clean_global() {
+        let global = tempfile::tempdir().unwrap();
+        write_settings(global.path(), "settings.json", r#"{"model":"opus"}"#);
+        let project = tempfile::tempdir().unwrap();
+        write_settings(
+            project.path(),
+            ".claude/settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        );
+
+        assert!(claude_bypass_disabled(global.path(), Some(project.path())));
+    }
+
+    #[test]
+    fn a_local_disable_turns_off_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_settings(
+            project.path(),
+            ".claude/settings.local.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        );
+
+        assert!(claude_bypass_disabled(global.path(), Some(project.path())));
+    }
+
+    #[test]
+    fn no_settings_layer_keeps_bypass_enabled() {
+        let global = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+
+        assert!(!claude_bypass_disabled(global.path(), Some(project.path())));
+    }
+
+    #[test]
+    fn allow_does_not_turn_off_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        write_settings(
+            global.path(),
+            "settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"allow"}}"#,
+        );
+
+        assert!(!claude_bypass_disabled(global.path(), None));
+    }
+
+    #[test]
+    fn a_later_allow_does_not_override_an_earlier_disable() {
+        let global = tempfile::tempdir().unwrap();
+        write_settings(
+            global.path(),
+            "settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+        );
+        let project = tempfile::tempdir().unwrap();
+        write_settings(
+            project.path(),
+            ".claude/settings.json",
+            r#"{"permissions":{"disableBypassPermissionsMode":"allow"}}"#,
+        );
+
+        assert!(claude_bypass_disabled(global.path(), Some(project.path())));
+    }
+
+    #[test]
+    fn a_malformed_settings_file_is_ignored() {
+        let global = tempfile::tempdir().unwrap();
+        write_settings(global.path(), "settings.json", "{not json");
+
+        assert!(!claude_bypass_disabled(global.path(), None));
     }
 }

@@ -1087,3 +1087,73 @@ async fn claude_question_answers_ignore_ids_the_questions_never_offered() {
         "only offered questions may carry an answer: {answer}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claude_bypass_disabled_by_settings_runs_in_default_mode() {
+    let project = tempfile::tempdir().unwrap();
+    let settings_dir = project.path().join(".claude");
+    std::fs::create_dir_all(&settings_dir).unwrap();
+    std::fs::write(
+        settings_dir.join("settings.json"),
+        r#"{"permissions":{"disableBypassPermissionsMode":"disable"}}"#,
+    )
+    .unwrap();
+    let cwd = project.path().to_string_lossy().to_string();
+    let captured: Arc<std::sync::Mutex<Option<PermissionMode>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let spawner: baton::adapters::claude::ClaudeSpawner = {
+        let captured = captured.clone();
+        Arc::new(
+            move |input: &baton::adapters::TurnStartInput,
+                  _session: Option<&baton::types::NativeSessionRef>| {
+                *captured.lock().unwrap() = Some(input.permission_mode);
+                let (halves, server_read, mut server_write) = duplex_halves(64 * 1024);
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(server_read);
+                    let mut line = String::new();
+                    let _ = lines.read_line(&mut line).await;
+                    send(
+                        &mut server_write,
+                        json!({
+                            "type": "result",
+                            "subtype": "success",
+                            "result": "ok",
+                            "session_id": "claude-session-1",
+                            "usage": { "input_tokens": 1, "output_tokens": 1 }
+                        }),
+                    )
+                    .await;
+                });
+                Ok(halves)
+            },
+        )
+    };
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd,
+                model: "claude-sonnet-4-5".into(),
+                effort: None,
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::BypassPermissions,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        ),
+    )
+    .await
+    .expect("turn completes")
+    .expect("turn succeeds");
+
+    assert_eq!(*captured.lock().unwrap(), Some(PermissionMode::Default));
+    assert!(event_receiver.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::Notice { text } if text.contains("default mode")
+    )));
+}

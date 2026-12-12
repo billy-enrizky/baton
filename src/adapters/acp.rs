@@ -2800,6 +2800,120 @@ mod tests {
         }
     }
 
+    async fn fake_acp_cancelled_background_agent(
+        read: tokio::io::DuplexStream,
+        mut write: tokio::io::DuplexStream,
+    ) {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let mut lines = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+                break;
+            }
+            let frame: serde_json::Value = match serde_json::from_str(line.trim()) {
+                Ok(value) => value,
+                Err(_) => continue,
+            };
+            let method = frame
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let id = frame.get("id").cloned();
+            match method {
+                "initialize" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": 2 }
+                        }),
+                    )
+                    .await;
+                }
+                "session/new" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "sessionId": "cancelled-background-session" }
+                        }),
+                    )
+                    .await;
+                }
+                "session/set_mode" | "session/set_model" | "session/set_config_option" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                }
+                "session/prompt" => {
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "cancelled-background-session",
+                                "update": {
+                                    "sessionUpdate": "terminal_update",
+                                    "terminalId": "term-cancel",
+                                    "command": "sleep 600"
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "cancelled-background-session",
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "background": [{ "type": "terminal", "terminalId": "term-cancel" }]
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                "session/cancel" => {
+                    send_fake(
+                        &mut write,
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    )
+                    .await;
+                    send_fake(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": "cancelled-background-session",
+                                "update": {
+                                    "sessionUpdate": "state_update",
+                                    "state": "idle",
+                                    "stopReason": "cancelled",
+                                    "background": [{ "type": "terminal", "terminalId": "term-cancel" }]
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn antigravity_trajectory(database: &Path) -> rusqlite::Connection {
         let connection = rusqlite::Connection::open(database).unwrap();
         connection
@@ -3117,6 +3231,63 @@ mod tests {
             events
                 .iter()
                 .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_a_background_turn_settles_without_clearing_the_roster() {
+        use std::sync::Arc;
+
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_cancelled_background_agent(
+                server_read,
+                server_write,
+            ));
+            Ok(halves)
+        });
+        let mut adapter = AcpAdapter::new(crate::types::ProviderId::OpenCode, spawner);
+        let interrupt = adapter.interrupt_handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            interrupt();
+        });
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            adapter.start_turn(
+                crate::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "thread".into(),
+                    cwd: "/work".into(),
+                    model: "model".into(),
+                    effort: None,
+                    prompt: "launch and cancel".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            ),
+        )
+        .await
+        .expect("a cancelled background turn returns")
+        .expect("cancellation is not a provider failure");
+
+        let events: Vec<TurnEvent> = event_receiver.try_iter().collect();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                TurnEvent::BackgroundTasks { tasks }
+                    if tasks.iter().any(|task| task.id == "term-cancel")
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, TurnEvent::TurnInterrupted { .. })),
             "{events:?}"
         );
     }

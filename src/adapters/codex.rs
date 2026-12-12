@@ -682,6 +682,55 @@ impl CodexAdapter {
                             }
                         }
                     }
+                    "webSearch" => {
+                        let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                        let query = item
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let tool = "web search".to_string();
+                        if completed {
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool,
+                                detail: Some(query),
+                                exit_code: Some(0),
+                            });
+                        } else {
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool,
+                                detail: Some(query),
+                            });
+                        }
+                    }
+                    "mcpToolCall" => {
+                        let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+                        let server = item.get("server").and_then(Value::as_str).unwrap_or("");
+                        let name = item.get("tool").and_then(Value::as_str).unwrap_or("tool");
+                        let tool = if server.is_empty() {
+                            format!("mcp {name}")
+                        } else {
+                            format!("mcp {server}/{name}")
+                        };
+                        if completed {
+                            let status = item.get("status").and_then(Value::as_str).unwrap_or("");
+                            let exit_code = Some(if status == "failed" { 1 } else { 0 });
+                            let _ = emit.send(TurnEvent::ToolCompleted {
+                                id: call_id,
+                                tool,
+                                detail: None,
+                                exit_code,
+                            });
+                        } else {
+                            let _ = emit.send(TurnEvent::ToolStarted {
+                                id: call_id,
+                                tool,
+                                detail: None,
+                            });
+                        }
+                    }
                     "contextCompaction" => {
                         let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
                         if completed {

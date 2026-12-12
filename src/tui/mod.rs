@@ -32814,6 +32814,7 @@ fn file_row(cursor: &str, path: &str, filter: &str, style: Style) -> Line<'stati
 }
 
 fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem], selected: usize) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
         "inbox | enter open | esc close",
         Style::default().fg(COLORS.muted),
@@ -32829,14 +32830,17 @@ fn draw_inbox_picker(frame: &mut ratatui::Frame, area: Rect, items: &[InboxItem]
         };
         let id: String = item.thread_id.chars().take(8).collect();
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(
-            format!(
-                "{cursor} {id}  {}  [{}]  {}",
-                item.title,
-                item.status,
-                item.reasons.join(" | ")
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {id}  {}  [{}]  {}",
+                    item.title,
+                    item.status,
+                    item.reasons.join(" | ")
+                ),
+                style,
             ),
-            style,
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -34159,6 +34163,7 @@ fn draw_question_inbox(
     items: &[crate::store::WorkerQuestionRow],
     selected: usize,
 ) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
         "worker questions | enter open | esc close",
         Style::default().fg(COLORS.muted),
@@ -34178,9 +34183,9 @@ fn draw_question_inbox(
             item.question.lines().next().unwrap_or_default(),
         );
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(
-            format!("{cursor} {title} | run {run} | {question}"),
-            style,
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {title} | run {run} | {question}"), style),
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -55315,6 +55320,11 @@ exit 1
         assert!(text.contains("inbox 09"), "{text}");
         assert!(!text.contains("inbox 00"), "{text}");
         assert_eq!(text.matches('❯').count(), 1, "{text}");
+        let inbox_narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            inbox_narrow.lines().all(|line| line.chars().count() <= 50),
+            "no inbox row paints past the border: {inbox_narrow}"
+        );
 
         state.overlay = Overlay::CheckpointPicker {
             selected: 9,

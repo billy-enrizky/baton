@@ -1003,19 +1003,23 @@ impl BatonAdapter for ClaudeAdapter {
                         break;
                     }
                     if message.get("is_error").and_then(Value::as_bool) == Some(true) {
-                        if input.permission_mode == PermissionMode::BypassPermissions
-                            && claude_permission_refusal(&final_text)
-                        {
+                        let refused = input.permission_mode == PermissionMode::BypassPermissions
+                            && claude_permission_refusal(&final_text);
+                        if refused {
                             let _ = emit.send(TurnEvent::Notice {
                                 text: "claude refused bypass permissions; retry with /mode default"
                                     .into(),
                             });
                         }
-                        result = Err(anyhow::anyhow!(if final_text.is_empty() {
+                        let mut error = if final_text.is_empty() {
                             "claude turn ended with an error".to_string()
                         } else {
                             final_text.clone()
-                        }));
+                        };
+                        if refused {
+                            error.push_str(" | retry with /mode default");
+                        }
+                        result = Err(anyhow::anyhow!(error));
                     }
                     break;
                 }

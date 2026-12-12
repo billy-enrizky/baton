@@ -4,6 +4,49 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.248 keeps an ACP turn open for background terminals
+
+Release `v0.4.248`, tag `05ed3f97f7a6a1db5d0f75b4f41a5ea034f8687d`, run
+[49041077445](https://github.com/billy-enrizky/baton/actions/runs/49041077445)
+completed in 8 minutes 2 seconds and is immutable. It carries PR 1419, which maps
+ACP terminal commands and the provider's `state_update.background` list into
+Baton's existing background-task roster. A prompt reply or idle state no longer
+settles the turn while that roster is non-empty; an empty list settles it, a
+cancelled stop reason settles it immediately, and unknown background entry types
+are ignored. A late terminal command updates a roster entry that arrived first.
+Archive SHA-256 values: aarch64 macOS
+`6b9033e84a2dcff7c7a1dc22f8e9ff5dddd28e31ce66e51703df2858e5cc5c88`, x86_64
+macOS `5af1114848baa8643d542c7965d61eb582aab482d165f31135634f5b0c23d250`,
+aarch64 Linux `e545c4aef1e814c4d2e1d132a4323215f0eca03129831424c5fa671c7c67c487`,
+x86_64 Linux `cca80ad8a5db281d331122a76e13ff4c3bd4a376599f7372653acbfe160d585c`,
+x86_64 Windows
+`2b89272607e92b895a7306576dffe28b124da536499133d8106cd229555c1dc1`.
+Installed binary SHA-256 is
+`a727f18dabba7997d2da7a2f2646eed02c60ae67f9998498d7ad92237a045da1`. Curl and
+Homebrew both report 0.4.248 at `05ed3f97`, `brew test baton` passed, and the
+tap is at `78fc0eb`.
+
+The installed API harness matrix `harness-matrix-1797119141-50ea9cff` passed
+Codex at 1.4 seconds, Claude at 4.2 seconds, Grok at 5.3 seconds, OpenCode at
+2.9 seconds, and Antigravity at 2.0 seconds; Cursor remains blocked on its
+native login requirement. The installed real-TUI reply sync probe
+`harness-reply-sync-opencode-1797119209` passed all four adapter families:
+emit-to-screen was 97 ms for Codex, 107 ms for Claude, 151 ms for ACP, and 91 ms
+for OpenCode; spinner latency was 111 to 133 ms and tool emit-to-screen was 71
+to 126 ms. The installed 70-column slash sweep
+`slash-sweep-1797119167-13807` passed all 67 commands with zero missing and zero
+forbidden. Its provenance mismatch is expected because main already carried the
+test-only cancellation proof in PR 1421 while the installed binary is the
+immutable 0.4.248 release.
+
+The 38 ACP adapter tests passed. The new fake turn lists `term-1` after the
+prompt reply for 150 ms and only then clears it, while the cancel test returns a
+cancelled idle state with the terminal still listed and requires the adapter to
+emit the roster and `TurnInterrupted` without waiting. Format debt stayed at
+487 and Clippy debt at 55. The installed probes show no render or sync
+regression. The CI sub-minute target remains open; the full crate test compile
+is still the floor.
+
 ## 2026-12-12 v0.4.247 cleans submodules, retires a lost Antigravity child, and fixes the timing map
 
 Release `v0.4.247`, tag `63944d1f9b2b6180948cb748a279e8efc05b7b9e`, run

@@ -2169,6 +2169,7 @@ struct ThreadRunState {
     submit_pending: bool,
     queued_provider: Option<crate::types::ProviderKey>,
     streaming_text: String,
+    reasoning_text: String,
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
     background_tasks: Vec<BackgroundTask>,
@@ -6223,6 +6224,10 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             run.provider_finished = false;
             push_text_delta(&mut run.streaming_text, &text);
         }
+        TurnEvent::ReasoningDelta { text } => {
+            run.provider_finished = false;
+            push_text_delta(&mut run.reasoning_text, &text);
+        }
         TurnEvent::ToolStarted { id, tool, detail } => {
             run.provider_finished = false;
             track_tool_started(&mut run.tool_lines, id, tool, detail)
@@ -6248,14 +6253,16 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             set_terminal_text(&mut run.streaming_text, final_text);
             stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
+            run.reasoning_text.clear();
         }
         TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. } => {
             run.provider_finished = true;
             stop_running_tools(&mut run.tool_lines);
             run.live_subagents.clear();
             run.background_tasks.clear();
+            run.reasoning_text.clear();
         }
-        TurnEvent::Notice { .. } | TurnEvent::ReasoningDelta { .. } => {}
+        TurnEvent::Notice { .. } => {}
         _ => {}
     }
 }
@@ -37279,7 +37286,20 @@ fn draw_secondary_body(
             && run.tool_lines.is_empty()
             && run.streaming_text.is_empty()
         {
-            if let Some(provider) = run.queued_provider.clone() {
+            if !run.reasoning_text.is_empty() {
+                lines.push(Line::styled(
+                    "thinking",
+                    Style::default()
+                        .fg(COLORS.muted)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                for line in wrap_transcript_text(&run.reasoning_text, width) {
+                    lines.push(Line::styled(
+                        format!("  {line}"),
+                        Style::default().fg(COLORS.muted),
+                    ));
+                }
+            } else if let Some(provider) = run.queued_provider.clone() {
                 lines.push(Line::styled(
                     format!("○ Queued for {provider}"),
                     Style::default().fg(COLORS.muted),
@@ -38245,6 +38265,7 @@ impl TuiState {
             submit_pending: self.submit_pending,
             queued_provider: self.queued_provider.clone(),
             streaming_text: std::mem::take(&mut self.streaming_text),
+            reasoning_text: std::mem::take(&mut self.reasoning_text),
             tool_lines: std::mem::take(&mut self.tool_lines),
             live_subagents: std::mem::take(&mut self.live_subagents),
             background_tasks: std::mem::take(&mut self.background_tasks),
@@ -38256,6 +38277,7 @@ impl TuiState {
             || !run.streaming_text.is_empty()
             || !run.tool_lines.is_empty()
             || !run.live_subagents.is_empty()
+            || !run.reasoning_text.is_empty()
             || !run.background_tasks.is_empty()
         {
             self.background_runs.insert(self.thread.id.clone(), run);
@@ -38277,6 +38299,7 @@ impl TuiState {
                 self.submit_pending = run.submit_pending;
                 self.queued_provider = run.queued_provider;
                 self.streaming_text = run.streaming_text;
+                self.reasoning_text = run.reasoning_text;
                 self.tool_lines = run.tool_lines;
                 self.live_subagents = run.live_subagents;
                 self.background_tasks = run.background_tasks;
@@ -38287,6 +38310,7 @@ impl TuiState {
                 self.submit_pending = false;
                 self.queued_provider = None;
                 self.streaming_text.clear();
+                self.reasoning_text.clear();
                 self.tool_lines.clear();
                 self.live_subagents.clear();
                 self.background_tasks.clear();
@@ -44627,6 +44651,7 @@ mod tests {
                 submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
+                reasoning_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
                 background_tasks: Vec::new(),
@@ -68525,6 +68550,7 @@ exit 1
                 submit_pending: false,
                 queued_provider: None,
                 streaming_text: String::new(),
+                reasoning_text: String::new(),
                 tool_lines: Vec::new(),
                 live_subagents: Vec::new(),
                 background_tasks: Vec::new(),
@@ -70916,6 +70942,56 @@ exit 1
             .pane_layouts
             .values()
             .all(|layout| layout.secondary.is_none()));
+    }
+
+    #[test]
+    fn a_background_reasoning_delta_stays_in_its_tab_and_clears() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (mut state, first, second) = two_thread_state(home.path(), &store);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted {
+                thread_id: first.clone(),
+            },
+            &sender,
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('2'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.thread.id, second);
+
+        apply_turn_event_for_thread(
+            &mut state,
+            first.clone(),
+            TurnEvent::ReasoningDelta {
+                text: "checking the worker".into(),
+            },
+        );
+        assert_eq!(
+            state.background_runs.get(&first).unwrap().reasoning_text,
+            "checking the worker"
+        );
+        assert!(state.reasoning_text.is_empty());
+
+        apply_turn_event_for_thread(
+            &mut state,
+            first.clone(),
+            TurnEvent::TurnCompleted {
+                final_text: "done".into(),
+                usage: None,
+                native_session_id: None,
+                rollout_path: None,
+            },
+        );
+        let run = state.background_runs.get(&first).unwrap();
+        assert!(run.reasoning_text.is_empty());
+        assert_eq!(run.streaming_text, "done");
     }
 
     #[test]

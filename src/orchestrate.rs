@@ -161,6 +161,9 @@ struct CommandResult {
     /// The child was stopped because it produced no output for the quiet
     /// window. The caller decides whether to retry it.
     quiet: bool,
+    /// The child did not report an exit within the bounded wait after the
+    /// process group was killed. A caller must not retry blindly.
+    kill_unconfirmed: bool,
 }
 
 fn cancelled_exit_status() -> std::process::ExitStatus {
@@ -190,6 +193,25 @@ fn cancelled_before_start() -> CommandResult {
         stderr: Vec::new(),
         cancelled: true,
         quiet: false,
+        kill_unconfirmed: false,
+    }
+}
+
+/// A child in uninterruptible sleep can survive SIGKILL and never report an
+/// exit. Stop waiting after a short grace so the supervisor can return.
+fn wait_after_kill(
+    child: &mut std::process::Child,
+    grace: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return None,
+        }
     }
 }
 
@@ -257,7 +279,9 @@ fn run_command_cancellable(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let status = child.wait()?;
+    let exited = wait_after_kill(&mut child, Duration::from_secs(2));
+    let kill_unconfirmed = exited.is_none();
+    let status = exited.unwrap_or_else(cancelled_exit_status);
     if is_cancelled(cancel) {
         // A synchronous cancel can stop the group before the poll loop sees
         // the flag; the child's exit is still a cancellation.
@@ -266,19 +290,122 @@ fn run_command_cancellable(
     if let Some(cancel) = cancel {
         cancel.unregister(pgid);
     }
-    let stdout = stdout
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
-    let stderr = stderr
-        .map(|handle| handle.join().unwrap_or_default())
-        .unwrap_or_default();
+    let (stdout, stderr) = if exited.is_some() {
+        (
+            stdout
+                .map(|handle| handle.join().unwrap_or_default())
+                .unwrap_or_default(),
+            stderr
+                .map(|handle| handle.join().unwrap_or_default())
+                .unwrap_or_default(),
+        )
+    } else {
+        // A reader blocked on a pipe from a child that never exits must not
+        // hold the supervisor. Drop the handles instead of joining them.
+        (Vec::new(), Vec::new())
+    };
     Ok(CommandResult {
         status,
         stdout,
         stderr,
         cancelled,
         quiet: false,
+        kill_unconfirmed,
     })
+}
+
+#[cfg(unix)]
+fn read_stream_lines_polling<R: Read + std::os::unix::io::AsRawFd>(
+    mut stream: R,
+    stop: &AtomicBool,
+    on_line: &(dyn Fn(&str) + Sync),
+    last_activity: &Mutex<std::time::Instant>,
+) -> Vec<u8> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut buffer = Vec::new();
+    let mut pending = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
+        if ready < 0 {
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                buffer.extend_from_slice(&chunk[..count]);
+                pending.extend_from_slice(&chunk[..count]);
+                while let Some(position) = pending.iter().position(|byte| *byte == b'\n') {
+                    let line = pending.drain(..=position).collect::<Vec<_>>();
+                    if let Ok(text) = std::str::from_utf8(&line) {
+                        let text = text.trim_end_matches(['\r', '\n']);
+                        if !text.is_empty() {
+                            on_line(text);
+                            *last_activity.lock().unwrap() = std::time::Instant::now();
+                        }
+                    }
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    buffer
+}
+
+#[cfg(unix)]
+fn read_stream_bytes_polling<R: Read + std::os::unix::io::AsRawFd>(
+    mut stream: R,
+    stop: &AtomicBool,
+) -> Vec<u8> {
+    use std::os::unix::io::AsRawFd;
+    let fd = stream.as_raw_fd();
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
+        if ready < 0 {
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    buffer
 }
 
 /// The same supervision as `run_command_cancellable`, plus one callback per
@@ -314,37 +441,54 @@ fn run_command_cancellable_streaming(
     let stdout_stream = child.stdout.take();
     let stderr_stream = child.stderr.take();
     let last_activity = std::sync::Arc::new(Mutex::new(std::time::Instant::now()));
+    let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let stdout = stdout_stream.map(|stream| {
-            scope.spawn(|| {
-                let mut buffer = Vec::new();
-                let mut reader = std::io::BufReader::new(stream);
-                loop {
-                    let mut line = Vec::new();
-                    match reader.read_until(b'\n', &mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            buffer.extend_from_slice(&line);
-                            if let Ok(text) = std::str::from_utf8(&line) {
-                                let text = text.trim_end_matches(['\r', '\n']);
-                                if !text.is_empty() {
-                                    on_line(text);
-                                    *last_activity.lock().unwrap() = std::time::Instant::now();
+            #[cfg(unix)]
+            {
+                scope.spawn(|| read_stream_lines_polling(stream, &stop, on_line, &last_activity))
+            }
+            #[cfg(not(unix))]
+            {
+                scope.spawn(move || {
+                    let mut buffer = Vec::new();
+                    let mut reader = std::io::BufReader::new(stream);
+                    loop {
+                        let mut line = Vec::new();
+                        match reader.read_until(b'\n', &mut line) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                buffer.extend_from_slice(&line);
+                                if let Ok(text) = std::str::from_utf8(&line) {
+                                    let text = text.trim_end_matches(['\r', '\n']);
+                                    if !text.is_empty() {
+                                        on_line(text);
+                                        *last_activity.lock().unwrap() =
+                                            std::time::Instant::now();
+                                    }
                                 }
                             }
+                            Err(_) => break,
                         }
-                        Err(_) => break,
                     }
-                }
-                buffer
-            })
+                    buffer
+                })
+            }
         });
-        let stderr = stderr_stream.map(|mut stream| {
-            scope.spawn(move || {
-                let mut buffer = Vec::new();
-                let _ = stream.read_to_end(&mut buffer);
-                buffer
-            })
+        let stderr = stderr_stream.map(|stream| {
+            #[cfg(unix)]
+            {
+                scope.spawn(|| read_stream_bytes_polling(stream, &stop))
+            }
+            #[cfg(not(unix))]
+            {
+                scope.spawn(move || {
+                    let mut buffer = Vec::new();
+                    let mut stream = stream;
+                    let _ = stream.read_to_end(&mut buffer);
+                    buffer
+                })
+            }
         });
         let mut cancelled = false;
         let mut quiet = false;
@@ -384,7 +528,12 @@ fn run_command_cancellable_streaming(
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let status = child.wait()?;
+        let exited = wait_after_kill(&mut child, Duration::from_secs(2));
+        let kill_unconfirmed = exited.is_none();
+        if kill_unconfirmed {
+            stop.store(true, Ordering::Relaxed);
+        }
+        let status = exited.unwrap_or_else(cancelled_exit_status);
         if is_cancelled(cancel) {
             cancelled = true;
         }
@@ -403,6 +552,7 @@ fn run_command_cancellable_streaming(
             stderr,
             cancelled,
             quiet,
+            kill_unconfirmed,
         })
     })
 }
@@ -2840,7 +2990,7 @@ fn run_worker_inner(
         let command = build_worker_command(&prompt, thread_id.as_deref());
         let output = run_command_cancellable_streaming(command, cancel, &relay, quiet_after);
         match output {
-            Ok(result) if result.quiet && attempt == 0 => {
+            Ok(result) if result.quiet && attempt == 0 && !result.kill_unconfirmed => {
                 attempt = 1;
                 let seconds = quiet_after.map(|limit| limit.as_secs()).unwrap_or(0);
                 emit(
@@ -2864,6 +3014,8 @@ fn run_worker_inner(
             let ok = result.status.success() && parsed.phase.as_deref() == Some("completed");
             let error = if result.cancelled || ok {
                 None
+            } else if result.kill_unconfirmed {
+                Some("worker survived SIGKILL after the quiet window; stopped waiting".to_string())
             } else if result.quiet {
                 Some("worker produced no activity twice; stopped after one follow-up".to_string())
             } else {
@@ -6096,6 +6248,32 @@ printf worker > worker.txt"#,
 
     const WORKER_SUCCESS: &str =
         "printf '%s' '{\"thread_id\":\"t\",\"text\":\"done\",\"error\":null,\"phase\":\"completed\"}'";
+
+    #[test]
+    fn wait_after_kill_gives_up_on_a_running_child() {
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .spawn()
+            .unwrap();
+        assert!(wait_after_kill(&mut child, Duration::from_millis(50)).is_none());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_polling_reader_stops_when_the_supervisor_abandons_it() {
+        use std::os::unix::net::UnixStream;
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| read_stream_bytes_polling(reader, &stop));
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+            assert!(handle.join().unwrap().is_empty());
+        });
+    }
 
     #[cfg(unix)]
     #[test]

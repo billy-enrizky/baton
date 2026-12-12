@@ -4,6 +4,35 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.232 filters the skills picker in place
+
+`/skills <text>` only narrowed the list when the picker opened. The picker now
+has a filter mode: `/` starts or edits a filter, printable keys edit it,
+backspace widens it, Esc clears it, and Esc again closes the picker. Enter
+inserts the selected visible row. The `i`, `u`, `d`, `p`, and `x` actions keep
+their meanings while no filter is active; while a filter is active those
+letters are part of the query. The filter line shows the query with
+`backspace edit | esc clear`, and an empty result says `no skills match`. The
+remove confirmation returns to the filtered list on cancel. 2291 lib tests and
+21 skills tests; format debt 486 against 487; clippy debt 57 against 59. PR
+1354.
+
+Release `v0.4.232`, tag `868e2e8d34948dbf6e2b06b7084ed167cf7e155a`, run
+[48987260099](https://github.com/billy-enrizky/baton/actions/runs/48987260099)
+published in 8 minutes 36 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `c9af53e9dd6450172c83840b2f89f6ccbf6e9a5599682db32072980cba3fbb3c`,
+x86_64 macOS `c2e232bae901a30aa04c560d9b0c4b1c2bcfb19c4fcb0b02153e6088d5e42460`,
+aarch64 Linux `e478f2331c4c09e670e3b769e0459fee1b28edcbfa4da6f6f40bd1ceffe407a4`,
+x86_64 Linux `bb661b0be4e9ffc3913e0f88d0c9a0055188a7a71a82541010327a89d995077a`.
+Installed binary SHA-256 is
+`b589a08b2872872a379da068395aa42f0dbe653802b605674f61a37890f6e13e`. Curl and
+Homebrew both report 0.4.232 at `868e2e8d`, `brew test baton` passed, and the
+tap is at `2deebd6`. Installed probes: `/` filter
+`verify-baton-1797087294-49225`; argument filter
+`verify-baton-1797087338-50045`; 50-column empty result
+`verify-baton-1797087344-50233`; the 67-command slash sweep passed at 70
+columns (`slash-sweep-1797087357-50386`).
+
 ## 2026-12-12 v0.4.231 reads Claude plugin skills, honors disabled bypass, and filters skills
 
 An ACP provider that does not offer the acceptEdits (auto-accept edits) mode

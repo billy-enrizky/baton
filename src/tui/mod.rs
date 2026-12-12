@@ -25933,6 +25933,17 @@ fn fit_picker_row(line: Line<'static>, width: usize) -> Line<'static> {
     Line::styled(elide_middle(&text, width), style)
 }
 
+/// Pick the first header tier that fits. When none fits, elide the middle of
+/// the last tier so the narrowest terminal still sees how to close.
+fn fit_picker_header(tiers: &[&str], width: usize) -> String {
+    for tier in tiers {
+        if tier.chars().count() <= width {
+            return (*tier).to_string();
+        }
+    }
+    elide_middle(tiers.last().copied().unwrap_or_default(), width)
+}
+
 fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> {
     let resolved = resolve_config(&state.home, std::path::Path::new(&state.thread.cwd));
     let current_config = thread_provider_config(state, state.thread.current_provider);
@@ -25999,12 +26010,17 @@ fn switch_target_lines(state: &TuiState, selected: usize) -> Vec<Line<'static>> 
 }
 
 fn draw_switch_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "switch harness | a add | s registry | enter select | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
-    lines.extend(switch_target_lines(state, selected));
     let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "switch harness | a add | s registry | enter select | esc cancel",
+            "switch | a add | s registry | enter | esc",
+            "switch | a add | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    lines.extend(switch_target_lines(state, selected));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -26021,12 +26037,16 @@ fn draw_model_provider_picker(
     state: &TuiState,
     selected: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        "model | choose harness | enter next | esc cancel",
-        Style::default().fg(COLORS.muted),
-    )];
-    lines.extend(switch_target_lines(state, selected));
     let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "model | choose harness | enter next | esc cancel",
+            "model | harness | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    lines.extend(switch_target_lines(state, selected));
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -26647,13 +26667,21 @@ fn draw_roles_picker(
     selected: usize,
 ) {
     let selected_role = roles.get(selected);
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
-            roles.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let full = format!(
+        "roles ({}) | ↑↓ select | enter details | e edit prompt | h edit hooks | esc close",
+        roles.len()
+    );
+    let compact = format!(
+        "roles ({}) | ↑↓ enter | e prompt | h hooks | esc",
+        roles.len()
+    );
+    let minimal = format!("roles ({}) | ↑↓ enter | esc", roles.len());
+    let header = fit_picker_header(
+        &[full.as_str(), compact.as_str(), minimal.as_str()],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, role) in roles.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -26688,7 +26716,6 @@ fn draw_roles_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
-    let inner_width = area.width.saturating_sub(2) as usize;
     let lines: Vec<Line> = lines
         .into_iter()
         .map(|line| fit_picker_row(line, inner_width))
@@ -54903,6 +54930,27 @@ exit 1
             );
             assert!(text.contains(needle), "{label} missing {needle}: {text}");
         };
+        let check_narrow_header = |state: &mut TuiState, label: &str, width: u16, needle: &str| {
+            let text = buffer_lines(&render_state(state, width, 30)).join("\n");
+            let header = text
+                .lines()
+                .skip_while(|line| !line.starts_with('┌'))
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                header.contains(needle),
+                "{label} narrow header missing {needle}: {text}"
+            );
+            assert!(
+                !header.contains('…'),
+                "{label} narrow header clipped mid-word: {header}"
+            );
+            assert!(
+                header.contains("esc"),
+                "{label} narrow header hides the close key: {header}"
+            );
+        };
 
         state.overlay = Overlay::SwitchPicker { selected: 1 };
         check(
@@ -54910,6 +54958,10 @@ exit 1
             "switch",
             "switch harness | a add | s registry | enter select",
         );
+        check_narrow_header(&mut state, "switch", 50, "switch | a add");
+
+        state.overlay = Overlay::ModelProviderPicker { selected: 1 };
+        check_narrow_header(&mut state, "model harness", 46, "model | harness");
 
         state.overlay = Overlay::ProfileProviderPicker { selected: 1 };
         check(&mut state, "profiles", "profiles | 2/6");
@@ -54992,6 +55044,7 @@ exit 1
             ],
         };
         check(&mut state, "roles", "reviewer");
+        check_narrow_header(&mut state, "roles", 50, "roles (2) | ↑↓ enter");
 
         state.overlay = Overlay::ModePicker { selected: 1 };
         check(&mut state, "mode", "acceptEdits");
@@ -74409,8 +74462,8 @@ exit 1
             "long role rows and the config path are elided: {narrow}"
         );
         assert!(
-            narrow.contains("esc close"),
-            "the close hint survives the narrow header: {narrow}"
+            narrow.contains("roles (4) | ↑↓ enter | e prompt | h hooks | esc"),
+            "the compact header keeps every action at seventy columns: {narrow}"
         );
         assert!(
             narrow.contains("config file:") && narrow.contains("roles.json"),

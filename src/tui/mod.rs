@@ -36131,7 +36131,13 @@ fn draw_composer(
         let mut spans: Vec<Span> = Vec::new();
         if state.input.is_empty() {
             let placeholder = if state.thread.session_mode == SessionMode::Orchestrate {
-                "Ask anything; baton will split the work across harnesses"
+                if input_width >= 56 {
+                    "Ask anything; baton will split the work across harnesses"
+                } else if input_width >= 36 {
+                    "Ask anything; baton splits the work"
+                } else {
+                    "Ask anything..."
+                }
             } else {
                 "Ask anything..."
             };
@@ -70640,6 +70646,16 @@ exit 1
         let text = buffer_lines(&buffer).join("\n");
         assert!(text.contains("orchestrate"), "{text}");
         assert!(text.contains("baton will split the work"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("Ask anything; baton splits the work"),
+            "the placeholder uses its compact tier: {narrow}"
+        );
+        assert!(
+            !narrow.contains("across h\n"),
+            "the placeholder never clips mid-word: {narrow}"
+        );
 
         state.thread.session_mode = SessionMode::Single;
         let buffer = render_state(&state, 120, 30);

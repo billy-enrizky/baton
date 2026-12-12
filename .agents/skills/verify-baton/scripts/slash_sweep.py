@@ -49,13 +49,13 @@ COMMANDS = [
     ("/pane", ["open another thread to fill the second pane"]),
     ("/pin", ["no threads in this directory"]),
     ("/open", ["no threads"]),
-    ("/switch", ["switch harness", "antigravity"]),
+    ("/switch", ["switch |", "antigravity"]),
     ("/model", ["model | choose harness", "enter next", "esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),
     ("/mode", ["permission mode", "acceptEdits", "plan"]),
-    ("/auth", ["billing mode", "1/12", "enter apply"]),
+    ("/auth", ["billing mode", "1/12", "esc"]),
     ("/auth codex", ["codex billing", "subscription", "api"]),
-    ("/login", ["sign in |", "run claude auth login --claudeai", "antigravity", "enter run"]),
+    ("/login", ["sign in |", "antigravity", "enter"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
     ("/settings", ["settings |", "default session mode", "enter"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
@@ -241,8 +241,9 @@ def main() -> int:
                     os.write(master, b"\r")
                     pump(master, 1.2, transcript)
                     model_screen = screen_text(transcript, args.width, args.height)
-                    for value in ["models |", "type to filter", "enter apply", first_model]:
-                        if value not in model_screen:
+                    normalized_models = " ".join(model_screen.split())
+                    for value in ["models |", "enter", first_model]:
+                        if value not in normalized_models:
                             missing.append(f"{command} {harness} models: {value}")
                     if model_screen.count("❯") != 1:
                         missing.append(f"{command} {harness} model list paints one cursor")

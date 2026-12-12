@@ -23395,14 +23395,23 @@ fn draw_activity(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, view:
         .border_style(Style::default().fg(COLORS.accent));
     let inner = block.inner(area);
     let width = inner.width.saturating_sub(2) as usize;
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "activity | {} | {} turns | ↑↓ select | enter expand | y copy | d review | esc close",
-            state.thread.title,
-            view.rows.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "activity | {} | {} turns | ↑↓ select | enter expand | y copy | d review | esc close",
+                state.thread.title,
+                view.rows.len()
+            ),
+            &format!(
+                "activity | {} | {} turns | ↑↓ | enter | y | d | esc",
+                state.thread.title,
+                view.rows.len()
+            ),
+            &format!("activity | {} turns | ↑↓ | enter | esc", view.rows.len()),
+        ],
+        inner.width as usize,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     if view.expanded {
         if let Some(row) = view.rows.get(view.selected) {
             lines.push(Line::styled(
@@ -58608,6 +58617,15 @@ exit 1
         assert!(
             crate::activity::summary(&state.activity.as_ref().unwrap().rows[0])
                 .contains("1 tool call")
+        );
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("activity | 1 turns | ↑↓ | enter | esc"),
+            "the compact activity header keeps select, expand, and close: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no activity row paints past the border: {narrow}"
         );
         handle_key(
             &mut state,

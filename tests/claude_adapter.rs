@@ -29,6 +29,15 @@ async fn fake_claude_gated_streaming(
         json!({
             "type": "stream_event",
             "session_id": "claude-session-1",
+            "event": { "type": "content_block_delta", "delta": { "type": "thinking_delta", "thinking": "planning" } }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "stream_event",
+            "session_id": "claude-session-1",
             "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "streamed " } }
         }),
     )
@@ -119,6 +128,14 @@ async fn claude_adapter_streams_deltas_before_turn_completion() {
         }))
         .collect();
     assert_eq!(deltas, "streamed live");
+    let reasoning: String = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::ReasoningDelta { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasoning, "planning");
     let completed = events
         .iter()
         .find_map(|event| match event {

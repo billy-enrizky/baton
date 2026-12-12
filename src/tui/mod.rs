@@ -37979,7 +37979,7 @@ impl TuiState {
         let provider_name = self.thread.provider_key.to_string();
         let builtin = self.thread.provider_key.builtin();
         let key = format!(
-            "{}|{:?}|{}|{}|{}|{:?}|{}",
+            "{}|{:?}|{}|{}|{}|{:?}|{}|{}",
             self.thread.cwd,
             self.thread.session_mode,
             provider_name,
@@ -37987,6 +37987,7 @@ impl TuiState {
             self.thread.reasoning_effort.as_deref().unwrap_or(""),
             self.permission_mode,
             self.thread.title,
+            self.orchestration_pending,
         );
         if let Some((cached_key, lines)) = &*self.banner_cache.borrow() {
             if cached_key == &key {
@@ -38005,9 +38006,13 @@ impl TuiState {
         } else {
             self.thread.cwd.clone()
         };
-        let mode = match self.thread.session_mode {
-            SessionMode::Orchestrate => "orchestrate",
-            SessionMode::Single => "single",
+        let mode = if self.orchestration_pending {
+            "orchestrating"
+        } else {
+            match self.thread.session_mode {
+                SessionMode::Orchestrate => "orchestrate",
+                SessionMode::Single => "single",
+            }
         };
         let permission_mode =
             effective_permission_mode(self.permission_mode, provider_config.permission_mode);
@@ -72136,6 +72141,23 @@ exit 1
         assert!(text.contains("single"), "{text}");
         assert!(text.contains("codex") || text.contains("claude"), "{text}");
         assert!(text.contains("billing:"), "{text}");
+    }
+
+    #[test]
+    fn banner_names_an_active_orchestration_in_a_single_thread() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.session_mode = SessionMode::Single;
+        state.orchestration_pending = true;
+        let active = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(active.contains("   orchestrating |"), "{active}");
+        assert!(!active.contains("   single |"), "{active}");
+
+        state.orchestration_pending = false;
+        let idle = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(idle.contains("   single |"), "{idle}");
+        assert!(!idle.contains("   orchestrating |"), "{idle}");
     }
 
     #[test]

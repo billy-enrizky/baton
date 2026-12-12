@@ -4,6 +4,20 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 every slash command answers after a space
+
+The rule that every registered command must answer a trailing space with a
+choice or a usage line is now a Rust test,
+`every_slash_command_answers_after_a_space`. It iterates `SLASH_COMMANDS` and
+asserts each input has at least one suggestion or a `command_usage` line, with
+no PTY state. The 67-command rendered sweep now owns only the surface after
+Enter: it normalizes wrapped text for its required strings, resets the session
+mode after `/orchestrate`, and matches the compact 70-column headers for
+`/skills`, `/settings`, and `/multi`. The installed 0.4.223 sweep passed with
+67 commands, 0 missing, and 0 forbidden, evidence
+`slash-sweep-1797071253-11541`. 951 TUI tests; format debt 486 against 487;
+clippy debt 57 against 59.
+
 ## 2026-12-12 v0.4.223 leads a usage hint with its action
 
 A free-form command hint put the syntax first and the keys last, so at 50

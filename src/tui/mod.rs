@@ -32626,15 +32626,23 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     } else {
         filtered.len().to_string()
     };
-    let action = match (attach, filter.is_empty()) {
-        (true, true) => "enter attach | ctrl+p preview | ctrl+o open | esc close",
-        (true, false) => {
-            "enter attach | ctrl+p preview | ctrl+o open | esc clear | esc again close"
-        }
-        (false, true) => "enter insert | ctrl+p preview | ctrl+o open | esc close",
-        (false, false) => {
-            "enter insert | ctrl+p preview | ctrl+o open | esc clear | esc again close"
-        }
+    let (action, compact_action) = match (attach, filter.is_empty()) {
+        (true, true) => (
+            "enter attach | ctrl+p preview | ctrl+o open | esc close",
+            "enter attach | ctrl+p | ctrl+o | esc",
+        ),
+        (true, false) => (
+            "enter attach | ctrl+p preview | ctrl+o open | esc clear | esc again close",
+            "enter attach | ctrl+p | ctrl+o | esc clear",
+        ),
+        (false, true) => (
+            "enter insert | ctrl+p preview | ctrl+o open | esc close",
+            "enter insert | ctrl+p | ctrl+o | esc",
+        ),
+        (false, false) => (
+            "enter insert | ctrl+p preview | ctrl+o open | esc clear | esc again close",
+            "enter insert | ctrl+p | ctrl+o | esc clear",
+        ),
     };
     let line_label = line
         .map(|line| format!(" | line {line}"))
@@ -32656,6 +32664,7 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
     let heading_style = Style::default().fg(COLORS.muted);
     // The split picker gives the list half the width, so the action keys move
     // to their own row instead of being clipped at the preview divider.
+    let action = fit_picker_header(&[action, compact_action], list_width as usize);
     let mut lines: Vec<Line> = if heading_with_action.width() <= list_width as usize {
         vec![Line::styled(heading_with_action, heading_style)]
     } else {
@@ -32706,10 +32715,16 @@ fn draw_files_picker(frame: &mut ratatui::Frame, area: Rect, view: FilesPickerVi
         format!("inventory capped at 20,001 | rerun {rerun} to search the full tree")
     } else if filter.is_empty() {
         "type to filter | esc close".to_string()
-    } else {
+    } else if list_width as usize >= 52 {
         "type to narrow | backspace edits | esc clear | esc again close".to_string()
+    } else {
+        "type to narrow | esc clear | esc close".to_string()
     };
     lines.push(Line::styled(hint, Style::default().fg(COLORS.muted)));
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, list_width as usize))
+        .collect();
     frame.render_widget(block, area);
     let (list_area, preview_area) = if show_preview {
         (
@@ -55539,6 +55554,16 @@ exit 1
 
         let narrow = buffer_lines(&render_state(&state, 70, 24)).join("\n");
         assert!(!narrow.contains(second_marker), "{narrow}");
+
+        let fifty = buffer_lines(&render_state(&state, 50, 24)).join("\n");
+        assert!(
+            fifty.contains("enter insert | ctrl+p | ctrl+o | esc"),
+            "the compact file actions keep insert, preview, open, and close: {fifty}"
+        );
+        assert!(
+            fifty.lines().all(|line| line.chars().count() <= 50),
+            "no file row paints past the border: {fifty}"
+        );
     }
 
     fn files_project(files: &[(&str, &str)]) -> tempfile::TempDir {

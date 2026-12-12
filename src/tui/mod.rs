@@ -35471,17 +35471,27 @@ fn draw_question(
             ));
         }
     }
-    let footer = if question.custom.is_some() {
-        "type an answer | enter submit | esc back"
+    let (footer, compact) = if question.custom.is_some() {
+        (
+            "type an answer | enter submit | esc back",
+            "type an answer | enter | esc",
+        )
     } else if prompt.multi_select && prompt.allow_custom {
-        "space toggle | enter submit | esc type an answer"
+        (
+            "space toggle | enter submit | esc type an answer",
+            "space toggle | enter | esc custom",
+        )
     } else if prompt.multi_select {
-        "space toggle | enter submit"
+        ("space toggle | enter submit", "space toggle | enter")
     } else if prompt.allow_custom {
-        "up/down select | enter answer | esc type an answer"
+        (
+            "up/down select | enter answer | esc type an answer",
+            "up/down | enter | esc custom",
+        )
     } else {
-        "up/down select | enter answer"
+        ("up/down select | enter answer", "up/down | enter")
     };
+    let footer = fit_picker_header(&[footer, compact], width);
     lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -42318,6 +42328,12 @@ mod tests {
         assert!(screen.contains("Strict"), "{screen}");
         assert!(screen.contains("Flexible"), "{screen}");
         assert!(screen.contains("Other (type an answer)"), "{screen}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("up/down | enter | esc custom"),
+            "the compact question footer keeps select, answer, and custom: {narrow}"
+        );
     }
 
     #[test]

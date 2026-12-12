@@ -4478,6 +4478,30 @@ fn store_search_ranks_title_matches_above_newer_message_hits() {
 }
 
 #[test]
+fn store_search_returns_a_title_only_thread_without_messages() {
+    let store = BatonStore::memory().unwrap();
+    let thread = store
+        .create_thread(NewThread {
+            title: "login redesign".into(),
+            cwd: "/tmp/one".into(),
+            provider_key: None,
+            current_provider: ProviderId::Codex,
+            current_model: None,
+        })
+        .unwrap();
+
+    for cwd in [Some("/tmp/one"), None] {
+        let results = store.search_messages(cwd, "login", 20).unwrap();
+        assert_eq!(results.len(), 1, "one title-only hit");
+        assert_eq!(results[0].thread_id, thread.id);
+        assert_eq!(results[0].message_id, 0);
+        assert_eq!(results[0].role, "thread");
+        assert_eq!(results[0].text, "");
+        assert!(results[0].created_at.starts_with("20"));
+    }
+}
+
+#[test]
 fn store_review_notes_track_sent_state_and_rewind() {
     let store = BatonStore::memory().unwrap();
     let thread = store

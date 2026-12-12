@@ -153,7 +153,7 @@ The background turn probe starts a fake Codex turn that streams `alpha `, waits,
 - `secondary_pane_renders_the_other_transcript`
 - `tabs_probe.py`
 - `background_turn_probe.py`
-- `orchestrate_worker_probe.py --fake-codex`: Tab across the orchestrator and all three workers stayed at or under 15 ms against a 100 ms budget, and Shift+Tab and Alt+number matched. `report_tab_probe.py`: Tab out of the settled report in 112 ms and Shift+Tab back in 60 ms against a 250 ms budget.
+- `orchestrate_worker_probe.py --fake-codex`: Tab across the orchestrator and all three workers stayed at or under 15 ms against a 100 ms budget, and Shift+Tab and Alt+number matched. Every switch is proved by the unique banner title row, not the `opened` notice, because a notice stays in scrollback and can satisfy a later check without a switch. The live panel row click runs before the tab cycles, so a fast real worker cannot settle and remove the row first. `report_tab_probe.py`: Tab out of the settled report in 112 ms and Shift+Tab back in 60 ms against a 250 ms budget.
 - `pane_probe.py`
 - `pane-focus-state-machine` gate
 

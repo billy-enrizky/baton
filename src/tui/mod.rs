@@ -27220,21 +27220,36 @@ fn draw_skills_picker(
     } else {
         String::new()
     };
+    let inner_width = area.width.saturating_sub(2) as usize;
     let long_footer = format!(
         "skills ({}){position} | ↑↓ | enter insert | i install | u update | d remove | p publish | x off/on | esc close",
         skills.len()
     );
-    let footer = if long_footer.chars().count() <= area.width as usize {
-        long_footer
-    } else {
-        format!(
-            "skills {}/{} | ↑↓ | enter | i install | u update | d remove | p publish | x off/on | esc",
-            selected + 1,
-            skills.len()
-        )
-    };
+    let medium_footer = format!(
+        "skills {}/{} | ↑↓ | enter | i install | u update | d remove | p publish | x off/on | esc",
+        selected + 1,
+        skills.len()
+    );
+    let compact_footer = format!(
+        "skills {}/{} | ↑↓ | enter | i install | u update",
+        selected + 1,
+        skills.len()
+    );
+    let minimal_footer = format!(
+        "skills {}/{} | ↑↓ | enter | esc",
+        selected + 1,
+        skills.len()
+    );
+    let footer = fit_picker_header(
+        &[
+            long_footer.as_str(),
+            medium_footer.as_str(),
+            compact_footer.as_str(),
+            minimal_footer.as_str(),
+        ],
+        inner_width,
+    );
     let mut lines: Vec<Line> = vec![Line::styled(footer, Style::default().fg(COLORS.muted))];
-    let description_budget = (area.width as usize).saturating_sub(46).clamp(8, 80);
     let mut current_source = "";
     for (index, skill) in skills.iter().enumerate().skip(start).take(visible) {
         // A window that starts inside a group still names its source, so the
@@ -27263,19 +27278,25 @@ fn draw_skills_picker(
         let name = skill_label(&skill.name, 32);
         let source = skill_label(&skill.source, 16);
         let location = if skill.project { "project" } else { "global" };
+        let off = if skill.disabled { " | off" } else { "" };
+        let prefix = format!("{cursor} {name} ({source} | {location}){off}");
+        let description_budget = inner_width
+            .saturating_sub(prefix.chars().count() + 4)
+            .min(80);
         let description = skill
             .description
             .as_deref()
+            .filter(|_| description_budget >= 8)
             .map(|description| skill_label(description, description_budget))
             .filter(|description| !description.is_empty())
             .map(|description| format!(" | {description}"))
             .unwrap_or_default();
-        let off = if skill.disabled { " | off" } else { "" };
-        lines.push(Line::styled(
-            format!("{cursor} {name} ({source} | {location}){off}{description}"),
-            style,
-        ));
+        lines.push(Line::styled(format!("{prefix}{description}"), style));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -45780,6 +45801,20 @@ mod tests {
             1
         );
         assert!(text.contains('…'), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("skills 1/3 | ↑↓ | enter | i install | u update"),
+            "the compact header keeps the install and update keys: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no skill row paints past the border: {narrow}"
+        );
+        assert!(
+            narrow.contains("(codex | global) | Review the current …"),
+            "the description uses the width left after the name: {narrow}"
+        );
     }
 
     #[test]

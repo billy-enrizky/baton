@@ -329,6 +329,93 @@ pub fn save_mcp_registry(home: &Path, registry: &BatonMcpRegistry) -> Result<()>
     result
 }
 
+/// The key Claude uses for a trusted folder: an absolute normalized path,
+/// with forward slashes on Windows.
+fn claude_trust_key(cwd: &Path) -> String {
+    let absolute = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let rendered = absolute.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        rendered.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        rendered
+    }
+}
+
+/// Marks a Claude worktree root as trusted in the global config. Returns
+/// false when the entry already exists. A missing config is created; a
+/// malformed config is refused and left untouched.
+pub fn trust_claude_workspace(cwd: &Path) -> Result<bool> {
+    trust_claude_workspace_at(&claude_global_state_path(), cwd)
+}
+
+fn trust_claude_workspace_at(config_path: &Path, cwd: &Path) -> Result<bool> {
+    let mut config = match std::fs::read_to_string(config_path) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .with_context(|| format!("{} is not valid JSON", config_path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Value::Object(Default::default())
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", config_path.display()))
+        }
+    };
+    let Some(object) = config.as_object_mut() else {
+        bail!("{} is not a JSON object", config_path.display());
+    };
+    let projects = object
+        .entry("projects".to_string())
+        .or_insert_with(|| Value::Object(Default::default()));
+    let Some(projects) = projects.as_object_mut() else {
+        bail!("{} projects is not a JSON object", config_path.display());
+    };
+    let key = claude_trust_key(cwd);
+    let entry = projects
+        .entry(key)
+        .or_insert_with(|| Value::Object(Default::default()));
+    let Some(entry) = entry.as_object_mut() else {
+        bail!("{} trust entry is not a JSON object", config_path.display());
+    };
+    if entry.get("hasTrustDialogAccepted").and_then(Value::as_bool) == Some(true) {
+        return Ok(false);
+    }
+    entry.insert("hasTrustDialogAccepted".to_string(), Value::Bool(true));
+    write_json_mode_0600(config_path, &config)?;
+    Ok(true)
+}
+
+fn write_json_mode_0600(path: &Path, value: &Value) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&temp)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        handle.write_all(format!("{}\n", serde_json::to_string_pretty(value)?).as_bytes())?;
+        handle.sync_all()?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 fn claude_global_state_path() -> PathBuf {
     claude_state_path(std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref())
 }
@@ -1467,6 +1554,40 @@ mod tests {
             claude_state_path(None),
             dirs::home_dir().unwrap().join(".claude.json")
         );
+    }
+
+    #[test]
+    fn claude_workspace_trust_is_added_preserved_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        let cwd = dir.path().join("worktrees/project/run");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"theme":"dark","projects":{"keep":{"hasTrustDialogAccepted":false}}}"#,
+        )
+        .unwrap();
+
+        assert!(trust_claude_workspace_at(&config, &cwd).unwrap());
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let key = claude_trust_key(&cwd);
+        assert_eq!(value["theme"], "dark");
+        assert_eq!(value["projects"]["keep"]["hasTrustDialogAccepted"], false);
+        assert_eq!(value["projects"][&key]["hasTrustDialogAccepted"], true);
+        assert!(!trust_claude_workspace_at(&config, &cwd).unwrap());
+    }
+
+    #[test]
+    fn claude_workspace_trust_refuses_a_malformed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".claude.json");
+        let cwd = dir.path().join("worktrees/project/run");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(&config, "{not json").unwrap();
+
+        assert!(trust_claude_workspace_at(&config, &cwd).is_err());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "{not json");
     }
 
     #[test]

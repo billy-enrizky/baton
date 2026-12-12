@@ -26822,6 +26822,7 @@ fn picker_window(len: usize, selected: usize, max_visible: usize) -> (usize, usi
 }
 
 fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], selected: usize) {
+    let inner_width = area.width.saturating_sub(2) as usize;
     let mut lines: Vec<Line> = vec![Line::styled(
         format!(
             "orchestration runs ({}) | enter opens | esc close",
@@ -26839,7 +26840,10 @@ fn draw_run_picker(frame: &mut ratatui::Frame, area: Rect, runs: &[RunChoice], s
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(format!("{cursor} {}", run.label), style));
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {}", run.label), style),
+            inner_width,
+        ));
     }
     let block = Block::default()
         .borders(Borders::ALL)
@@ -26853,13 +26857,18 @@ fn draw_worker_picker(
     choices: &[WorkerChoice],
     selected: usize,
 ) {
-    let mut lines: Vec<Line> = vec![Line::styled(
-        format!(
-            "workers ({}) | enter opens the harness thread | esc close",
-            choices.len()
-        ),
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "workers ({}) | enter opens the harness thread | esc close",
+                choices.len()
+            ),
+            &format!("workers ({}) | enter | esc", choices.len()),
+        ],
+        inner_width,
+    );
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     let (start, visible) = picker_window(choices.len(), selected, 8);
     for (index, choice) in choices.iter().enumerate().skip(start).take(visible) {
         let style = if index == selected {
@@ -26880,12 +26889,15 @@ fn draw_worker_picker(
         } else {
             format!("{}/{}", choice.provider, choice.model)
         };
-        lines.push(Line::styled(
-            format!(
-                "{cursor} {} [{}] {} | {}{thread}",
-                choice.index, choice.status, choice.title, model
+        lines.push(fit_picker_row(
+            Line::styled(
+                format!(
+                    "{cursor} {} [{}] {} | {}{thread}",
+                    choice.index, choice.status, choice.title, model
+                ),
+                style,
             ),
-            style,
+            inner_width,
         ));
     }
     let block = Block::default()
@@ -74466,6 +74478,30 @@ exit 1
         assert!(text.contains("needs_review"), "{text}");
         assert!(text.contains("review: request_changes"), "{text}");
         assert!(text.contains("The error path is untested."), "{text}");
+    }
+
+    #[test]
+    fn run_picker_rows_fit_fifty_columns() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::RunPicker {
+            selected: 0,
+            runs: vec![RunChoice {
+                id: "d793752b".into(),
+                label: "d793752b  needs_input             dispatch probe with a long goal".into(),
+            }],
+        };
+        let text = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(text.contains("h probe with a long goal"), "{text}");
+        assert!(
+            !text.contains("dispatch pro\n"),
+            "the goal never clips its last word: {text}"
+        );
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 50),
+            "no run row paints past the border: {text}"
+        );
     }
 
     #[test]

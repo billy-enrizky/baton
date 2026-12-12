@@ -4,6 +4,45 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.244 keeps slash choices, refuses Claude resets, and finds CJK mentions
+
+Three small fixes. A leading space before a slash command now keeps the
+suggestion list open, so ` /mod` offers `/model`. A bare `/clear`, `/reset`, or
+`/new` sent to Claude through `baton exec` or MCP is refused before the turn is
+persisted and again after skill dispatch, because those commands switch the
+native session id mid-stream; a normal sentence that mentions `/clear` still
+starts. A file mention now opens after CJK text or full-width punctuation, so
+`看看@ma` offers `main.rs`, while an address such as `a@b` stays literal. PRs
+1398, 1399, and 1401; the Unicode helper kept format debt at the 487 baseline.
+
+Release `v0.4.244`, tag `acf83c0d5bf26622f16b5edb4dc20cda59633dac`, run
+[49028186921](https://github.com/billy-enrizky/baton/actions/runs/49028186921)
+completed in 8 minutes 26 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS
+`c1838fd8bfa9f6b357ecf029ace92e3cbbb9f1ba2b57da2808623c6584f3c33a`, x86_64
+macOS `978c96c247d50813c4baca61eca5bc6a3a02d7ea77bf3cace29042b7033bb178`,
+aarch64 Linux `eac11b81b453f00da46b5bd57f7b74f02c9a9c73516dd0673e1d8560f6f87794`,
+x86_64 Linux `88200d93b14e874029d371cf759e69e90e8df2faa58b92c8bc8fa8fb7b8405a0`,
+x86_64 Windows
+`00a9ecd7a15553c35fc2cfd1e3385996b93337ba0136a887a08f1c9161e76424`.
+Installed binary SHA-256 is
+`0f14df94d0434c0a47eed933db2f27b1f8ceecb9f0ae2e917a5bb77fcfad09fd`. Curl and
+Homebrew both report 0.4.244 at `acf83c0d`, `brew test baton` passed, and the
+tap is at `a216df7`.
+
+Installed probes: `installed-ux-1797111300-7657` typed `看看@ma` in a repository
+with `main.rs` and then ` /mod`, and both picks appeared; the Claude reset CLI
+exited 1 with `turn rejected: Claude /clear resets the native session...`; the
+70-column slash sweep `slash-sweep-1797111280-7412` passed all 67 commands with
+zero missing, zero forbidden, and a provenance match.
+
+CI run [49027958076](https://github.com/billy-enrizky/baton/actions/runs/49027958076)
+completed in 1 minute 21 seconds. Build was 44 seconds, Check 54 seconds,
+integration-1 45 seconds, integration-2 43 seconds, lib-1 1 minute 6 seconds,
+lib-2 1 minute 3 seconds, lib-3 56 seconds, and lib-4 1 minute 5 seconds. One
+earlier run on PR 1401 was cancelled while a Check runner was stuck; the clean
+run above is the acceptance sample. The sub-minute median is still not claimed.
+
 ## 2026-12-12 v0.4.243 names an active orchestration in the banner
 
 A one-off `/orchestrate` run in a single-mode thread kept the banner label

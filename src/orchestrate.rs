@@ -450,6 +450,7 @@ fn run_command_cancellable_streaming(
             }
             #[cfg(not(unix))]
             {
+                let last_activity = last_activity.clone();
                 scope.spawn(move || {
                     let mut buffer = Vec::new();
                     let mut reader = std::io::BufReader::new(stream);

@@ -1374,6 +1374,29 @@ fn handle_session_update(
                 }
             }
         }
+        "session_info_update" => {
+            let Some(goal) = update
+                .get("_meta")
+                .and_then(|meta| meta.get("opencode/goal"))
+            else {
+                return;
+            };
+            let reported = if goal.is_null() {
+                Some((None, false))
+            } else {
+                goal.get("objective")
+                    .and_then(Value::as_str)
+                    .filter(|objective| !objective.trim().is_empty())
+                    .map(|objective| {
+                        let paused =
+                            goal.get("status").and_then(Value::as_str) == Some("paused");
+                        (Some(objective.to_string()), paused)
+                    })
+            };
+            if let Some((goal, paused)) = reported {
+                let _ = emit.send(TurnEvent::ThreadGoal { goal, paused });
+            }
+        }
         "usage_update" => {
             if let Some(used) = update
                 .get("used")
@@ -2125,30 +2148,6 @@ impl BatonAdapter for AcpAdapter {
                             );
                         }
                         reply_open = false;
-                    }
-                    if variant == "session_info_update" {
-                        if let Some(goal) = update
-                            .get("_meta")
-                            .and_then(|meta| meta.get("opencode/goal"))
-                        {
-                            let reported = if goal.is_null() {
-                                Some((None, false))
-                            } else {
-                                goal.get("objective")
-                                    .and_then(Value::as_str)
-                                    .filter(|objective| !objective.trim().is_empty())
-                                    .map(|objective| {
-                                        let paused = goal
-                                            .get("status")
-                                            .and_then(Value::as_str)
-                                            == Some("paused");
-                                        (Some(objective.to_string()), paused)
-                                    })
-                            };
-                            if let Some((goal, paused)) = reported {
-                                let _ = emit.send(TurnEvent::ThreadGoal { goal, paused });
-                            }
-                        }
                     }
                     if variant == "current_mode_update" {
                         remember_mode(

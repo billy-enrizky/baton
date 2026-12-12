@@ -26660,6 +26660,11 @@ fn draw_roles_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29831,6 +29836,11 @@ fn draw_login_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             style,
         ));
     }
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -29868,6 +29878,11 @@ fn draw_logout_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize) {
             style,
         ));
     }
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -74282,6 +74297,20 @@ exit 1
             "{screen}"
         );
         assert!(screen.contains("enter details"), "{screen}");
+
+        let narrow = buffer_lines(&render_state(&state, 70, 34)).join("\n");
+        assert!(
+            narrow.contains('…'),
+            "long role rows and the config path are elided: {narrow}"
+        );
+        assert!(
+            narrow.contains("esc close"),
+            "the close hint survives the narrow header: {narrow}"
+        );
+        assert!(
+            narrow.contains("config file:") && narrow.contains("roles.json"),
+            "the config path keeps its head and tail: {narrow}"
+        );
 
         handle_key(
             &mut state,

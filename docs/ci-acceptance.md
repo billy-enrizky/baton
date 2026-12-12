@@ -4,6 +4,34 @@ Status of record: 2026-12-11. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.235 reads managed policy and shows live reasoning
+
+The Claude bypass fallback read the global, project, and local settings but
+not the platform managed policy file. `claude_bypass_disabled` now includes
+the macOS, Linux, or Windows managed settings path, and a managed disable wins
+like any other layer; a missing or malformed file is ignored. Codex streams
+reasoning summary and text deltas that Baton dropped, so the adapter now emits
+`TurnEvent::ReasoningDelta`, the TUI renders a dim `thinking` block above the
+streaming answer, and the block clears when the turn completes, fails, or is
+interrupted so the stored transcript stays answer-only. The exec stream
+serializes it as `{"type":"reasoning_delta","text":...}`. 2293 lib, 13 codex
+adapter, and 9 harness_config tests; format debt 486 against 487; clippy debt
+57 against 59. PRs 1363 and 1365.
+
+Release `v0.4.235`, tag `16662a435641db850d02f435f70e6e161a90f70c`, run
+[48994992682](https://github.com/billy-enrizky/baton/actions/runs/48994992682)
+published in 8 minutes 53 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS `6e5412acabe5141247fc2dd117f82e00bb99bd43a12f0d56e8b4b3ff19b33e8f`,
+x86_64 macOS `c1e2529f277aa15f3bed3515c0d251dddafd6271e5e8322809fcdcc359f6df8d`,
+aarch64 Linux `f316f366a6937205b7a8dc5eeba3b0c72c587594aaca5f8323ece02bc74cd82a`,
+x86_64 Linux `61411b2450830ea2cde661932a846309f48cdffb775c9f794727028aa33dfc4d`.
+Installed binary SHA-256 is
+`f405a47bcbf225d6c86134a01a40bc71dd37524fdcc4a51d7109e90ff46b7d36`. Curl and
+Homebrew both report 0.4.235 at `16662a43`, `brew test baton` passed, and the
+tap is at `fc90a7e`. The installed fake app-server probe showed the `thinking`
+block and its text while the turn ran and the final answer
+(`verify-baton-1797091950-18095`).
+
 ## 2026-12-12 v0.4.234 shows a Codex compaction row
 
 Codex reports a `contextCompaction` turn item during native auto-compaction

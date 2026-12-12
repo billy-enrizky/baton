@@ -27983,10 +27983,15 @@ fn draw_git_picker(
         ),
         ("Cancel".to_string(), "esc".to_string()),
     ];
-    let mut lines = vec![Line::styled(
-        "Git | whole repository | ↑↓ select | enter | esc close",
-        Style::default().fg(COLORS.muted),
-    )];
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let header = fit_picker_header(
+        &[
+            "Git | whole repository | ↑↓ select | enter | esc close",
+            "Git | whole repository | ↑↓ | enter | esc",
+        ],
+        inner_width,
+    );
+    let mut lines = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for (index, (label, detail)) in rows.iter().enumerate() {
         let style = if index == selected {
             Style::default()
@@ -27998,7 +28003,10 @@ fn draw_git_picker(
         let cursor = if index == selected { "❯" } else { " " };
         let label = git_line(label);
         let detail = git_line(detail);
-        lines.push(Line::styled(format!("{cursor} {label}  {detail}"), style));
+        lines.push(fit_picker_row(
+            Line::styled(format!("{cursor} {label}  {detail}"), style),
+            inner_width,
+        ));
     }
     if let Some(reason) = blocked {
         lines.push(Line::styled(
@@ -28018,6 +28026,10 @@ fn draw_git_picker(
             Style::default().fg(COLORS.warning),
         ));
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -28040,15 +28052,21 @@ fn draw_git_status(
         ),
         None => "no upstream".to_string(),
     };
-    let mut lines = vec![
-        Line::styled(
-            format!(
-                "Git status | {} | {} changed | ↑↓ scroll | esc close",
-                git_line(&status.branch),
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let branch = git_line(&status.branch);
+    let header = fit_picker_header(
+        &[
+            &format!(
+                "Git status | {branch} | {} changed | ↑↓ scroll | esc close",
                 changes.len()
             ),
-            Style::default().fg(COLORS.muted),
-        ),
+            &format!("Git status | {branch} | {} changed | esc", changes.len()),
+            &format!("Git status | {} changed | esc", changes.len()),
+        ],
+        inner_width,
+    );
+    let mut lines = vec![
+        Line::styled(header, Style::default().fg(COLORS.muted)),
         Line::styled(upstream, Style::default().fg(COLORS.secondary)),
     ];
     if let Some(operation) = status.operation.as_deref() {
@@ -28086,6 +28104,10 @@ fn draw_git_status(
             ));
         }
     }
+    let lines: Vec<Line> = lines
+        .into_iter()
+        .map(|line| fit_picker_row(line, inner_width))
+        .collect();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -62698,6 +62720,16 @@ exit 1
         assert!(text.contains("Commit staged changes"), "{text}");
         assert!(text.contains("Push current branch"), "{text}");
         assert!(text.contains("nothing staged"), "{text}");
+
+        let narrow = buffer_lines(&render_state(&state, 50, 30)).join("\n");
+        assert!(
+            narrow.contains("Git | whole repository | ↑↓ | enter | esc"),
+            "the compact git header keeps select, open, and close: {narrow}"
+        );
+        assert!(
+            narrow.lines().all(|line| line.chars().count() <= 50),
+            "no git row paints past the border: {narrow}"
+        );
 
         handle_key(
             &mut state,

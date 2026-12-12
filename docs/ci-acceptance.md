@@ -4,6 +4,49 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.243 names an active orchestration in the banner
+
+A one-off `/orchestrate` run in a single-mode thread kept the banner label
+`single` while the coordinator and workers were running. The banner now reads
+`orchestrating` while `orchestration_pending` is true and returns to `single`
+or `orchestrate` when the run settles; the banner cache key includes the pending
+flag, so the label cannot stay stale. Six banner tests passed, including the
+new cache-invalidation test. The real TUI probe passed coordinator, banner
+orchestrating, planner attempt, and plan outcome checks. PR 1395. Three probe
+fixes also landed: the `/auth` API probe runs on system Python 3.9, the
+orchestration progress probe accepts the settled report, and the worker probe
+matches a truncated long title. PR 1394.
+
+Release `v0.4.243`, tag `bb03a3faca08f04babd4049aa1ebe752eefa7a57`, run
+[49022196301](https://github.com/billy-enrizky/baton/actions/runs/49022196301)
+completed in 8 minutes 20 seconds and is immutable. Archive SHA-256 values:
+aarch64 macOS
+`2227d5fe2d9de42693f086fd97e56cc52f0a508962ad8abbc149e94f53d915bb`, x86_64
+macOS `f790b1f64d2458626f7e3e8fea6c5d45600f97161a267052de90cb3539616d42`,
+aarch64 Linux `e4c0948d2b3bd45e38a2281a02b206c789decdd398766b5275d32aadf6afd3b8`,
+x86_64 Linux `d5ceddfbb06d5cc6d890a242cc869ba58f6e2406347080741ee78854b3cc3639`,
+x86_64 Windows
+`ad2a68f1278f63a281d57a09479f7480c4a033245c6a3b881032126e5731d6cb`.
+Installed binary SHA-256 is
+`ef6ca0a43666d0d91eff251ebfac47b9b47b9dd88bcbf7aa3cd642356c6a4fb7`. Curl and
+Homebrew both report 0.4.243 at `bb03a3fa`, `brew test baton` passed, and the
+tap is at `bc4be57`.
+
+The installed banner probe `orchestrate-progress-1797107733` passed all four
+checks. The installed slash sweep `slash-sweep-1797107747-63358` passed all 67
+commands at 70 columns with zero missing, zero forbidden, and a provenance
+match. A 50-column sweep on 0.4.242 also passed all 67 commands
+(`slash-sweep-1797107184-51442`). Installed 0.4.243 bench measured config 0.0 ms,
+store 0.5 ms, reap 0.0 ms, hydrate 0.0 ms, per-run total 0.5 ms, and process
+11.7 ms. `baton doctor` reported six providers, no warnings, and no tracked
+processes.
+
+CI run [49022009207](https://github.com/billy-enrizky/baton/actions/runs/49022009207)
+completed in 1 minute 21 seconds. Build was 41 seconds, Check 44 seconds,
+integration-1 46 seconds, lib-1 54 seconds, lib-2 60 seconds, lib-3 58 seconds,
+and lib-4 1 minute 5 seconds. The full crate compile remains the floor, so the
+sub-minute median is not claimed.
+
 ## 2026-12-12 v0.4.242 gives a silent worker one bounded follow-up
 
 A worker that produces no tool, message, or text event for 180 seconds is

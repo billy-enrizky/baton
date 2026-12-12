@@ -183,8 +183,9 @@ def banner_title_needle(title: str) -> str:
 
 def thread_title_needle(title: str) -> str:
     """The banner title row is unique per thread and cannot be satisfied by a
-    stale notice left in scrollback."""
-    return f"\n   {title}\n"
+    stale notice left in scrollback. A long title is truncated in the banner,
+    so match a prefix that fits every supported width."""
+    return f"\n   {title[:40]}"
 
 
 def git(repo: Path, *args: str) -> None:

@@ -4,6 +4,50 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.247 cleans submodules, retires a lost Antigravity child, and fixes the timing map
+
+Release `v0.4.247`, tag `63944d1f9b2b6180948cb748a279e8efc05b7b9e`, run
+[49038309128](https://github.com/billy-enrizky/baton/actions/runs/49038309128)
+completed in 7 minutes 41 seconds and is immutable. It carries both merges after
+v0.4.246: the worktree submodule cleanup preflight from PR 1411 and the
+Antigravity session-loss child retirement from PR 1413. Archive SHA-256 values:
+aarch64 macOS
+`cbc09f34156581027c8f3c8811c087e7d2865268d1a4407156384a1ef1d17042`, x86_64
+macOS `1ab25b17bdf31ffd26b5789580dcb02ffa031d3dd2f646f20ee759f5aface1af`,
+aarch64 Linux `92690362bb1ff4c6e6b5716a339b25ae3146f4188f6a97290c2d3aa03af8220e`,
+x86_64 Linux `bc2301c397efc55e72bca758906eb4e7ba5ffa49680e1603564c5c9f0babd1a3`,
+x86_64 Windows
+`30ecb519864028f5825e9ebcfb603118d21037b28f303ca4d06e49693b2bbf33`.
+Installed binary SHA-256 is
+`29cfcd9fcc8b1e44fa7626fa8330d4a72c4265960824f99d18446ea2bb8c51f5`. Curl and
+Homebrew both report 0.4.247 at `63944d1f`, `brew test baton` passed, and the
+tap is at `b81c850`.
+
+The installed real TUI probe `worktree-cleanup-tui-1797117380` created a real
+orchestration worktree with an initialized clean submodule. It showed
+`cleaning` at 50 ms, answered a filter toggle at 122 ms, removed the worktree at
+1,187 ms, and wrote the teardown marker. The installed custom harness matrix
+`harness-matrix-1797117382-a0a568bd` passed Codex at 1.3 seconds, Claude at 4.1
+seconds, Grok at 4.3 seconds, OpenCode at 2.9 seconds, and Antigravity at 2.1
+seconds; Cursor remains blocked on its native login requirement. The installed
+70-column slash sweep `slash-sweep-1797117406-90658` passed all 67 commands
+with zero missing and zero forbidden. Its provenance mismatch is expected
+because main already carried the CI timing-map fix while the installed binary is
+the immutable 0.4.247 release.
+
+PR 1416 fixed the per-test timing workflow. cargo-nextest reports a passing test
+with leaked handles as `LEAK`, while the parser accepted only `PASS`; the
+timing map therefore had 2,314 rows for 2,315 tests and the workflow rejected
+the run. The parser now accepts both statuses, the CI self-test includes a
+leaky row, and the refreshed balanced map has 2,315 rows. The planner assigns
+578, 579, 579, and 578 tests with recorded work of 34.709, 34.709, 34.709, and
+34.712 seconds. The first balanced-map run, 49039021369, finished in 1m26 with
+Test jobs at 74, 70, 60, and 68 seconds. An attempted revert to the older map,
+PR 1417, was closed without merging after its run 49039472779 finished in 1m39
+with one Test job at 1m24. The two samples show runner variance larger than the
+map difference. The sub-minute target is not yet reached; the full crate test
+compile remains the floor.
+
 ## 2026-12-12 v0.4.246 ships the subagent row and the submodule cleanup preflight
 
 Release `v0.4.246`, tag `2c2719b256adcddfb32997f7ec12d21e60243d78`, run

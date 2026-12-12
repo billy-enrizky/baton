@@ -78,6 +78,60 @@ async fn fake_server_full_turn(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "webSearch", "id": "web-1", "query": "baton tui" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": { "type": "webSearch", "id": "web-1", "query": "baton tui" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "mcpToolCall", "id": "mcp-1", "server": "docs",
+                                "tool": "search", "status": "inProgress", "arguments": {}
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-t1",
+                            "item": {
+                                "type": "mcpToolCall", "id": "mcp-1", "server": "docs",
+                                "tool": "search", "status": "completed", "arguments": {}
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "method": "item/reasoning/summaryTextDelta",
                         "params": { "threadId": "native-t1", "delta": "checking" }
                     }),
@@ -740,6 +794,26 @@ async fn codex_adapter_runs_a_full_turn() {
         })
         .collect();
     assert_eq!(reasoning, "checking");
+    let web = events.iter().find_map(|event| match event {
+        baton::adapters::TurnEvent::ToolStarted { tool, detail, .. } if tool == "web search" => {
+            Some(detail.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(web, Some(Some("baton tui".to_string())));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, .. } if tool == "web search"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolStarted { tool, .. } if tool == "mcp docs/search"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        baton::adapters::TurnEvent::ToolCompleted { tool, exit_code, .. }
+            if tool == "mcp docs/search" && *exit_code == Some(0)
+    )));
     let provider_turn = events.iter().find_map(|event| match event {
         baton::adapters::TurnEvent::ProviderTurnId { id } => Some(id.clone()),
         _ => None,

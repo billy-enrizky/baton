@@ -748,13 +748,25 @@ impl BatonAdapter for ClaudeAdapter {
                     let event = message.get("event").cloned().unwrap_or(Value::Null);
                     if event.get("type").and_then(Value::as_str) == Some("content_block_delta") {
                         let delta = event.get("delta").cloned().unwrap_or(Value::Null);
-                        if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+                        let kind = delta.get("type").and_then(Value::as_str);
+                        if kind == Some("text_delta") {
                             saw_stream_events = true;
                             let parent = message.get("parent_tool_use_id").and_then(Value::as_str);
                             if parent.is_none() {
                                 if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
                                         let _ = emit.send(TurnEvent::TextDelta { text: text.to_string() });
+                                    }
+                                }
+                            }
+                        } else if kind == Some("thinking_delta") {
+                            let parent = message.get("parent_tool_use_id").and_then(Value::as_str);
+                            if parent.is_none() {
+                                if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                                    if !text.is_empty() {
+                                        let _ = emit.send(TurnEvent::ReasoningDelta {
+                                            text: text.to_string(),
+                                        });
                                     }
                                 }
                             }
@@ -770,6 +782,14 @@ impl BatonAdapter for ClaudeAdapter {
                                     if let Some(text) = block.get("text").and_then(Value::as_str) {
                                         if !text.is_empty() && !saw_stream_events {
                                             let _ = emit.send(TurnEvent::TextDelta { text: text.to_string() });
+                                        }
+                                    }
+                                } else if block_type == "thinking" {
+                                    if let Some(text) = block.get("thinking").and_then(Value::as_str) {
+                                        if !text.is_empty() {
+                                            let _ = emit.send(TurnEvent::ReasoningDelta {
+                                                text: text.to_string(),
+                                            });
                                         }
                                     }
                                 } else if block_type == "tool_use" {

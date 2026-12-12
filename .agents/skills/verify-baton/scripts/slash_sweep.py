@@ -49,7 +49,7 @@ COMMANDS = [
     ("/pane", ["open another thread to fill the second pane"]),
     ("/pin", ["no threads in this directory"]),
     ("/open", ["no threads"]),
-    ("/switch", ["switch |", "antigravity"]),
+    ("/switch", ["a add", "s registry", "antigravity"]),
     ("/model", ["model | choose harness", "enter next", "esc cancel"]),
     ("/effort", ["reasoning effort", "xhigh", "max"]),
     ("/mode", ["permission mode", "acceptEdits", "plan"]),

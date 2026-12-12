@@ -17,6 +17,8 @@ A harness is the coding agent CLI that performs a turn. Baton does not bundle a 
 | OpenCode | `opencode` | Keeps its own permission flow; version 2 or newer can accept a steer during a turn |
 | Antigravity | `agy` | Speaks ACP; accepts a custom endpoint |
 
+Antigravity can end a failed prompt normally after reporting that its own session can no longer continue. When the notice names a missing plan model, an unknown placeholder model, a failed agent rebuild, or a corrupted thought signature, Baton fails the turn and retires that isolated `agy` child. The next turn starts a fresh session instead of writing to the same child. Network notices and transient provider statuses leave the child in place.
+
 `baton doctor` lists the harnesses it finds on `PATH` and the auth source for each one. To switch inside a thread, run `/switch`.
 
 ## What Baton adds

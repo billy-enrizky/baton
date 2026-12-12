@@ -5238,13 +5238,13 @@ impl BatonStore {
                 "SELECT m.id, m.thread_id, t.title, m.turn, m.role, m.provider, m.model, m.text, m.created_at
                  FROM messages m JOIN threads t ON t.id = m.thread_id
                  WHERE t.cwd = ? AND (lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\')
-                 ORDER BY m.id DESC LIMIT ?",
+                 ORDER BY (lower(t.title) LIKE ? ESCAPE '\\') DESC, m.id DESC LIMIT ?",
             )?,
             None => self.db.prepare(
                 "SELECT m.id, m.thread_id, t.title, m.turn, m.role, m.provider, m.model, m.text, m.created_at
                  FROM messages m JOIN threads t ON t.id = m.thread_id
                  WHERE lower(m.text) LIKE ? ESCAPE '\\' OR lower(t.title) LIKE ? ESCAPE '\\'
-                 ORDER BY m.id DESC LIMIT ?",
+                 ORDER BY (lower(t.title) LIKE ? ESCAPE '\\') DESC, m.id DESC LIMIT ?",
             )?,
         };
         let map = |row: &rusqlite::Row| {
@@ -5262,10 +5262,10 @@ impl BatonStore {
         };
         let rows = match cwd {
             Some(cwd) => statement
-                .query_map(params![cwd, pattern, pattern, limit], map)?
+                .query_map(params![cwd, pattern, pattern, pattern, limit], map)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
             None => statement
-                .query_map(params![pattern, pattern, limit], map)?
+                .query_map(params![pattern, pattern, pattern, limit], map)?
                 .collect::<rusqlite::Result<Vec<_>>>()?,
         };
         Ok(rows)

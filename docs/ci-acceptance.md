@@ -4,6 +4,38 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.256 bounds a native rewind
+
+Release `v0.4.256`, tag `e16a01affc3504e1d1ee6291d6472c208a7b8a0f`, run
+[49065907818](https://github.com/billy-enrizky/baton/actions/runs/49065907818)
+completed in 8 minutes 27 seconds and is immutable. It carries PR 1457. A
+native rewind could stay on `rewinding...` for the adapter's 300 second HTTP
+timeout, and a synchronous stall before the first await bypassed the worker
+deadline. Every native rewind now runs under a 30 second deadline in the
+worker plus a UI watchdog that fires even when the worker is stuck. Each
+attempt carries a request id, so a late result after a timeout is ignored and
+cannot fill the composer. `BATON_NATIVE_REWIND_TIMEOUT_SECS` changes the
+deadline.
+
+Archive SHA-256 values: aarch64 macOS
+`3af5bf9550ddd24fb8c57da295e412940f1768fa2afb7c21a16d7384bc8dab73`, x86_64
+macOS `002ccaa8f04daa347976ffe52ca3331cfa54c5ff5cd8bbaaf426c9fffccf7b5e`,
+aarch64 Linux `136ef46dc8d6c013e2ab2f4bbb13120ad12547e186049c191ef983b808405de9`,
+x86_64 Linux `07067e83ce76b6910f373121e50835d889dec67e9f503a6d19307e8b68bee52b`,
+x86_64 Windows
+`b0fcb57cc6fd3313781bac126de7bd50fd8eb068c1c611c7b5845ba1f25ab78f`.
+Installed binary SHA-256 is
+`689a0f0d2a40479b7ff9013ed1e45601b6b9a8d95110debd1d176ee10bbdd520`. Curl and
+Homebrew both report 0.4.256 at `e16a01af`, `brew test baton` passed, and the
+tap is at `fc27481`.
+
+The eight native rewind unit tests pass, including a pending-future deadline
+and a UI watchdog test that also proves a stale `Done` event does not fill the
+composer. The installed submit echo probe measured 50 ms to the echoed message
+and 80 ms to the spinner, and the installed pending-setup probe passed. The
+sub-minute CI target remains open; `Test (lib-3)` was the longest release PR
+job at about 1 minute 11 seconds.
+
 ## 2026-12-12 v0.4.255 keeps a stopped turn stopped
 
 Release `v0.4.255`, tag `7a09acd21db1cea36bacce67a1cbb63efe8887eb`, run

@@ -9,8 +9,8 @@ use tokio::sync::{oneshot, Mutex as AsyncMutex};
 use crate::adapters::{
     child_halves, child_halves_with_cleanup, standard_approval_choices, ActiveTurn,
     AdapterLifecycle, AdapterTurnGuard, BackgroundTask, BackgroundTaskKind, BatonAdapter,
-    LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent,
-    TurnEventSender, TurnStartInput,
+    CompactSessionInput, LineWriter, SteerFuture, SteerHandle, SteerOutcome, SteerRequest,
+    TransportHalves, TurnEvent, TurnEventSender, TurnStartInput,
 };
 use crate::process::{self, ProcessRecorder};
 use crate::types::{
@@ -356,6 +356,10 @@ impl ClaudeAdapter {
     }
 }
 
+fn is_root_claude_frame(value: &Value) -> bool {
+    matches!(value.get("parent_tool_use_id"), None | Some(Value::Null))
+}
+
 /// Claude reports one window per model in `modelUsage`. A result that names
 /// different windows is ambiguous, so it reports none instead of guessing.
 fn context_window_from_model_usage(value: Option<&Value>) -> Option<i64> {
@@ -672,6 +676,90 @@ impl BatonAdapter for ClaudeAdapter {
                 }
             })
         }))
+    }
+
+    async fn compact_session(&mut self, input: CompactSessionInput) -> Result<bool> {
+        let session = NativeSessionRef {
+            native_session_id: input.native_session_id.clone(),
+            rollout_path: None,
+        };
+        let permission_mode = if input.permission_mode == PermissionMode::BypassPermissions
+            && crate::harness_config::claude_bypass_disabled(
+                &crate::paths::claude_global_settings_dir(),
+                Some(Path::new(&input.cwd)),
+            ) {
+            PermissionMode::Default
+        } else {
+            input.permission_mode
+        };
+        let turn_input = TurnStartInput {
+            thread_id: input.thread_id.clone(),
+            turn: 0,
+            cwd: input.cwd.clone(),
+            model: input.model.clone(),
+            effort: input.effort.clone(),
+            prompt: "/compact".into(),
+            permission_mode,
+            auth_env: input.auth_env.clone(),
+        };
+        let message = Self::user_message("/compact")?;
+        let (mut reader, mut writer) = (self.spawner)(&turn_input, Some(&session))?;
+        if let Err(error) = writer.write_line(&serde_json::to_string(&message)?).await {
+            let _ = writer.shutdown().await;
+            return Err(error);
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut compacted = false;
+        let mut failure: Option<String> = None;
+        let result = loop {
+            let line = match tokio::time::timeout_at(deadline, reader.read_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    break Err(anyhow::anyhow!(
+                        "claude exited before reporting a compaction result"
+                    ))
+                }
+                Ok(Err(error)) => break Err(error),
+                Err(_) => {
+                    break Err(anyhow::anyhow!(
+                        "claude compaction did not finish within 120 seconds"
+                    ))
+                }
+            };
+            let Ok(value) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "system" && is_root_claude_frame(&value) {
+                if value.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+                    compacted = true;
+                } else if value.get("compact_result").and_then(Value::as_str) == Some("failed") {
+                    failure = value
+                        .get("compact_error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                }
+            }
+            if kind == "result" && is_root_claude_frame(&value) {
+                break if compacted {
+                    Ok(true)
+                } else if let Some(reason) = failure.take() {
+                    Err(anyhow::anyhow!("claude compaction failed: {reason}"))
+                } else if let Some(text) = value
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+                {
+                    Err(anyhow::anyhow!(
+                        "claude did not confirm the compaction: {text}"
+                    ))
+                } else {
+                    Err(anyhow::anyhow!("claude did not confirm the compaction"))
+                };
+            }
+        };
+        let _ = writer.shutdown().await;
+        result
     }
 
     async fn start_turn(

@@ -54,11 +54,11 @@ The memory picker lists user instructions, project instructions, rule files, and
 | Command | What it does |
 |---|---|
 | `/context` | Show context usage for this thread |
-| `/compact` | Open a picker for native Codex compaction or a local stored summary |
+| `/compact` | Open a picker for native Codex or Claude compaction, or a local stored summary |
 | `/turns` | List durable turn phases |
 | `/activity` | Every turn, tool call, diff, and usage |
 
-`/compact` opens a picker. Native Codex compaction asks the harness to compact its own thread and keeps the native session aligned; it needs a stored Codex session and no running turn. The stored summary replaces Baton's transcript with a local summary and keeps the tokens already spent. The stored path refuses when there is not enough conversation to compact. When a harness compacts its own context automatically, the transcript shows one `compact` row instead of a silent pause: it starts with `compacting context` and completes with `context compacted`. While a harness reports reasoning, a dim `thinking` block above the answer shows it live, including in a worker tab, and clears when the turn settles, so the stored transcript stays answer-only. Web searches and MCP calls appear as their own tool rows with the query or server and tool name.
+`/compact` opens a picker. Native Codex or Claude compaction asks the harness to compact its own thread and keeps the native session aligned; it needs a stored session for that harness and no running turn. Codex receives `thread/compact/start`; Claude receives its own `/compact` command on the resumed session and must report a compact boundary. The stored summary replaces Baton's transcript with a local summary and keeps the tokens already spent. The stored path refuses when there is not enough conversation to compact. When a harness compacts its own context automatically, the transcript shows one `compact` row instead of a silent pause: it starts with `compacting context` and completes with `context compacted`. While a harness reports reasoning, a dim `thinking` block above the answer shows it live, including in a worker tab, and clears when the turn settles, so the stored transcript stays answer-only. Web searches and MCP calls appear as their own tool rows with the query or server and tool name.
 
 ## Skills and MCP
 

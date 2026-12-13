@@ -828,6 +828,10 @@ async fn codex_adapter_compacts_a_native_thread() {
         adapter.compact_session(CompactSessionInput {
             thread_id: "baton-thread".into(),
             native_session_id: "native-source".into(),
+            cwd: "/work".into(),
+            model: "gpt-5".into(),
+            effort: None,
+            permission_mode: PermissionMode::Default,
             auth_env: vec![],
         }),
     )

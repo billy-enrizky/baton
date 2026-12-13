@@ -164,7 +164,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Background commands and Input | `scripts/background_task_probe.py` | zero, fake Claude harness; sends a background roster and a wait marked `needsUserAction`, checks the command and Input rows, status badge, and composer notice, then checks the roster clears when the turn ends |
 | Single slash command or status frame | `scripts/tui_probe.py` | zero |
 | Slash argument choices and completion | `scripts/slash_probe.py` | zero |
-| Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero |
+| Every registered slash command and argument variant | `scripts/slash_sweep.py` | zero; use `--fresh` for one TUI and store per command, or `--only <text>` to narrow a fresh run |
 
 | All advertised harnesses with custom or an explicit account block | `scripts/harness_matrix_probe.py` | four small custom turns; the live Claude turn is opt-in and Cursor is capability-only |
 | Orchestrate dispatch visibility and worker deep dive | `scripts/orchestrate_worker_probe.py` | one small Codex worker turn; writes a plan file, runs one worker, and opens its thread with `/workers` |
@@ -172,7 +172,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Answer-to-screen sync for Codex, Claude, ACP, and OpenCode | `scripts/harness_reply_sync_probe.py` | zero; one fake harness per adapter family records the send time for `SYNC_OK` |
 | Idle CPU and redraw scheduling | `scripts/idle_cpu_probe.py` | zero; five two-second windows at the composer or with a quiet `/term` pane open |
 
-The slash sweep prints its own case count in `summary.json`, so this map never repeats the number and cannot go stale when a case is added; `ci/selftest.sh` rejects a restated count. The latest recorded run on 2026-11-28 at commit `0aff17c` used binary `54b429ab57aa154a8a2ab96eae3d781d43701a8f4499dac8f47a45a0dbf3adc3` and wrote evidence to `local_docs/verification/evidence/slash-sweep-1795861488`.
+The slash sweep prints its own case count in `summary.json`, so this map never repeats the number and cannot go stale when a case is added; `ci/selftest.sh` rejects a restated count. Run it with `--fresh` for an authoritative per-command result: every command gets a new TUI, store, and git checkout, so a picker, mode change, or draft row cannot leak into the next screen. `--only <text>` narrows a fresh run to matching commands; the single-session mode remains a fast smoke pass. The latest recorded run on 2026-11-28 at commit `0aff17c` used binary `54b429ab57aa154a8a2ab96eae3d781d43701a8f4499dac8f47a45a0dbf3adc3` and wrote evidence to `local_docs/verification/evidence/slash-sweep-1795861488`.
 
 Every probe accepts `--binary` (default `~/.cargo/bin/baton`) and `--evidence-dir`. To run it against a change before merge, pass `--binary target/debug/baton`.
 

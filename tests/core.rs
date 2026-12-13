@@ -2204,6 +2204,120 @@ fn worktrees_create_runs_each_trusted_setup_in_its_checkout() {
 
 #[cfg(unix)]
 #[test]
+fn a_failed_task_folder_setup_retries_on_the_next_turn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let fail_marker = home.path().join("fail-once");
+    let command = format!(
+        "if [ ! -f {0} ]; then touch {0}; exit 7; else printf retried > from-task-folder.txt; fi",
+        fail_marker.display()
+    );
+    let repo = setup_repository(&command);
+    trust_task_project(home.path(), repo.path());
+
+    let failed = run_worktrees_create(home.path(), &[repo.path()]);
+    assert!(
+        !failed.status.success(),
+        "the first setup must fail: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(value["setup"][0]["status"], "failed", "{value}");
+    let folder = std::path::PathBuf::from(value["path"].as_str().unwrap());
+    let checkout = std::path::PathBuf::from(value["repositories"][0]["path"].as_str().unwrap());
+    assert!(
+        baton::project_setup::pending_setup(home.path(), &checkout)
+            .unwrap()
+            .is_some(),
+        "the failed setup leaves a durable marker"
+    );
+
+    let fake_bin = home.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake = fake_bin.join("codex");
+    std::fs::write(
+        &fake,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+if "app-server" not in sys.argv:
+    print("codex 0.0.0")
+    sys.exit(0)
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+native = f"fake-{os.getpid()}"
+turns = 0
+for line in sys.stdin:
+    try:
+        frame = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    method = frame.get("method")
+    request_id = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "thread/start":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"thread": {"id": native, "path": None}}})
+    elif method == "thread/resume":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+    elif method == "model/list":
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"data": [], "nextCursor": None}})
+    elif method == "turn/start":
+        turns += 1
+        turn = f"turn-{turns}"
+        send({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {"id": turn, "status": "inProgress"}}})
+        send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"threadId": native, "turnId": turn, "itemId": "m", "delta": "OK"}})
+        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"threadId": native, "turn": {"id": turn, "status": "completed", "items": [{"type": "agentMessage", "id": "m", "text": "OK"}]}}})
+    elif request_id is not None:
+        send({"jsonrpc": "2.0", "id": request_id, "result": {}})
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let exec = Command::new(env!("CARGO_BIN_EXE_baton"))
+        .args([
+            "--cwd",
+            folder.to_str().unwrap(),
+            "exec",
+            "-p",
+            "codex",
+            "--no-handoff",
+            "--json",
+            "hello",
+        ])
+        .env("BATON_HOME", home.path())
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    assert!(
+        exec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("from-task-folder.txt")).unwrap(),
+        "retried"
+    );
+    assert!(
+        baton::project_setup::pending_setup(home.path(), &checkout)
+            .unwrap()
+            .is_none(),
+        "the successful retry clears the marker"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn worktrees_create_stops_after_a_failed_repository_setup() {
     let first = setup_repository("exit 7");
     let second = setup_repository("printf second > from-task-folder.txt");

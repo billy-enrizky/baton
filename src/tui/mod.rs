@@ -235,7 +235,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/limits",
-        "rate-limit windows the harness reported, with an unknown state elsewhere",
+        "rate-limit windows the harness reported; r in the report refreshes any harness",
     ),
     (
         "/archive",

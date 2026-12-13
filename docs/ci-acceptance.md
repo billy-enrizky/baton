@@ -106,6 +106,65 @@ the fresh `/limits` and `/memory` slash sweeps passed at
 `slash-sweep-1797170640-45075` and `slash-sweep-1797170641-45190`. The
 installed 0.4.271 provider add probe passed at `provider-add-1797170153`.
 
+## 2026-12-13 v0.4.273, v0.4.274, and v0.4.275 add the reset roll-up and keychain MCP secrets
+
+Release `v0.4.273`, tag `9af4581504885ee8e8d9e31338f907cc7c64cb76`, run
+[49120345521](https://github.com/billy-enrizky/baton/actions/runs/49120345521)
+completed in 8 minutes 21 seconds. It carries PR 1529. `/limits` now ends with
+one `next reset` line naming the harness and window with the soonest future
+reset across every cached snapshot, ignoring a past reset. Archive SHA-256
+values: aarch64 macOS
+`ce1bd2481014ca2789206a21bac85b7cf091dca742f6d37ddc0dfa4dd922df88`, x86_64
+macOS `3f240b2f55da9a90bc8482086eabfc503c7b4c1a9ed7976084a948874224d4ae`,
+aarch64 Linux `618899d62871c348f02c49e9f1b11c21d6918397518fc3b5f4904dbbb9c8e862`,
+x86_64 Linux `75398253a60c6d8670a23614e2da27623bdec609e9e2c9662ed50e0375ae3222`,
+x86_64 Windows
+`54f2e5cfc44d6dbaec5447df0a643eb88cd17b50c22983db9b9970d15f11ef1f`.
+The tap moved to `265b9a5`, both installers reported 0.4.273 at `9af45815`
+with binary SHA-256
+`d382a4991701ea62388b3757b62e9b1e8667a462989a121c4903e203ab1b7966`, and the
+installed Claude usage probe passed 13/13 at `claude-usage-1797172463`.
+
+Release `v0.4.274`, tag `21b47a38`, run
+[49122570353](https://github.com/billy-enrizky/baton/actions/runs/49122570353)
+completed in 7 minutes 35 seconds. It carries PR 1531, which adds
+`${secret:NAME}` MCP references backed by the OS keychain, `baton secret
+set/remove/list`, the `/mcp` manage-secrets picker with masked input, and sync
+expansion into Claude, Codex, and OpenCode while the registry keeps the
+reference. A missing secret skips the server and preserves the existing harness
+entry. Archive SHA-256 values: aarch64 macOS
+`a91b3fde8979b168ca73bd5e70b37729e9a1d4c11e70f54a0737d0b8daf4aba4`, x86_64
+macOS `ac74bc1704ca3881484e8d310e8d66c815167ca412dd9463c8c05a3f41a8c9a6`,
+aarch64 Linux `483f167ccb57fb328ed599fc67c69d83d001b16571a166f006fe68c9c0041791`,
+x86_64 Linux `59492cf6e823f2f515f448d11a5e4826840daef847a1bede201b89cefe724666`,
+x86_64 Windows
+`4b792aa44023eebe3df1cdb3e14b6555c1ab8af35e70793d70a8fe596911db3d`.
+v0.4.274 was superseded before install by v0.4.275, which carries the same
+feature plus the reload fix.
+
+Release `v0.4.275`, tag `8b2841c5e083de7d3c9938e24569bf032b82f0e9`, run
+[49123586477](https://github.com/billy-enrizky/baton/actions/runs/49123586477)
+completed in 9 minutes 39 seconds. It carries PR 1533. The manage-secrets
+picker now reads the keychain fresh for each row, so a secret set by another
+process appears after `r` without restarting the TUI. Archive SHA-256 values:
+aarch64 macOS
+`1aba583b13a53c9a3e040c32c3256f2509eb97d5f20028329f5ec3c1b848ff78`, x86_64
+macOS `4db2e422d1675622e8bd859cfc9d0318b6d42964c6d659a337eb232f77349081`,
+aarch64 Linux `15055fdb5d86344ed538fafab0b26e02d5bcbb8db9e7a6696000ac40cfc6f12a`,
+x86_64 Linux `2439994081099221466dbacc0f75289a3fdd74cf5672d4022780a4fea2903c5c`,
+x86_64 Windows
+`70bb7b17df48a35bb576ab1d01b65113eca5f35943540cba582e4407521e80e4`.
+Installed binary SHA-256 is
+`317333d5f669debea1caf58bde593533c61d777b93039e61315b5c3adbace52a`. Curl and
+Homebrew both report 0.4.275 at `8b2841c5` with the same digest, `brew test
+baton` passed, and the tap is at `0420734`.
+
+The installed MCP secret probe passed 16/16 at `mcp-secret-1797173897`: the
+missing picker, the missing-secret sync skip, the TUI set, the CLI list, the
+expanded Claude, Codex, and OpenCode headers, the registry keeping the
+reference, the CLI-set reload, and the removal path. The installed MCP project
+probe passed 20/20 at `mcp-project-probe-1797173891`.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

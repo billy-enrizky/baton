@@ -2944,9 +2944,15 @@ fn run_worker_inner(
         }
         apply_permission_args(&mut command, permission_mode);
         append_prompt(&mut command, prompt);
+        // The role contract is pinned, so only the task text after it may
+        // resolve a skill mention for the worker harness.
+        let dispatch_from = prompt
+            .strip_suffix(&task.prompt)
+            .map(str::len)
+            .unwrap_or(prompt.len());
         command
             .env("BATON_HOME", home)
-            .env("BATON_DISABLE_SKILL_DISPATCH", "1");
+            .env("BATON_SKILL_DISPATCH_FROM", dispatch_from.to_string());
         command
     };
     // A worker turn is the longest silent stretch in the TUI. Relaying its own
@@ -7594,20 +7600,29 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let plan = r#"{"summary":"model override","tasks":[{"title":"worker","provider":"codex","model":"custom-worker-model","effort":"high","prompt":"do it"}]}"#;
         let (_repo, _home, store, report) = run_fixture(
             plan,
-            "printf '%s\n' \"$@\" > worker-args.txt\nprintf '%s\n' \"$BATON_DISABLE_SKILL_DISPATCH\" > worker-env.txt",
+            "printf '%s\n' \"$@\" > worker-args.txt\nprintf '%s\n' \"$BATON_SKILL_DISPATCH_FROM\" > worker-env.txt",
         );
         assert_eq!(report.status, "completed");
         assert_eq!(report.tasks[0].model, "custom-worker-model");
         assert_eq!(report.tasks[0].effort.as_deref(), Some("high"));
         let worktree = report.tasks[0].worktree.as_ref().unwrap();
         let args = std::fs::read_to_string(worktree.path.join("worker-args.txt")).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(worktree.path.join("worker-env.txt"))
-                .unwrap()
-                .trim(),
-            "1"
-        );
         let lines: Vec<&str> = args.lines().collect();
+        let dash = lines
+            .iter()
+            .rposition(|line| *line == "--")
+            .expect("worker command carries a prompt separator");
+        let worker_prompt = lines[dash + 1..].join("\n");
+        let dispatch_from: usize = std::fs::read_to_string(worktree.path.join("worker-env.txt"))
+            .unwrap()
+            .trim()
+            .parse()
+            .expect("the worker carries a dispatch offset");
+        assert_eq!(dispatch_from, worker_prompt.len() - "do it".len());
+        assert!(
+            dispatch_from > 0,
+            "the role prefix stays protected: {worker_prompt}"
+        );
         assert!(
             !lines.contains(&"--timeout"),
             "a worker command must not impose a wall-clock limit: {args}"

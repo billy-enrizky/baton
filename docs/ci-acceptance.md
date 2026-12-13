@@ -42,8 +42,24 @@ in 1.2 seconds, Claude in 4.6 seconds, Grok in 3.2 seconds, OpenCode in 2.3
 seconds, and Antigravity in 1.6 seconds; Cursor remains login-blocked. The
 release CI passed 17 Claude adapter tests, 14 Codex adapter tests, 7 TUI
 compact tests, format debt 487, clippy debt 56, and 0 missing doc links. The
-compaction-state-machine gate passed its safe run and all three mutants. The
-sub-minute CI target remains open; the longest release PR job was 1 minute 13
+compaction-state-machine gate passed its safe run and all three mutants.
+
+A post-release installed sweep on 2026-12-13 added these proofs on the same
+0.4.258 binary: the fresh `--fresh` slash sweep passed all 67 commands with a
+new TUI and store per command; the terminal-mode probe passed every same-thread,
+banner, prompt, output, exit-status, stored-row, and thread-count check; the
+memory policy probe passed the picker, locked detail, auto-memory row,
+read-only hint, and refused toggle; the auth picker probes found the
+subscription login command and the API rows direct API key, Amazon Bedrock,
+Vercel AI Gateway, Azure OpenAI, and third-party endpoint; the reply-sync probe
+measured emit-to-screen 63-129 ms, spinner 73-119 ms, and tool emit-to-screen
+73-132 ms across Codex, Claude, ACP, and OpenCode; the orchestrator worker
+probe measured dispatch 290 ms, deep dive 197 ms, and tab, Shift+Tab, and
+Alt+number switches 0-7 ms; and the tabs probe passed the overflow strip and
+click path. The fresh sweep is a test-only tool merged after the tag, so the
+installed binary still reports the release commit.
+
+The sub-minute CI target remains open; the longest release PR job was 1 minute 13
 seconds and the full crate compile remains the floor.
 
 ## 2026-12-12 v0.4.257 adds native Codex context compaction

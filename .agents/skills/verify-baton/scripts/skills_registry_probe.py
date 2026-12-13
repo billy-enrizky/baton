@@ -8,13 +8,20 @@ import hashlib
 import io
 import json
 import os
+import pty
+import shutil
+import signal
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tui_probe import pump, reap, set_size, wait_for  # noqa: E402
 
 
 def archive() -> bytes:
@@ -156,8 +163,53 @@ def main() -> int:
         staging = home / "skills-registry"
         checks["staging cleaned"] = not staging.exists() or not list(staging.iterdir())
 
+        # TUI leg: /skills opens, s browses the registry, a filter narrows it,
+        # and Enter installs the row into the project root.
+        Handler.index = json.dumps(index).encode()
+        shutil.rmtree(project / ".codex" / "skills" / "deploy", ignore_errors=True)
+        pid, master = pty.fork()
+        if pid == 0:
+            os.chdir(project)
+            tui_env = os.environ.copy()
+            tui_env.update(env)
+            tui_env["TERM"] = "xterm-256color"
+            os.execvpe(str(binary), [str(binary)], tui_env)
+        transcript = bytearray()
+        try:
+            set_size(master, 120, 34)
+            checks["tui ready"] = wait_for(master, "Ask anything", 20, transcript)
+            pump(master, 2.0, transcript)
+            os.write(master, b"/skills\r")
+            pump(master, 1.0, transcript)
+            os.write(master, b"s")
+            checks["tui registry opens"] = wait_for(master, "Skill Registry", 15, transcript)
+            os.write(master, b"/")
+            pump(master, 0.3, transcript)
+            os.write(master, b"deploy")
+            pump(master, 1.0, transcript)
+            text = bytes(transcript).decode("utf-8", "replace")
+            checks["tui filter shows the row"] = "deploy 1.2.3" in text
+            os.write(master, b"\r")
+            checks["tui install notice"] = wait_for(
+                master, "installed deploy 1.2.3", 25, transcript
+            )
+            checks["tui installed file"] = any(
+                (project / harness / "skills" / "deploy" / "SKILL.md").is_file()
+                for harness in (".codex", ".claude")
+            )
+        finally:
+            try:
+                os.write(master, b"\x03")
+            except OSError:
+                pass
+            os.kill(pid, signal.SIGCONT) if False else None
+            reap(pid, 5)
+
         evidence = Path(args.evidence_dir) / f"skills-registry-{int(time.time())}"
         evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / "tui.txt").write_text(
+            bytes(transcript).decode("utf-8", "replace")
+        )
         summary = {"checks": checks, "passed": all(checks.values()), "evidence": str(evidence)}
         (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         print(json.dumps(checks))

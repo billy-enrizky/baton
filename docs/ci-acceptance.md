@@ -72,6 +72,40 @@ cache and toolchain setup. The reported 1m5 includes runner start and queue
 time. This confirms the one-minute path for a focused pull request; the
 remaining floor is the Rust test-binary compile.
 
+## 2026-12-13 v0.4.272 adds the harness refresh picker and trusted project memory
+
+Release `v0.4.272`, tag `ab86546f88d459077041e7542f90ff5ff0f9430b`, run
+[49118083454](https://github.com/billy-enrizky/baton/actions/runs/49118083454)
+completed in 7 minutes 50 seconds and is immutable. It carries PRs 1523, 1525,
+and 1527. `/limits` now says `r refresh a harness`, opens a six-harness picker
+with each cached snapshot, and requests a live read for the selected harness,
+so Claude limits are reachable from a Codex thread. `/memory` reads a project
+`.codex/config.toml` fallback list only when the user config marks the
+canonical project root trusted; a trusted array replaces the user list, an
+empty array clears it, and an untrusted or malformed project file is named.
+The keychain fake-script tests now retry a text-file-busy error, which unblocked
+the lib-2 shard on the first release run.
+
+Archive SHA-256 values: aarch64 macOS
+`3ae4d7cee42a81ec37901d2af946d25f04e7b7eeee14a1cb4fe2af72b5b1c300`, x86_64
+macOS `4eb0bd37577390e5793d16073cc6cd92f099b3ab6a22f80c73163b6103f2cbf5`,
+aarch64 Linux `5c0abb9d8eb5b32108148706c7569d03c8ddbc20fd9c3d9b8ca109fb2134dc4f`,
+x86_64 Linux `399769dde8901d8be5b906add980fdcd27a4ced524861599b6307988c12d8fab`,
+x86_64 Windows
+`85535b4b2c893b591e0e4e836e52ecbb4ba609fee2607c1e1b1f2b607c514e8c`.
+Installed binary SHA-256 is
+`a736081947555eacaf1970327e4baf43a8504e64a41e640cc6b0ab6f4ee4bf25`. Curl and
+Homebrew both report 0.4.272 at `ab86546f` with the same digest, `brew test
+baton` passed, and the tap is at `b44ad13`.
+
+The installed Claude usage probe passed 12/12 at `claude-usage-1797170606`,
+including the second refresh from the provider picker. The installed Codex
+project memory probe passed 5/5 at `codex-project-memory-1797170611`, the
+installed auto-memory probe passed 8/8 at `auto-memory-probe-1797170626`, and
+the fresh `/limits` and `/memory` slash sweeps passed at
+`slash-sweep-1797170640-45075` and `slash-sweep-1797170641-45190`. The
+installed 0.4.271 provider add probe passed at `provider-add-1797170153`.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

@@ -458,21 +458,29 @@ mod tests {
     fn secret_tool_round_trips_a_secret() {
         let root = tempfile::tempdir().unwrap();
         let keychain = Keychain::with_command(Kind::SecretTool, fake_secret_tool(root.path()));
-        keychain.store("acct-2", "sk-secret").unwrap();
+        retry_text_file_busy(|| keychain.store("acct-2", "sk-secret")).unwrap();
         assert_eq!(
-            keychain.load("acct-2").unwrap().as_deref(),
+            retry_text_file_busy(|| keychain.load("acct-2"))
+                .unwrap()
+                .as_deref(),
             Some("sk-secret")
         );
-        keychain.delete("acct-2").unwrap();
-        assert_eq!(keychain.load("acct-2").unwrap(), None);
+        retry_text_file_busy(|| keychain.delete("acct-2")).unwrap();
+        assert_eq!(
+            retry_text_file_busy(|| keychain.load("acct-2")).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn a_missing_item_is_not_an_error() {
         let root = tempfile::tempdir().unwrap();
         let keychain = Keychain::with_command(Kind::Security, fake_security(root.path()));
-        assert_eq!(keychain.load("missing").unwrap(), None);
-        keychain.delete("missing").unwrap();
+        assert_eq!(
+            retry_text_file_busy(|| keychain.load("missing")).unwrap(),
+            None
+        );
+        retry_text_file_busy(|| keychain.delete("missing")).unwrap();
     }
 
     #[test]

@@ -4,6 +4,40 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.260 fails a missing-model worker without hanging
+
+Release `v0.4.260`, tag `45b1d8125f9a5b341b1a51368b0df509bfc7ee38`, run
+[49082055719](https://github.com/billy-enrizky/baton/actions/runs/49082055719)
+completed in 8 minutes 58 seconds and is immutable. It carries PR 1479. The
+Codex adapter retires the app-server runtime when `turn/start` returns an
+error, so the worker's `baton exec` exits and the orchestration supervisor no
+longer waits on a child that holds the stdout pipe. The initial worker error
+now gets the same `update the provider CLI or choose a model with /model` hint
+as a follow-up failure. The intermediate v0.4.259 release at `75c0106c` (run
+49080027144, 8 minutes 32 seconds) carried the hint-only PR 1477 and was
+superseded because the initial failure still hung; the tap moved from 0.4.258
+to 0.4.260.
+
+Archive SHA-256 values: aarch64 macOS
+`c7e3ca3e3fdf777d0fda30e879e6684c2ec6b13c540c434b15943cd4b37b8bf2`, x86_64
+macOS `f29f380471f492cf2f4d5820bbf536428641d53c559a23a438a3dc3fe2f1d522`,
+aarch64 Linux `84ad69b6897f8ef38fe2cc800cc460b9314bf540838732764f802a6cd4ead96e`,
+x86_64 Linux `44f38113f1924426f03c1df89aef676b3eb2b8eef9164f4e1c0e403d5efd788c`,
+x86_64 Windows
+`a3b22ad6fae4d1d9801c07d6d9e260150982ad7030c1522677ab07b689c496db`.
+Installed binary SHA-256 is
+`64b65ba7267b15afd276d01e0e3b52a853a468bf59a9243d14c727861a7bdc52`. Curl and
+Homebrew both report 0.4.260 at `45b1d812`, `brew test baton` passed, and the
+tap is at `5eb289f`.
+
+The installed worker model probe passed all six checks in 0.575 seconds: the
+run failed, the report parsed, the task status was failed, the error carried
+the provider message and the CLI/model hint, and the process exited 1 before
+the timeout. The fix PR CI passed 14 Codex adapter tests, 68 worker tests, the
+new report test, format debt 487, and clippy debt 56. The sub-minute CI target
+remains open; the fix PR's slowest job was 1 minute 6 seconds and the release
+PR's slowest was 1 minute 8 seconds.
+
 ## 2026-12-13 v0.4.258 adds native Claude compaction
 
 Release `v0.4.258`, tag `0aa96d6ea14244af518ef8a4e071271227d2bdce`, run

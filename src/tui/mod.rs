@@ -7425,6 +7425,15 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
     Some((start, cursor, chars[start + 1..cursor].iter().collect()))
 }
 
+fn supported_image_path(path: &str) -> bool {
+    let extension = std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
+}
+
 fn absolute_file_mention(query: &str) -> Option<String> {
     let expanded = if let Some(rest) = query.strip_prefix("~/") {
         dirs::home_dir()?.join(rest).to_string_lossy().to_string()
@@ -7485,10 +7494,13 @@ fn file_reference_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
 }
 
 fn ensure_file_reference_index(state: &mut TuiState) {
-    if state.input.starts_with('/') || shell_mode_input(&state.input) {
+    let command_path = ["/file ", "/image ", "/preview "]
+        .iter()
+        .any(|prefix| state.input.starts_with(prefix));
+    if !command_path && (state.input.starts_with('/') || shell_mode_input(&state.input)) {
         return;
     }
-    if file_reference_token(&state.input, state.input_cursor).is_none() {
+    if !command_path && file_reference_token(&state.input, state.input_cursor).is_none() {
         return;
     }
     let root = state.thread.cwd.clone();
@@ -8203,6 +8215,53 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         "/goal" => {
             for action in ["pause", "resume", "clear"] {
                 push_suggestion(&mut suggestions, command, action, format!("goal {action}"));
+            }
+        }
+        "/file" | "/image" | "/preview" => {
+            let rest = state
+                .input
+                .split_once(' ')
+                .map(|(_, rest)| rest)
+                .unwrap_or_default();
+            let query = rest.trim_start();
+            if command == "/file" && query.is_empty() {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "clear",
+                    "remove every attached file",
+                );
+            }
+            if command == "/image" && query.is_empty() {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "paste",
+                    "attach the clipboard image",
+                );
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "clear",
+                    "remove every attached image",
+                );
+            }
+            let mut offered = 0;
+            for index in crate::files::ranked_indices(&state.file_ref.entries, query) {
+                if offered >= 8 {
+                    break;
+                }
+                let Some(path) = state.file_ref.entries.get(index) else {
+                    continue;
+                };
+                if command != "/preview" && path.chars().any(char::is_whitespace) {
+                    continue;
+                }
+                if command == "/image" && !supported_image_path(path) {
+                    continue;
+                }
+                push_suggestion(&mut suggestions, command, path, "project file");
+                offered += 1;
             }
         }
         "/files" => {
@@ -68745,6 +68804,55 @@ exit 1
     fn relative_or_missing_paths_are_not_absolute_mentions() {
         assert_eq!(absolute_file_mention("notes.txt"), None);
         assert_eq!(absolute_file_mention("/definitely/missing/notes.txt"), None);
+    }
+
+    #[test]
+    fn file_commands_complete_project_paths_from_the_file_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.file_ref.root = Some(state.thread.cwd.clone());
+        state.file_ref.entries = vec![
+            "src/main.rs".to_string(),
+            "docs/My File.md".to_string(),
+            "assets/logo.png".to_string(),
+        ];
+        state.input = "/file ".to_string();
+        let suggestions = argument_suggestions(&state, "/file");
+        assert!(suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "/file src/main.rs"));
+        assert!(!suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert.contains("My File")));
+        state.input = "/image ".to_string();
+        let suggestions = argument_suggestions(&state, "/image");
+        assert!(suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "/image assets/logo.png"));
+        assert!(!suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "/image src/main.rs"));
+        state.input = "/preview ".to_string();
+        let suggestions = argument_suggestions(&state, "/preview");
+        assert!(suggestions
+            .iter()
+            .any(|suggestion| suggestion.insert == "/preview docs/My File.md"));
+    }
+
+    #[test]
+    fn typing_a_file_command_loads_the_file_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/file ".to_string();
+        state.input_cursor = state.input.chars().count();
+        ensure_file_reference_index(&mut state);
+        assert_eq!(
+            state.file_ref.root.as_deref(),
+            Some(state.thread.cwd.as_str())
+        );
+        assert!(state.file_ref.loading);
     }
 
     #[test]

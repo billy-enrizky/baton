@@ -4,6 +4,33 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.283 contains timed-out children in a Windows job object
+
+Release `v0.4.283`, tag `6e4009c6410baf6c91b438736ed23dc5fa4eca23`, run
+[49179716142](https://github.com/billy-enrizky/baton/actions/runs/49179716142)
+completed in 7 minutes 48 seconds and is immutable. It carries PR 1561.
+`src/git_workflow.rs` `ChildJob` creates a Windows job object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, assigns every spawned timeout command, and
+terminates the job on timeout, cancellation, or a reader that never closes.
+Unix keeps the process-group kill. The push CI Windows cross-check at run
+49179186150 compiled the new code with success.
+
+Archive SHA-256 values: aarch64 macOS
+`fc952c2b8b7e3dd4d795ae0d090c387c9b162d1f2af08f298dde88eb119bf6a4`, x86_64
+macOS `cd7dacfddc170d4f1b085d3306811312590884350f3dfb8dafb4da2614c07886`,
+aarch64 Linux `4ffb328140ad4b3ee982d1f800818f32ade1753123563165fd87b4e77219b909`,
+x86_64 Linux `e1e33ecac8379b41882c8082dda108b4f3018105e2f62438810dd18349cb964f`,
+x86_64 Windows
+`000ed689644530d45a3d4ad6283222a05a780ea073f72079900ed4e9be656634`.
+Installed binary SHA-256 is
+`00758e1ebb9da76313bcedade86ee0340c80e390180c058c9fab01f6ded29cf2`. Curl and
+Homebrew both report 0.4.283 at `6e4009c6` with the same digest, `brew test
+baton` passed, and the tap is at `dfcf552`. The installed binary passed
+`turn_hooks_probe.py` 8/8 at `turn-hooks-1797205591`, so the shared timeout
+runner still runs before and after hooks and still refuses a turn whose before
+hook fails. The Repo hooks row stays Partial only for running the Windows
+job-object path on a Windows host.
+
 ## 2026-12-13 v0.4.282 completes the projects verbs and names the skills registry key
 
 Release `v0.4.282`, tag `1d2a8089afd09f9d56722f758e3c1a97dbf58375`, run

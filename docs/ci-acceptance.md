@@ -4,6 +4,36 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.263 shows project .mcp.json servers in /mcp list
+
+Release `v0.4.263`, tag `6b9651a7b763a711d305547f19dc741a908e39c6`, run
+[49093111230](https://github.com/billy-enrizky/baton/actions/runs/49093111230)
+completed in 9 minutes 14 seconds and is immutable. It carries PR 1493.
+`/mcp list` reads the project root `.mcp.json`, shows each server with a
+`project .mcp.json` marker, and names a malformed file without hiding the
+global servers. The project file stays read-only in Baton.
+
+Archive SHA-256 values: aarch64 macOS
+`7d6f26e8095c0021b461046495602a7870ad28c8b77178bf9b49d5d35a29fc1a`, x86_64
+macOS `067b56b3c2cec249691415a105d436a93d9b1d3a0f1d88c86f98388bb1c648ed`,
+aarch64 Linux `69311d85618d33d166319a370719751727269756c33fe19d5bbaeac3bbdac135`,
+x86_64 Linux `37c193b8aef6372e542cddeeb0f5c567ad9b6bffaaed348afc12aa6930126799`,
+x86_64 Windows
+`30c1e62557be19aefb693ec42a9f2bc2886a8e9e0a44f455a5fc8c59c0b789bb`.
+Installed binary SHA-256 is
+`4c6a9b166bec362fa578d698510341fd5ba81a079713f551e482b87e8c37ad9c`. Curl and
+Homebrew both report 0.4.263 at `6b9651a7`, `brew test baton` passed, and the
+tap is at `a8924f5`.
+
+The installed project MCP probe passed all three checks at
+`mcp-project-probe-1797154897`: the composer, the project row, and the
+`project .mcp.json` marker. The installed startup probe passed 15 of 15 warm
+samples at p50 19.13 ms and p95 21.88 ms, and the installed worktree cancel
+probe passed all 11 checks in 0.530 seconds. The feature PR CI passed all four
+lib shards, both integration shards, Check, Build, Selection guard, and Verify.
+Format debt is 487 and clippy debt is 56. The sub-minute CI target remains
+open; the release PR's slowest job was 1 minute 21 seconds.
+
 ## 2026-12-13 v0.4.262 paints the first frame before the event loop waits
 
 Release `v0.4.262`, tag `a2c200373a714b40af6e62eca068d995e19071af`, run

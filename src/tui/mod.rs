@@ -2502,6 +2502,7 @@ pub struct TuiState {
     worktree_picker_sender: std::sync::mpsc::Sender<WorktreePickerEvent>,
     worktree_picker_receiver: std::sync::mpsc::Receiver<WorktreePickerEvent>,
     worktree_picker_request: u64,
+    worktree_picker_pending_keys: Vec<KeyEvent>,
     sessions_picker_sender: std::sync::mpsc::Sender<SessionsPickerEvent>,
     sessions_picker_receiver: std::sync::mpsc::Receiver<SessionsPickerEvent>,
     files_picker_include_ignored: bool,
@@ -2805,6 +2806,7 @@ pub fn run_tui(
         worktree_picker_sender,
         worktree_picker_receiver,
         worktree_picker_request: 0,
+        worktree_picker_pending_keys: Vec::new(),
         sessions_picker_sender,
         sessions_picker_receiver,
         files_picker_include_ignored: false,
@@ -3031,9 +3033,14 @@ pub fn run_tui(
         for event in files_events {
             apply_files_picker_event(&mut state, event);
         }
+        let mut worktree_loaded = false;
         while let Ok(event) = state.worktree_picker_receiver.try_recv() {
             apply_worktree_picker_event(&mut state, event);
+            worktree_loaded = true;
             redraw = true;
+        }
+        if worktree_loaded {
+            replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
         }
         while let Ok(event) = state.sessions_picker_receiver.try_recv() {
             apply_sessions_picker_event(&mut state, event);
@@ -11218,7 +11225,17 @@ fn handle_key(
         } => {
             if loading {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    state.worktree_picker_pending_keys.clear();
                     state.overlay = Overlay::None;
+                } else {
+                    state.worktree_picker_pending_keys.push(key);
+                    state.overlay = Overlay::WorktreePicker {
+                        selected,
+                        entries,
+                        shipped,
+                        loading,
+                        request,
+                    };
                 }
                 return;
             }
@@ -11250,16 +11267,8 @@ fn handle_key(
                             .into(),
                         );
                     } else {
-                        match load_worktree_picker(state, store) {
-                            Ok((next, next_shipped)) => {
-                                entries = next;
-                                shipped = next_shipped;
-                                selected = 0;
-                            }
-                            Err(error) => {
-                                state.notice = Some(format!("cannot list worktrees: {error}"));
-                            }
-                        }
+                        open_worktree_picker_async(state);
+                        keep = false;
                     }
                 }
                 KeyCode::Enter => {
@@ -20665,6 +20674,27 @@ fn open_worktree_picker_async(state: &mut TuiState) {
             .map_err(|error| error.to_string());
         let _ = sender.send(WorktreePickerEvent::Loaded { request, result });
     });
+}
+
+fn replay_pending_worktree_keys(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+) {
+    if state.worktree_picker_pending_keys.is_empty()
+        || !matches!(
+            state.overlay,
+            Overlay::WorktreePicker { loading: false, .. }
+        )
+    {
+        return;
+    }
+    for key in std::mem::take(&mut state.worktree_picker_pending_keys) {
+        if !matches!(state.overlay, Overlay::WorktreePicker { .. }) {
+            break;
+        }
+        handle_key(state, store, engine_command_sender, key);
+    }
 }
 
 fn apply_worktree_picker_event(state: &mut TuiState, event: WorktreePickerEvent) {
@@ -39108,6 +39138,7 @@ mod tests {
             worktree_picker_sender,
             worktree_picker_receiver,
             worktree_picker_request: 0,
+            worktree_picker_pending_keys: Vec::new(),
             sessions_picker_sender,
             sessions_picker_receiver,
             files_picker_include_ignored: false,
@@ -52939,6 +52970,36 @@ exit 1
     }
 
     #[test]
+    fn a_key_pressed_while_loading_is_replayed_after_the_list_arrives() {
+        let home = tempfile::tempdir().unwrap();
+        let first = home.path().join("worktrees/run-scope/task-a");
+        let second = home.path().join("worktrees/run-scope/task-b");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        assert_eq!(state.worktree_picker_pending_keys.len(), 1);
+        finish_worktree_picker_load(&mut state);
+        replay_pending_worktree_keys(&mut state, &store, &sender);
+        let Overlay::WorktreePicker {
+            selected,
+            entries,
+            loading,
+            ..
+        } = &state.overlay
+        else {
+            panic!("expected the worktree picker");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(!loading);
+        assert_eq!(*selected, 1);
+        assert!(state.worktree_picker_pending_keys.is_empty());
+    }
+
+    #[test]
     fn a_stale_worktree_load_does_not_replace_a_newer_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -52994,7 +53055,10 @@ exit 1
             Overlay::WorktreePicker { request, .. } => *request,
             _ => panic!("expected the worktree picker"),
         };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        assert_eq!(state.worktree_picker_pending_keys.len(), 1);
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(state.worktree_picker_pending_keys.is_empty());
         assert!(matches!(state.overlay, Overlay::None));
         apply_worktree_picker_event(
             &mut state,
@@ -53093,6 +53157,15 @@ exit 1
         assert!(text.contains("project "), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('p')));
+        assert!(matches!(
+            &state.overlay,
+            Overlay::WorktreePicker {
+                loading: true,
+                entries,
+                ..
+            } if entries.is_empty()
+        ));
+        finish_worktree_picker_load(&mut state);
         let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
             panic!("expected the worktree picker");
         };
@@ -53105,6 +53178,7 @@ exit 1
         assert!(text.contains("all projects | p project"), "{text}");
 
         handle_key(&mut state, &store, &sender, key(KeyCode::Char('p')));
+        finish_worktree_picker_load(&mut state);
         let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
             panic!("expected the worktree picker");
         };

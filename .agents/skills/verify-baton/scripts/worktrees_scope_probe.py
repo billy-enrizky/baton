@@ -148,10 +148,12 @@ def main() -> int:
         pump(master, 1.0, transcript)
         os.write(master, b"/worktrees\r")
         if not wait_for_screen(
-            master, "p all", args.timeout, args.width, args.height, transcript
+            master, "first-task", args.timeout, args.width, args.height, transcript
         ):
-            raise RuntimeError("the picker did not scope to the current project")
+            raise RuntimeError("the picker did not load the current project")
         text = screen_text(args.width, args.height, transcript)
+        if "p all" not in text:
+            raise RuntimeError("the picker did not scope to the current project")
         (evidence / "screen-project.txt").write_text(text + "\n")
         if "first-task" not in text:
             raise RuntimeError("the current project's task folder is missing")
@@ -160,23 +162,26 @@ def main() -> int:
 
         os.write(master, b"p")
         if not wait_for_screen(
-            master, "all projects | p project", args.timeout, args.width, args.height, transcript
-        ):
-            raise RuntimeError("the picker did not switch to all projects")
-        if not wait_for_screen(
             master, "second-task", args.timeout, args.width, args.height, transcript
         ):
+            (evidence / "screen-all-failure.txt").write_text(
+                screen_text(args.width, args.height, transcript) + "\n"
+            )
             raise RuntimeError("the second project's task folder is missing in all mode")
         text = screen_text(args.width, args.height, transcript)
+        if "all projects | p project" not in text:
+            raise RuntimeError("the picker did not switch to all projects")
         (evidence / "screen-all.txt").write_text(text + "\n")
 
         os.write(master, b"p")
         if not wait_for_screen(
-            master, "p all", args.timeout, args.width, args.height, transcript
+            master, "worktrees | 1 |", args.timeout, args.width, args.height, transcript
         ):
             raise RuntimeError("the picker did not return to the project scope")
         pump(master, 0.3, transcript)
         text = screen_text(args.width, args.height, transcript)
+        if "p all" not in text:
+            raise RuntimeError("the picker did not return to the project scope")
         (evidence / "screen-project-again.txt").write_text(text + "\n")
         if "second-task" in text:
             raise RuntimeError("the second project's task folder stayed visible")

@@ -117,6 +117,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | ACP Registry bearer auth | `scripts/registry_auth_probe.py` | zero, local HTTP server; a configured token is sent and an unauthenticated request gets 401 |
 | Repo turn hooks | `scripts/turn_hooks_probe.py` | zero, fake Codex app server and a real git repo; trusted before/after hooks run around exec, and a failed before hook refuses the turn before the provider starts |
 | Remote skills registry | `scripts/skills_registry_probe.py` | zero, local HTTP index and archive; search, pinned project and global installs, idempotent repeat, a checksum refusal, and a real TUI leg that opens `/skills`, browses with `s`, filters, and installs with Enter |
+| Worker skill dispatch | `scripts/worker_skill_dispatch_probe.py` | zero, fake Claude harness; a role mention before the dispatch offset stays literal, a task mention after it becomes `/name`, and an unset offset keeps the composer behavior |
 | Managed policy provider allowlist | `scripts/policy_provider_probe.py` | zero, drives `/switch` and `/multi` under a policy |
 | Greeting in default orchestrate mode | `scripts/greeting_probe.py` | one small Codex turn |
 | Provider approval choices and Antigravity questions | `scripts/approval_probe.py` | zero, fake ACP agent |

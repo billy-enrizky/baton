@@ -994,7 +994,7 @@ row per matching message-less thread through a UNION: `message_id 0`, `turn 0`,
 `role "thread"`, empty text, and the thread creation time. Title matches still
 rank first and message ids still order descending. `baton search` prints
 `thread  <title>` for that row, and the CLI and MCP JSON add
-`"kind": "thread" | "message"`. Upstream Orca `2d902ec2bc`; evidence
+`"kind": "thread" | "message"`. Upstream evidence `2d902ec2bc`; source
 `src/main/ai-vault-search/query/session-search-title-retrieval.ts`. New test
 `store_search_returns_a_title_only_thread_without_messages` covers the scoped
 and all-project queries. 2274 lib and 3 focused core tests; format debt 486
@@ -1017,7 +1017,7 @@ tap is at `a3d9262`.
 but ordered every hit by message id, so a newer message-only hit could appear
 above a thread whose title matched. `search_messages` now orders by
 `(lower(t.title) LIKE ?) DESC, m.id DESC` for project-scoped and all-project
-queries. Upstream Orca `2d902ec2bc` ranks title matches first; evidence
+queries. Upstream evidence `2d902ec2bc` ranks title matches first; evidence
 `src/main/ai-vault-search/query/session-search-hit-ranking.ts`. New test
 `store_search_ranks_title_matches_above_newer_message_hits`. The title-only-row
 half remains Partial. PR 1337.
@@ -1041,10 +1041,10 @@ tap is at `db32ce9`.
 
 ## 2026-12-12 v0.4.227 opens a PR from a published branch and checks the base
 
-Two upstream T3 Code fixes exposed gaps in `/git pr`: a restricted fetch
+Two upstream fixes exposed gaps in `/git pr`: a restricted fetch
 refspec can publish a branch without creating `refs/remotes/origin/<branch>`,
 and `gh pr view <branch>` blocked on any existing PR for the head, including
-one into another base or a closed or merged PR. Evidence at T3
+one into another base or a closed or merged PR. Evidence at
 `e05d775a4f`: `apps/server/src/git/GitManager.ts`, `verifyPublishedPrHead` and
 `findOpenPr(..., baseBranch)`, commits `75c6377` and `dc87ace`.
 
@@ -1072,7 +1072,7 @@ tap is at `0fb2779`.
 `/skills` read a description only from frontmatter, so a SKILL.md with a
 heading and paragraph but no `description` showed a bare name. The parser now
 falls back to the first paragraph outside a fenced code block, skipping the
-heading. Upstream Orca `3a4077de3e` does the same in
+heading. Upstream evidence `3a4077de3e` does the same in
 `src/shared/skills/discovery/skill-metadata.ts`. 2270 lib tests; format debt
 486 against 487; clippy debt 57 against 59. PR 1331.
 
@@ -1097,11 +1097,11 @@ the capture, so the files a failed turn changed could not be reached from
 checkpoint, and diff write, and every failure path calls it before returning.
 The scripted `a_failed_turn_keeps_its_checkpoint` test writes `partial.txt` and
 fails the provider, then asserts the checkpoint and stored diff exist. Upstream
-T3 `67ca9ea` made checkpoint capture unconditional for settled runs. 2269 lib
-tests; format debt 486 against 487; clippy debt 57 against 59; the turn-state
+An upstream change `67ca9ea` made checkpoint capture unconditional for settled
+runs. 2269 lib tests; format debt 486 against 487; clippy debt 57 against 59; the turn-state
 TLA gate found 169 distinct states with no queue and the broken variant failed.
-PR 1328. The parity ledger is refreshed to T3 `e05d775a4f` (183 commits), Orca
-`d5a7292bbd` (573), and Codex `640a5d9e24` (34) with 17 disposition rows and
+PR 1328. The parity ledger is refreshed to the pins `e05d775a4f` (183 commits),
+`d5a7292bbd` (573), and `640a5d9e24` (34) with 17 disposition rows and
 195 checked upstream paths in PR 1329.
 
 Release `v0.4.225`, tag `bba1c303a8a5f9419a473af2481ba16b64f685af`, run
@@ -1654,8 +1654,8 @@ at `https://baton.openbrowser.me/docs/_mintlify/search-index.json` contains the
 
 ## 2026-12-11 v0.4.206 release and the temp index sweep
 
-Orca `03200fbf0c` was triaged against Baton. The lock failure does not apply:
-every checkpoint, diff, and worktree tree uses a unique temp index path, so a
+An upstream change `03200fbf0c` was triaged against Baton. The lock failure does
+not apply: every checkpoint, diff, and worktree tree uses a unique temp index path, so a
 crash cannot block the next run. The orphaned artifact does apply, so
 `sweep_stale_temp_indexes_once` in `src/worktree.rs` removes Baton index
 directories and files older than 24 hours at the next checkpoint. It matches
@@ -1691,8 +1691,8 @@ Truncation counted chars, so a tab title cut inside a ZWJ family rendered a man
 emoji followed by a dangling joiner. `take_grapheme_chars` now keeps whole
 clusters, and `truncate_chars`, `skill_label`, `elide_end`, and `elide_middle`
 use it. `unicode-segmentation` is a direct dependency; 1.13.3 was already in the
-lock through ratatui. Orca `bee380bd65` is adopted. Pull request 1234 merged as
-`a6afaf8f`; the TUI suite passed 929 tests and core 111.
+lock through ratatui. An upstream change `bee380bd65` is adopted. Pull request
+1234 merged as `a6afaf8f`; the TUI suite passed 929 tests and core 111.
 
 `truncation_never_splits_a_grapheme_cluster` covers a ZWJ family, a flag, and a
 combining mark. `grapheme_probe.py` renames a tab to `abcdefghijklmno` plus a
@@ -1700,11 +1700,11 @@ family emoji plus `xyz`. The previous v0.4.204 binary rendered
 `abcdefghijklmno👨‍…` with a dangling joiner and failed; this binary renders
 `abcdefghijklmno…` with no ZWJ and passes at `grapheme-probe-1797009831`.
 
-The 2026-12-11 upstream refresh moved T3 to `0546d8a700` (154 commits), Orca to
-`ca15e926ef` (158), and Codex to `17d448dd07` (10). The parity ledger records
+The 2026-12-11 upstream refresh moved the pins to `0546d8a700` (154 commits),
+`ca15e926ef` (158), and `17d448dd07` (10). The parity ledger records
 the dispositions: Codex row-width allocation and writable-roots visibility as
 recorded, stale checkpoint index locks, HTTP bridge retirement, and ACP prompt
-session retention as candidates, and the removed T3 ThreadMergeBack integration
+session retention as candidates, and the removed ThreadMergeBack integration
 test path replaced by the surviving ThreadForkService test.
 
 The tag `v0.4.205` points at `9b6212d8`. Release run
@@ -1758,8 +1758,8 @@ A pending question dropped when its turn settled now writes a
 column. The engine `TurnFinished` and the turn-event settle share
 `cancel_pending_questions`, and an answered card records no cancel row. Baton
 produces only `turnEnded` because it has no dismiss key, withdraw event, card
-cap, or restored card. Orca `9dd952d5c9` is adopted in another form. Pull
-request 1228 merged as `e7a3c9ed`; the TUI suite passed 928 tests and core 111.
+cap, or restored card. An upstream change `9dd952d5c9` is adopted in another
+form. Pull request 1228 merged as `e7a3c9ed`; the TUI suite passed 928 tests and core 111.
 
 The same work fixed a race: a question that arrived in the same read burst as
 the `turn/start` response was compared only with the active turn, which is
@@ -3979,7 +3979,7 @@ Local proof: 1,470 library tests are present; 1,467 passed in the full run befor
 
 ## 2026-12-04 Antigravity duplicate choice labels
 
-The 2026-12-04 upstream refresh moved T3 to `74eaca7`, Orca to `de19736`, and Codex to `8e5955e`. All 168 cited upstream paths still resolve. The first adopted change is T3 `77480e69d`: ACP forms with colliding choice titles now get distinct labels.
+The 2026-12-04 upstream refresh moved the pins to `74eaca7`, `de19736`, and `8e5955e`. All 168 cited upstream paths still resolve. The first adopted change is `77480e69d`: ACP forms with colliding choice titles now get distinct labels.
 
 `antigravity_question_choices` suffixes only colliding labels with their option id, then adds a numeric suffix if that still collides. The prompt renderer and the response mapper use the same function, so the label the user selects maps back to exactly one option id. The response mapper prefers a unique rendered label and falls back to a unique option id, so an unrelated option id cannot cancel a label that was generated for another choice. The unit tests `antigravity_question_response_maps_a_unique_label_to_its_option_id`, `antigravity_duplicate_names_get_distinct_labels_and_select_the_right_option`, `antigravity_label_match_wins_over_an_unrelated_option_id`, and `antigravity_shared_option_ids_stay_cancelled` cover unique option-id fallback, duplicate labels, label-versus-id collisions, and shared option ids.
 

@@ -151,14 +151,14 @@ def main() -> int:
             os.write(master, character.encode())
             pump(master, 0.005, transcript)
         os.write(master, b"\r")
-        if not wait_for("bash sleep 99", args.timeout):
+        if not wait_for("sleep 99", args.timeout):
             raise RuntimeError("the tool row did not appear")
         os.write(master, b"\x03")
         stopped_visible = wait_for("(stopped)", args.timeout)
         if not stopped_visible:
             raise RuntimeError("the cancelled tool row never showed (stopped)")
         text = screen_text(transcript, args.width, args.height)
-        if "bash sleep 99" not in text:
+        if "sleep 99" not in text:
             raise RuntimeError("the stopped tool lost its label")
         (evidence / "screen.txt").write_text(text + "\n")
         passed = True

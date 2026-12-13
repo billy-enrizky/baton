@@ -21,6 +21,37 @@ latency, all-harness orchestrate sync, and dirty checkpoint and final-only
 sync.
 
 
+## 2026-12-13 v0.4.269 keeps /file markers project-relative
+
+Release `v0.4.269`, tag `bdc69ca0bf79adb537f06779401ff063a0131854`, run
+[49106772098](https://github.com/billy-enrizky/baton/actions/runs/49106772098)
+completed in 8 minutes 9 seconds and is immutable. It carries PR 1513.
+`/file` markers are project-relative when the file is inside the thread root,
+so the stored prompt and every handoff avoid the home directory. Claude and
+OpenCode resolve the relative marker against the thread cwd; Codex resolves a
+relative mention in its own cwd. Files outside the project keep the absolute
+path. The Rich context parity row is Equivalent and Partial rows are 15.
+
+Archive SHA-256 values: aarch64 macOS
+`6b61aa6fc0aa7e4fd55562f3c6a668ab5cc18861d47eedf97a8be5f71eac54ff`, x86_64
+macOS `5896085d9249f92bb83d39d5eaada3e8926c90629bf18bfacf3c98abf6a7c939`,
+aarch64 Linux `57beb2c19cf8fb660f3491d2067baf83d7d6f687483d0b86f6d2347ca6edb891`,
+x86_64 Linux `4ec775d2baa63b78fd4116deb09f43f62c1919091484ca13f6a6f2d9ed892931`,
+x86_64 Windows
+`faa934ac8214dc32ac1c924d00195f6736176774b3adac5ae07bd1729a6cb461`.
+Installed binary SHA-256 is
+`87c5de3e75555a62c54c8f8ed1e81a66d9fdf9916d4c9463cb26e4b4b02a2838`. Curl and
+Homebrew both report 0.4.269 at `bdc69ca0`, `brew test baton` passed, and the
+tap is at `7804da9`.
+
+The installed Codex file probe passed all five checks at
+`codex-file-probe-1797163708`, with the relative mention path `notes.txt`. The
+installed Claude file probe passed all six checks at
+`claude-file-probe-1797163709`: a document block, cleaned text, and a log with
+no home path. The feature PR CI passed all four lib shards, both integration
+shards, Check, Build, Selection guard, and Verify. Format debt is 487 and
+clippy debt is 56.
+
 ## 2026-12-13 v0.4.268 sends Claude staged PDFs as document blocks
 
 Release `v0.4.268`, tag `e8cc368e3c3bf8997385356ab6da888f962e1d10`, run

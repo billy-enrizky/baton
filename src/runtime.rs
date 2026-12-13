@@ -117,6 +117,109 @@ async fn retry_pending_worktree_setup(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnHookPhase {
+    Before,
+    After,
+}
+
+impl TurnHookPhase {
+    fn label(self) -> &'static str {
+        match self {
+            TurnHookPhase::Before => "turn.before",
+            TurnHookPhase::After => "turn.after",
+        }
+    }
+}
+
+/// Runs the trusted repository turn hooks in the thread checkout. The command
+/// list comes from the same `baton.json` digest as worktree setup. An untrusted
+/// config is named once and skipped; a before failure refuses the turn and an
+/// after failure is reported without changing the completed turn.
+async fn run_turn_hooks(
+    store: &SharedStore,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    project_root: Option<&str>,
+    phase: TurnHookPhase,
+    cancel_receiver: &mut tokio::sync::watch::Receiver<bool>,
+    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
+) -> Result<()> {
+    let hooks = match crate::project_config::read_turn_hooks(cwd)? {
+        Some(hooks) => hooks,
+        None => return Ok(()),
+    };
+    let trust_root = project_root
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::worktree::project_identity_root(cwd))
+        .unwrap_or_else(|| cwd.to_path_buf());
+    let trust_root = std::fs::canonicalize(&trust_root).unwrap_or(trust_root);
+    let trust_root_text = trust_root.to_string_lossy().to_string();
+    let trusted = store
+        .lock()
+        .unwrap()
+        .project_trust_digest(&trust_root_text)?;
+    if trusted.as_deref() != Some(hooks.sha256.as_str()) {
+        if phase == TurnHookPhase::Before {
+            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+                text: format!(
+                    "project turn hooks are not trusted; run `baton project trust {}`",
+                    trust_root.display()
+                ),
+            }));
+        }
+        return Ok(());
+    }
+    let commands = match phase {
+        TurnHookPhase::Before => &hooks.before,
+        TurnHookPhase::After => &hooks.after,
+    };
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+        text: format!("running {} from {}", phase.label(), hooks.path.display()),
+    }));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_for_watch = cancel.clone();
+    let mut receiver = cancel_receiver.clone();
+    let watcher = tokio::spawn(async move {
+        while !*receiver.borrow() {
+            if receiver.changed().await.is_err() {
+                break;
+            }
+        }
+        if *receiver.borrow() {
+            cancel_for_watch.store(true, Ordering::Relaxed);
+        }
+    });
+    let shell = crate::shell::default_shell();
+    let run_dir = cwd.to_path_buf();
+    let setup = crate::project_config::ProjectSetup {
+        path: hooks.path.clone(),
+        commands: commands.clone(),
+        sha256: hooks.sha256.clone(),
+    };
+    let report = tokio::task::spawn_blocking(move || {
+        crate::project_setup::run_with_cancel(
+            &shell,
+            &run_dir,
+            &setup,
+            Some(cancel.as_ref()),
+            |_| {},
+        )
+    })
+    .await;
+    watcher.abort();
+    let report =
+        report.map_err(|error| anyhow::anyhow!("{} task failed: {error}", phase.label()))?;
+    if report.status != "completed" {
+        anyhow::bail!("{} {} for {}", phase.label(), report.status, cwd.display());
+    }
+    let _ = home;
+    Ok(())
+}
+
 pub enum EngineCommand {
     Submit {
         thread_id: String,
@@ -1960,6 +2063,21 @@ async fn execute_turn(
         engine_event_sender,
     )
     .await?;
+    if let Err(error) = run_turn_hooks(
+        store,
+        home,
+        std::path::Path::new(&cwd_for_checkpoint),
+        project_root.as_deref(),
+        TurnHookPhase::Before,
+        &mut cancel_receiver,
+        engine_event_sender,
+    )
+    .await
+    {
+        let message = error.to_string();
+        turn_ledger.settle(TurnPhase::Failed, Some(&message));
+        return Err(error);
+    }
 
     // Snapshot the worktree before the turn so its own edits can be diffed.
     // A clean tree is exactly HEAD, so its commit id is the start snapshot and
@@ -2188,6 +2306,22 @@ async fn execute_turn(
             return Err(anyhow::anyhow!(message));
         }
     };
+
+    if let Err(error) = run_turn_hooks(
+        store,
+        home,
+        std::path::Path::new(&cwd_for_checkpoint),
+        project_root.as_deref(),
+        TurnHookPhase::After,
+        &mut cancel_receiver,
+        engine_event_sender,
+    )
+    .await
+    {
+        let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+            text: format!("turn.after hook failed: {error}"),
+        }));
+    }
 
     {
         {
@@ -6682,6 +6816,145 @@ mod tests {
             EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("setup is pending")
         )));
         drop(source);
+    }
+
+    #[cfg(unix)]
+    fn trust_turn_hooks(store: &BatonStore, project: &std::path::Path) {
+        let hooks = crate::project_config::read_turn_hooks(project)
+            .unwrap()
+            .expect("turn hooks");
+        let root = std::fs::canonicalize(project)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": hooks.sha256 }),
+        )
+        .unwrap();
+        store
+            .set_project_trust(&root, Some(&hooks.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn turn_hooks_run_before_and_after_in_the_checkout() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"turn":{"before":["printf before > before.txt"],"after":["printf after > after.txt"]}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust_turn_hooks(&store, project.path());
+        let store: SharedStore = Arc::new(Mutex::new(store));
+        let (_sender, mut receiver) = tokio::sync::watch::channel(false);
+        let (events, event_receiver) = std::sync::mpsc::channel();
+        run_turn_hooks(
+            &store,
+            home.path(),
+            project.path(),
+            None,
+            TurnHookPhase::Before,
+            &mut receiver,
+            &events,
+        )
+        .await
+        .expect("before hook");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("before.txt")).unwrap(),
+            "before"
+        );
+        run_turn_hooks(
+            &store,
+            home.path(),
+            project.path(),
+            None,
+            TurnHookPhase::After,
+            &mut receiver,
+            &events,
+        )
+        .await
+        .expect("after hook");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("after.txt")).unwrap(),
+            "after"
+        );
+        let sent: Vec<EngineEvent> = event_receiver.try_iter().collect();
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("running turn.before")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_turn_hook_is_skipped_and_named() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"turn":{"before":["printf nope > before.txt"]}}"#,
+        )
+        .unwrap();
+        let store: SharedStore = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let (_sender, mut receiver) = tokio::sync::watch::channel(false);
+        let (events, event_receiver) = std::sync::mpsc::channel();
+        run_turn_hooks(
+            &store,
+            home.path(),
+            project.path(),
+            None,
+            TurnHookPhase::Before,
+            &mut receiver,
+            &events,
+        )
+        .await
+        .expect("untrusted hooks are skipped");
+        assert!(!project.path().join("before.txt").exists());
+        let sent: Vec<EngineEvent> = event_receiver.try_iter().collect();
+        assert!(sent.iter().any(|event| matches!(
+            event,
+            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("not trusted")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_before_hook_refuses_the_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(crate::project_config::CONFIG_FILE),
+            r#"{"turn":{"before":["exit 7"]}}"#,
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust_turn_hooks(&store, project.path());
+        let store: SharedStore = Arc::new(Mutex::new(store));
+        let (_sender, mut receiver) = tokio::sync::watch::channel(false);
+        let (events, _event_receiver) = std::sync::mpsc::channel();
+        let error = run_turn_hooks(
+            &store,
+            home.path(),
+            project.path(),
+            None,
+            TurnHookPhase::Before,
+            &mut receiver,
+            &events,
+        )
+        .await
+        .expect_err("a failed before hook refuses the turn");
+        assert!(
+            error.to_string().contains("turn.before failed"),
+            "{error:#}"
+        );
     }
 
     #[cfg(unix)]

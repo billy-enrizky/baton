@@ -4,6 +4,39 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.279 browses the skills registry in the TUI and dispatches worker skills
+
+Release `v0.4.279`, tag `62eec09f749a5e1f7b6404160e91d694eb6dc07a`, run
+[49136182902](https://github.com/billy-enrizky/baton/actions/runs/49136182902)
+completed in 8 minutes 50 seconds and is immutable. It carries PR 1546 and PR
+1547. `s` in the `/skills` picker opens the versioned registry: the index loads
+on a worker thread, a filter ranks an exact name first, then a prefix, then a
+name or description match, Enter installs into the project root for the thread
+harness, `g` installs into the global root, `r` reloads, and Esc clears the
+filter or returns to the installed list. A worker task prompt may also name an
+installed skill: `BATON_SKILL_DISPATCH_FROM` protects the preamble and
+implementor role so only the task text becomes a native invocation.
+
+Archive SHA-256 values: aarch64 macOS
+`1181a981effd9b4487db39506183ab618460043cc916ccc5abe6035073239dc4`, x86_64
+macOS `3480df0dd7b8b8a653cc4d664c68a77a7c1bf3ea8423c0a0d639888a1b67146c`,
+aarch64 Linux `a799a39148b137758c786c0f5afe948fe9f8af9ca67ced90b5e7e8f66cd447d4`,
+x86_64 Linux `01aeb2559b11eac883c504079cceeed6c6fee645ac27bfe2b446260f032df637`,
+x86_64 Windows
+`d19239d63a64d1b5a1f246177531c1fb890ec38dba2266e60bf2303cb993c397`.
+Installed binary SHA-256 is
+`950196d84b78d24d5f09b9712d4815fdd148ede8b967f519da2ee12239d3525a`. Curl and
+Homebrew both report 0.4.279 at `62eec09f` with the same digest, `brew test
+baton` passed, and the tap is at `fdc6e3b`. Installed probes: skills registry
+16/16 at `skills-registry-1797181134`, worker skill dispatch 9/9 at
+`skill-dispatch-1797181135`, `/skills` fresh slash sweep at
+`slash-sweep-1797181141-72332`. The installed 0.4.279 reply sync measured 112 ms
+emit-to-screen, 119 ms spinner, and 394 ms tool visibility for the Codex case at
+`harness-reply-sync-codex-1797181176`, and startup measured 16.78 ms p50 and
+19.85 ms p95 over 10 samples at `startup-frame-probe-1797181199`. Partial parity
+rows are 3: Memory Windows/ownership, Terminal Windows color, and Repo hooks
+Windows job-object containment.
+
 ## 2026-12-13 v0.4.278 installs pinned skills from a remote registry
 
 Release `v0.4.278`, tag `461a1f3ce6be838ebd630ce9066f60b679a94521`, run

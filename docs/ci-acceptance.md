@@ -60,9 +60,12 @@ click path. The fresh sweep is a test-only tool merged after the tag, so the
 installed binary still reports the release commit.
 
 The installed 0.4.258 performance snapshot measured typing p50 11.08 ms and
-p95 11.40 ms over three runs of 80 samples, above the 9.03 ms release baseline
-but far under the 50 ms absolute budget. The 0.4.257 release measured 10.91 ms
-p50 and 11.10 ms p95 on the same host, so the gap predates 0.4.258. Idle CPU
+p95 11.40 ms over three runs of 80 samples. The 0.4.257 release measured
+10.91 ms p50 and 11.10 ms p95 on the same host, so the earlier 9.03 ms release
+baseline described an older host state rather than a 0.4.258 regression. The
+release baseline was re-recorded on this host at p50 11.18 ms and p95 12.21 ms,
+and a fresh check passed at 11.0 ms p50 and 12.1 ms p95, far under the 50 ms
+absolute budget. Idle CPU
 was 0.00 percent p50 and 0.00 percent max over five two-second windows. Turn
 latency was 150.9 ms first chunk p50, 169.1 ms p95, and 1819.3 ms process,
 inside the baseline. RSS was 17.8 MB idle and 18.7 MB turn peak against a

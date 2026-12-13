@@ -321,14 +321,27 @@ async fn send_server_result(runtime: &Arc<CodexRuntime>, id: Value, result: Valu
     }
 }
 
-/// Turns the composer's image markers into Codex `localImage` inputs. The
-/// marker lines are removed from the text so the model sees the image once.
+/// Turns the composer's image markers into Codex `localImage` inputs and its
+/// file markers into `mention` inputs. The marker lines are removed from the
+/// text so the model sees each attachment once.
 fn codex_turn_input(prompt: &str) -> anyhow::Result<Value> {
     let (text, images) = crate::attachments::split_image_markers(prompt);
+    let (text, files) = crate::attachments::split_file_markers(&text);
     let mut input = vec![json!({ "type": "text", "text": text })];
     for path in images {
         crate::attachments::validate_image_path(&path)?;
         input.push(json!({ "type": "localImage", "path": path }));
+    }
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file");
+        input.push(json!({
+            "type": "mention",
+            "name": name,
+            "path": path.to_string_lossy(),
+        }));
     }
     Ok(json!(input))
 }
@@ -1725,6 +1738,20 @@ mod tests {
         }];
         let response = question_response(&questions, &answers);
         assert_eq!(response["answers"]["pick"]["answers"][0], "Strict");
+    }
+
+    #[test]
+    fn file_markers_become_mention_inputs() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("notes.txt");
+        std::fs::write(&file, "notes").unwrap();
+        let prompt = format!("read this\n{}", crate::attachments::file_marker(&file));
+        let input = codex_turn_input(&prompt).unwrap();
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[0]["text"], "read this");
+        assert_eq!(input[1]["type"], "mention");
+        assert_eq!(input[1]["name"], "notes.txt");
+        assert_eq!(input[1]["path"], file.to_string_lossy().as_ref());
     }
 
     #[test]

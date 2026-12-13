@@ -1075,15 +1075,25 @@ pub async fn run_engine(
                 let turn = claim.turn;
                 let sender = engine_event_sender.clone();
                 let store = store.clone();
-                let steer_text = if skill_dispatch_enabled() {
-                    crate::skill_dispatch::prompt_for_provider_from_in(
-                        provider,
-                        &text,
-                        None,
-                        std::path::Path::new(&thread_cwd),
-                    )
-                } else {
-                    text.clone()
+                let steer_text = match skill_dispatch() {
+                    SkillDispatch::Disabled => text.clone(),
+                    SkillDispatch::CurrentMessage => {
+                        crate::skill_dispatch::prompt_for_provider_from_in(
+                            provider,
+                            &text,
+                            None,
+                            std::path::Path::new(&thread_cwd),
+                        )
+                    }
+                    SkillDispatch::From(offset) => {
+                        let mentions_from = offset.min(text.len());
+                        crate::skill_dispatch::prompt_for_provider_at(
+                            provider,
+                            &text,
+                            mentions_from,
+                            std::path::Path::new(&thread_cwd),
+                        )
+                    }
                 };
                 tokio::spawn(async move {
                     let outcome = handle(SteerRequest {
@@ -1994,16 +2004,34 @@ async fn execute_turn(
             intro,
         );
     }
-    if skill_dispatch_enabled() {
-        if let Some(provider) = builtin {
-            prompt = crate::skill_dispatch::prompt_for_provider_from_in(
-                provider,
-                &prompt,
-                Some(crate::skill_dispatch::current_message(
-                    dispatch_prompt.as_deref().unwrap_or(&prompt_text),
-                )),
-                std::path::Path::new(&cwd),
-            );
+    if let Some(provider) = builtin {
+        let current = dispatch_prompt.as_deref().unwrap_or(&prompt_text);
+        match skill_dispatch() {
+            SkillDispatch::Disabled => {}
+            SkillDispatch::CurrentMessage => {
+                prompt = crate::skill_dispatch::prompt_for_provider_from_in(
+                    provider,
+                    &prompt,
+                    Some(crate::skill_dispatch::current_message(current)),
+                    std::path::Path::new(&cwd),
+                );
+            }
+            SkillDispatch::From(offset) => {
+                let mentions_from = if offset > current.len() {
+                    prompt.len()
+                } else {
+                    prompt
+                        .rfind(current)
+                        .map(|base| base + offset)
+                        .unwrap_or(prompt.len())
+                };
+                prompt = crate::skill_dispatch::prompt_for_provider_at(
+                    provider,
+                    &prompt,
+                    mentions_from,
+                    std::path::Path::new(&cwd),
+                );
+            }
         }
     }
     if builtin == Some(ProviderId::Claude) {
@@ -2435,8 +2463,27 @@ fn turn_unchanged(
             .unwrap_or(false)
 }
 
-fn skill_dispatch_enabled() -> bool {
-    std::env::var_os("BATON_DISABLE_SKILL_DISPATCH").is_none()
+/// Where a prompt may dispatch a skill. A role contract is pinned, so only
+/// an explicit worker task may rewrite a mention.
+#[derive(Clone, Copy)]
+enum SkillDispatch {
+    Disabled,
+    CurrentMessage,
+    From(usize),
+}
+
+fn skill_dispatch() -> SkillDispatch {
+    if std::env::var_os("BATON_DISABLE_SKILL_DISPATCH").is_some() {
+        return SkillDispatch::Disabled;
+    }
+    match std::env::var("BATON_SKILL_DISPATCH_FROM") {
+        Ok(value) => value
+            .trim()
+            .parse()
+            .map(SkillDispatch::From)
+            .unwrap_or(SkillDispatch::Disabled),
+        Err(_) => SkillDispatch::CurrentMessage,
+    }
 }
 
 /// Keeps stored diffs bounded: the first 400 lines plus a truncation marker.

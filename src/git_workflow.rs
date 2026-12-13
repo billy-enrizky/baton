@@ -2160,7 +2160,13 @@ pub(crate) fn run_command_with_timeout_cancel(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    let job = ChildJob::new().with_context(|| format!("cannot create a job object for {label}"))?;
     let mut child = spawn_child(&mut command, label)?;
+    if let Err(error) = job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error).with_context(|| format!("cannot contain {label} in a job object"));
+    }
     let mut stdout = child
         .stdout
         .take()
@@ -2184,7 +2190,7 @@ pub(crate) fn run_command_with_timeout_cancel(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if cancelled(cancel) => {
-                kill_child_tree(&mut child);
+                kill_child_tree(&mut child, &job);
                 let _ = child.wait();
                 wait_for_readers(
                     &stdout_reader,
@@ -2197,7 +2203,7 @@ pub(crate) fn run_command_with_timeout_cancel(
                 std::thread::sleep(CHILD_POLL_INTERVAL);
             }
             Ok(None) => {
-                kill_child_tree(&mut child);
+                kill_child_tree(&mut child, &job);
                 let _ = child.wait();
                 wait_for_readers(
                     &stdout_reader,
@@ -2207,7 +2213,7 @@ pub(crate) fn run_command_with_timeout_cancel(
                 bail!("{label} timed out after {timeout:?}");
             }
             Err(error) => {
-                kill_child_tree(&mut child);
+                kill_child_tree(&mut child, &job);
                 let _ = child.wait();
                 wait_for_readers(
                     &stdout_reader,
@@ -2219,7 +2225,7 @@ pub(crate) fn run_command_with_timeout_cancel(
         }
     };
     if !wait_for_readers(&stdout_reader, &stderr_reader, started + timeout) {
-        kill_process_group(child.id());
+        kill_child_tree(&mut child, &job);
         wait_for_readers(
             &stdout_reader,
             &stderr_reader,
@@ -2256,13 +2262,20 @@ fn wait_for_readers<T, U>(
     true
 }
 
-fn kill_child_tree(child: &mut Child) {
+fn kill_child_tree(child: &mut Child, job: &ChildJob) {
     #[cfg(unix)]
     {
+        let _ = job;
         kill_process_group(child.id());
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        job.terminate();
+        let _ = child.kill();
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = job;
         let _ = child.kill();
     }
 }
@@ -2275,8 +2288,82 @@ fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
+/// Keeps a child and its descendants together so a timeout stops the whole
+/// tree. Unix uses a process group; Windows uses a job object with
+/// kill-on-close, so a lingering descendant cannot outlive the command.
+#[cfg(windows)]
+struct ChildJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ChildJob {
+    fn new() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if configured == 0 {
+            let error = std::io::Error::last_os_error();
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            return Err(error);
+        }
+        Ok(Self(handle))
+    }
+
+    fn assign(&self, child: &Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        let assigned = unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                self.0,
+                child.as_raw_handle() as _,
+            )
+        };
+        if assigned == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) {
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJob {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(not(windows))]
+struct ChildJob;
+
+#[cfg(not(windows))]
+impl ChildJob {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn assign(&self, _child: &Child) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 pub(crate) fn remote_url_for_gh(url: &str) -> String {
     let lower = url.to_ascii_lowercase();

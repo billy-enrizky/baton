@@ -7859,7 +7859,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/projects", _) => Some("projects [add <path> | clone <url> [path]]"),
         ("/inbox", _) => Some("inbox (no arguments)"),
         ("/questions", _) => Some("questions (no arguments)"),
-        ("/usage", _) => Some("usage (no arguments)"),
+        ("/usage", _) => Some("usage [this|all] [day|model|provider] (no argument opens the picker)"),
         ("/plan", _) => Some("plan (no arguments)"),
         ("/checkpoints", _) => Some("checkpoints (no arguments)"),
         ("/turns", _) => Some("turns (no arguments)"),
@@ -8610,6 +8610,27 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     &id,
                     format!("unarchive {}", thread.title),
                 );
+            }
+        }
+        "/usage" => {
+            let words: Vec<&str> = state.input.split_whitespace().collect();
+            if words.len() <= 1 {
+                push_suggestion(&mut suggestions, command, "this", "this thread's usage");
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    "all",
+                    "usage across every thread",
+                );
+            } else if words.len() == 2 && matches!(words[1], "this" | "all") {
+                for group in ["day", "model", "provider"] {
+                    push_suggestion(
+                        &mut suggestions,
+                        command,
+                        group,
+                        format!("group {group} totals"),
+                    );
+                }
             }
         }
         "/limits" => {
@@ -24667,7 +24688,42 @@ fn handle_command(
             });
         }
         "/usage" => {
-            state.overlay = Overlay::UsagePicker { selected: 0 };
+            let mut scope_all = None;
+            let mut group = None;
+            for arg in &args {
+                match arg.as_str() {
+                    "this" if scope_all.is_none() && group.is_none() => scope_all = Some(false),
+                    "all" if scope_all.is_none() && group.is_none() => scope_all = Some(true),
+                    "day" | "model" | "provider" if group.is_none() => {
+                        group = Some(arg.clone())
+                    }
+                    _ => {
+                        state.notice =
+                            Some("usage: /usage [this|all] [day|model|provider]".into());
+                        return;
+                    }
+                }
+            }
+            if scope_all.is_none() && group.is_none() {
+                state.overlay = Overlay::UsagePicker { selected: 0 };
+                return;
+            }
+            let all = scope_all.unwrap_or(false);
+            let choice = match (all, group.as_deref()) {
+                (false, None) => 0,
+                (true, None) => 1,
+                (false, Some("day")) => 2,
+                (false, Some("model")) => 3,
+                (false, Some("provider")) => 4,
+                (true, Some("day")) => 5,
+                (true, Some("model")) => 6,
+                (true, Some("provider")) => 7,
+                _ => {
+                    state.notice = Some("usage: /usage [this|all] [day|model|provider]".into());
+                    return;
+                }
+            };
+            open_usage_report(state, store, choice);
         }
         "/limits" => {
             let provider = match (args.first(), args.len()) {
@@ -71299,6 +71355,68 @@ exit 1
             assert!(text.contains(label), "{label} missing: {text}");
         }
         assert_eq!(text.matches('❯').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn usage_accepts_scope_and_group_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/usage");
+        assert!(matches!(
+            state.overlay,
+            Overlay::UsagePicker { selected: 0 }
+        ));
+        handle_command(&mut state, &store, &engine_command_sender, "/usage day");
+        let Overlay::UsageReport { title, .. } = &state.overlay else {
+            panic!("expected the usage report");
+        };
+        assert_eq!(title, "usage | this thread | by day");
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/usage all model",
+        );
+        let Overlay::UsageReport { title, .. } = &state.overlay else {
+            panic!("expected the usage report");
+        };
+        assert_eq!(title, "usage | all threads | by model");
+        handle_command(&mut state, &store, &engine_command_sender, "/usage this");
+        let Overlay::UsageReport { title, .. } = &state.overlay else {
+            panic!("expected the usage report");
+        };
+        assert_eq!(title, "usage | this thread");
+        handle_command(&mut state, &store, &engine_command_sender, "/usage nope");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("usage: /usage"));
+    }
+
+    #[test]
+    fn usage_completions_match_the_scope_and_group_arguments() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/usage ".into();
+        let offered = first_args(&argument_suggestions(&state, "/usage"), "/usage");
+        for scope in ["this", "all"] {
+            assert!(
+                offered.contains(&scope.to_string()),
+                "/usage completion omits {scope}: {offered:?}"
+            );
+        }
+        state.input = "/usage all ".into();
+        let offered = first_args(&argument_suggestions(&state, "/usage"), "/usage");
+        for group in ["day", "model", "provider"] {
+            assert!(
+                offered.contains(&group.to_string()),
+                "/usage all completion omits {group}: {offered:?}"
+            );
+        }
     }
 
     #[test]

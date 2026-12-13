@@ -5943,9 +5943,9 @@ fn plan_transcript_label(entries: &[crate::types::PlanEntry]) -> String {
         .iter()
         .filter(|entry| crate::types::normalize_plan_status(&entry.status) == "in_progress")
         .count();
-    let mut label = format!("plan · {done}/{total} done");
+    let mut label = format!("plan {done}/{total} done");
     if active > 0 {
-        label.push_str(&format!(" · {active} in progress"));
+        label.push_str(&format!(", {active} in progress"));
     }
     label.push_str(" | /plan to view");
     label
@@ -35244,7 +35244,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                                 (false, _) => "tool calls",
                             };
                             live.push(Line::styled(
-                                format!("      Ran {} {} · ctrl+t expand", tools.len(), noun),
+                                format!("      Ran {} {}, ctrl+t expand", tools.len(), noun),
                                 Style::default().fg(COLORS.muted),
                             ));
                         }
@@ -35253,7 +35253,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
                         let label = planner.activity[index].label.clone();
                         index += 1;
                         live.push(Line::styled(
-                            format!("      · {label}"),
+                            format!("      - {label}"),
                             Style::default().fg(COLORS.secondary),
                         ));
                     }
@@ -68487,7 +68487,7 @@ exit 1
             .expect("the plan event draws a transcript row");
         assert!(row.label.contains("1/2 done"), "{}", row.label);
         let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(rendered.contains("plan · 1/2 done"), "{rendered}");
+        assert!(rendered.contains("plan 1/2 done"), "{rendered}");
     }
 
     #[test]
@@ -68533,7 +68533,7 @@ exit 1
         assert!(matches!(plan_lines[0].status, ToolStatus::Running));
         state.running = true;
         let rendered = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(rendered.contains("plan · 1/2 done"), "{rendered}");
+        assert!(rendered.contains("plan 1/2 done"), "{rendered}");
 
         apply_turn_event(
             &mut state,
@@ -74727,7 +74727,7 @@ exit 1
         let running = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(running.contains("planner attempt 1"), "{running}");
         assert!(
-            running.contains("Ran 1 shell command · ctrl+t expand"),
+            running.contains("Ran 1 shell command, ctrl+t expand"),
             "{running}"
         );
         apply_orchestration_event(
@@ -74771,7 +74771,7 @@ exit 1
             "{text}"
         );
         assert!(
-            text.contains("Ran 1 shell command · ctrl+t expand"),
+            text.contains("Ran 1 shell command, ctrl+t expand"),
             "a tool run is one collapsed row: {text}"
         );
         assert!(!text.contains("shell rg planner"), "{text}");
@@ -74827,7 +74827,7 @@ exit 1
         assert!(text.contains("Reading the repository"), "{text}");
         assert!(text.contains("Now the plan"), "{text}");
         assert!(
-            text.contains("Ran 2 shell commands · ctrl+t expand"),
+            text.contains("Ran 2 shell commands, ctrl+t expand"),
             "{text}"
         );
         assert!(!text.contains("rg planner"), "{text}");

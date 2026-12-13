@@ -70,6 +70,8 @@ baton doctor
 
 `command -v baton` names the binary that will run. When a Homebrew install and a Cargo install both exist, the earlier `PATH` entry wins. Run `baton --version` when a command seems missing, because an older install will not have the newer commands.
 
+After a release install, the shell installer runs `command -v baton` itself. If PATH resolves to a different copy, it prints that path and version and says which directory to move earlier, so an older Cargo or manual copy cannot silently shadow the new binary.
+
 ## Requirements
 
 - One or more harness CLIs on `PATH`: `codex`, `claude`, `cursor-agent`, `grok`, `opencode`, or `agy`.

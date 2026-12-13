@@ -34,6 +34,44 @@ the Codex keys, and the preserved unknown keys in both files. The feature PR
 CI passed all four lib shards, both integration shards, Check, Build, Selection
 guard, and Verify. Format debt is 487 and clippy debt is 56.
 
+## 2026-12-13 v0.4.271 reports the install and makes MCP actions interactive
+
+Release `v0.4.271`, tag `ec2e6fdf25a416c7ae22ec93406bdd17e36b1e3a`, run
+[49113017289](https://github.com/billy-enrizky/baton/actions/runs/49113017289)
+completed in 8 minutes 20 seconds and is immutable. It carries PRs 1519, 1520,
+and 1521. The shell installer now names a different `baton` on PATH with its
+version and the directory to move earlier. `baton doctor` adds an `install`
+object and a text line for the binary running the report and the `baton` PATH
+resolves to, with a warning when they differ after resolving symlinks. The
+`/mcp` menu removes a server from a picker covering global and project rows and
+prefills the composer for an add instead of printing a usage line.
+
+Archive SHA-256 values: aarch64 macOS
+`3f28b290d25789811470200797f327b4d6bb6aa06df795b9b83763d72422aa4a`, x86_64
+macOS `ff6f36fcd4937f74b514583a6e97f333aafadac58b3cf97a26f364fa54489b6f`,
+aarch64 Linux `92f831e96935b84b4afaca4a9949024fedf9f5838052a0e414996acf149eaa39`,
+x86_64 Linux `4ce0e95617ac41012394911298c4451860c70ffe286011eed88b36d8117cc6b2`,
+x86_64 Windows
+`24264c92db17e23ce5170ad2a2ad6e441e91e37ebe34e67c85701e1101faeeec`.
+Installed binary SHA-256 is
+`69c2207db70d443a58223b1d915c877bfbbb098510ebd8f3f0d27222cf986b64`. Curl and
+Homebrew both report 0.4.271 at `ec2e6fdf` with the same digest, `brew test
+baton` passed, and the tap is at `c7806ad`.
+
+The installed doctor installation probe passed 6/6 at
+`doctor-installation-1797167595`, the installed MCP project probe passed 20/20
+at `mcp-project-probe-1797167595`, the installed auto-memory probe passed 8/8
+at `auto-memory-probe-1797167609`, and the installed fresh `/mcp` slash sweep
+passed at `slash-sweep-1797167611-4388`. The three feature PRs passed all
+shards and Verify.
+
+The focused Test job on run 49112252803 measured 59 seconds from the first
+step to the last at 12:56:28 to 12:57:27, with a 39 second Test step (28.8
+seconds compile and 10.0 seconds of 987 `tui::` tests) and 16 seconds of
+cache and toolchain setup. The reported 1m5 includes runner start and queue
+time. This confirms the one-minute path for a focused pull request; the
+remaining floor is the Rust test-binary compile.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

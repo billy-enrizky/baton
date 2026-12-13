@@ -77,6 +77,25 @@ The 2026-12-12 second refresh moved T3 from `e05d775a4` to `96f5c65757` (91 comm
 | Orca | `9bd7677054` | Open `@` file suggestions after CJK text and punctuation without treating emails or scoped packages as mentions. | `Orca:src/shared/native-chat/input/composer/native-chat-composer-autocomplete.ts` |
 | Orca | `bceb1d4038` | Retire an Antigravity child after a wakeup turn reports session loss. | `Orca:src/main/acp/journal/acp-agent-turn-quiet.ts` |
 
+The 2026-12-12 third refresh moved T3 from `96f5c65757` to `0b8c248e0e` (75 commits), Orca from `cebc616ece` to `2320601195` (105 commits), and Codex from `d2843febf9` to `55a27cd7bb` (1 commit). The T3 and Orca windows are mostly web, mobile, desktop, i18n, and bot work. The terminal-relevant dispositions follow; every other commit in the window is not applicable to a terminal or has no user-visible behavior change.
+
+| Source | Commit | Disposition |
+|---|---|---|
+| T3 | `ea553a33d0` | Adopted in PR 1430: one `git status --porcelain=v2 --branch` call, cached target branch and identity, and the `.git` file fast path. |
+| T3 | `443f507501` | Adopted in PR 1433: a forced cleanup keeps a checkout with a paused merge, cherry-pick, revert, or autostash. |
+| T3 | `e7d149165d` | Covered: `submodule_removal_preflight` refuses a non-empty uninitialized gitlink before teardown and removal, so its files stay. |
+| T3 | `076c668210` | Covered: the same refusal keeps the worktree when cleanup is blocked. |
+| T3 | `8f5d6d6873` | Not applicable: a PTY master sees EOF when the session leader exits. A background-holder test passed before any code change (recorded in `local_docs/lessons.md`). |
+| T3 | `50fa02dd91` | Not applicable: Baton surfaces MCP startup state through `doctor` and notices, not a chat message. |
+| T3 | `780715e38c` | Covered: `ThreadTurnEventSender` carries `(thread_id, TurnEvent)` and the TUI routes each event to its thread. |
+| T3 | `474cf129f9` | Recorded: macOS NFD worktree-name matching in GUI search. Baton's picker uses the stored path and canonical project roots; accented-name search is not in Release 1. |
+| Orca | `674748583f`, `088f842099` | Adopted: PRs 1430 and 1439 remove the repeated base, status, branch, and identity probes from the listing. |
+| Orca | `083c0b8170` | Covered: `antigravity_model_family` keeps a leveled model id's own level, and ACP refuses a separate effort. |
+| Orca | `9c47cc4ec0` | Not applicable: Baton reads model catalogs from JSON-RPC or ACP, not from command text. |
+| Orca | `8c5d57e4f5`, `b5ed39bbae` | Recorded: Baton file links accept `path:line`, not language-specific column formats. No Release 1 terminal surface emits those forms. |
+| Orca | `cebd367c12` | Covered: `/term` draws a title row above the pane. |
+| Codex | `55a27cd7bb` | Not applicable: Linux TUI startup overlap inside the Codex client. Baton's startup gates are separate. |
+
 The 2026-11-24 refresh covered 66 T3 commits, 74 Orca commits, and 17 Codex commits from the prior pins. Most new work is web, mobile, browser, bot, i18n, and release cleanup with no honest terminal form. The terminal-relevant additions are the degraded model listing row below, T3's provider startup step (Baton already reports adapter lifecycle and turn phase), Orca's batched open questions (now covered by `/questions` and the worker-thread answer path), and Orca's Kitty Ctrl+Space fix (Baton is not a terminal emulator). No other new terminal-relevant capability was found in this window.
 
 The 2026-11-27 refresh moved T3 from `27c2d01` to `e380d41` while Orca and Codex stayed at their existing pins. Most of the window is web, mobile, attachments, docs, and release cleanup. The terminal-relevant items are the scheduled-task snooze fix (`4fd24866a`, which confirms that a scheduled run must not un-snooze its thread), the MCP rule that only a full-access caller may pick an agent's own mode (`9fe315079`, not applicable because Baton exposes no mode-setting MCP tool), Claude's Auto availability in the model picker (`8468c7af6`), ACP Auto-accept scoping to the thread's folders (`4f04b70bf`), mixed-case submodule discovery (`84490014d`), and terminal excerpt locale handling (`b888f3c3b`). The schedule slice implements the first item's trigger model; the rest are recorded for a later row review.

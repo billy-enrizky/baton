@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Live TUI native rewind: two failed OpenCode turns, /rewind --native, one turn left.
+"""Fake TUI native rewind: two failed OpenCode turns, /rewind --native, one left.
 
-Uses the configured OpenCode key as-is. The expected 401 still admits each user
-message and records its native id, so the probe spends no model tokens.
-Uses a throwaway git repo and BATON_HOME and never touches the real store.
+The fake OpenCode server admits each prompt, records its message id, then fails
+the turn. The native revert endpoints succeed, so the probe spends no model
+tokens, needs no credentials, and never touches the real store.
 """
 
 import argparse
@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 import pty
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -26,11 +27,131 @@ probe = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(probe)
 
 
+
+FAKE_OPENCODE = r'''#!/usr/bin/env python3
+import json
+import queue
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+if "--version" in sys.argv:
+    print("opencode 2.0.0")
+    sys.exit(0)
+
+
+def arg_value(name, default):
+    try:
+        return sys.argv[sys.argv.index(name) + 1]
+    except (ValueError, IndexError):
+        return default
+
+
+port = int(arg_value("--port", "0"))
+session_id = "ses_probe"
+turn_queue = queue.Queue()
+turn_count = 0
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_args):
+        return
+
+    def reply(self, status, body="", content_type="application/json"):
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(data)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def read_body(self):
+        length = int(self.headers.get("content-length", "0"))
+        raw = self.rfile.read(length) if length else b""
+        try:
+            return json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            return {}
+
+    def do_GET(self):
+        if self.path == "/api/info":
+            self.reply(200, '{"version":"fake"}')
+        elif self.path.startswith("/api/model"):
+            self.reply(200, '{"data":[{"providerID":"fake","id":"model"}]}')
+        elif self.path == "/api/event":
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("connection", "keep-alive")
+            self.end_headers()
+            while True:
+                turn = turn_queue.get()
+                event = {
+                    "type": "session.execution.failed",
+                    "data": {
+                        "sessionID": session_id,
+                        "turn": turn,
+                        "error": {"message": "fake turn failed"},
+                    },
+                }
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                self.wfile.flush()
+        else:
+            self.reply(404, "{}")
+
+    def do_POST(self):
+        global turn_count
+        body = self.read_body()
+        if self.path == "/api/session":
+            self.reply(200, json.dumps({"data": {"id": session_id}}))
+        elif self.path == f"/api/session/{session_id}/model":
+            self.reply(204)
+        elif self.path == f"/api/session/{session_id}/prompt":
+            turn_count += 1
+            message_id = f"msg_user_{turn_count}"
+            self.reply(200, json.dumps({"data": {"id": message_id}}))
+            turn_queue.put(turn_count)
+        elif self.path == f"/api/session/{session_id}/revert/stage":
+            message_id = body.get("messageID", "msg_user_1")
+            self.reply(200, json.dumps({"data": {"messageID": message_id}}))
+        elif self.path == f"/api/session/{session_id}/revert/commit":
+            self.reply(200, "{}")
+        elif self.path == f"/api/session/{session_id}/revert/clear":
+            self.reply(204)
+        else:
+            self.reply(404, "{}")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+print(f"server listening on http://127.0.0.1:{port}", flush=True)
+server.serve_forever()
+'''
+
+
+def write_fake(bin_dir: Path) -> None:
+    agent = bin_dir / "fake_opencode.py"
+    agent.write_text(FAKE_OPENCODE)
+    agent.chmod(0o755)
+    wrapper = bin_dir / "opencode"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(agent))} \"$@\"\n"
+    )
+    wrapper.chmod(0o755)
+
 def run(binary: str, timeout: float, evidence: Path) -> dict:
-    if shutil.which("opencode") is None:
-        raise SystemExit("opencode is not installed; the rewind probe needs its 401 fixture")
-    repo = Path(tempfile.mkdtemp(prefix="baton-rewind-repo-"))
-    home = Path(tempfile.mkdtemp(prefix="baton-rewind-home-"))
+    binary = str(Path(binary).resolve())
+    if not Path(binary).is_file():
+        raise SystemExit(f"missing binary: {binary}")
+    root = Path(tempfile.mkdtemp(prefix="baton-rewind-"))
+    repo = root / "repo"
+    home = root / "home"
+    bin_dir = root / "bin"
+    for directory in (repo, home, bin_dir):
+        directory.mkdir()
+    write_fake(bin_dir)
     (home / "config.json").write_text(json.dumps({"defaultProvider": "opencode"}))
     (repo / "app.txt").write_text("alpha\n")
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
@@ -47,6 +168,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
         env = os.environ.copy()
         env["BATON_HOME"] = str(home)
         env["TERM"] = "xterm-256color"
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
         os.execvpe(binary, [binary], env)
 
     probe.set_size(master, 120, 34)
@@ -82,8 +204,8 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
 
         os.write(master, b"first\r")
         first = wait_idle(timeout)
-        if "401" not in first and "failed" not in first:
-            raise RuntimeError("the first OpenCode turn did not fail with the expected 401")
+        if "fake turn failed" not in first and "failed" not in first:
+            raise RuntimeError("the first fake OpenCode turn did not fail")
         os.write(master, b"second\r")
         wait_idle(timeout)
 
@@ -148,8 +270,7 @@ def run(binary: str, timeout: float, evidence: Path) -> dict:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-        shutil.rmtree(repo, ignore_errors=True)
-        shutil.rmtree(home, ignore_errors=True)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def main() -> int:

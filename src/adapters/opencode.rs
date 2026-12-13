@@ -219,6 +219,32 @@ impl OpenCodeAdapter {
     }
 }
 
+enum EventWait {
+    Event((String, Value)),
+    Closed,
+    Idle,
+}
+
+async fn wait_for_event(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<(String, Value)>,
+    idle: std::time::Duration,
+) -> EventWait {
+    match tokio::time::timeout(idle, receiver.recv()).await {
+        Ok(Some(event)) => EventWait::Event(event),
+        Ok(None) => EventWait::Closed,
+        Err(_) => EventWait::Idle,
+    }
+}
+
+fn event_idle_timeout() -> std::time::Duration {
+    std::env::var("BATON_OPENCODE_IDLE_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(120))
+}
+
 fn spawn_sse_reader(
     http: reqwest::Client,
     base_url: String,
@@ -999,13 +1025,12 @@ impl BatonAdapter for OpenCodeAdapter {
                     "model": { "providerID": provider_id, "modelID": model_id },
                     "parts": [ { "type": "text", "text": input.prompt } ]
                 });
-                let _ = self
-                    .post(
-                        &runtime,
-                        &format!("/session/{session_id}/prompt_async"),
-                        body,
-                    )
-                    .await;
+                self.post(
+                    &runtime,
+                    &format!("/session/{session_id}/prompt_async"),
+                    body,
+                )
+                .await?;
             }
         }
         *runtime.active_turn.lock().await = Some(ActiveTurn {
@@ -1022,9 +1047,31 @@ impl BatonAdapter for OpenCodeAdapter {
         let mut usage: Option<TurnUsage> = None;
         let pending_approvals: Vec<tokio::sync::oneshot::Receiver<ApprovalDecision>> = Vec::new();
         let result: Result<()> = loop {
-            let (event_type, data) = match receiver.recv().await {
-                Some(event) => event,
-                None => break Err(anyhow::anyhow!("opencode event stream closed")),
+            let (event_type, data) = match wait_for_event(&mut receiver, event_idle_timeout()).await
+            {
+                EventWait::Event(event) => event,
+                EventWait::Closed => break Err(anyhow::anyhow!("opencode event stream closed")),
+                EventWait::Idle => {
+                    let path = match runtime.version {
+                        OpenCodeVersion::V2 => {
+                            format!("/api/session/{session_id}/interrupt")
+                        }
+                        OpenCodeVersion::V1 => format!("/session/{session_id}/abort"),
+                    };
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        runtime
+                            .http
+                            .post(format!("{}{}", runtime.base_url, path))
+                            .header("Authorization", &runtime.auth_header)
+                            .send(),
+                    )
+                    .await;
+                    break Err(anyhow::anyhow!(
+                        "opencode produced no events for {} seconds; the turn was stopped",
+                        event_idle_timeout().as_secs()
+                    ));
+                }
             };
             if event_type == "permission.asked" {
                 let request_id = data.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1205,6 +1252,33 @@ pub async fn wait_for_server_url(child_stdout: tokio::process::ChildStdout) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_silent_event_stream_hits_the_idle_timeout() {
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let started = std::time::Instant::now();
+        let wait = wait_for_event(&mut receiver, std::time::Duration::from_millis(30)).await;
+        assert!(matches!(wait, EventWait::Idle));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(25));
+    }
+
+    #[tokio::test]
+    async fn an_event_wins_before_the_idle_timeout() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender
+            .send(("session.next".into(), Value::Null))
+            .expect("send an event");
+        let wait = wait_for_event(&mut receiver, std::time::Duration::from_secs(5)).await;
+        assert!(matches!(wait, EventWait::Event((kind, _)) if kind == "session.next"));
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_is_not_a_timeout() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(sender);
+        let wait = wait_for_event(&mut receiver, std::time::Duration::from_secs(5)).await;
+        assert!(matches!(wait, EventWait::Closed));
+    }
 
     #[test]
     fn prompt_body_turns_image_markers_into_file_attachments() {

@@ -5816,6 +5816,8 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<
                         "config_sha256": trust.sha256,
                         "setup": trust.setup,
                         "teardown": trust.teardown,
+                        "turn_before": trust.turn_before,
+                        "turn_after": trust.turn_after,
                     }))?
                 );
             } else {
@@ -5834,6 +5836,18 @@ fn run_project(command: cli::ProjectCommand, cwd: &Path, home: &Path) -> Result<
                 if !trust.teardown.is_empty() {
                     println!("teardown runs when a worktree is cleaned:");
                     for command in &trust.teardown {
+                        println!("  $ {}", sanitize::sanitize_single_line(command));
+                    }
+                }
+                if !trust.turn_before.is_empty() {
+                    println!("turn.before runs before each provider turn:");
+                    for command in &trust.turn_before {
+                        println!("  $ {}", sanitize::sanitize_single_line(command));
+                    }
+                }
+                if !trust.turn_after.is_empty() {
+                    println!("turn.after runs after each completed turn:");
+                    for command in &trust.turn_after {
                         println!("  $ {}", sanitize::sanitize_single_line(command));
                     }
                 }

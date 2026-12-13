@@ -486,6 +486,32 @@ impl WorktreeTarget {
     }
 }
 
+struct WorktreeForkContext {
+    source_id: String,
+    title: String,
+    source_cwd: String,
+    source_provider: crate::types::ProviderKey,
+    source_session_mode: SessionMode,
+    source_model: Option<String>,
+    run_id: String,
+    short_thread: String,
+    setup_root: Option<std::path::PathBuf>,
+    task_folder: bool,
+}
+
+struct TaskFolderPending {
+    request: u64,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    context: WorktreeForkContext,
+}
+
+enum TaskFolderEvent {
+    Created {
+        request: u64,
+        result: Result<crate::worktree::TaskFolderRecord, String>,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ThreadPickerAction {
     Open,
@@ -2526,6 +2552,10 @@ pub struct TuiState {
     worktree_picker_receiver: std::sync::mpsc::Receiver<WorktreePickerEvent>,
     worktree_picker_request: u64,
     worktree_picker_pending_keys: Vec<KeyEvent>,
+    task_folder_sender: std::sync::mpsc::Sender<TaskFolderEvent>,
+    task_folder_receiver: std::sync::mpsc::Receiver<TaskFolderEvent>,
+    task_folder_request: u64,
+    task_folder_pending: Option<TaskFolderPending>,
     sessions_picker_sender: std::sync::mpsc::Sender<SessionsPickerEvent>,
     sessions_picker_receiver: std::sync::mpsc::Receiver<SessionsPickerEvent>,
     files_picker_include_ignored: bool,
@@ -2654,6 +2684,7 @@ pub fn run_tui(
     let (compact_sender, compact_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
+    let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -2838,6 +2869,10 @@ pub fn run_tui(
         worktree_picker_receiver,
         worktree_picker_request: 0,
         worktree_picker_pending_keys: Vec::new(),
+        task_folder_sender,
+        task_folder_receiver,
+        task_folder_request: 0,
+        task_folder_pending: None,
         sessions_picker_sender,
         sessions_picker_receiver,
         files_picker_include_ignored: false,
@@ -3079,6 +3114,10 @@ pub fn run_tui(
         }
         if worktree_loaded {
             replay_pending_worktree_keys(&mut state, &store, &engine_command_sender);
+        }
+        while let Ok(event) = state.task_folder_receiver.try_recv() {
+            apply_task_folder_event(&mut state, &store, event);
+            redraw = true;
         }
         while let Ok(event) = state.sessions_picker_receiver.try_recv() {
             apply_sessions_picker_event(&mut state, event);
@@ -10843,6 +10882,221 @@ fn open_registry_picker(state: &mut TuiState) {
     });
 }
 
+/// Completes a /worktree fork after its checkout exists. The slow Git work
+/// for a task folder runs on a worker thread, so this runs when the checkout
+/// result arrives.
+fn finish_worktree_fork(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    context: WorktreeForkContext,
+    target: WorktreeTarget,
+) {
+    let WorktreeForkContext {
+        source_id,
+        title,
+        source_cwd,
+        source_provider,
+        source_session_mode,
+        source_model,
+        run_id,
+        short_thread,
+        setup_root,
+        task_folder,
+    } = context;
+    let fork = {
+        let guard = store.lock().unwrap();
+        guard.fork_thread(&source_id, &title)
+    };
+    let fork = match fork {
+        Ok(fork) => fork,
+        Err(error) => {
+            target.remove();
+            state.notice = Some(format!("cannot fork into worktree: {error}"));
+            return;
+        }
+    };
+    let worktree_path = target.path().to_string_lossy().to_string();
+    let worktree_branch = target.branch().to_string();
+    let switched = {
+        let guard = store.lock().unwrap();
+        guard
+            .set_thread_cwd(&fork.id, &worktree_path)
+            .and_then(|()| guard.set_thread_session_mode(&fork.id, SessionMode::Single))
+    };
+    if let Err(error) = switched {
+        target.remove();
+        state.notice = Some(format!("cannot attach worktree to fork: {error}"));
+        return;
+    }
+    let resolved = resolve_config(&state.home, std::path::Path::new(&source_cwd));
+    let model = source_model
+        .clone()
+        .unwrap_or_else(|| match source_provider.builtin() {
+            Some(builtin) => resolved.for_provider(builtin).model.clone(),
+            None => crate::config::configured_agents(&state.home)
+                .ok()
+                .and_then(|agents| {
+                    agents
+                        .get(&source_provider)
+                        .and_then(|agent| agent.model.clone())
+                })
+                .unwrap_or_default(),
+        });
+    let audit = match crate::audit::event(
+        crate::audit::TUI_ACTOR,
+        &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
+        Some(&run_id),
+        None,
+        crate::audit::AuditAction::OrchestrationStart,
+        &serde_json::json!({
+            "run_id": run_id,
+            "coordinator_provider": source_provider.as_str(),
+            "coordinator_model": model,
+            "tasks": 1,
+            "dirty_source": false,
+            "task_folder": task_folder,
+        }),
+    ) {
+        Ok(audit) => audit,
+        Err(error) => {
+            let _ = store.lock().unwrap().set_thread_cwd(&fork.id, &source_cwd);
+            let _ = store
+                .lock()
+                .unwrap()
+                .set_thread_session_mode(&fork.id, source_session_mode);
+            target.remove();
+            state.notice = Some(format!("cannot record worktree run: {error}"));
+            return;
+        }
+    };
+    let job_label = if !task_folder {
+        "thread worktree"
+    } else {
+        "task folder"
+    };
+    let plan = orchestrate::Plan {
+        summary: Some(format!("{job_label} from {short_thread}")),
+        reply: None,
+        role_defaults_applied: false,
+        tasks: vec![orchestrate::PlanTask {
+            id: None,
+            title: job_label.to_string(),
+            provider: source_provider.as_str().to_string(),
+            model: None,
+            effort: None,
+            prompt: title.clone(),
+            depends_on: Vec::new(),
+        }],
+    };
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let task_id = uuid::Uuid::new_v4().to_string();
+    let record = {
+        let guard = store.lock().unwrap();
+        serde_json::to_string(&plan)
+            .map_err(anyhow::Error::from)
+            .and_then(|plan_json| {
+                guard.create_orchestration_run_owned_with_audit(
+                    &run_id,
+                    &title,
+                    source_provider.builtin().unwrap_or(ProviderId::Codex),
+                    &model,
+                    Some(job_label),
+                    &plan_json,
+                    false,
+                    None,
+                    None,
+                    &audit,
+                )
+            })
+            .and_then(|_| {
+                guard.add_orchestration_task(
+                    &task_id,
+                    &run_id,
+                    1,
+                    job_label,
+                    &source_provider,
+                    &model,
+                    &title,
+                    Some(worktree_path.as_str()),
+                    Some(&worktree_branch),
+                    None,
+                    Some(fork.id.as_str()),
+                    "completed",
+                    None,
+                    None,
+                    &now,
+                    Some(&now),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .and_then(|()| guard.finish_orchestration_run(&run_id, "completed"))
+    };
+    if let Err(error) = record {
+        let _ = store.lock().unwrap().set_thread_cwd(&fork.id, &source_cwd);
+        let _ = store
+            .lock()
+            .unwrap()
+            .set_thread_session_mode(&fork.id, source_session_mode);
+        target.remove();
+        state.notice = Some(format!("cannot record worktree run: {error}"));
+        return;
+    }
+    let short_run = run_id[..8.min(run_id.len())].to_string();
+    let short_fork = fork.id[..8.min(fork.id.len())].to_string();
+    let label = if !task_folder {
+        "worktree fork"
+    } else {
+        "task folder"
+    };
+    {
+        let guard = store.lock().unwrap();
+        let _ = guard.add_message(
+            &source_id,
+            0,
+            "orchestration",
+            None,
+            None,
+            &format!("{label} {short_fork} | run {short_run} | branch {worktree_branch}"),
+        );
+        let _ = guard.add_message(
+            &fork.id,
+            0,
+            "orchestration",
+            None,
+            None,
+            &format!("{label} | run {short_run} | next successful turn commits here"),
+        );
+    }
+    let mut fork = fork;
+    fork.cwd = worktree_path;
+    fork.session_mode = SessionMode::Single;
+    load_thread_state(state, store, fork);
+    let cwd = state.thread.cwd.clone();
+    refresh_cwd_state(state, store, &cwd);
+    state.overlay = Overlay::None;
+    state.multi = None;
+    state.review = None;
+    state.orchestration_report = None;
+    state.input.clear();
+    state.input_cursor = 0;
+    state.notice = Some(format!(
+        "{label} {short_fork} | run {short_run} | next turn commits here"
+    ));
+    if let Some(setup_root) = setup_root {
+        spawn_worktree_setup(
+            state,
+            store,
+            &setup_root,
+            std::path::Path::new(&cwd),
+            &format!("worktree {short_run}"),
+        );
+    } else if let WorktreeTarget::TaskFolder(record) = &target {
+        spawn_task_folder_setup(state, store, record, &format!("task folder {short_run}"));
+    }
+}
+
 fn handle_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -10910,6 +11164,15 @@ fn handle_key(
             state.orchestration_cancel.cancel();
             state.orchestration_cancelling = true;
             state.notice = Some("cancelling orchestration...".into());
+            return;
+        }
+        if state.task_folder_pending.is_some() {
+            if let Some(pending) = state.task_folder_pending.as_ref() {
+                pending
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            state.notice = Some("cancelling task folder creation...".into());
             return;
         }
         let now = Instant::now();
@@ -20917,6 +21180,36 @@ fn open_worktree_picker_async(state: &mut TuiState) {
     });
 }
 
+fn apply_task_folder_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: TaskFolderEvent,
+) {
+    let TaskFolderEvent::Created { request, result } = event;
+    let waiting = state
+        .task_folder_pending
+        .as_ref()
+        .is_some_and(|pending| pending.request == request);
+    if !waiting {
+        return;
+    }
+    let Some(pending) = state.task_folder_pending.take() else {
+        return;
+    };
+    match result {
+        Ok(record) => finish_worktree_fork(
+            state,
+            store,
+            pending.context,
+            WorktreeTarget::TaskFolder(record),
+        ),
+        Err(error) if error.starts_with("task folder creation cancelled") => {
+            state.notice = Some(error);
+        }
+        Err(error) => state.notice = Some(format!("cannot create task folder: {error}")),
+    }
+}
+
 fn replay_pending_worktree_keys(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -22964,6 +23257,11 @@ fn handle_command(
                     Some("wait for the current turn to finish before creating a worktree".into());
                 return;
             }
+            if state.task_folder_pending.is_some() {
+                state.notice =
+                    Some("a task folder is already being created; ctrl+c cancels it".into());
+                return;
+            }
             let source_id = state.thread.id.clone();
             let source_title = state.thread.title.clone();
             let source_cwd = state.thread.cwd.clone();
@@ -23027,8 +23325,7 @@ fn handle_command(
             }
             let run_id = uuid::Uuid::new_v4().to_string();
             let short_thread = source_id[..8.min(source_id.len())].to_string();
-            let mut setup_root = None;
-            let target = if repos.is_empty() {
+            if repos.is_empty() {
                 let repo_root = match crate::worktree::repo_root(std::path::Path::new(&source_cwd))
                 {
                     Ok(root) => root,
@@ -23043,11 +23340,11 @@ fn handle_command(
                     );
                     return;
                 }
-                setup_root = Some(
+                let setup_root = Some(
                     crate::worktree::project_identity_root(&repo_root)
                         .unwrap_or_else(|| repo_root.clone()),
                 );
-                match crate::worktree::create(
+                let target = match crate::worktree::create(
                     &state.home,
                     &repo_root,
                     &run_id,
@@ -23058,7 +23355,24 @@ fn handle_command(
                         state.notice = Some(format!("cannot create worktree: {error}"));
                         return;
                     }
-                }
+                };
+                finish_worktree_fork(
+                    state,
+                    store,
+                    WorktreeForkContext {
+                        source_id,
+                        title,
+                        source_cwd,
+                        source_provider,
+                        source_session_mode,
+                        source_model: state.thread.current_model.clone(),
+                        run_id,
+                        short_thread,
+                        setup_root,
+                        task_folder: false,
+                    },
+                    target,
+                );
             } else {
                 let plan = match crate::worktree::plan_task_folder(
                     &state.home,
@@ -23073,206 +23387,32 @@ fn handle_command(
                         return;
                     }
                 };
-                match crate::worktree::create_task_folder(plan) {
-                    Ok(record) => WorktreeTarget::TaskFolder(record),
-                    Err(error) => {
-                        state.notice = Some(format!("cannot create task folder: {error}"));
-                        return;
-                    }
-                }
-            };
-            let fork = {
-                let guard = store.lock().unwrap();
-                guard.fork_thread(&source_id, &title)
-            };
-            let fork = match fork {
-                Ok(fork) => fork,
-                Err(error) => {
-                    target.remove();
-                    state.notice = Some(format!("cannot fork into worktree: {error}"));
-                    return;
-                }
-            };
-            let worktree_path = target.path().to_string_lossy().to_string();
-            let worktree_branch = target.branch().to_string();
-            let switched = {
-                let guard = store.lock().unwrap();
-                guard
-                    .set_thread_cwd(&fork.id, &worktree_path)
-                    .and_then(|()| guard.set_thread_session_mode(&fork.id, SessionMode::Single))
-            };
-            if let Err(error) = switched {
-                target.remove();
-                state.notice = Some(format!("cannot attach worktree to fork: {error}"));
-                return;
-            }
-            let resolved = resolve_config(&state.home, std::path::Path::new(&source_cwd));
-            let model =
-                state.thread.current_model.clone().unwrap_or_else(|| {
-                    match source_provider.builtin() {
-                        Some(builtin) => resolved.for_provider(builtin).model.clone(),
-                        None => crate::config::configured_agents(&state.home)
-                            .ok()
-                            .and_then(|agents| {
-                                agents
-                                    .get(&source_provider)
-                                    .and_then(|agent| agent.model.clone())
-                            })
-                            .unwrap_or_default(),
-                    }
+                state.task_folder_request = state.task_folder_request.wrapping_add(1);
+                let request = state.task_folder_request;
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                state.task_folder_pending = Some(TaskFolderPending {
+                    request,
+                    cancel: Arc::clone(&cancel),
+                    context: WorktreeForkContext {
+                        source_id,
+                        title,
+                        source_cwd,
+                        source_provider,
+                        source_session_mode,
+                        source_model: state.thread.current_model.clone(),
+                        run_id,
+                        short_thread,
+                        setup_root: None,
+                        task_folder: true,
+                    },
                 });
-            let audit = match crate::audit::event(
-                crate::audit::TUI_ACTOR,
-                &crate::claim::installation_id(&state.home).unwrap_or_else(|| "unclaimed".into()),
-                Some(&run_id),
-                None,
-                crate::audit::AuditAction::OrchestrationStart,
-                &serde_json::json!({
-                    "run_id": run_id,
-                    "coordinator_provider": source_provider.as_str(),
-                    "coordinator_model": model,
-                    "tasks": 1,
-                    "dirty_source": false,
-                    "task_folder": !repos.is_empty(),
-                }),
-            ) {
-                Ok(audit) => audit,
-                Err(error) => {
-                    let _ = store.lock().unwrap().set_thread_cwd(&fork.id, &source_cwd);
-                    let _ = store
-                        .lock()
-                        .unwrap()
-                        .set_thread_session_mode(&fork.id, source_session_mode);
-                    target.remove();
-                    state.notice = Some(format!("cannot record worktree run: {error}"));
-                    return;
-                }
-            };
-            let job_label = if repos.is_empty() {
-                "thread worktree"
-            } else {
-                "task folder"
-            };
-            let plan = orchestrate::Plan {
-                summary: Some(format!("{job_label} from {short_thread}")),
-                reply: None,
-                role_defaults_applied: false,
-                tasks: vec![orchestrate::PlanTask {
-                    id: None,
-                    title: job_label.to_string(),
-                    provider: source_provider.as_str().to_string(),
-                    model: None,
-                    effort: None,
-                    prompt: title.clone(),
-                    depends_on: Vec::new(),
-                }],
-            };
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-            let task_id = uuid::Uuid::new_v4().to_string();
-            let record = {
-                let guard = store.lock().unwrap();
-                serde_json::to_string(&plan)
-                    .map_err(anyhow::Error::from)
-                    .and_then(|plan_json| {
-                        guard.create_orchestration_run_owned_with_audit(
-                            &run_id,
-                            &title,
-                            source_provider.builtin().unwrap_or(ProviderId::Codex),
-                            &model,
-                            Some(job_label),
-                            &plan_json,
-                            false,
-                            None,
-                            None,
-                            &audit,
-                        )
-                    })
-                    .and_then(|_| {
-                        guard.add_orchestration_task(
-                            &task_id,
-                            &run_id,
-                            1,
-                            job_label,
-                            &source_provider,
-                            &model,
-                            &title,
-                            Some(worktree_path.as_str()),
-                            Some(&worktree_branch),
-                            None,
-                            Some(fork.id.as_str()),
-                            "completed",
-                            None,
-                            None,
-                            &now,
-                            Some(&now),
-                            None,
-                            None,
-                            None,
-                        )
-                    })
-                    .and_then(|()| guard.finish_orchestration_run(&run_id, "completed"))
-            };
-            if let Err(error) = record {
-                let _ = store.lock().unwrap().set_thread_cwd(&fork.id, &source_cwd);
-                let _ = store
-                    .lock()
-                    .unwrap()
-                    .set_thread_session_mode(&fork.id, source_session_mode);
-                target.remove();
-                state.notice = Some(format!("cannot record worktree run: {error}"));
-                return;
-            }
-            let short_run = run_id[..8.min(run_id.len())].to_string();
-            let short_fork = fork.id[..8.min(fork.id.len())].to_string();
-            let label = if repos.is_empty() {
-                "worktree fork"
-            } else {
-                "task folder"
-            };
-            {
-                let guard = store.lock().unwrap();
-                let _ = guard.add_message(
-                    &source_id,
-                    0,
-                    "orchestration",
-                    None,
-                    None,
-                    &format!("{label} {short_fork} | run {short_run} | branch {worktree_branch}"),
-                );
-                let _ = guard.add_message(
-                    &fork.id,
-                    0,
-                    "orchestration",
-                    None,
-                    None,
-                    &format!("{label} | run {short_run} | next successful turn commits here"),
-                );
-            }
-            let mut fork = fork;
-            fork.cwd = worktree_path;
-            fork.session_mode = SessionMode::Single;
-            load_thread_state(state, store, fork);
-            let cwd = state.thread.cwd.clone();
-            refresh_cwd_state(state, store, &cwd);
-            state.overlay = Overlay::None;
-            state.multi = None;
-            state.review = None;
-            state.orchestration_report = None;
-            state.input.clear();
-            state.input_cursor = 0;
-            state.notice = Some(format!(
-                "{label} {short_fork} | run {short_run} | next turn commits here"
-            ));
-            if let Some(setup_root) = setup_root {
-                spawn_worktree_setup(
-                    state,
-                    store,
-                    &setup_root,
-                    std::path::Path::new(&cwd),
-                    &format!("worktree {short_run}"),
-                );
-            } else if let WorktreeTarget::TaskFolder(record) = &target {
-                spawn_task_folder_setup(state, store, record, &format!("task folder {short_run}"));
+                state.notice = Some("creating task folder | ctrl+c cancels".into());
+                let sender = state.task_folder_sender.clone();
+                std::thread::spawn(move || {
+                    let result = crate::worktree::create_task_folder_cancel(plan, Some(&cancel))
+                        .map_err(|error| error.to_string());
+                    let _ = sender.send(TaskFolderEvent::Created { request, result });
+                });
             }
         }
         "/pane" => match (args.first().map(String::as_str), args.len()) {
@@ -33795,6 +33935,11 @@ fn request_quit(state: &mut TuiState) {
             Some("a project clone is still running; wait for it to finish before quitting".into());
         return;
     }
+    if let Some(pending) = state.task_folder_pending.as_ref() {
+        pending
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     state.quit = true;
 }
 
@@ -39206,6 +39351,23 @@ mod tests {
         }
     }
 
+    fn finish_task_folder_creation(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            while let Ok(event) = state.task_folder_receiver.try_recv() {
+                apply_task_folder_event(state, store, event);
+            }
+            if state.task_folder_pending.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "task folder creation timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn test_state(
         home: &std::path::Path,
         store: &Arc<Mutex<BatonStore>>,
@@ -39230,6 +39392,7 @@ mod tests {
             .unwrap_or_default();
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
         let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
+        let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -39415,6 +39578,10 @@ mod tests {
             worktree_picker_receiver,
             worktree_picker_request: 0,
             worktree_picker_pending_keys: Vec::new(),
+            task_folder_sender,
+            task_folder_receiver,
+            task_folder_request: 0,
+            task_folder_pending: None,
             sessions_picker_sender,
             sessions_picker_receiver,
             files_picker_include_ignored: false,
@@ -41954,6 +42121,51 @@ mod tests {
             panic!("the picker stays open after a flip");
         };
         assert_eq!(servers[0], ("alpha".to_string(), false));
+    }
+
+    #[test]
+    fn ctrl_c_cancels_a_pending_task_folder_creation() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.task_folder_pending = Some(TaskFolderPending {
+            request: 7,
+            cancel: Arc::clone(&cancel),
+            context: WorktreeForkContext {
+                source_id: state.thread.id.clone(),
+                title: "pending".to_string(),
+                source_cwd: home.path().display().to_string(),
+                source_provider: state.thread.provider_key.clone(),
+                source_session_mode: state.thread.session_mode,
+                source_model: None,
+                run_id: "run".to_string(),
+                short_thread: "run".to_string(),
+                setup_root: None,
+                task_folder: true,
+            },
+        });
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers: KeyModifiers::CONTROL,
+                kind: KeyEventKind::Press,
+                state: crossterm::event::KeyEventState::empty(),
+            },
+        );
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("cancelling task folder creation...")
+        );
+        assert!(
+            !state.quit,
+            "ctrl+c must not arm exit while a task folder is pending"
+        );
     }
 
     #[test]
@@ -52480,6 +52692,7 @@ JSON
                 second.path().display()
             ),
         );
+        finish_task_folder_creation(&mut state, &store);
 
         assert_ne!(state.thread.id, source_id);
         assert_eq!(state.thread.title, "Cross repo");

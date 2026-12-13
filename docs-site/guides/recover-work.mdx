@@ -24,7 +24,7 @@ Retry refuses a thread with an open turn, a queued message, an orchestration own
 
 The picker lists earlier messages. Choosing one moves the conversation back to that point and restores the files when the checkout is safe to restore.
 
-A file restore refuses the repository's main checkout, where another thread can share the same files, and it refuses a checkout with open work from another thread. The conversation rewind still completes, so you can continue without restoring files. `/rewind --native` uses a Codex or OpenCode native rollback when the harness supports one.
+A file restore refuses the repository's main checkout, where another thread can share the same files, and it refuses a checkout with open work from another thread. The conversation rewind still completes, so you can continue without restoring files. `/rewind --native` uses a Codex or OpenCode native rollback when the harness supports one. A rollback that cannot finish within 30 seconds fails with `native rewind timed out after 30 seconds` instead of leaving the rewind running; `BATON_NATIVE_REWIND_TIMEOUT_SECS` changes the deadline.
 
 From a shell, run `baton rewind -t <id> --turn N`.
 

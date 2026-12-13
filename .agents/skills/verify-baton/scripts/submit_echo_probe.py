@@ -76,12 +76,16 @@ def main() -> int:
     parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
     args = parser.parse_args()
 
+    binary = Path(args.binary).resolve()
+    if not binary.is_file():
+        print(f"missing binary: {binary}", file=sys.stderr)
+        return 2
     home = Path(tempfile.mkdtemp(prefix="baton-echo-home-"))
     repo = Path(tempfile.mkdtemp(prefix="baton-echo-repo-"))
     fake_bin = Path(tempfile.mkdtemp(prefix="baton-echo-bin-"))
     evidence = Path(args.evidence_dir) / f"submit-echo-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
-    metrics: dict[str, object] = {"binary": str(Path(args.binary).resolve()), "mode": args.mode}
+    metrics: dict[str, object] = {"binary": str(binary), "mode": args.mode}
     try:
         agent = fake_bin / "fake_codex.py"
         agent.write_text(FAKE_CODEX)
@@ -105,8 +109,8 @@ def main() -> int:
             env["DELAY_SECONDS"] = str(args.delay)
             env["TERM"] = "xterm-256color"
             os.execvpe(
-                str(Path(args.binary).resolve()),
-                [str(Path(args.binary).resolve()), "--yolo", "--mode", args.mode, "-C", str(repo)],
+                str(binary),
+                [str(binary), "--yolo", "--mode", args.mode, "-C", str(repo)],
                 env,
             )
         set_size(master, 120, 36)

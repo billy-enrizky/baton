@@ -49481,7 +49481,7 @@ JSON
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        state.thread.current_provider = ProviderId::Codex;
+        state.thread.current_provider = ProviderId::Claude;
         state.thread.session_mode = SessionMode::Single;
         let file = home.path().join("report.pdf");
         std::fs::write(&file, b"%PDF-1.4").unwrap();

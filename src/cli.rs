@@ -1110,6 +1110,16 @@ pub enum SecretCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Store an MCP server secret in the OS keychain, read from stdin
+    Set { name: String },
+    /// Remove an MCP server secret from the OS keychain
+    Remove { name: String },
+    /// List the MCP secret names the registry references and whether each is stored
+    List {
+        /// Emit a JSON object instead of lines
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1141,6 +1151,31 @@ pub enum MemoriesCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_commands_parse_set_remove_and_list() {
+        let parsed = Cli::try_parse_from(["baton", "secret", "set", "linear"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Secret {
+                command: SecretCommand::Set { name }
+            }) if name == "linear"
+        ));
+        let parsed = Cli::try_parse_from(["baton", "secret", "remove", "linear"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Secret {
+                command: SecretCommand::Remove { name }
+            }) if name == "linear"
+        ));
+        let parsed = Cli::try_parse_from(["baton", "secret", "list", "--json"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Secret {
+                command: SecretCommand::List { json: true }
+            })
+        ));
+    }
 
     #[test]
     fn exec_conflicts_json_and_stream_json() {

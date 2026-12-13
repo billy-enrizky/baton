@@ -142,7 +142,7 @@ def main() -> int:
             args.width,
             args.height,
         )
-        for _ in range(3):
+        for _ in range(4):
             os.write(master, b"\x1b[B")
             probe.pump(master, 0.05, transcript)
         os.write(master, b"\r")

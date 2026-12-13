@@ -5494,6 +5494,19 @@ fn run_task_folder_setups(
         if status == "failed" || status == "cancelled" {
             failed = true;
         }
+        let pending_setup_warning = match &outcome {
+            project_setup::RepositoryOutcome::Trusted { report, .. } => {
+                if report.status == "completed" {
+                    project_setup::clear_pending(home, &target.run_dir)
+                } else {
+                    project_setup::mark_pending(home, &target.source_root, &target.run_dir)
+                }
+            }
+            _ => None,
+        };
+        if let Some(warning) = &pending_setup_warning {
+            eprintln!("warning: {warning}");
+        }
         if !json {
             let short = sha256
                 .as_deref()
@@ -5510,6 +5523,7 @@ fn run_task_folder_setups(
             "status": status,
             "config_sha256": sha256,
             "reason": reason,
+            "pending_setup_warning": pending_setup_warning,
         }));
     }
     Ok((rows, failed))
@@ -5608,6 +5622,14 @@ fn run_task_setup(
             if let Some(warning) = &warning {
                 eprintln!("warning: cannot write the task setup audit row: {warning}");
             }
+            let pending_warning = if report.status == "completed" {
+                project_setup::clear_pending(home, worktree_path)
+            } else {
+                project_setup::mark_pending(home, source_root, worktree_path)
+            };
+            if let Some(warning) = &pending_warning {
+                eprintln!("warning: {warning}");
+            }
             if !json {
                 println!("setup {}", report.status);
             }
@@ -5621,6 +5643,7 @@ fn run_task_setup(
                         "truncated": command.truncated,
                     })).collect::<Vec<_>>(),
                     "audit_warning": warning,
+                    "pending_setup_warning": pending_warning,
                 })),
                 failed: report.status == "failed",
             })

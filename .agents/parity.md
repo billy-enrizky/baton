@@ -49,12 +49,12 @@ The product problem is: a terminal user should be able to start, supervise, reco
 
 | Repository | URL | Checkout | Ref | Commit |
 |---|---|---|---|---|
-| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `96f5c6575732f9ccfff4a897409a9eae4e64bedc` |
-| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `cebc616ece1ce17e3dd56722191ece41df6c5fa6` |
-| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `d2843febf99d23ee3974a2bad7e995a72ba6c4cb` |
-| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `0f481e1c` |
+| T3 Code | `https://github.com/pingdotgg/t3code` | `$T3_CHECKOUT` | `origin/main` | `0b8c248e0eacd708501058644d24ff62e1be3604` |
+| Orca | `https://github.com/stablyai/orca` | `$ORCA_CHECKOUT` | `origin/main` | `23206011953ceadc6a2ef43e3db0e152199d1ec3` |
+| Codex | `https://github.com/openai/codex` | `$CODEX_CHECKOUT` | `origin/main` | `55a27cd7bb29b03128eb143a9a3c9c59e1555ce7` |
+| Baton baseline | `https://github.com/billy-enrizky/baton` | working copy | `origin/main` | `ab795109` |
 
-The T3, Orca, and Codex rows use the fetched `origin/main` commits shown on 2026-12-12. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. Refresh the rows through the sync procedure when a slice changes upstream behavior.
+The T3, Orca, and Codex rows use the third-refresh `origin/main` pins from 2026-12-12. Read upstream evidence with `git -C <checkout> show <commit>:<path>`, or verify the path exists with `git -C <checkout> cat-file -e <commit>:<path>`. Evidence paths are prefixed with `T3:`, `Orca:`, or `Codex:`. The local checkouts are further ahead than these pins; the next refresh audits that delta and moves the table, dispositions, and Baton baseline together.
 
 The 2026-12-12 refresh covered 183 T3 commits, 573 Orca commits, and 34 Codex commits from the prior pins. The failed-turn checkpoint, the SKILL.md body fallback, the restricted-refspec PR open, and session search are delivered as Equivalent rows in PRs #1328, #1331, #1334, and #1341. The remaining terminal-relevant changes are Partial rows with a named first slice, or recorded with a reason where the upstream behavior depends on Cloud, plan data, or a runtime model Baton does not have. The 2026-12-12 disposition table follows.
 

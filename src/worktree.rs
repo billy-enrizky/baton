@@ -1,12 +1,17 @@
 //! Git worktree lifecycle for isolated worker threads.
 
+use crate::git_workflow::{run_command_with_timeout, run_command_with_timeout_cancel};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+const TASK_FOLDER_ADD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+const TASK_FOLDER_REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn worktree_create_lock(repo_root: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
@@ -1582,20 +1587,56 @@ pub fn read_task_folder(folder: &Path) -> Option<Result<TaskFolderRecord>> {
     })())
 }
 
+struct ClaimedCheckout {
+    index: usize,
+    branch_existed: bool,
+}
+
+fn rollback_note(failures: &[String]) -> String {
+    if failures.is_empty() {
+        String::new()
+    } else {
+        format!("; rollback incomplete: {}", failures.join("; "))
+    }
+}
+
+fn git_bounded(cwd: &Path, args: &[&str], label: &str) -> Result<()> {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(cwd);
+    let output = run_command_with_timeout(command, label, TASK_FOLDER_REMOVE_TIMEOUT)?;
+    if !output.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 fn rollback_task_folder(
     folder: &Path,
     record: &TaskFolderRecord,
-    created: &[usize],
+    claimed: &[ClaimedCheckout],
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for index in created.iter().rev() {
-        let repo = &record.repositories[*index];
+    for checkout in claimed.iter().rev() {
+        let repo = &record.repositories[checkout.index];
         let source = Path::new(&repo.source);
         let path = Path::new(&repo.path);
         if path.exists() {
-            if let Err(error) = git(source, &["worktree", "remove", "--force", &repo.path]) {
+            if let Err(error) = git_bounded(
+                source,
+                &["worktree", "remove", "--force", &repo.path],
+                "git worktree remove",
+            ) {
                 failures.push(format!("cannot remove {}: {error}", repo.path));
             }
+        }
+        // Only a branch this call made is the rollback's to delete. A branch
+        // another process created between the plan and this checkout stays.
+        if checkout.branch_existed {
+            continue;
         }
         if git(
             source,
@@ -1607,7 +1648,9 @@ fn rollback_task_folder(
         )
         .is_ok()
         {
-            if let Err(error) = git(source, &["branch", "-D", &record.branch]) {
+            if let Err(error) =
+                git_bounded(source, &["branch", "-D", &record.branch], "git branch -D")
+            {
                 failures.push(format!(
                     "cannot delete branch {} in {}: {error}",
                     record.branch, repo.source
@@ -1636,6 +1679,17 @@ fn rollback_task_folder(
 /// rollback also fails, the marker stays so `worktrees --clean --force` can
 /// finish the job.
 pub fn create_task_folder(plan: TaskFolderPlan) -> Result<TaskFolderRecord> {
+    create_task_folder_cancel(plan, None)
+}
+
+/// Creates one worktree per repository on one branch while watching `cancel`.
+/// A cancel kills the running Git command and its children, including a
+/// submodule clone, then rolls back every checkout this call claimed: the
+/// completed ones and the one whose clone was interrupted mid-write.
+pub fn create_task_folder_cancel(
+    plan: TaskFolderPlan,
+    cancel: Option<&AtomicBool>,
+) -> Result<TaskFolderRecord> {
     std::fs::create_dir_all(&plan.path)
         .with_context(|| format!("cannot create task folder {}", plan.path.display()))?;
     let mut record = TaskFolderRecord {
@@ -1650,50 +1704,82 @@ pub fn create_task_folder(plan: TaskFolderPlan) -> Result<TaskFolderRecord> {
         let _ = std::fs::remove_dir_all(&plan.path);
         return Err(error);
     }
-    let mut created: Vec<usize> = Vec::new();
+    let mut claimed: Vec<ClaimedCheckout> = Vec::new();
     for index in 0..record.repositories.len() {
         let repo = &record.repositories[index];
         let source = Path::new(&repo.source);
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            let failures = rollback_task_folder(&plan.path, &record, &claimed);
+            bail!(
+                "task folder creation cancelled before {}{}",
+                repo.source,
+                rollback_note(&failures)
+            );
+        }
         let create_lock = worktree_create_lock(source);
         let _create_guard = create_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match git(
+        let branch_existed = git(
             source,
             &[
-                "worktree",
-                "add",
-                "-b",
-                &record.branch,
-                &repo.path,
-                &repo.base_ref,
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{}", record.branch),
             ],
-        ) {
-            Ok(_) => created.push(index),
-            Err(error) => {
-                let failures = rollback_task_folder(&plan.path, &record, &created);
-                let note = if failures.is_empty() {
-                    String::new()
-                } else {
-                    format!("; rollback incomplete: {}", failures.join("; "))
-                };
-                bail!("cannot create worktree for {}: {error}{note}", repo.source);
+        )
+        .is_ok();
+        let outcome = (|| -> Result<()> {
+            let mut command = Command::new("git");
+            command
+                .args([
+                    "worktree",
+                    "add",
+                    "-b",
+                    &record.branch,
+                    &repo.path,
+                    &repo.base_ref,
+                ])
+                .current_dir(source)
+                .stdin(Stdio::null())
+                .env("GIT_TERMINAL_PROMPT", "0");
+            let output = run_command_with_timeout_cancel(
+                command,
+                "git worktree add",
+                TASK_FOLDER_ADD_TIMEOUT,
+                cancel,
+            )?;
+            if !output.status.success() {
+                bail!(
+                    "git worktree add failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
             }
+            Ok(())
+        })();
+        // Claim the checkout before checking the outcome. A killed clone
+        // leaves a registered worktree and a branch behind, and both belong
+        // to the rollback even though Git never returned success.
+        claimed.push(ClaimedCheckout {
+            index,
+            branch_existed,
+        });
+        if let Err(error) = outcome {
+            let failures = rollback_task_folder(&plan.path, &record, &claimed);
+            let note = rollback_note(&failures);
+            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+                bail!("task folder creation cancelled at {}{note}", repo.source);
+            }
+            bail!("cannot create worktree for {}: {error}{note}", repo.source);
         }
     }
     record.state = TASK_FOLDER_READY.to_string();
     if let Err(error) = write_task_folder_marker(&plan.path, &record) {
-        let failures = rollback_task_folder(
-            &plan.path,
-            &record,
-            &(0..record.repositories.len()).collect::<Vec<_>>(),
+        let failures = rollback_task_folder(&plan.path, &record, &claimed);
+        bail!(
+            "cannot record the task folder: {error}{}",
+            rollback_note(&failures)
         );
-        let note = if failures.is_empty() {
-            String::new()
-        } else {
-            format!("; rollback incomplete: {}", failures.join("; "))
-        };
-        bail!("cannot record the task folder: {error}{note}");
     }
     Ok(record)
 }
@@ -2281,6 +2367,132 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_during_a_post_checkout_clone_removes_every_claimed_checkout() {
+        use std::io::Read;
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started, clone_started) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = started.send(());
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let hanging = repo();
+        let hooks = home.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\ngit clone http://127.0.0.1:{port}/sub.git .hook-clone\n"),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(
+            hanging.path(),
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        let plain = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-cancel-clone",
+            "Cancel clone",
+            &[plain.path().to_path_buf(), hanging.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let folder = plan.path.clone();
+        let branch = plan.branch.clone();
+        let repositories = plan.repositories.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = create_task_folder_cancel(plan, Some(&worker_cancel))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        clone_started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the hook clone should reach the server");
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cancelling should finish within five seconds");
+        let error = result.expect_err("a cancelled task folder is an error");
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!error.contains("rollback incomplete"), "{error}");
+        worker.join().unwrap();
+        server.join().unwrap();
+        assert!(!folder.exists(), "the task folder should be removed");
+        for repository in &repositories {
+            assert!(
+                !Path::new(&repository.path).exists(),
+                "{} should be rolled back",
+                repository.path
+            );
+            assert!(
+                git(
+                    Path::new(&repository.source),
+                    &["rev-parse", "--verify", &format!("refs/heads/{branch}"),],
+                )
+                .is_err(),
+                "{} should not keep the branch",
+                repository.source
+            );
+        }
+    }
+
+    #[test]
+    fn task_folder_rollback_keeps_a_branch_made_after_planning() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-branch-race",
+            "Branch race",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let folder = plan.path.clone();
+        let branch = plan.branch.clone();
+        git(second.path(), &["branch", &branch]).unwrap();
+        let error = create_task_folder(plan).unwrap_err().to_string();
+        assert!(error.contains("cannot create worktree"), "{error}");
+        assert!(!folder.exists(), "the task folder should be removed");
+        assert!(
+            git(
+                first.path(),
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .is_err(),
+            "the first checkout's branch should be rolled back"
+        );
+        assert!(
+            git(
+                second.path(),
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .is_ok(),
+            "a branch this call did not create should stay"
+        );
     }
 
     #[test]

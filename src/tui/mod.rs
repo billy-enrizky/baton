@@ -1392,6 +1392,9 @@ enum Overlay {
         lines: Vec<String>,
         scroll: usize,
     },
+    LimitsProviderPicker {
+        selected: usize,
+    },
     CompactPicker {
         selected: usize,
     },
@@ -11750,6 +11753,18 @@ fn handle_key(
             let max = lines.len().saturating_sub(1);
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Char('r') if title == "limits" => {
+                    if let Some(provider) = state.limits_refreshing {
+                        state.notice =
+                            Some(format!("rate-limit refresh already running for {provider}"));
+                    } else {
+                        let selected = PROVIDERS
+                            .iter()
+                            .position(|candidate| *candidate == state.thread.current_provider)
+                            .unwrap_or(0);
+                        state.overlay = Overlay::LimitsProviderPicker { selected };
+                    }
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     scroll = scroll.saturating_sub(1);
                     state.overlay = Overlay::UsageReport {
@@ -11805,6 +11820,49 @@ fn handle_key(
                 }
             }
         }
+        Overlay::LimitsProviderPicker { mut selected } => match key.code {
+            KeyCode::Esc => {
+                state.overlay = Overlay::UsageReport {
+                    title: "limits".into(),
+                    lines: rate_limit_lines(state),
+                    scroll: 0,
+                };
+            }
+            KeyCode::Up => {
+                selected = (selected + PROVIDERS.len() - 1) % PROVIDERS.len();
+                state.overlay = Overlay::LimitsProviderPicker { selected };
+            }
+            KeyCode::Down => {
+                selected = (selected + 1) % PROVIDERS.len();
+                state.overlay = Overlay::LimitsProviderPicker { selected };
+            }
+            KeyCode::Enter => {
+                let provider = PROVIDERS[selected];
+                if let Some(running) = state.limits_refreshing {
+                    state.notice =
+                        Some(format!("rate-limit refresh already running for {running}"));
+                    state.overlay = Overlay::LimitsProviderPicker { selected };
+                    return;
+                }
+                state.limits_request_id = state.limits_request_id.wrapping_add(1);
+                state.limits_refreshing = Some(provider);
+                state.limits_error = None;
+                let _ = engine_command_sender.send(EngineCommand::ReadRateLimits {
+                    thread_id: state.thread.id.clone(),
+                    cwd: state.thread.cwd.clone(),
+                    provider,
+                    request_id: state.limits_request_id,
+                });
+                state.overlay = Overlay::UsageReport {
+                    title: "limits".into(),
+                    lines: rate_limit_lines(state),
+                    scroll: 0,
+                };
+            }
+            _ => {
+                state.overlay = Overlay::LimitsProviderPicker { selected };
+            }
+        },
         Overlay::CompactPicker { mut selected } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
             KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
@@ -25268,6 +25326,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
+            Overlay::LimitsProviderPicker { .. } => PROVIDERS.len() + 4,
             Overlay::CompactPicker { .. } => 8,
             Overlay::WorktreePicker {
                 entries, loading, ..
@@ -26111,6 +26170,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 lines,
                 scroll,
             } => draw_usage_report(frame, chunks[2], title, lines, *scroll),
+            Overlay::LimitsProviderPicker { selected } => {
+                draw_limits_provider_picker(frame, chunks[2], state, *selected)
+            }
             Overlay::WorktreePicker {
                 selected,
                 entries,
@@ -33257,10 +33319,12 @@ fn draw_usage_report(
     } else {
         scroll.min(lines.len() - visible)
     };
-    let mut rendered = vec![Line::styled(
-        format!("{title} | ↑↓ scroll | esc close"),
-        Style::default().fg(COLORS.muted),
-    )];
+    let header = if title == "limits" {
+        "limits | ↑↓ scroll | r refresh a harness | esc close".to_string()
+    } else {
+        format!("{title} | ↑↓ scroll | esc close")
+    };
+    let mut rendered = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for line in lines.iter().skip(start).take(visible) {
         let safe = crate::sanitize::sanitize_terminal_text(line);
         rendered.push(fit_picker_row(
@@ -33269,6 +33333,69 @@ fn draw_usage_report(
         ));
     }
     frame.render_widget(Paragraph::new(rendered), inner);
+}
+
+fn draw_limits_provider_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    selected: usize,
+) {
+    let now = chrono::Utc::now();
+    let mut lines: Vec<Line> = vec![Line::styled(
+        format!(
+            "refresh limits | {}/{} | ↑↓ select | enter refresh | esc back",
+            selected + 1,
+            PROVIDERS.len()
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    for (index, provider) in PROVIDERS.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let mut parts = Vec::new();
+        if let Some(info) = state.rate_limits.get(provider) {
+            parts.push(
+                info.plan_type
+                    .as_deref()
+                    .unwrap_or("unknown plan")
+                    .to_string(),
+            );
+            for window in [info.primary.as_ref(), info.secondary.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                parts.push(format!(
+                    "{} {}% used",
+                    rate_limit_length(window.window_duration_mins),
+                    window.used_percent
+                ));
+            }
+            for window in &info.windows {
+                parts.push(format!("{} {}% used", window.label, window.used_percent));
+            }
+            parts.push(format!("reported {}", age_label(&info.reported_at, now)));
+        } else {
+            parts.push("no snapshot".to_string());
+        }
+        if state.limits_refreshing == Some(*provider) {
+            parts.push("refreshing".to_string());
+        }
+        lines.push(Line::styled(
+            format!("{cursor} {provider} | {}", parts.join(" | ")),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn worktree_entry_title(entry: &crate::worktree::ManagedWorktree) -> String {
@@ -57005,6 +57132,79 @@ exit 1
         );
         handle_command(&mut state, &store, &engine_command_sender, "/limits extra");
         assert_eq!(state.notice.as_deref(), Some("use /limits"));
+    }
+
+    #[test]
+    fn limits_report_r_opens_the_provider_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.overlay = Overlay::UsageReport {
+            title: "limits".into(),
+            lines: vec!["codex | no snapshot".into()],
+            scroll: 0,
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('r')));
+        let Overlay::LimitsProviderPicker { selected } = &state.overlay else {
+            panic!("expected the limits provider picker");
+        };
+        assert_eq!(PROVIDERS[*selected], ProviderId::Codex);
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("refresh limits | 2/6"), "{text}");
+        assert!(text.contains("claude |"), "{text}");
+    }
+
+    #[test]
+    fn limits_provider_picker_refreshes_the_selected_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.overlay = Overlay::LimitsProviderPicker { selected: 0 };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(state.limits_refreshing, Some(ProviderId::Claude));
+        match receiver.try_recv().expect("refresh command") {
+            EngineCommand::ReadRateLimits { provider, .. } => {
+                assert_eq!(provider, ProviderId::Claude);
+            }
+            _ => panic!("unexpected command"),
+        }
+        assert!(matches!(state.overlay, Overlay::UsageReport { .. }));
+    }
+
+    #[test]
+    fn limits_provider_picker_escape_returns_to_the_report() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::LimitsProviderPicker { selected: 2 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::UsageReport { .. }));
+    }
+
+    #[test]
+    fn limits_provider_picker_refuses_a_second_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.limits_refreshing = Some(ProviderId::Codex);
+        state.overlay = Overlay::LimitsProviderPicker { selected: 0 };
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::LimitsProviderPicker { selected: 0 }
+        ));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("already running"));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

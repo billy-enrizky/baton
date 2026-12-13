@@ -1462,6 +1462,33 @@ pub const MAX_PLAN_BYTES: usize = 64 * 1024;
 
 pub const QUESTION_PREFIX: &str = "BATON_QUESTION:";
 
+/// A provider that cannot find a worker's model needs one clear next step.
+/// Keep the provider's sentence first and append the hint once.
+fn worker_failure_detail(error: Option<&str>) -> String {
+    let detail = error.unwrap_or("worker turn failed");
+    let lower = detail.to_ascii_lowercase();
+    let missing_model = [
+        "model not found",
+        "model not available",
+        "model unavailable",
+        "unknown model",
+        "invalid model",
+        "unsupported model",
+        "no such model",
+        "model does not exist",
+        "model id not found",
+        "model id is not valid",
+        "could not find model",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase));
+    if missing_model && !detail.contains("update the provider CLI") && !detail.contains("/model") {
+        format!("{detail} | update the provider CLI or choose a model with /model")
+    } else {
+        detail.to_string()
+    }
+}
+
 /// Extracts a worker's decision request from the last matching line. The
 /// sentinel is a protocol marker, not ordinary prose.
 pub fn worker_question(text: &str) -> Option<String> {
@@ -5346,9 +5373,9 @@ pub fn record_worker_followup(
         } else {
             "failed"
         };
-        let detail = error.unwrap_or("worker turn failed");
+        let detail = worker_failure_detail(error);
         store
-            .update_orchestration_task_failure(&task.id, status, text.as_deref(), detail)
+            .update_orchestration_task_failure(&task.id, status, text.as_deref(), &detail)
             .and_then(|()| store.refresh_orchestration_run_status(&task.run_id))
             .map_err(|error| anyhow::anyhow!("worker failure recorded but run update failed: {error}"))?;
         return Ok(Some(WorkerFollowupOutcome {
@@ -5358,7 +5385,7 @@ pub fn record_worker_followup(
             status: status.to_string(),
             commit: None,
             question: None,
-            error: Some(detail.to_string()),
+            error: Some(detail),
         }));
     }
     let Some(worktree_path) = task.worktree_path.as_deref() else {
@@ -7816,6 +7843,30 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             .find(|run| run.id == run_id)
             .unwrap()
             .status
+    }
+
+    #[test]
+    fn a_missing_worker_model_gets_one_actionable_hint() {
+        let detail = worker_failure_detail(Some("Unknown model ID: sample/old-model"));
+        assert_eq!(
+            detail,
+            "Unknown model ID: sample/old-model | update the provider CLI or choose a model with /model"
+        );
+        let already = "model not found | update the provider CLI";
+        assert_eq!(worker_failure_detail(Some(already)), already);
+    }
+
+    #[test]
+    fn a_generic_worker_failure_keeps_its_original_detail() {
+        assert_eq!(
+            worker_failure_detail(Some("provider exited 1")),
+            "provider exited 1"
+        );
+        assert_eq!(worker_failure_detail(None), "worker turn failed");
+        assert_eq!(
+            worker_failure_detail(Some("model context window not reported")),
+            "model context window not reported"
+        );
     }
 
     #[test]

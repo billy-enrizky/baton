@@ -1131,6 +1131,9 @@ pub enum SkillsCommand {
         /// Install into the current project instead of the global root
         #[arg(long)]
         project: bool,
+        /// Replace an existing project copy with the registry version
+        #[arg(long)]
+        update: bool,
         /// Emit a JSON object
         #[arg(long)]
         json: bool,
@@ -1213,9 +1216,25 @@ mod tests {
                     name,
                     harness,
                     project: true,
+                    update: false,
                     ..
                 }
             }) if name == "deploy" && harness == "codex"
+        ));
+        let parsed = Cli::try_parse_from([
+            "baton",
+            "skills",
+            "install",
+            "deploy",
+            "--project",
+            "--update",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Skills {
+                command: SkillsCommand::Install { update: true, .. }
+            })
         ));
     }
 

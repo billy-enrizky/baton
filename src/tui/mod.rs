@@ -951,7 +951,7 @@ enum SkillsRegistryPickerEvent {
     Installed {
         request: u64,
         name: String,
-        result: Result<String, String>,
+        result: Result<(String, bool), String>,
     },
 }
 
@@ -11078,12 +11078,19 @@ fn install_skills_registry_skill(
     state: &mut TuiState,
     skill: &crate::skills_registry::RegistrySkill,
     global: bool,
+    update: bool,
 ) {
     let harness = match state.thread.current_provider {
         ProviderId::Claude => "claude",
         _ => "codex",
     };
-    let target = if global { "global" } else { "project" };
+    let target = if global {
+        "global"
+    } else if update {
+        "project update"
+    } else {
+        "project"
+    };
     state.registry_request = state.registry_request.wrapping_add(1);
     let request = state.registry_request;
     let name = skill.name.clone();
@@ -11099,9 +11106,15 @@ fn install_skills_registry_skill(
     };
     let sender = state.skills_registry_sender.clone();
     std::thread::spawn(move || {
-        let result = crate::skills_registry::install(&home, &skill, harness, project.as_deref())
-            .map(|outcome| format!("{} into {}", outcome.version, outcome.path.display()))
-            .map_err(|error| error.to_string());
+        let result =
+            crate::skills_registry::install(&home, &skill, harness, project.as_deref(), update)
+                .map(|outcome| {
+                    (
+                        format!("{} into {}", outcome.version, outcome.path.display()),
+                        outcome.updated,
+                    )
+                })
+                .map_err(|error| error.to_string());
         let _ = sender.send(SkillsRegistryPickerEvent::Installed {
             request,
             name,
@@ -14335,7 +14348,26 @@ fn handle_key(
                         .and_then(|index| skills.get(*index))
                         .cloned();
                     match chosen {
-                        Some(skill) => install_skills_registry_skill(state, &skill, false),
+                        Some(skill) => install_skills_registry_skill(state, &skill, false, false),
+                        None => {
+                            state.overlay = Overlay::SkillsRegistryPicker {
+                                selected,
+                                filter,
+                                skills,
+                                loading,
+                                request,
+                                error,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('u') if filter.is_none() && !chord => {
+                    let chosen = visible
+                        .get(selected)
+                        .and_then(|index| skills.get(*index))
+                        .cloned();
+                    match chosen {
+                        Some(skill) => install_skills_registry_skill(state, &skill, false, true),
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
                                 selected,
@@ -14354,7 +14386,7 @@ fn handle_key(
                         .and_then(|index| skills.get(*index))
                         .cloned();
                     match chosen {
-                        Some(skill) => install_skills_registry_skill(state, &skill, true),
+                        Some(skill) => install_skills_registry_skill(state, &skill, true, false),
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
                                 selected,
@@ -18191,10 +18223,13 @@ fn apply_skills_registry_picker_event(
                 return;
             }
             match result {
-                Ok(summary) => {
+                Ok((summary, updated)) => {
                     let rows = skills_picker_rows(state, store);
                     state.overlay = Overlay::None;
-                    state.notice = Some(format!("installed {name} {summary}"));
+                    state.notice = Some(format!(
+                        "{} {name} {summary}",
+                        if updated { "updated" } else { "installed" }
+                    ));
                     match rows {
                         Ok(skills) if !skills.is_empty() => {
                             state.overlay = Overlay::SkillsPicker {
@@ -27979,7 +28014,7 @@ fn draw_skills_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &T
     };
     let visible = skills_registry_filter_indices(skills, filter.as_deref().unwrap_or(""));
     let mut lines: Vec<Line> = vec![Line::styled(
-        "Skill Registry | enter install in project | g global | / filter | r reload | esc back",
+        "Skill Registry | enter install in project | u update | g global | / filter | r reload | esc back",
         Style::default().fg(COLORS.muted),
     )];
     if let Some(text) = filter {

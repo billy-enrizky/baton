@@ -4,6 +4,36 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.262 paints the first frame before the event loop waits
+
+Release `v0.4.262`, tag `a2c200373a714b40af6e62eca068d995e19071af`, run
+[49089614268](https://github.com/billy-enrizky/baton/actions/runs/49089614268)
+completed in 7 minutes 30 seconds and is immutable. It carries PR 1486. The
+event loop waited for its poll interval before its first draw, so a warm start
+took 285 ms to show the composer while setup finished at 4.4 ms. `run_tui` now
+paints one frame after terminal setup and before the loop's first wait.
+
+Archive SHA-256 values: aarch64 macOS
+`c8b46689c0b198709bc5812918d5249ae6c6da4f853c81a66d95ab5b632bfa7d`, x86_64
+macOS `c8e44136ecbefa6990f760af17e9adaa98bb7c1a824f32c9cd2081dccfe5ec4a`,
+aarch64 Linux `1f31250ff44c15c0b83b9aa5b4901c73e67c45275facb40a95e3c6d0797a5187`,
+x86_64 Linux `ea0da6fb24561852365d27af1fded0633efae3ed785753c840f5db6e94d745a4`,
+x86_64 Windows
+`57c4312db94215d58a11585ebb81af6ba9a804466ccc6b30682c63f10d6186df`.
+Installed binary SHA-256 is
+`d4df3714b3b7b032d8c5172489efb226b052d291b2c848420320fe5e85a96e5c`. Curl and
+Homebrew both report 0.4.262 at `a2c20037`, `brew test baton` passed, and the
+tap is at `b24abd7`.
+
+The installed startup probe passed all four checks: 15 warm samples, p50
+22.16 ms and p95 28.17 ms to the first composer frame, against the 250/500 ms
+ledger budget. The same probe on the installed 0.4.261 measured p50 284.85 ms
+and p95 289.6 ms. The installed worktree cancel probe also passed all 11
+checks in 0.538 seconds. The feature PR CI passed all four lib shards, both
+integration shards, Check, Build, Selection guard, and Verify. Format debt is
+487 and clippy debt is 57. The sub-minute CI target remains open; the feature
+PR's slowest job was 1 minute 8 seconds.
+
 ## 2026-12-13 v0.4.261 cancels a task folder mid-clone and rolls back
 
 Release `v0.4.261`, tag `fd5bcd191122735b64320003f81c6b416f919b02`, run

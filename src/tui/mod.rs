@@ -938,12 +938,16 @@ struct FileRefCache {
 
 enum NativeRewindEvent {
     Done {
+        request: u64,
         thread_id: String,
         turn: i64,
         text: String,
         provider_retry_skipped: bool,
     },
-    Failed(String),
+    Failed {
+        request: u64,
+        error: String,
+    },
 }
 
 struct OrchestrationWorkerView {
@@ -2499,6 +2503,8 @@ pub struct TuiState {
     orchestration_sender: std::sync::mpsc::Sender<OrchestrationEvent>,
     native_rewind_sender: std::sync::mpsc::Sender<NativeRewindEvent>,
     native_rewind_running: bool,
+    native_rewind_request: u64,
+    native_rewind_deadline: Option<Instant>,
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
@@ -2804,6 +2810,8 @@ pub fn run_tui(
         orchestration_sender,
         native_rewind_sender,
         native_rewind_running: false,
+        native_rewind_request: 0,
+        native_rewind_deadline: None,
         files_picker_sender,
         files_picker_receiver,
         files_picker_request: 0,
@@ -3025,6 +3033,9 @@ pub fn run_tui(
         }
         while let Ok(event) = native_rewind_receiver.try_recv() {
             apply_native_rewind_event(&mut state, &store, event);
+            redraw = true;
+        }
+        if expire_native_rewind(&mut state) {
             redraw = true;
         }
         let mut files_events = Vec::new();
@@ -16752,6 +16763,48 @@ fn rewind_choices(state: &TuiState) -> Vec<(i64, String)> {
         .collect()
 }
 
+fn native_rewind_timeout() -> std::time::Duration {
+    std::env::var("BATON_NATIVE_REWIND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(std::time::Duration::from_secs(30))
+}
+
+async fn await_rewind<F, T>(future: F, deadline: std::time::Duration) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match tokio::time::timeout(deadline, future).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "native rewind timed out after {} seconds",
+            deadline.as_secs()
+        ),
+    }
+}
+
+fn expire_native_rewind(state: &mut TuiState) -> bool {
+    if !state.native_rewind_running {
+        return false;
+    }
+    let Some(deadline) = state.native_rewind_deadline else {
+        return false;
+    };
+    if Instant::now() < deadline {
+        return false;
+    }
+    state.native_rewind_running = false;
+    state.native_rewind_deadline = None;
+    state.native_rewind_request = state.native_rewind_request.wrapping_add(1);
+    state.notice = Some(format!(
+        "native rewind timed out after {} seconds; the provider may still finish it",
+        native_rewind_timeout().as_secs()
+    ));
+    true
+}
+
 fn start_native_rewind(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -16780,6 +16833,9 @@ fn start_native_rewind(
         return;
     }
     state.native_rewind_running = true;
+    state.native_rewind_request = state.native_rewind_request.wrapping_add(1);
+    let request = state.native_rewind_request;
+    state.native_rewind_deadline = Some(Instant::now() + native_rewind_timeout());
     state.notice = Some(format!(
         "rewinding {} session natively...",
         state.thread.current_provider
@@ -16797,19 +16853,24 @@ fn start_native_rewind(
             let recorder_store =
                 Arc::new(Mutex::new(BatonStore::open(&home.join("baton.sqlite"))?));
             let recorder = crate::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
-            let outcome = runtime.block_on(crate::provider_runtime::rewind_to_turn(
-                &store, &home, &source, turn, recorder,
+            let outcome = runtime.block_on(await_rewind(
+                crate::provider_runtime::rewind_to_turn(&store, &home, &source, turn, recorder),
+                native_rewind_timeout(),
             ))?;
             Ok(outcome.provider_retry_skipped)
         })();
         let event = match result {
             Ok(provider_retry_skipped) => NativeRewindEvent::Done {
+                request,
                 thread_id: source_thread_id,
                 turn,
                 text,
                 provider_retry_skipped,
             },
-            Err(error) => NativeRewindEvent::Failed(error.to_string()),
+            Err(error) => NativeRewindEvent::Failed {
+                request,
+                error: error.to_string(),
+            },
         };
         let _ = sender.send(event);
     });
@@ -17897,8 +17958,17 @@ fn apply_native_rewind_event(
     store: &Arc<Mutex<BatonStore>>,
     event: NativeRewindEvent,
 ) {
+    let request = match &event {
+        NativeRewindEvent::Done { request, .. } => *request,
+        NativeRewindEvent::Failed { request, .. } => *request,
+    };
+    if request != state.native_rewind_request {
+        return;
+    }
+    state.native_rewind_deadline = None;
     match event {
         NativeRewindEvent::Done {
+            request: _,
             thread_id,
             turn,
             text,
@@ -17946,7 +18016,7 @@ fn apply_native_rewind_event(
                 }
             ));
         }
-        NativeRewindEvent::Failed(error) => {
+        NativeRewindEvent::Failed { request: _, error } => {
             state.native_rewind_running = false;
             state.notice = Some(format!("native rewind failed: {error}"));
         }
@@ -39148,6 +39218,8 @@ mod tests {
             orchestration_sender: std::sync::mpsc::channel().0,
             native_rewind_sender: std::sync::mpsc::channel().0,
             native_rewind_running: false,
+            native_rewind_request: 0,
+            native_rewind_deadline: None,
             files_picker_sender,
             files_picker_receiver,
             files_picker_request: 0,
@@ -43278,6 +43350,46 @@ mod tests {
         assert!(screen.contains("Strict"), "{screen}");
         assert!(screen.contains("Other (type an answer)"), "{screen}");
         assert!(screen.contains("up/down select"), "{screen}");
+    }
+
+    #[test]
+    fn a_native_rewind_deadline_expires_and_ignores_the_late_event() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.native_rewind_running = true;
+        state.native_rewind_request = 1;
+        state.native_rewind_deadline = Some(Instant::now() - std::time::Duration::from_millis(1));
+        assert!(expire_native_rewind(&mut state));
+        assert!(!state.native_rewind_running);
+        assert_eq!(state.native_rewind_request, 2);
+        assert!(state.notice.as_deref().unwrap_or("").contains("timed out"));
+        apply_native_rewind_event(
+            &mut state,
+            &store,
+            NativeRewindEvent::Done {
+                request: 1,
+                thread_id,
+                turn: 2,
+                text: "late".into(),
+                provider_retry_skipped: false,
+            },
+        );
+        assert!(
+            state.input.is_empty(),
+            "a stale result must not fill the composer"
+        );
+        assert!(state.notice.as_deref().unwrap_or("").contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn a_native_rewind_hits_its_deadline() {
+        let pending = std::future::pending::<anyhow::Result<()>>();
+        let error = await_rewind(pending, std::time::Duration::from_millis(20))
+            .await
+            .expect_err("a pending rewind must time out");
+        assert!(error.to_string().contains("timed out"), "{error}");
     }
 
     #[test]
@@ -67026,6 +67138,7 @@ exit 1
             &mut state,
             &store,
             NativeRewindEvent::Done {
+                request: 0,
                 thread_id: thread_id.clone(),
                 turn: 2,
                 text: "retry prompt".to_string(),
@@ -67049,7 +67162,10 @@ exit 1
         apply_native_rewind_event(
             &mut state,
             &store,
-            NativeRewindEvent::Failed("boom".to_string()),
+            NativeRewindEvent::Failed {
+                request: 0,
+                error: "boom".to_string(),
+            },
         );
         assert!(!state.native_rewind_running);
         assert!(

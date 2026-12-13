@@ -1762,6 +1762,12 @@ fn apply_host_identity(command: &mut Command, host_id: Option<&str>) {
     }
 }
 
+/// A prompt that starts with `-` must reach the child as a positional value,
+/// not as an unknown flag. The `--` separator ends option parsing.
+fn append_prompt(command: &mut Command, prompt: &str) {
+    command.arg("--").arg(prompt);
+}
+
 /// A TUI can outlive the install that started it. Its `current_exe` then
 /// names an older binary than the `baton` now on PATH, and every worker or
 /// planner it launches inherits that older behavior. Prefer a newer installed
@@ -1841,7 +1847,8 @@ fn run_coordinator(
     std::fs::create_dir_all(&temp_home)?;
     let binary = baton_binary();
     let mut command = coordinator_command(&binary, cwd, provider, model, effort, permission_mode);
-    command.arg(prompt).env("BATON_HOME", &temp_home);
+    append_prompt(&mut command, prompt);
+    command.env("BATON_HOME", &temp_home);
     let relay = |line: &str| {
         if let Some(thread_id) = worker_thread_row(line) {
             emit(progress, OrchestrationProgress::PlannerThread { thread_id });
@@ -2909,8 +2916,8 @@ fn run_worker_inner(
             command.arg("--effort").arg(effort);
         }
         apply_permission_args(&mut command, permission_mode);
+        append_prompt(&mut command, prompt);
         command
-            .arg(prompt)
             .env("BATON_HOME", home)
             .env("BATON_DISABLE_SKILL_DISPATCH", "1");
         command
@@ -3380,8 +3387,11 @@ fn review_task(
         command.arg("--effort").arg(effort);
     }
     apply_permission_args(&mut command, permission_mode);
+    append_prompt(
+        &mut command,
+        &reviewer_prompt(reviewer, task, &diff, base.as_deref()),
+    );
     command
-        .arg(reviewer_prompt(reviewer, task, &diff, base.as_deref()))
         .env("BATON_HOME", home)
         .env("BATON_DISABLE_SKILL_DISPATCH", "1")
         .env("BATON_ROLE", "reviewer");
@@ -7441,6 +7451,18 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             error.to_string().contains("not installed"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn a_dash_leading_prompt_is_placed_after_the_separator() {
+        let mut command = Command::new("baton");
+        command.arg("exec");
+        append_prompt(&mut command, "-fix the failing test");
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, vec!["exec", "--", "-fix the failing test"]);
     }
 
     #[test]

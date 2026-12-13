@@ -1477,6 +1477,8 @@ enum Overlay {
     McpTogglePicker {
         selected: usize,
         servers: Vec<(String, bool)>,
+        /// Project `.mcp.json` servers, shown read-only beside the global rows.
+        project: Vec<String>,
     },
     KeymapPicker {
         selected: usize,
@@ -13184,7 +13186,16 @@ fn handle_key(
                             return;
                         }
                     };
-                    if registry.servers.is_empty() {
+                    let project = match sync::load_project_mcp_servers(std::path::Path::new(
+                        &state.thread.cwd,
+                    )) {
+                        Ok(servers) => servers.keys().cloned().collect::<Vec<_>>(),
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read project .mcp.json: {error}"));
+                            Vec::new()
+                        }
+                    };
+                    if registry.servers.is_empty() && project.is_empty() {
                         state.notice = Some(
                             "no MCP servers configured. Use /mcp add <name> <command> [args...] or /mcp add <name> --url <url>"
                                 .into(),
@@ -13197,6 +13208,7 @@ fn handle_key(
                                 .iter()
                                 .map(|(name, server)| (name.clone(), server.enabled))
                                 .collect(),
+                            project,
                         };
                     }
                 }
@@ -13237,18 +13249,27 @@ fn handle_key(
         Overlay::McpTogglePicker {
             mut selected,
             mut servers,
+            project,
         } => match key.code {
             KeyCode::Esc => {}
             KeyCode::Up => {
                 if !servers.is_empty() {
                     selected = (selected + servers.len() - 1) % servers.len();
-                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                    state.overlay = Overlay::McpTogglePicker {
+                        selected,
+                        servers,
+                        project,
+                    };
                 }
             }
             KeyCode::Down => {
                 if !servers.is_empty() {
                     selected = (selected + 1) % servers.len();
-                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                    state.overlay = Overlay::McpTogglePicker {
+                        selected,
+                        servers,
+                        project,
+                    };
                 }
             }
             KeyCode::Enter => {
@@ -13265,7 +13286,11 @@ fn handle_key(
                 let next = !enabled;
                 let Some(server) = registry.servers.get_mut(&name) else {
                     servers.retain(|(row, _)| row != &name);
-                    state.overlay = Overlay::McpTogglePicker { selected, servers };
+                    state.overlay = Overlay::McpTogglePicker {
+                        selected,
+                        servers,
+                        project,
+                    };
                     state.notice = Some(format!("no MCP server named {name}"));
                     return;
                 };
@@ -13273,7 +13298,11 @@ fn handle_key(
                 match sync::save_mcp_registry(&state.home, &registry) {
                     Ok(()) => {
                         servers[selected].1 = next;
-                        state.overlay = Overlay::McpTogglePicker { selected, servers };
+                        state.overlay = Overlay::McpTogglePicker {
+                            selected,
+                            servers,
+                            project,
+                        };
                         state.notice = Some(format!(
                             "MCP server {name} {}",
                             if next { "enabled" } else { "disabled" }
@@ -13285,7 +13314,11 @@ fn handle_key(
                 }
             }
             _ => {
-                state.overlay = Overlay::McpTogglePicker { selected, servers };
+                state.overlay = Overlay::McpTogglePicker {
+                    selected,
+                    servers,
+                    project,
+                };
             }
         },
         Overlay::KeymapPicker {
@@ -25168,7 +25201,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
             Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 5,
-            Overlay::McpTogglePicker { servers, .. } => servers.len().min(8) + 4,
+            Overlay::McpTogglePicker {
+                servers, project, ..
+            } => (servers.len() + project.len()).min(8) + 4,
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
@@ -25466,9 +25501,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *value_index,
             ),
             Overlay::McpPicker { selected } => draw_mcp_picker(frame, chunks[2], *selected),
-            Overlay::McpTogglePicker { selected, servers } => {
-                draw_mcp_toggle_picker(frame, chunks[2], servers, *selected)
-            }
+            Overlay::McpTogglePicker {
+                selected,
+                servers,
+                project,
+            } => draw_mcp_toggle_picker(frame, chunks[2], servers, project, *selected),
             Overlay::KeymapPicker {
                 selected,
                 capturing,
@@ -27577,6 +27614,7 @@ fn draw_mcp_toggle_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     servers: &[(String, bool)],
+    project: &[String],
     selected: usize,
 ) {
     let mut lines: Vec<Line> = vec![Line::styled(
@@ -27599,6 +27637,15 @@ fn draw_mcp_toggle_picker(
                 crate::sanitize::sanitize_single_line(name)
             ),
             style,
+        ));
+    }
+    for name in project {
+        lines.push(Line::styled(
+            format!(
+                "  {} | project .mcp.json",
+                crate::sanitize::sanitize_single_line(name)
+            ),
+            Style::default().fg(COLORS.muted),
         ));
     }
     let block = Block::default()
@@ -42248,6 +42295,27 @@ mod tests {
     }
 
     #[test]
+    fn mcp_toggle_picker_shows_project_rows_from_the_dot_mcp_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"proj":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        state.overlay = Overlay::McpPicker { selected: 3 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::McpTogglePicker { project, .. } = &state.overlay else {
+            panic!("expected the toggle picker");
+        };
+        assert_eq!(project, &["proj".to_string()]);
+    }
+
+    #[test]
     fn mcp_toggle_picker_flips_the_selected_server() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -42260,6 +42328,7 @@ mod tests {
         state.overlay = Overlay::McpTogglePicker {
             selected: 0,
             servers: vec![("alpha".to_string(), true)],
+            project: Vec::new(),
         };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));

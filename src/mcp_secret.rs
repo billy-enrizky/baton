@@ -51,8 +51,16 @@ pub fn load(name: &str) -> Option<String> {
     crate::keychain::load_cached(&account(name).ok()?)
 }
 
+/// A fresh keychain read for the manager, which must see a secret another
+/// process stored after this TUI started. Sync keeps the process cache.
 pub fn stored(name: &str) -> bool {
-    load(name).is_some()
+    let Some(keychain) = Keychain::system() else {
+        return false;
+    };
+    let Ok(account) = account(name) else {
+        return false;
+    };
+    keychain.load(&account).ok().flatten().is_some()
 }
 
 /// Secret names referenced anywhere in the registry, sorted for a stable UI.

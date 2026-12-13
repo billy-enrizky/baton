@@ -162,6 +162,55 @@ def main() -> int:
             args.width,
             args.height,
         )
+        os.write(master, b"\x1b")
+        checks["toggle closed"] = wait_for(
+            master,
+            "Ask anything",
+            2.0,
+            transcript,
+            args.width,
+            args.height,
+        )
+        os.write(master, b"/mcp\r")
+        checks["remove action"] = wait_for(
+            master,
+            "remove a server",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        for _ in range(2):
+            os.write(master, b"\x1b[B")
+            probe.pump(master, 0.05, transcript)
+        os.write(master, b"\r")
+        checks["remove picker"] = wait_for(
+            master,
+            "remove MCP server |",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks["remove project row"] = wait_for(
+            master,
+            "proj | project .mcp.json",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        os.write(master, b"\r")
+        checks["remove picker notice"] = wait_for(
+            master,
+            "removed project MCP server proj",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        final = json.loads((repo / ".mcp.json").read_text())
+        checks["remove picker emptied the file"] = final.get("mcpServers") == {}
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

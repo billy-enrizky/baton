@@ -69,6 +69,21 @@ pub fn validate_file_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Reads one validated PDF for Claude's `document` content block. The media
+/// type and standard base64 payload are returned separately.
+pub fn read_document_base64(path: &Path) -> Result<(&'static str, String)> {
+    validate_file_path(path)?;
+    let media_type = file_media_type(path);
+    if media_type != "application/pdf" {
+        bail!("unsupported document type for {}", path.display());
+    }
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    Ok((
+        media_type,
+        base64::engine::general_purpose::STANDARD.encode(bytes),
+    ))
+}
+
 pub fn file_marker(path: &Path) -> String {
     format!("{FILE_MARKER_PREFIX}{}]", path.display())
 }

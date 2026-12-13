@@ -4,6 +4,32 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.280 updates a project skill from the registry
+
+Release `v0.4.280`, tag `a2467b5cfa01ce8db4dd33be6713dc9fd55833e3`, run
+[49139394807](https://github.com/billy-enrizky/baton/actions/runs/49139394807)
+completed in 8 minutes 22 seconds and is immutable. It carries PR 1551.
+`baton skills install <name> --project --update` downloads the registry archive,
+verifies the SHA-256, and replaces an existing project copy through the update
+install path, which stages a backup and restores it if the swap fails. A missing
+project copy is refused, and `--update` without `--project` fails before the
+index fetch. The JSON result carries `updated`, and the `/skills` registry
+browser maps the same action to `u` with a `project update` installing notice.
+
+Archive SHA-256 values: aarch64 macOS
+`a27a5d56a3acc5dd9f37902b5a1f1d7088e7163f4145811d661856c87b4a8841`, x86_64
+macOS `7f517bb9baa4f14531daf87835be0e9cc85fb4ee308d9965da8c78ac488b8c38`,
+aarch64 Linux `c1c9f1358a0ed2094b900e1ad55e597c528f899c63f9ac76e2c32c37ab80bb1c`,
+x86_64 Linux `796eb5e4c0f0b15aea536c72c67a703c9b19f98a0a82b742665cbdea20d63464`,
+x86_64 Windows
+`5b6040e7e62b1c5595c97bb4b32176b7cb28d6549533d136787a08780b75542d`.
+Installed binary SHA-256 is
+`eeb704403fd9cff71e8534fe8e41181f1b403d4cff0bb5e2918263caeb0f3714`. Curl and
+Homebrew both report 0.4.280 at `a2467b5c` with the same digest, `brew test
+baton` passed, and the tap is at `b5fbf17`. The installed binary passed
+`skills_registry_probe.py` 22/22 at `skills-registry-1797182849`, including the
+real TUI install and update legs.
+
 ## 2026-12-13 v0.4.279 browses the skills registry in the TUI and dispatches worker skills
 
 Release `v0.4.279`, tag `62eec09f749a5e1f7b6404160e91d694eb6dc07a`, run

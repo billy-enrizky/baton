@@ -4,6 +4,35 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.265 removes a project MCP server
+
+Release `v0.4.265`, tag `da7f26c96ab10f6d47185b058f8516bfdf8f7f06`, run
+[49096837332](https://github.com/billy-enrizky/baton/actions/runs/49096837332)
+completed in 8 minutes 25 seconds and is immutable. It carries PR 1499.
+`/mcp remove --project <name>` deletes only the named server from the project
+`.mcp.json`, preserves every other key and server, and leaves the global
+registry untouched. It pairs with `/mcp add --project` and shares the atomic
+project-file write.
+
+Archive SHA-256 values: aarch64 macOS
+`cac26db31e2e5d54d94855292e5f51a9e9e9ba6fc4a31537a9463385aff65566`, x86_64
+macOS `4f15d6f2353d4b5e7516ed14f5f2e759762a31c014948fa197a70d88b7c1eef8`,
+aarch64 Linux `6fa9a2b13392ef8bccce7efeb1a033b0656dbacbba2c6f97e2c7071a3f32bc7b`,
+x86_64 Linux `f10cd8a5e5d280d62e0e159e72f0576038384a6e328a7e59cb179a77df7d35f0`,
+x86_64 Windows
+`51f0044c8800c08cd21c63a1ed3d0f3da863bf03c7bf58d37075db0b3be2a951`.
+Installed binary SHA-256 is
+`f4e8f2fe83aec9c8b219094a94bc7c3edc8c3df89e1686174f565e49aa0efe10`. Curl and
+Homebrew both report 0.4.265 at `da7f26c9`, `brew test baton` passed, and the
+tap is at `aa5300a`.
+
+The installed project MCP probe passed all eight checks at
+`mcp-project-probe-1797157264`: composer, project row, scope marker, add
+notice, added row, file keeping both servers, remove notice, and the file
+keeping only the original. The feature PR CI passed all four lib shards, both
+integration shards, Check, Build, Selection guard, and Verify. Format debt is
+487 and clippy debt is 56.
+
 ## 2026-12-13 v0.4.264 adds a project MCP server and drains the paged terminal
 
 Release `v0.4.264`, tag `cd36b1aec4f1f652947292956ab001a3d5c49c52`, run

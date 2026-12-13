@@ -351,7 +351,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
     };
 
     let mut codex_rows = Vec::new();
-    let fallbacks = codex_fallback_filenames(env, &mut warnings);
+    let fallbacks = codex_fallback_filenames(env, &root, &mut warnings);
     let user_override = env.codex_home.join("AGENTS.override.md");
     let has_user_override = user_override.is_file();
     if has_user_override {
@@ -1244,30 +1244,98 @@ fn working_root(cwd: &Path) -> PathBuf {
 /// outside a repository has no bounded parent chain, so it returns nothing
 /// instead of walking to the filesystem root.
 /// Extra filenames Codex tries after `AGENTS.override.md` and `AGENTS.md` at
-/// each level. The list is read from the Codex config, validated the way Codex
-/// validates it, and capped so one config cannot flood the picker.
-fn codex_fallback_filenames(env: &MemoryEnvironment, warnings: &mut Vec<String>) -> Vec<String> {
-    const MAX_CODEX_FALLBACKS: usize = 20;
-    let path = env.codex_home.join("config.toml");
-    let contents = match std::fs::read_to_string(&path) {
+/// each level. The user config supplies the base list; a trusted project's
+/// `.codex/config.toml` replaces it, matching Codex's layered config. Every
+/// entry is validated the way Codex validates it and capped so one config
+/// cannot flood the picker.
+fn codex_fallback_filenames(
+    env: &MemoryEnvironment,
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Vec<String> {
+    let user_path = env.codex_home.join("config.toml");
+    let user = read_codex_table(&user_path, warnings, false);
+    let user_fallbacks = user
+        .as_ref()
+        .and_then(|table| table.get("project_doc_fallback_filenames"));
+    let project_path = root.join(".codex").join("config.toml");
+    if !project_path.exists() {
+        return validated_codex_fallbacks(user_fallbacks);
+    }
+    let Some(project) = read_codex_table(&project_path, warnings, true) else {
+        return validated_codex_fallbacks(user_fallbacks);
+    };
+    if !codex_project_is_trusted(user.as_ref(), root) {
+        warnings.push(format!(
+            "{} is disabled until Codex trusts this project",
+            project_path.display()
+        ));
+        return validated_codex_fallbacks(user_fallbacks);
+    }
+    match project.get("project_doc_fallback_filenames") {
+        Some(values) => validated_codex_fallbacks(Some(values)),
+        None => validated_codex_fallbacks(user_fallbacks),
+    }
+}
+
+fn read_codex_table(path: &Path, warnings: &mut Vec<String>, strict: bool) -> Option<toml::Table> {
+    if strict {
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => {
+                warnings.push(format!("cannot read {}: {error}", path.display()));
+                return None;
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            warnings.push(format!("{} must not be a symlink", path.display()));
+            return None;
+        }
+        if !metadata.file_type().is_file() {
+            warnings.push(format!("{} is not a regular file", path.display()));
+            return None;
+        }
+        if metadata.len() > 64 * 1024 {
+            warnings.push(format!("{} is larger than 64 KiB", path.display()));
+            return None;
+        }
+    }
+    let contents = match std::fs::read_to_string(path) {
         Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             warnings.push(format!("cannot read {}: {error}", path.display()));
-            return Vec::new();
+            return None;
         }
     };
-    let table = match toml::from_str::<toml::Table>(&contents) {
-        Ok(table) => table,
+    match toml::from_str::<toml::Table>(&contents) {
+        Ok(table) => Some(table),
         Err(error) => {
             warnings.push(format!("cannot parse {}: {error}", path.display()));
-            return Vec::new();
+            None
         }
-    };
-    let Some(values) = table
-        .get("project_doc_fallback_filenames")
-        .and_then(toml::Value::as_array)
+    }
+}
+
+fn codex_project_is_trusted(user: Option<&toml::Table>, root: &Path) -> bool {
+    let Some(projects) = user
+        .and_then(|table| table.get("projects"))
+        .and_then(toml::Value::as_table)
     else {
+        return false;
+    };
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    projects.iter().any(|(key, value)| {
+        let path = Path::new(key);
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        path == root && value.get("trust_level").and_then(toml::Value::as_str) == Some("trusted")
+    })
+}
+
+fn validated_codex_fallbacks(values: Option<&toml::Value>) -> Vec<String> {
+    const MAX_CODEX_FALLBACKS: usize = 20;
+    let Some(values) = values.and_then(toml::Value::as_array) else {
         return Vec::new();
     };
     let mut names: Vec<String> = Vec::new();
@@ -1931,6 +1999,132 @@ mod tests {
             "{}",
             fallbacks[0].1.detail
         );
+    }
+
+    fn write_codex_trust(env: &MemoryEnvironment, project: &Path, fallbacks: &str) {
+        std::fs::create_dir_all(&env.codex_home).unwrap();
+        let project = std::fs::canonicalize(project).unwrap();
+        std::fs::write(
+            env.codex_home.join("config.toml"),
+            format!(
+                "project_doc_fallback_filenames = [{fallbacks}]\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                project.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_trusted_project_codex_config_replaces_the_user_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let env = environment(temp.path());
+        write_codex_trust(&env, &project, "\"TEAM.md\"");
+        std::fs::write(
+            project.join(".codex/config.toml"),
+            "project_doc_fallback_filenames = [\"PROJECT.md\"]\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("PROJECT.md"), "project").unwrap();
+        std::fs::write(project.join("TEAM.md"), "team").unwrap();
+        let listing = discover(&project, &env);
+        let fallbacks = listing
+            .rows()
+            .into_iter()
+            .filter(|(section, row)| section.title == "Codex" && row.label == "Project fallback")
+            .collect::<Vec<_>>();
+        assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+        assert_eq!(
+            fallbacks[0].1.action,
+            MemoryAction::OpenFile {
+                path: std::fs::canonicalize(project.join("PROJECT.md")).unwrap()
+            }
+        );
+        assert!(!listing
+            .rows()
+            .iter()
+            .any(|(_, row)| row.label == "Project fallback" && row.detail.contains("TEAM.md")));
+    }
+
+    #[test]
+    fn an_untrusted_project_codex_config_is_named_and_the_user_fallbacks_stay() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let env = environment(temp.path());
+        std::fs::create_dir_all(&env.codex_home).unwrap();
+        std::fs::write(
+            env.codex_home.join("config.toml"),
+            "project_doc_fallback_filenames = [\"TEAM.md\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".codex/config.toml"),
+            "project_doc_fallback_filenames = [\"PROJECT.md\"]\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("TEAM.md"), "team").unwrap();
+        std::fs::write(project.join("PROJECT.md"), "project").unwrap();
+        let listing = discover(&project, &env);
+        let fallbacks = listing
+            .rows()
+            .into_iter()
+            .filter(|(section, row)| section.title == "Codex" && row.label == "Project fallback")
+            .collect::<Vec<_>>();
+        assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+        assert_eq!(
+            fallbacks[0].1.action,
+            MemoryAction::OpenFile {
+                path: std::fs::canonicalize(project.join("TEAM.md")).unwrap()
+            }
+        );
+        assert!(listing
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("disabled until Codex trusts this project")));
+    }
+
+    #[test]
+    fn a_trusted_empty_project_fallback_list_clears_the_user_fallbacks() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let env = environment(temp.path());
+        write_codex_trust(&env, &project, "\"TEAM.md\"");
+        std::fs::write(
+            project.join(".codex/config.toml"),
+            "project_doc_fallback_filenames = []\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("TEAM.md"), "team").unwrap();
+        let listing = discover(&project, &env);
+        assert!(!listing
+            .rows()
+            .iter()
+            .any(|(section, row)| section.title == "Codex" && row.label == "Project fallback"));
+    }
+
+    #[test]
+    fn a_malformed_trusted_project_config_keeps_the_user_fallbacks_and_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".codex")).unwrap();
+        let env = environment(temp.path());
+        write_codex_trust(&env, &project, "\"TEAM.md\"");
+        std::fs::write(project.join(".codex/config.toml"), "not = [toml").unwrap();
+        std::fs::write(project.join("TEAM.md"), "team").unwrap();
+        let listing = discover(&project, &env);
+        let fallbacks = listing
+            .rows()
+            .into_iter()
+            .filter(|(section, row)| section.title == "Codex" && row.label == "Project fallback")
+            .collect::<Vec<_>>();
+        assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
+        assert!(listing
+            .warnings
+            .iter()
+            .any(|warning| warning.contains(".codex/config.toml")));
     }
 
     #[test]

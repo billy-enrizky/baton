@@ -55,6 +55,8 @@ baton registry [query] [--json] [--limit N] [--url <url>]
 baton registry --install <id> [--json] [--url <url>]
 baton usage [--by day|model|provider] [--json]
 baton search <query> [--all] [--json]
+baton skills search [query] [--url <url>] [--json]  # search a versioned skill registry
+baton skills install <name> [--harness claude|codex] [--project] [--json]
 baton doctor [--json]
 # doctor also reports `agent_usage`: the heaviest tracked provider processes by resident memory
 baton ps [--json]
@@ -75,6 +77,8 @@ baton attach --url <url> --questions [--thread <id>] [--json]
 baton attach --url <url> --answer <request> --answers <json|@file> [--idempotency-key <key>] [--json]
 baton host takeover --pid <pid>    # replace a live host after confirmation
 ```
+
+`baton skills search` reads a JSON index from `--url` or `BATON_SKILLS_REGISTRY_URL` and ranks an exact name first, then a prefix, then a name or description match. `baton skills install` finds the exact entry, downloads its archive, verifies the required SHA-256, and installs into the project skill root with `--project` or the global root otherwise. A repeat reports `already_installed`. The index and archive URLs must use HTTPS or loopback HTTP, redirects are disabled, and the archive may contain only regular files and directories with relative paths, no `..`, at most 4096 entries, and at most 64 MiB expanded. A checksum mismatch changes nothing.
 
 A directory with no threads is not an error. `baton status` exits 0 and reports `thread_id: null` with `next_action: "start a thread with baton"`.
 

@@ -97,6 +97,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Remote exec over SSH | `scripts/ssh_exec_probe.py` | zero, starts a temporary local sshd and a fake remote Baton |
 | Remote worktree commands | `scripts/ssh_exec_probe.py` | zero, forwards list, create, and clean to the remote Baton |
 | Managed worktree report (`/worktrees`) | `scripts/worktrees_report_probe.py` | zero, seeds one managed folder and drives the real TUI |
+| Pending trusted setup retry | `scripts/pending_setup_probe.py` | zero, fake Codex app server; fails setup once, proves the pending marker, retries before the turn, clears the marker, and completes the turn |
 | Managed worktree clean (`/worktrees` then `c`) | `scripts/worktrees_clean_probe.py` | zero, creates a real task folder and removes it in the real TUI |
 | Managed worktree clean with an initialized submodule (`/worktrees` then `c`) | `scripts/worktree_cleanup_tui_probe.py --submodule` | zero, fake Codex app server, real orchestration worktree, and the real TUI |
 | Managed worktree switch (`/worktrees` then `s`) | `scripts/worktrees_switch_probe.py` | zero, creates a real task folder and switches an empty thread into it |

@@ -4,6 +4,39 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.255 keeps a stopped turn stopped
+
+Release `v0.4.255`, tag `7a09acd21db1cea36bacce67a1cbb63efe8887eb`, run
+[49063394287](https://github.com/billy-enrizky/baton/actions/runs/49063394287)
+completed in 8 minutes 24 seconds and is immutable. It carries PR 1453 and PR
+1454. A stop can land while a steer is in flight. When the harness rejected
+that steer after the turn ended, the TUI submitted it as a new turn and
+restarted a thread the user had just stopped. Ctrl+C and Esc now record the
+interrupted thread, a new turn clears the marker, and a rejected steer for a
+stopped thread is queued durably with a `queued after the stop` notice. A
+natural turn end still sends the rejected steer as a new message, so the
+convenience on an unstopped thread is unchanged.
+
+Archive SHA-256 values: aarch64 macOS
+`696e7ec0839ecdd6c1198875fdb0816deb65fde13e03c9ff073477944a92e5b0`, x86_64
+macOS `6319b710cdd9addf4ff6f8dcec875429f9538d2069bcdbfc5b4ad1497f97df20`,
+aarch64 Linux `dc631affb7aabc651aee511afddbaa2f2cca815b36b41ef72e6b5e074d4d41a2`,
+x86_64 Linux `c015ceb7632ae7a51b3d8dcede05bd03bcacd84879765c26af8390c55381a784`,
+x86_64 Windows
+`994198337d6482fe02f153bbb5dc4c9b3261570ea8ebc52d8f0e3449a77b6e71`.
+Installed binary SHA-256 is
+`ccacf88984fb9ea28c1dc064f32c9b653780351d9d6a144c8ac0554c9937a259`. Curl and
+Homebrew both report 0.4.255 at `7a09acd2`, `brew test baton` passed, and the
+tap is at `a6fd5af`.
+
+The installed submit echo probe measured 51 ms to the echoed message and 82 ms
+to the spinner. The installed orchestration worker probe showed the coordinator
+row at 195 ms, the first worker at 255 ms, every worker at 315 ms, and tab,
+Shift+Tab, Alt+number, and click switches at 3 to 6 ms, with the pinned worker
+header and handoff goals present. The installed pending-setup probe passed. The
+sub-minute CI target remains open; `Test (lib-3)` was the longest release PR
+job at about 1 minute 22 seconds.
+
 ## 2026-12-12 v0.4.254 fails a silent OpenCode turn
 
 Release `v0.4.254`, tag `d21648a4bbb4a1aed91ea6ab970d0ed82f8f0153`, run

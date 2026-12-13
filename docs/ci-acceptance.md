@@ -21,6 +21,37 @@ latency, all-harness orchestrate sync, and dirty checkpoint and final-only
 sync.
 
 
+## 2026-12-13 v0.4.268 sends Claude staged PDFs as document blocks
+
+Release `v0.4.268`, tag `e8cc368e3c3bf8997385356ab6da888f962e1d10`, run
+[49104659590](https://github.com/billy-enrizky/baton/actions/runs/49104659590)
+completed in 9 minutes and is immutable. It carries PR 1510. The Claude
+adapter turns a PDF file marker into a base64 `document` block and other files
+into an `Attached file: <path>` text block for Claude's tools. `/file` allows a
+Codex, Claude, or OpenCode 2 single-harness thread; Cursor and orchestrate
+threads still refuse.
+
+Archive SHA-256 values: aarch64 macOS
+`ca4a0450bbc3e3381ec97ec2e2f4121be2add2adb6d085ab5220461b985ab31a`, x86_64
+macOS `29fca31c7564761ccbd4b783c954997255d16dd02d9f831973be8901eccdb375`,
+aarch64 Linux `ae82e6f5eeb78b0c21ac2df1502e4d0a536543528026d38c056e1fc8366be200`,
+x86_64 Linux `256a3b6094bc390d3eddc759ff40d706f5aa43ea9f089802aea6da9e21c82660`,
+x86_64 Windows
+`512409b762c85cffcf0696c944a92235c19f82747b0b5118edd14911c66c7962`.
+Installed binary SHA-256 is
+`7549f6907052dd5b3f89aefcd320b08bca3d5395c8cc549564c8638b53c6caf5`. Curl and
+Homebrew both report 0.4.268 at `e8cc368e`, `brew test baton` passed, and the
+tap is at `f4fc6e0`.
+
+The installed Claude file probe passed all five checks at
+`claude-file-probe-1797162373`: the composer, the completed turn, the file in
+the transcript, a `document` block with `application/pdf` and base64 data, and
+text without the marker. A live Claude 2.1.332 turn through ICA accepted the
+same base64 PDF document block and returned `CLAUDE_DOC_OK` at
+`claude-doc-live-1797161411`. The feature PR CI passed all four lib shards,
+both integration shards, Check, Build, Selection guard, and Verify. Format debt
+is 487 and clippy debt is 56.
+
 ## 2026-12-13 v0.4.267 sends Codex staged files as mention inputs
 
 Release `v0.4.267`, tag `753edc8f2b6d72e92c11756f5ae9f815726ed263`, run

@@ -1379,73 +1379,135 @@ pub fn ensure_memory_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn toggle_auto_memory(env: &MemoryEnvironment, enabled: bool) -> Result<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoMemoryPaths {
+    pub claude: PathBuf,
+    pub codex: PathBuf,
+}
+
+fn write_auto_memory_temp(path: &Path, contents: &str) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config");
+    let temp = path.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&temp)
+        .with_context(|| format!("cannot write {}", temp.display()))?;
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    Ok(temp)
+}
+
+pub fn toggle_auto_memory(env: &MemoryEnvironment, enabled: bool) -> Result<AutoMemoryPaths> {
     if env.disable_auto_memory.is_some() {
         anyhow::bail!("CLAUDE_CODE_DISABLE_AUTO_MEMORY controls this session");
     }
     if enabled && env.remote && env.remote_memory_dir.is_none() {
         anyhow::bail!("start a local session to enable auto memory");
     }
-    let path = env.config_dir.join("settings.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+    let claude_path = env.config_dir.join("settings.json");
+    let codex_path = env.codex_home.join("config.toml");
+    if let Ok(metadata) = std::fs::symlink_metadata(&claude_path) {
         if !metadata.file_type().is_file() {
-            anyhow::bail!("{} is not a regular file", path.display());
+            anyhow::bail!("{} is not a regular file", claude_path.display());
         }
     }
-    let mut object = if path.is_file() {
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(&codex_path) {
+        if !metadata.file_type().is_file() {
+            anyhow::bail!("{} is not a regular file", codex_path.display());
+        }
+    }
+    let mut object = if claude_path.is_file() {
+        let text = std::fs::read_to_string(&claude_path)
+            .with_context(|| format!("cannot read {}", claude_path.display()))?;
         match serde_json::from_str::<Value>(&text)
-            .with_context(|| format!("cannot parse {}", path.display()))?
+            .with_context(|| format!("cannot parse {}", claude_path.display()))?
         {
             Value::Object(object) => object,
-            _ => anyhow::bail!("{} is not a JSON object", path.display()),
+            _ => anyhow::bail!("{} is not a JSON object", claude_path.display()),
         }
     } else {
         Map::new()
     };
     object.insert("autoMemoryEnabled".to_string(), Value::Bool(enabled));
-    let temp = path.with_file_name(format!(
-        ".settings.json.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-    let result = (|| -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+    let codex_text = if codex_path.is_file() {
+        std::fs::read_to_string(&codex_path)
+            .with_context(|| format!("cannot read {}", codex_path.display()))?
+    } else {
+        String::new()
+    };
+    let mut codex_document = if codex_text.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        codex_text
+            .parse::<toml_edit::DocumentMut>()
+            .with_context(|| format!("{} is not valid TOML", codex_path.display()))?
+    };
+    let memories = codex_document
+        .entry("memories")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    if memories.is_inline_table() {
+        let owned = memories.clone();
+        if let Ok(table) = owned.into_table() {
+            *memories = toml_edit::Item::Table(table);
         }
-        let mut file = options
-            .open(&temp)
-            .with_context(|| format!("cannot write {}", temp.display()))?;
-        file.write_all(
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&Value::Object(object))?
-            )
-            .as_bytes(),
-        )?;
-        file.sync_all()?;
-        std::fs::rename(&temp, &path)
-            .with_context(|| format!("cannot replace {}", path.display()))?;
+    }
+    let Some(memories) = memories.as_table_mut() else {
+        anyhow::bail!("memories in {} is not a table", codex_path.display());
+    };
+    memories["generate_memories"] = toml_edit::value(enabled);
+    memories["use_memories"] = toml_edit::value(enabled);
+    let claude_contents = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&Value::Object(object))?
+    );
+    let codex_contents = codex_document.to_string();
+    let claude_temp = write_auto_memory_temp(&claude_path, &claude_contents)?;
+    let codex_temp = match write_auto_memory_temp(&codex_path, &codex_contents) {
+        Ok(temp) => temp,
+        Err(error) => {
+            let _ = std::fs::remove_file(&claude_temp);
+            return Err(error);
+        }
+    };
+    let result = (|| -> Result<()> {
+        std::fs::rename(&codex_temp, &codex_path)
+            .with_context(|| format!("cannot replace {}", codex_path.display()))?;
+        std::fs::rename(&claude_temp, &claude_path)
+            .with_context(|| format!("cannot replace {}", claude_path.display()))?;
         #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            std::fs::File::open(parent)?.sync_all()?;
+        for path in [&claude_path, &codex_path] {
+            if let Some(parent) = path.parent() {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
         }
         Ok(())
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
+        let _ = std::fs::remove_file(&claude_temp);
+        let _ = std::fs::remove_file(&codex_temp);
     }
     result?;
-    Ok(path)
+    Ok(AutoMemoryPaths {
+        claude: claude_path,
+        codex: codex_path,
+    })
 }
 
 #[cfg(test)]
@@ -2288,11 +2350,29 @@ mod tests {
             r#"{"theme":"dark","nested":{"x":1}}"#,
         )
         .unwrap();
-        let path = toggle_auto_memory(&env, false).unwrap();
-        let value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        std::fs::create_dir_all(&env.codex_home).unwrap();
+        std::fs::write(
+            env.codex_home.join("config.toml"),
+            "model = \"x\"\n[memories]\nversion = \"v2\"\n",
+        )
+        .unwrap();
+        let paths = toggle_auto_memory(&env, false).unwrap();
+        let value: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.claude).unwrap()).unwrap();
         assert_eq!(value["theme"], "dark");
         assert_eq!(value["nested"]["x"], 1);
         assert_eq!(value["autoMemoryEnabled"], false);
+        let codex: toml_edit::DocumentMut = std::fs::read_to_string(&paths.codex)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(codex["model"].as_str(), Some("x"));
+        assert_eq!(codex["memories"]["version"].as_str(), Some("v2"));
+        assert_eq!(
+            codex["memories"]["generate_memories"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(codex["memories"]["use_memories"].as_bool(), Some(false));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2305,6 +2385,17 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn malformed_codex_config_fails_closed_before_claude_is_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = environment(temp.path());
+        std::fs::create_dir_all(&env.codex_home).unwrap();
+        std::fs::write(env.codex_home.join("config.toml"), "not = [").unwrap();
+        let error = toggle_auto_memory(&env, true).unwrap_err().to_string();
+        assert!(error.contains("not valid TOML"), "{error}");
+        assert!(!env.config_dir.join("settings.json").exists());
     }
 
     #[test]

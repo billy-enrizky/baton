@@ -487,6 +487,20 @@ impl CodexAdapter {
         request_on(runtime, &self.next_id, method, params, Duration::from_secs(60)).await
     }
 
+    /// A failed request can leave the app-server child holding the turn's
+    /// pipes. Clear the runtime so the next turn starts a fresh child and the
+    /// current process can exit.
+    async fn retire_runtime(&mut self) {
+        let runtime = self.runtime.lock().await.take();
+        self.notification_receiver = None;
+        *self.auth_signature.lock().unwrap() = None;
+        if let Some(runtime) = runtime {
+            *runtime.active_turn.lock().await = None;
+            let mut writer = runtime.writer.lock().await;
+            let _ = writer.shutdown().await;
+        }
+    }
+
     async fn ensure_initialized(&self, runtime: &Arc<CodexRuntime>) -> Result<()> {
         if runtime.initialized.load(Ordering::Acquire) {
             return Ok(());
@@ -1153,7 +1167,13 @@ impl BatonAdapter for CodexAdapter {
         if let Some(effort) = input.effort.as_deref() {
             turn_params["effort"] = json!(effort);
         }
-        let started = self.request(&runtime, "turn/start", turn_params).await?;
+        let started = match self.request(&runtime, "turn/start", turn_params).await {
+            Ok(started) => started,
+            Err(error) => {
+                self.retire_runtime().await;
+                return Err(error);
+            }
+        };
         let turn_id = started
             .get("turn")
             .and_then(|turn| turn.get("id"))

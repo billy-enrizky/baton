@@ -3137,6 +3137,7 @@ fn run_worker_inner(
             }
         }
     }
+    let error = error.map(|error| worker_failure_detail(Some(&error)));
     (
         index,
         WorkerResult {
@@ -7866,6 +7867,20 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(
             worker_failure_detail(Some("model context window not reported")),
             "model context window not reported"
+        );
+    }
+
+    #[test]
+    fn a_missing_worker_model_reaches_the_report_with_the_hint() {
+        let plan = r#"{"tasks":[{"title":"model worker","provider":"codex","prompt":"do it"}]}"#;
+        let failure = r#"printf '%s\n' '{"schema_version":1,"thread_id":"fake-thread","ok":false,"phase":"failed","error":"model not found: rits/old-model","text":null}'; exit 1"#;
+        let (_repo, _home, _store, report) = run_fixture_with_control(plan, failure, None, None);
+        assert_eq!(report.tasks[0].status, "failed");
+        let error = report.tasks[0].error.as_deref().unwrap_or("");
+        assert!(error.contains("model not found"), "{error}");
+        assert!(
+            error.contains("update the provider CLI or choose a model with /model"),
+            "{error}"
         );
     }
 

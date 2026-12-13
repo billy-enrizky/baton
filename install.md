@@ -66,7 +66,7 @@ baton --version
 baton doctor
 ```
 
-`baton doctor` reports each harness binary, auth readiness, config files, database size, thread count, and tracked provider processes.
+`baton doctor` reports each harness binary, auth readiness, config files, database size, thread count, and tracked provider processes. It also names the binary running the report and the `baton` that `PATH` resolves to, and warns when they are different files.
 
 `command -v baton` names the binary that will run. When a Homebrew install and a Cargo install both exist, the earlier `PATH` entry wins. Run `baton --version` when a command seems missing, because an older install will not have the newer commands.
 

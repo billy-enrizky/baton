@@ -88,6 +88,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 
 | Journey | Script | Cost |
 |---|---|---|
+| Baton installation shadow check | `scripts/doctor_installation_probe.py` | zero, temp PATH and a symlink to the binary |
 | Review overlay, line note, unsent storage | `scripts/review_probe.py` | one small Codex turn |
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |

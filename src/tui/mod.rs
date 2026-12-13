@@ -771,6 +771,47 @@ fn skills_project_root(state: &TuiState) -> String {
     thread_project_root(&state.thread)
 }
 
+/// Builds the `/skills` rows from the project and global skill roots. The
+/// registry picker returns to this list after an install, so both paths read
+/// the same scan.
+fn skills_picker_rows(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+) -> Result<Vec<SkillChoice>, String> {
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let _ = crate::skills::reconcile_project_skills(&cwd);
+    let project_root = skills_project_root(state);
+    let disabled = store
+        .lock()
+        .unwrap()
+        .disabled_skills(&project_root)
+        .map_err(|error| format!("cannot read disabled skills: {error}"))?;
+    let mut skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
+        .into_iter()
+        .map(|skill| {
+            let project = sync::is_project_skill(&cwd, &skill.path);
+            let global_root = project
+                .then(|| sync::global_skill_root(&skill.source).ok())
+                .flatten();
+            SkillChoice {
+                name: skill.name.clone(),
+                source: skill.source,
+                description: skill.description,
+                path: skill.path.clone(),
+                project,
+                disabled: disabled.contains(&skill.name),
+                global_root,
+            }
+        })
+        .collect();
+    // The picker groups rows by source, so the list must be ordered by
+    // source first and name second for the headers to stay contiguous.
+    skills.sort_by(|a, b| {
+        (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
+    });
+    Ok(skills)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PaletteAction {
     Command(&'static str),
@@ -899,6 +940,18 @@ enum RegistryPickerEvent {
         request: u64,
         agent_id: String,
         result: Result<crate::acp_registry::InstalledBinary, String>,
+    },
+}
+
+enum SkillsRegistryPickerEvent {
+    Loaded {
+        request: u64,
+        result: Result<Vec<crate::skills_registry::RegistrySkill>, String>,
+    },
+    Installed {
+        request: u64,
+        name: String,
+        result: Result<String, String>,
     },
 }
 
@@ -1506,6 +1559,21 @@ enum Overlay {
         /// Some when `/skills <text>` opened the picker or `/` started
         /// filtering. While Some, printable keys edit the filter.
         filter: Option<String>,
+    },
+    SkillsRegistryPicker {
+        selected: usize,
+        /// Some while the registry filter is open for typing.
+        filter: Option<String>,
+        skills: Vec<crate::skills_registry::RegistrySkill>,
+        loading: bool,
+        request: u64,
+        error: Option<String>,
+    },
+    SkillsRegistryInstalling {
+        request: u64,
+        name: String,
+        target: String,
+        error: Option<String>,
     },
     SkillRemoveConfirm {
         skill: SkillChoice,
@@ -2586,6 +2654,8 @@ pub struct TuiState {
     files_picker_preview: std::cell::RefCell<Option<std::rc::Rc<FilesPickerPreview>>>,
     registry_picker_sender: std::sync::mpsc::Sender<RegistryPickerEvent>,
     registry_picker_receiver: std::sync::mpsc::Receiver<RegistryPickerEvent>,
+    skills_registry_sender: std::sync::mpsc::Sender<SkillsRegistryPickerEvent>,
+    skills_registry_receiver: std::sync::mpsc::Receiver<SkillsRegistryPickerEvent>,
     registry_request: u64,
     file_ref_sender: std::sync::mpsc::Sender<FileRefEvent>,
     file_ref_receiver: std::sync::mpsc::Receiver<FileRefEvent>,
@@ -2707,6 +2777,7 @@ pub fn run_tui(
     let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
+    let (skills_registry_sender, skills_registry_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
     let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
     let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
@@ -2900,6 +2971,8 @@ pub fn run_tui(
         files_picker_preview: std::cell::RefCell::new(None),
         registry_picker_sender,
         registry_picker_receiver,
+        skills_registry_sender,
+        skills_registry_receiver,
         registry_request: 0,
         file_ref_sender,
         file_ref_receiver,
@@ -3150,6 +3223,10 @@ pub fn run_tui(
         }
         while let Ok(event) = state.registry_picker_receiver.try_recv() {
             apply_registry_picker_event(&mut state, event);
+            redraw = true;
+        }
+        while let Ok(event) = state.skills_registry_receiver.try_recv() {
+            apply_skills_registry_picker_event(&mut state, &store, event);
             redraw = true;
         }
         while let Ok(event) = state.file_ref_receiver.try_recv() {
@@ -10937,6 +11014,102 @@ fn open_agent_add(state: &mut TuiState) {
     });
 }
 
+/// Ranks registry rows by exact name, then name prefix, then name or
+/// description substring. Ties keep the registry's name order.
+fn skills_registry_filter_indices(
+    skills: &[crate::skills_registry::RegistrySkill],
+    filter: &str,
+) -> Vec<usize> {
+    let query = filter.trim().to_lowercase();
+    let mut ranked: Vec<(u8, usize)> = skills
+        .iter()
+        .enumerate()
+        .filter_map(|(index, skill)| {
+            let name = skill.name.to_lowercase();
+            let description = skill.description.to_lowercase();
+            let rank = if query.is_empty() {
+                3
+            } else if name == query {
+                0
+            } else if name.starts_with(&query) {
+                1
+            } else if name.contains(&query) {
+                2
+            } else if description.contains(&query) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, index))
+        })
+        .collect();
+    ranked.sort_by_key(|&(rank, index)| (rank, index));
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+fn open_skills_registry_picker(state: &mut TuiState) {
+    let Some(url) = crate::skills_registry::default_url() else {
+        state.notice = Some(format!(
+            "set {} to browse the skill registry",
+            crate::skills_registry::REGISTRY_URL_ENV
+        ));
+        return;
+    };
+    state.registry_request = state.registry_request.wrapping_add(1);
+    let request = state.registry_request;
+    state.overlay = Overlay::SkillsRegistryPicker {
+        selected: 0,
+        filter: None,
+        skills: Vec::new(),
+        loading: true,
+        request,
+        error: None,
+    };
+    let sender = state.skills_registry_sender.clone();
+    std::thread::spawn(move || {
+        let result = crate::skills_registry::fetch(&url)
+            .map(|index| index.skills)
+            .map_err(|error| error.to_string());
+        let _ = sender.send(SkillsRegistryPickerEvent::Loaded { request, result });
+    });
+}
+
+fn install_skills_registry_skill(
+    state: &mut TuiState,
+    skill: &crate::skills_registry::RegistrySkill,
+    global: bool,
+) {
+    let harness = match state.thread.current_provider {
+        ProviderId::Claude => "claude",
+        _ => "codex",
+    };
+    let target = if global { "global" } else { "project" };
+    state.registry_request = state.registry_request.wrapping_add(1);
+    let request = state.registry_request;
+    let name = skill.name.clone();
+    let skill = skill.clone();
+    let home = state.home.clone();
+    let cwd = std::path::PathBuf::from(&state.thread.cwd);
+    let project = (!global).then_some(cwd);
+    state.overlay = Overlay::SkillsRegistryInstalling {
+        request,
+        name: name.clone(),
+        target: target.to_string(),
+        error: None,
+    };
+    let sender = state.skills_registry_sender.clone();
+    std::thread::spawn(move || {
+        let result = crate::skills_registry::install(&home, &skill, harness, project.as_deref())
+            .map(|outcome| format!("{} into {}", outcome.version, outcome.path.display()))
+            .map_err(|error| error.to_string());
+        let _ = sender.send(SkillsRegistryPickerEvent::Installed {
+            request,
+            name,
+            result,
+        });
+    });
+}
+
 fn open_registry_picker(state: &mut TuiState) {
     state.registry_request = state.registry_request.wrapping_add(1);
     let request = state.registry_request;
@@ -13828,6 +14001,9 @@ fn handle_key(
                         };
                     }
                 }
+                KeyCode::Char('s') if filter.is_none() && !chord => {
+                    open_skills_registry_picker(state);
+                }
                 KeyCode::Char('/') if filter.is_none() && !chord => {
                     state.overlay = Overlay::SkillsPicker {
                         selected: 0,
@@ -14058,6 +14234,183 @@ fn handle_key(
                         filter,
                     };
                 }
+            }
+        }
+        Overlay::SkillsRegistryPicker {
+            selected,
+            mut filter,
+            skills,
+            loading,
+            request,
+            error,
+        } => {
+            let visible = skills_registry_filter_indices(&skills, filter.as_deref().unwrap_or(""));
+            let count = visible.len();
+            let chord = key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Esc => {
+                    if filter.is_some() {
+                        state.overlay = Overlay::SkillsRegistryPicker {
+                            selected: 0,
+                            filter: None,
+                            skills,
+                            loading,
+                            request,
+                            error,
+                        };
+                    } else {
+                        let rows = skills_picker_rows(state, store);
+                        state.overlay = Overlay::None;
+                        match rows {
+                            Ok(rows) if !rows.is_empty() => {
+                                state.overlay = Overlay::SkillsPicker {
+                                    selected: 0,
+                                    skills: rows,
+                                    filter: None,
+                                };
+                            }
+                            Ok(_) => {}
+                            Err(notice) => state.notice = Some(notice),
+                        }
+                    }
+                }
+                KeyCode::Char('/') if filter.is_none() && !chord => {
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: 0,
+                        filter: Some(String::new()),
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+                KeyCode::Backspace if filter.is_some() => {
+                    if let Some(text) = filter.as_mut() {
+                        text.pop();
+                    }
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: 0,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+                KeyCode::Up => {
+                    let next = if count > 0 {
+                        (selected + count - 1) % count
+                    } else {
+                        selected
+                    };
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: next,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+                KeyCode::Down => {
+                    let next = if count > 0 {
+                        (selected + 1) % count
+                    } else {
+                        selected
+                    };
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: next,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+                KeyCode::Enter => {
+                    let chosen = visible
+                        .get(selected)
+                        .and_then(|index| skills.get(*index))
+                        .cloned();
+                    match chosen {
+                        Some(skill) => install_skills_registry_skill(state, &skill, false),
+                        None => {
+                            state.overlay = Overlay::SkillsRegistryPicker {
+                                selected,
+                                filter,
+                                skills,
+                                loading,
+                                request,
+                                error,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('g') if filter.is_none() && !chord => {
+                    let chosen = visible
+                        .get(selected)
+                        .and_then(|index| skills.get(*index))
+                        .cloned();
+                    match chosen {
+                        Some(skill) => install_skills_registry_skill(state, &skill, true),
+                        None => {
+                            state.overlay = Overlay::SkillsRegistryPicker {
+                                selected,
+                                filter,
+                                skills,
+                                loading,
+                                request,
+                                error,
+                            };
+                        }
+                    }
+                }
+                KeyCode::Char('r') if filter.is_none() && !chord => {
+                    open_skills_registry_picker(state);
+                }
+                KeyCode::Char(character) if filter.is_some() && !chord => {
+                    if let Some(text) = filter.as_mut() {
+                        text.push(character);
+                    }
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: 0,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+                _ => {
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
+                }
+            }
+        }
+        Overlay::SkillsRegistryInstalling {
+            request,
+            name,
+            target,
+            error,
+        } => {
+            if error.is_some() && matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                state.overlay = Overlay::None;
+                state.notice = Some(format!("skill {name} was not installed"));
+            } else {
+                state.overlay = Overlay::SkillsRegistryInstalling {
+                    request,
+                    name,
+                    target,
+                    error,
+                };
             }
         }
         Overlay::SkillRemoveConfirm {
@@ -17790,6 +18143,75 @@ fn apply_registry_picker_event(state: &mut TuiState, event: RegistryPickerEvent)
                     ));
                 }
                 Err(message) => *error = Some(message),
+            }
+        }
+    }
+}
+
+fn apply_skills_registry_picker_event(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    event: SkillsRegistryPickerEvent,
+) {
+    match event {
+        SkillsRegistryPickerEvent::Loaded { request, result } => {
+            let Overlay::SkillsRegistryPicker {
+                request: current,
+                skills,
+                selected,
+                loading,
+                error,
+                ..
+            } = &mut state.overlay
+            else {
+                return;
+            };
+            if *current != request {
+                return;
+            }
+            *loading = false;
+            match result {
+                Ok(loaded) => {
+                    *skills = loaded;
+                    *selected = 0;
+                    *error = None;
+                }
+                Err(message) => *error = Some(message),
+            }
+        }
+        SkillsRegistryPickerEvent::Installed {
+            request,
+            name,
+            result,
+        } => {
+            if !matches!(
+                &state.overlay,
+                Overlay::SkillsRegistryInstalling { request: current, .. } if *current == request
+            ) {
+                return;
+            }
+            match result {
+                Ok(summary) => {
+                    let rows = skills_picker_rows(state, store);
+                    state.overlay = Overlay::None;
+                    state.notice = Some(format!("installed {name} {summary}"));
+                    match rows {
+                        Ok(skills) if !skills.is_empty() => {
+                            state.overlay = Overlay::SkillsPicker {
+                                selected: 0,
+                                skills,
+                                filter: None,
+                            };
+                        }
+                        Ok(_) => {}
+                        Err(notice) => state.notice = Some(notice),
+                    }
+                }
+                Err(message) => {
+                    if let Overlay::SkillsRegistryInstalling { error, .. } = &mut state.overlay {
+                        *error = Some(message);
+                    }
+                }
             }
         }
     }
@@ -22852,37 +23274,13 @@ fn handle_command(
             let repaired = crate::skills::reconcile_project_skills(&cwd)
                 .ok()
                 .filter(|outcome| !outcome.is_empty());
-            let project_root = skills_project_root(state);
-            let disabled = match store.lock().unwrap().disabled_skills(&project_root) {
-                Ok(disabled) => disabled,
-                Err(error) => {
-                    state.notice = Some(format!("cannot read disabled skills: {error}"));
+            let skills = match skills_picker_rows(state, store) {
+                Ok(skills) => skills,
+                Err(notice) => {
+                    state.notice = Some(notice);
                     return;
                 }
             };
-            let mut skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
-                .into_iter()
-                .map(|skill| {
-                    let project = sync::is_project_skill(&cwd, &skill.path);
-                    let global_root = project
-                        .then(|| sync::global_skill_root(&skill.source).ok())
-                        .flatten();
-                    SkillChoice {
-                        name: skill.name.clone(),
-                        source: skill.source,
-                        description: skill.description,
-                        path: skill.path.clone(),
-                        project,
-                        disabled: disabled.contains(&skill.name),
-                        global_root,
-                    }
-                })
-                .collect();
-            // The picker groups rows by source, so the list must be ordered by
-            // source first and name second for the headers to stay contiguous.
-            skills.sort_by(|a, b| {
-                (a.source.as_str(), a.name.as_str()).cmp(&(b.source.as_str(), b.name.as_str()))
-            });
             let filter = args.join(" ");
             let filter = filter.trim().to_string();
             if skills.is_empty() {
@@ -25558,6 +25956,23 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
+            Overlay::SkillsRegistryPicker {
+                skills,
+                loading,
+                filter,
+                error,
+                ..
+            } => {
+                if *loading {
+                    7 + usize::from(filter.is_some()) + usize::from(error.is_some())
+                } else {
+                    skills.len().min(8)
+                        + 6
+                        + usize::from(filter.is_some())
+                        + usize::from(error.is_some())
+                }
+            }
+            Overlay::SkillsRegistryInstalling { error, .. } => 6 + usize::from(error.is_some()),
             Overlay::SkillRemoveConfirm { .. } => 5,
             Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 5,
             Overlay::SnippetRemoveConfirm { .. } => 5,
@@ -25907,6 +26322,15 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     filtered_skill_choices(skills.clone(), filter.as_deref().unwrap_or(""));
                 draw_skills_picker(frame, chunks[2], &visible, *selected, filter.as_deref())
             }
+            Overlay::SkillsRegistryPicker { .. } => {
+                draw_skills_registry_picker(frame, chunks[2], state)
+            }
+            Overlay::SkillsRegistryInstalling {
+                name,
+                target,
+                error,
+                ..
+            } => draw_skills_registry_installing(frame, chunks[2], name, target, error.as_deref()),
             Overlay::SkillRemoveConfirm { skill, .. } => {
                 draw_skill_remove_confirm(frame, chunks[2], Some(skill))
             }
@@ -27541,6 +27965,127 @@ fn draw_registry_installing(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_skills_registry_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let Overlay::SkillsRegistryPicker {
+        selected,
+        filter,
+        skills,
+        loading,
+        error,
+        ..
+    } = &state.overlay
+    else {
+        return;
+    };
+    let visible = skills_registry_filter_indices(skills, filter.as_deref().unwrap_or(""));
+    let mut lines: Vec<Line> = vec![Line::styled(
+        "Skill Registry | enter install in project | g global | / filter | r reload | esc back",
+        Style::default().fg(COLORS.muted),
+    )];
+    if let Some(text) = filter {
+        lines.push(Line::from(vec![
+            Span::raw("filter: "),
+            Span::styled(
+                format!("{text}█"),
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    if *loading {
+        lines.push(Line::styled(
+            "loading the skill registry...",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else if visible.is_empty() {
+        lines.push(Line::styled(
+            "no matching skills",
+            Style::default().fg(COLORS.muted),
+        ));
+    } else {
+        let rows = 8;
+        let start = if visible.len() <= rows {
+            0
+        } else {
+            selected.saturating_sub(rows - 1).min(visible.len() - rows)
+        };
+        for (offset, index) in visible.iter().skip(start).take(rows).enumerate() {
+            let row = start + offset;
+            let Some(skill) = skills.get(*index) else {
+                continue;
+            };
+            let cursor = if row == *selected { "❯" } else { " " };
+            let style = if row == *selected {
+                Style::default()
+                    .fg(COLORS.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(COLORS.muted)
+            };
+            lines.push(Line::styled(
+                format!(
+                    "{cursor} {} {}  {}",
+                    crate::sanitize::sanitize_single_line(&skill.name),
+                    crate::sanitize::sanitize_single_line(&skill.version),
+                    crate::sanitize::sanitize_single_line(&skill.description)
+                ),
+                style,
+            ));
+        }
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_skills_registry_installing(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    name: &str,
+    target: &str,
+    error: Option<&str>,
+) {
+    let mut lines = vec![
+        Line::styled(
+            "Skill Registry install | verifies SHA-256 before extraction",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!(
+                "{} | {}",
+                crate::sanitize::sanitize_single_line(name),
+                crate::sanitize::sanitize_single_line(target)
+            ),
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if let Some(error) = error {
+        lines.push(Line::styled(
+            crate::sanitize::sanitize_terminal_text(error),
+            Style::default().fg(COLORS.warning),
+        ));
+    } else {
+        lines.push(Line::styled(
+            "downloading and verifying the archive...",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_multi_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -28785,7 +29330,7 @@ fn draw_skills_picker(
     } else {
         (
             format!(
-                "skills ({}){position} | ↑↓ | enter insert | / filter | i install | u update | d remove | p publish | x off/on | esc close",
+                "skills ({}){position} | ↑↓ | enter insert | / filter | s registry | i install | u update | d remove | p publish | x off/on | esc close",
                 skills.len()
             ),
             format!(
@@ -40104,6 +40649,7 @@ mod tests {
         let (task_folder_sender, task_folder_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
+        let (skills_registry_sender, skills_registry_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
         let (issue_picker_sender, issue_picker_receiver) = std::sync::mpsc::channel();
         let (remote_sender, remote_receiver) = std::sync::mpsc::channel();
@@ -40298,6 +40844,8 @@ mod tests {
             files_picker_preview: std::cell::RefCell::new(None),
             registry_picker_sender,
             registry_picker_receiver,
+            skills_registry_sender,
+            skills_registry_receiver,
             registry_request: 0,
             file_ref_sender,
             file_ref_receiver,
@@ -49931,6 +50479,116 @@ JSON
         let text = buffer_lines(&render_state(&state, 80, 16)).join("\n");
         assert!(text.contains("skill-9 (codex | global)"), "{text}");
         assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
+    }
+
+    fn registry_skill(name: &str, description: &str) -> crate::skills_registry::RegistrySkill {
+        crate::skills_registry::RegistrySkill {
+            name: name.into(),
+            version: "1.0.0".into(),
+            description: description.into(),
+            archive: "https://example.test/skill.tar.gz".into(),
+            sha256: "0".repeat(64),
+        }
+    }
+
+    #[test]
+    fn skills_registry_filter_ranks_exact_then_prefix_then_substring() {
+        let skills = vec![
+            registry_skill("deploy-docs", ""),
+            registry_skill("deploy", ""),
+            registry_skill("ship", "deploy helper"),
+            registry_skill("other", ""),
+        ];
+        assert_eq!(
+            skills_registry_filter_indices(&skills, "deploy"),
+            vec![1, 0, 2]
+        );
+        assert!(skills_registry_filter_indices(&skills, "zzz").is_empty());
+        assert_eq!(
+            skills_registry_filter_indices(&skills, ""),
+            vec![0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn skills_registry_picker_clears_the_filter_before_going_back() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillsRegistryPicker {
+            selected: 0,
+            filter: Some("de".into()),
+            skills: vec![registry_skill("deploy", "")],
+            loading: false,
+            request: 1,
+            error: None,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
+        match &state.overlay {
+            Overlay::SkillsRegistryPicker { filter, .. } => assert!(filter.is_none()),
+            _ => panic!("expected the registry picker"),
+        }
+    }
+
+    #[test]
+    fn skills_registry_picker_renders_the_selected_row_and_footer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SkillsRegistryPicker {
+            selected: 0,
+            filter: None,
+            skills: vec![
+                registry_skill("deploy", "ship the docs"),
+                registry_skill("review", ""),
+            ],
+            loading: false,
+            request: 1,
+            error: None,
+        };
+        let text = buffer_lines(&render_state(&state, 90, 24)).join("\n");
+        assert!(text.contains("deploy 1.0.0  ship the docs"), "{text}");
+        assert!(text.contains("g global"), "{text}");
+        assert_eq!(text.lines().filter(|line| line.contains('❯')).count(), 1);
+    }
+
+    #[test]
+    fn skills_registry_event_ignores_a_stale_request() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::SkillsRegistryPicker {
+            selected: 0,
+            filter: None,
+            skills: Vec::new(),
+            loading: true,
+            request: 2,
+            error: None,
+        };
+        apply_skills_registry_picker_event(
+            &mut state,
+            &store,
+            SkillsRegistryPickerEvent::Loaded {
+                request: 1,
+                result: Ok(vec![registry_skill("deploy", "")]),
+            },
+        );
+        match &state.overlay {
+            Overlay::SkillsRegistryPicker {
+                skills, loading, ..
+            } => {
+                assert!(skills.is_empty());
+                assert!(*loading);
+            }
+            _ => panic!("expected the registry picker"),
+        }
     }
 
     #[test]

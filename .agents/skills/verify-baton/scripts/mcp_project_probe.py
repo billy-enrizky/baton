@@ -211,6 +211,34 @@ def main() -> int:
         )
         final = json.loads((repo / ".mcp.json").read_text())
         checks["remove picker emptied the file"] = final.get("mcpServers") == {}
+        os.write(master, b"/mcp\r")
+        checks["add menu"] = wait_for(
+            master,
+            "MCP servers | enter select",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        os.write(master, b"\x1b[B")
+        probe.pump(master, 0.05, transcript)
+        os.write(master, b"\r")
+        checks["add prefill"] = wait_for(
+            master,
+            "/mcp add",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks["add hint"] = wait_for(
+            master,
+            "type a name and a command",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

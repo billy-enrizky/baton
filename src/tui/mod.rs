@@ -13175,8 +13175,10 @@ fn handle_key(
                     state.notice = Some(format!("MCP servers:\n{}", lines.join("\n")));
                 }
                 1 => {
+                    state.overlay = Overlay::None;
+                    state.set_input("/mcp add ".into());
                     state.notice = Some(
-                        "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]..."
+                        "type a name and a command, or a name and --url <url> [--header Name=value]"
                             .into(),
                     );
                 }
@@ -27561,7 +27563,7 @@ const KEYMAP_ACTIONS: [(&str, &str); 7] = [
 
 const MCP_PICKER_ACTIONS: [&str; 5] = [
     "list servers",
-    "add server (typed)",
+    "add server",
     "remove a server",
     "toggle a server",
     "sync to all harnesses",
@@ -42513,6 +42515,23 @@ mod tests {
             panic!("the picker stays open after a flip");
         };
         assert_eq!(servers[0], ("alpha".to_string(), false));
+    }
+
+    #[test]
+    fn mcp_add_action_prefills_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpPicker { selected: 1 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "/mcp add ");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("type a name"));
     }
 
     #[test]
@@ -58007,7 +58026,7 @@ exit 1
         check(&mut state, "settings", "harness | read-only");
 
         state.overlay = Overlay::McpPicker { selected: 1 };
-        check(&mut state, "mcp", "add server (typed)");
+        check(&mut state, "mcp", "add server");
 
         state.overlay = Overlay::RolesPicker {
             selected: 1,

@@ -251,6 +251,7 @@ impl ClaudeAdapter {
     pub const CONVERSATION_NOT_FOUND: &'static str = "No conversation found with session ID:";
     fn user_message(prompt: &str) -> Result<Value> {
         let (text, images) = crate::attachments::split_image_markers(prompt);
+        let (text, files) = crate::attachments::split_file_markers(&text);
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(json!({ "type": "text", "text": text }));
@@ -266,6 +267,24 @@ impl ClaudeAdapter {
                 }
             }));
         }
+        for path in files {
+            if crate::attachments::file_media_type(&path) == "application/pdf" {
+                let (media_type, data) = crate::attachments::read_document_base64(&path)?;
+                content.push(json!({
+                    "type": "document",
+                    "source": {
+                        "type": "base64",
+                        "media_type": media_type,
+                        "data": data
+                    }
+                }));
+            } else {
+                content.push(json!({
+                    "type": "text",
+                    "text": format!("Attached file: {}", path.display())
+                }));
+            }
+        }
         if content.is_empty() {
             content.push(json!({ "type": "text", "text": "" }));
         }
@@ -277,7 +296,6 @@ impl ClaudeAdapter {
             }
         }))
     }
-
 
     pub fn command_args(input: &TurnStartInput, session: Option<&NativeSessionRef>) -> Vec<String> {
         let mut args = vec![
@@ -1324,6 +1342,44 @@ mod tests {
             context_window_from_model_usage(Some(&serde_json::json!({ "a": {} }))),
             None
         );
+    }
+
+    #[test]
+    fn file_markers_become_document_blocks_and_path_text() {
+        let root = tempfile::tempdir().unwrap();
+        let pdf = root.path().join("report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        let note = root.path().join("notes.txt");
+        std::fs::write(&note, "notes").unwrap();
+        let prompt = format!(
+            "read these\n{}\n{}",
+            crate::attachments::file_marker(&pdf),
+            crate::attachments::file_marker(&note)
+        );
+        let message = ClaudeAdapter::user_message(&prompt).unwrap();
+        let content = message["message"]["content"].as_array().unwrap();
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "read these");
+        let document = content
+            .iter()
+            .find(|block| block["type"] == "document")
+            .expect("a PDF becomes a document block");
+        assert_eq!(document["source"]["media_type"], "application/pdf");
+        assert!(document["source"]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("JVBERi0"));
+        assert!(content.iter().any(|block| {
+            block["type"] == "text"
+                && block["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("Attached file:")
+                && block["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("notes.txt")
+        }));
     }
 
     #[test]

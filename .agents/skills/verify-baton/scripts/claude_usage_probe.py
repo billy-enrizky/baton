@@ -159,6 +159,33 @@ def main() -> int:
             )
         )
         pump(master, 0.5, transcript)
+        os.write(master, b"r")
+        checks.append(
+            (
+                "refresh picker",
+                wait_for_screen(
+                    master, "refresh limits |", args.timeout, transcript, args.width, args.height
+                ),
+            )
+        )
+        os.write(master, b"\r")
+        checks.append(
+            (
+                "second refresh",
+                wait_for_screen(
+                    master,
+                    "refreshing rate limits from claude",
+                    args.timeout,
+                    transcript,
+                    args.width,
+                    args.height,
+                ),
+            )
+        )
+        deadline = time.time() + args.timeout
+        while time.time() < deadline and len(Handler.requests) < 2:
+            pump(master, 0.1, transcript)
+        checks.append(("second usage request", len(Handler.requests) >= 2))
         rendered = screen_text(transcript, args.width, args.height)
         (evidence / "screen.txt").write_text(rendered + "\n")
         checks.append(("plan label", "claude | max_20x | reported" in rendered))

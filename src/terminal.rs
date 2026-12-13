@@ -896,7 +896,13 @@ mod tests {
         let (program, args) = sh("i=1; while [ $i -le 200 ]; do echo line-$i; i=$((i+1)); done");
         let mut pane = TerminalPane::open(&program, &args, Path::new("/tmp"), 40, 8).unwrap();
         pump_until_exit(&mut pane);
-        pane.pump().unwrap();
+        // The child can exit while output is still buffered. Drain to the last
+        // line before searching, or a loaded runner can search a partial pty.
+        pump_until(&mut pane, |pane| rendered_text(pane).contains("line-200"));
+        assert!(
+            rendered_text(&pane).contains("line-200"),
+            "the pty output did not drain to the last line"
+        );
         pane
     }
 

@@ -3062,7 +3062,7 @@ pub fn run_tui(
     }
 
     let mut spinner_frame = 0usize;
-    let mut redraw = true;
+    let mut redraw = false;
     let mut last_terminal_draw = Instant::now();
     let mut terminal_frame_pending = false;
     // A frame counter lets a PTY probe prove that a burst of input paints once
@@ -3070,6 +3070,12 @@ pub fn run_tui(
     let debug_frames = std::env::var_os("BATON_DEBUG_FRAMES").is_some();
     let mut frames_drawn = 0u64;
     let mut events_handled = 0u64;
+    // Paint the composer before the loop's first wait. The event loop blocks
+    // for a poll interval before its first draw, which delayed a warm start
+    // by about 250 ms; the frame is fully built by this point.
+    terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+    frames_drawn += 1;
+    last_terminal_draw = Instant::now();
     while !state.quit {
         // Engine lifecycle first. A TurnStarted applied after a provider
         // question would clear the freshly queued overlay before it renders.

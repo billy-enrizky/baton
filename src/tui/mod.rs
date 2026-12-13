@@ -7817,7 +7817,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
             "schedule [list|add|pause <id>|resume <id>|remove <id>]",
         ),
         ("/changes", _) => Some("changes [turn]"),
-        ("/limits", _) => Some("limits"),
+        ("/limits", _) => Some("limits [provider] (no argument refreshes this thread's harness)"),
         ("/archive", _) => Some("archive [thread]"),
         ("/unarchive", _) => Some("unarchive [thread]"),
         ("/threads", "all") => Some("threads all"),
@@ -8609,6 +8609,16 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     command,
                     &id,
                     format!("unarchive {}", thread.title),
+                );
+            }
+        }
+        "/limits" => {
+            for provider in PROVIDERS {
+                push_suggestion(
+                    &mut suggestions,
+                    command,
+                    provider.as_str(),
+                    format!("refresh {provider} rate limits"),
                 );
             }
         }
@@ -24660,27 +24670,36 @@ fn handle_command(
             state.overlay = Overlay::UsagePicker { selected: 0 };
         }
         "/limits" => {
-            if !args.is_empty() {
-                state.notice = Some("use /limits".into());
-            } else {
-                let provider = state.thread.current_provider;
-                if state.limits_refreshing != Some(provider) {
-                    state.limits_request_id = state.limits_request_id.wrapping_add(1);
-                    state.limits_refreshing = Some(provider);
-                    state.limits_error = None;
-                    let _ = engine_command_sender.send(EngineCommand::ReadRateLimits {
-                        thread_id: state.thread.id.clone(),
-                        cwd: state.thread.cwd.clone(),
-                        provider,
-                        request_id: state.limits_request_id,
-                    });
+            let provider = match (args.first(), args.len()) {
+                (None, _) => state.thread.current_provider,
+                (Some(name), 1) => match ProviderId::parse(name) {
+                    Some(provider) => provider,
+                    None => {
+                        state.notice = Some("usage: /limits [provider]".into());
+                        return;
+                    }
+                },
+                _ => {
+                    state.notice = Some("usage: /limits [provider]".into());
+                    return;
                 }
-                state.overlay = Overlay::UsageReport {
-                    title: "limits".into(),
-                    lines: rate_limit_lines(state),
-                    scroll: 0,
-                };
+            };
+            if state.limits_refreshing != Some(provider) {
+                state.limits_request_id = state.limits_request_id.wrapping_add(1);
+                state.limits_refreshing = Some(provider);
+                state.limits_error = None;
+                let _ = engine_command_sender.send(EngineCommand::ReadRateLimits {
+                    thread_id: state.thread.id.clone(),
+                    cwd: state.thread.cwd.clone(),
+                    provider,
+                    request_id: state.limits_request_id,
+                });
             }
+            state.overlay = Overlay::UsageReport {
+                title: "limits".into(),
+                lines: rate_limit_lines(state),
+                scroll: 0,
+            };
         }
         "/changes" => {
             let requested = match args.first() {
@@ -41186,6 +41205,7 @@ mod tests {
         // appear in one place without the other.
         for command in [
             "/switch", "/effort", "/mode", "/auth", "/login", "/logout", "/multi", "/snooze",
+            "/limits",
         ] {
             state.input = format!("{command} ");
             let choices = first_args(&argument_suggestions(&state, command), command);
@@ -41206,6 +41226,7 @@ mod tests {
                     values.push("off".to_string());
                     values
                 }
+                "/limits" => PROVIDERS.iter().map(|p| p.as_str().to_string()).collect(),
                 "/auth" => {
                     let mut providers: Vec<String> = auth_choices()
                         .map(|(provider, _)| provider.as_str().to_string())
@@ -58195,7 +58216,7 @@ exit 1
             "{text}"
         );
         handle_command(&mut state, &store, &engine_command_sender, "/limits extra");
-        assert_eq!(state.notice.as_deref(), Some("use /limits"));
+        assert_eq!(state.notice.as_deref(), Some("usage: /limits [provider]"));
     }
 
     fn snapshot_with_reset(resets_at: i64) -> crate::types::RateLimitInfo {
@@ -58284,6 +58305,36 @@ exit 1
             _ => panic!("unexpected command"),
         }
         assert!(matches!(state.overlay, Overlay::UsageReport { .. }));
+    }
+
+    #[test]
+    fn limits_accepts_a_provider_argument() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/limits claude");
+        assert_eq!(state.limits_refreshing, Some(ProviderId::Claude));
+        match receiver.try_recv().expect("refresh command") {
+            EngineCommand::ReadRateLimits { provider, .. } => {
+                assert_eq!(provider, ProviderId::Claude);
+            }
+            _ => panic!("unexpected command"),
+        }
+        assert!(matches!(state.overlay, Overlay::UsageReport { .. }));
+        handle_command(&mut state, &store, &sender, "/limits nope");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("usage: /limits"));
+        handle_command(&mut state, &store, &sender, "/limits claude extra");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("usage: /limits"));
     }
 
     #[test]

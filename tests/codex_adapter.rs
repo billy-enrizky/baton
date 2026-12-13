@@ -1,5 +1,8 @@
-use baton::adapters::{duplex_halves, BatonAdapter, ForkSessionInput, ModelListInput, RevertSessionInput, SteerOutcome, SteerRequest, TransportHalves};
 use baton::adapters::codex::CodexAdapter;
+use baton::adapters::{
+    duplex_halves, BatonAdapter, CompactSessionInput, ForkSessionInput, ModelListInput,
+    RevertSessionInput, SteerOutcome, SteerRequest, TransportHalves,
+};
 use baton::types::{ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -33,7 +36,11 @@ async fn fake_server_full_turn(
         let id = frame.get("id").cloned();
         match method.as_str() {
             "initialize" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "thread/start" => {
                 send(
@@ -276,10 +283,18 @@ async fn fake_server_resume_with_approval(read: tokio::io::DuplexStream, mut wri
         let id = frame.get("id").cloned();
         match method.as_str() {
             "initialize" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
             }
             "thread/resume" => {
-                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
                 if !approval_sent {
                     approval_sent = true;
                     send(
@@ -569,6 +584,89 @@ async fn fake_server_revert(
     }
 }
 
+async fn fake_server_compact(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    params_sender: tokio::sync::mpsc::UnboundedSender<Value>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = frame.get("id").cloned();
+        match method {
+            "initialize" => {
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "thread/resume" => {
+                let _ = params_sender.send(frame.get("params").cloned().unwrap_or(Value::Null));
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+            }
+            "thread/compact/start" => {
+                let _ = params_sender.send(frame.get("params").cloned().unwrap_or(Value::Null));
+                send(&mut write, json!({ "jsonrpc": "2.0", "id": id, "result": {} })).await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/started",
+                        "params": {
+                            "threadId": "native-source",
+                            "turn": { "id": "turn-compact", "status": "inProgress" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/started",
+                        "params": {
+                            "threadId": "native-source",
+                            "item": { "type": "contextCompaction", "id": "compact-1" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "item/completed",
+                        "params": {
+                            "threadId": "native-source",
+                            "item": { "type": "contextCompaction", "id": "compact-1" }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "native-source",
+                            "turn": { "id": "turn-compact", "status": "completed", "items": [] }
+                        }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn fake_server_models(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
@@ -707,6 +805,40 @@ async fn codex_adapter_lists_visible_models_across_pages() {
     .expect("model list completes")
     .expect("model list succeeds");
     assert_eq!(models, vec!["alpha-model", "beta-model"]);
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_compacts_a_native_thread() {
+    let (params_sender, mut params_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_compact(
+                server_read,
+                server_write,
+                params_sender.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.compact_session(CompactSessionInput {
+            thread_id: "baton-thread".into(),
+            native_session_id: "native-source".into(),
+            auth_env: vec![],
+        }),
+    )
+    .await
+    .expect("compaction completes")
+    .expect("compaction succeeds");
+    assert!(compacted);
+    let resumed = params_receiver.recv().await.expect("resume params");
+    assert_eq!(resumed["threadId"], "native-source");
+    let compact = params_receiver.recv().await.expect("compact params");
+    assert_eq!(compact["threadId"], "native-source");
     adapter.dispose().await.unwrap();
 }
 

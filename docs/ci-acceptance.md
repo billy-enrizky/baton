@@ -188,6 +188,34 @@ Homebrew both report 0.4.276 at `9a2265f2` with the same digest, `brew test
 baton` passed, and the tap is at `de32b74`. The installed registry auth probe
 passed 6/6 at `registry-auth-1797175442`.
 
+## 2026-12-13 v0.4.277 runs trusted repository turn hooks
+
+Release `v0.4.277`, tag `c356b620171010848171e9d62df6bcaa5f721f3c`, run
+[49129470257](https://github.com/billy-enrizky/baton/actions/runs/49129470257)
+completed in 8 minutes 16 seconds and is immutable. It carries PR 1541.
+`baton.json` now accepts `turn.before` and `turn.after` under the same exact
+digest as worktree setup and teardown. A trusted before hook runs in the thread
+checkout before each provider turn; a failure refuses the turn before the
+provider starts. A trusted after hook runs after a completed turn; a failure is
+reported as a notice and does not change the result. An untrusted config is
+named and skipped. The TUI trust prompt and `baton project trust` output list
+both sections.
+
+Archive SHA-256 values: aarch64 macOS
+`ef19917fba54b06965e9d6f806289481b7d4a30b0e19a90ba6264ccea162a2ab`, x86_64
+macOS `4fb298f28c9b0f45afcf552dc90a11be5f419dc03ec7c9302b8d1bde15eeafe6`,
+aarch64 Linux `0bf2b48aff8754ae37df009304492f11d7bc4b68ac161400b1f6eb0b1ca93029`,
+x86_64 Linux `ea6ca1f8055e8eeabf7a335a858bf137a4c49059315f3bf0eb6b1537214213a6`,
+x86_64 Windows
+`4423bf5fa9f9cfd618a5aa8ca5ae4e9f49ed14493094bdc140bc4146bd834126`.
+Installed binary SHA-256 is
+`d230b8c5d9097b23cce6af7aa65193663befafd4743b162b6251a9ffc263e785`. Curl and
+Homebrew both report 0.4.277 at `c356b620` with the same digest, `brew test
+baton` passed, and the tap is at `c7ca5db`. The installed turn hooks probe
+passed 8/8 at `turn-hooks-1797177173`: the fake provider saw the before file,
+the after file was written, and a failed before hook left the provider
+unstarted.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

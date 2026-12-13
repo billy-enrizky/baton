@@ -4,6 +4,7 @@ use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::adapters::claude::ClaudeAdapter;
 use crate::adapters::opencode::{OpenCodeAdapter, OpenCodeChild, OpenCodeSpawner};
 use crate::adapters::CompactSessionInput;
 use crate::adapters::{
@@ -62,6 +63,31 @@ pub fn build_codex_adapter_with_recorder(
     );
     Arc::new(tokio::sync::Mutex::new(
         Box::new(CodexAdapter::new(spawner)) as Box<dyn BatonAdapter>,
+    ))
+}
+
+pub fn build_claude_adapter_with_recorder(
+    _cwd: &std::path::Path,
+    recorder: ProcessRecorder,
+) -> SharedAdapter {
+    let spawner: crate::adapters::claude::ClaudeSpawner = Arc::new(
+        move |input: &crate::adapters::TurnStartInput,
+              session: Option<&NativeSessionRef>|
+              -> Result<TransportHalves> {
+            let mut command = tokio::process::Command::new("claude");
+            command.args(ClaudeAdapter::command_args(input, session));
+            command.current_dir(&input.cwd);
+            command.stdin(std::process::Stdio::piped());
+            command.stdout(std::process::Stdio::piped());
+            command.stderr(std::process::Stdio::null());
+            for (key, value) in &input.auth_env {
+                command.env(key, value);
+            }
+            spawn_tracked_provider(command, ProviderId::Claude, &recorder)
+        },
+    );
+    Arc::new(tokio::sync::Mutex::new(
+        Box::new(ClaudeAdapter::new(spawner)) as Box<dyn BatonAdapter>,
     ))
 }
 
@@ -446,11 +472,69 @@ pub async fn compact_codex_session(
         .compact_session(CompactSessionInput {
             thread_id: source.id.clone(),
             native_session_id: session.native_session_id,
+            cwd: source.cwd.clone(),
+            model: source
+                .current_model
+                .clone()
+                .unwrap_or_else(|| provider_config.model.clone()),
+            effort: source.reasoning_effort.clone(),
+            permission_mode: source.permission_mode,
             auth_env: provider_auth_env(&provider_config),
         })
         .await;
     let _ = adapter.dispose().await;
     result
+}
+
+/// Ask Claude to compact its own native session. Claude treats `/compact` as
+/// an ordinary user command on the resumed session and confirms the history
+/// replacement with a compact boundary.
+pub async fn compact_claude_session(
+    store: &BatonStore,
+    home: &Path,
+    source: &ThreadRow,
+    recorder: ProcessRecorder,
+) -> Result<bool> {
+    if source.current_provider != ProviderId::Claude {
+        anyhow::bail!("native claude compaction needs a claude thread");
+    }
+    let session = store
+        .get_provider_session(&source.id, ProviderId::Claude)?
+        .ok_or_else(|| anyhow::anyhow!("source thread has no claude session"))?;
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::Claude)?;
+    let model = source
+        .current_model
+        .clone()
+        .unwrap_or_else(|| provider_config.model.clone());
+    let adapter = build_claude_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
+    let mut adapter = adapter.lock().await;
+    let result = adapter
+        .compact_session(CompactSessionInput {
+            thread_id: source.id.clone(),
+            native_session_id: session.native_session_id,
+            cwd: source.cwd.clone(),
+            model,
+            effort: source.reasoning_effort.clone(),
+            permission_mode: source.permission_mode,
+            auth_env: provider_auth_env(&provider_config),
+        })
+        .await;
+    let _ = adapter.dispose().await;
+    result
+}
+
+/// Dispatch native compaction to the harness that owns the thread.
+pub async fn compact_native_session(
+    store: &BatonStore,
+    home: &Path,
+    source: &ThreadRow,
+    recorder: ProcessRecorder,
+) -> Result<bool> {
+    match source.current_provider {
+        ProviderId::Codex => compact_codex_session(store, home, source, recorder).await,
+        ProviderId::Claude => compact_claude_session(store, home, source, recorder).await,
+        other => anyhow::bail!("{other} has no native compaction; use the stored summary"),
+    }
 }
 
 /// Fork the source Codex session through an optional provider turn. Returns the

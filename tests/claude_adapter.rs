@@ -1300,3 +1300,105 @@ async fn a_claude_bypass_disabled_by_settings_runs_in_default_mode() {
         baton::adapters::TurnEvent::Notice { text } if text.contains("default mode")
     )));
 }
+
+async fn fake_claude_compact(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    prompts: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let frame: Value = serde_json::from_str(&line).unwrap();
+    let text = frame
+        .pointer("/message/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let _ = prompts.send(text);
+    send(
+        &mut write,
+        json!({
+            "type": "system",
+            "subtype": "status",
+            "status": "compacting",
+            "session_id": "native-source",
+            "uuid": "s1",
+            "parent_tool_use_id": null
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "system",
+            "subtype": "compact_boundary",
+            "compact_result": "success",
+            "session_id": "native-source",
+            "uuid": "b1",
+            "parent_tool_use_id": null,
+            "compact_metadata": { "trigger": "manual", "pre_tokens": 100, "post_tokens": 20 }
+        }),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "Compacted",
+            "session_id": "native-source",
+            "usage": { "input_tokens": 1, "output_tokens": 1 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_adapter_compacts_a_native_thread() {
+    let (prompt_sender, mut prompt_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |input: &baton::adapters::TurnStartInput,
+              session: Option<&baton::types::NativeSessionRef>| {
+            assert_eq!(input.prompt, "/compact");
+            assert_eq!(input.cwd, "/work");
+            assert_eq!(input.model, "claude-sonnet-4-5");
+            assert_eq!(
+                session.map(|session| session.native_session_id.as_str()),
+                Some("native-source")
+            );
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_compact(
+                server_read,
+                server_write,
+                prompt_sender.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.compact_session(baton::adapters::CompactSessionInput {
+            thread_id: "baton-thread".into(),
+            native_session_id: "native-source".into(),
+            cwd: "/work".into(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+        }),
+    )
+    .await
+    .expect("compaction completes")
+    .expect("compaction succeeds");
+    assert!(compacted);
+    assert_eq!(
+        prompt_receiver.recv().await.as_deref(),
+        Some("/compact"),
+        "the adapter sends claude its own compact command"
+    );
+    adapter.dispose().await.unwrap();
+}

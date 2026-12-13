@@ -16811,22 +16811,30 @@ fn rewind_choices(state: &TuiState) -> Vec<(i64, String)> {
         .collect()
 }
 
+fn compact_provider_name(provider: ProviderId) -> String {
+    match provider {
+        ProviderId::Codex => "Codex".into(),
+        ProviderId::Claude => "Claude".into(),
+        other => other.to_string(),
+    }
+}
+
 fn compact_native_reason(state: &TuiState) -> Option<String> {
-    if state.thread.current_provider != ProviderId::Codex {
+    let provider = state.thread.current_provider;
+    if !matches!(provider, ProviderId::Codex | ProviderId::Claude) {
         return Some(format!(
-            "{} has no native compaction; use the stored summary",
-            state.thread.current_provider
+            "{provider} has no native compaction; use the stored summary"
         ));
     }
     match state
         .store
         .lock()
         .unwrap()
-        .get_provider_session(&state.thread.id, ProviderId::Codex)
+        .get_provider_session(&state.thread.id, provider)
     {
         Ok(Some(_)) => None,
-        Ok(None) => Some("no codex session yet; send a turn first".into()),
-        Err(error) => Some(format!("cannot read the codex session: {error}")),
+        Ok(None) => Some(format!("no {provider} session yet; send a turn first")),
+        Err(error) => Some(format!("cannot read the {provider} session: {error}")),
     }
 }
 
@@ -16876,7 +16884,8 @@ fn start_native_compact(state: &mut TuiState) {
     state.compact_running = true;
     state.compact_request = state.compact_request.wrapping_add(1);
     let request = state.compact_request;
-    state.notice = Some("compacting codex natively...".into());
+    let provider = state.thread.current_provider;
+    state.notice = Some(format!("compacting {provider} natively..."));
     let home = state.home.clone();
     let source = state.thread.clone();
     let sender = state.compact_sender.clone();
@@ -16889,7 +16898,7 @@ fn start_native_compact(state: &mut TuiState) {
             let recorder_store =
                 Arc::new(Mutex::new(BatonStore::open(&home.join("baton.sqlite"))?));
             let recorder = crate::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
-            runtime.block_on(crate::provider_runtime::compact_codex_session(
+            runtime.block_on(crate::provider_runtime::compact_native_session(
                 &store, &home, &source, recorder,
             ))
         })();
@@ -36677,15 +36686,15 @@ fn draw_compact_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState,
         ),
         Style::default().fg(COLORS.muted),
     )];
+    let provider_name = compact_provider_name(state.thread.current_provider);
+    let native_label = format!("Native {provider_name} compaction");
+    let native_detail = if native.is_none() {
+        format!("asks {provider_name} to compact its own context")
+    } else {
+        "unavailable for this thread".to_string()
+    };
     let rows = [
-        (
-            "Native Codex compaction",
-            if native.is_none() {
-                "asks codex to compact its own context"
-            } else {
-                "unavailable for this thread"
-            },
-        ),
+        (native_label.as_str(), native_detail.as_str()),
         (
             "Baton stored summary",
             "replaces stored history with a local summary",
@@ -66740,7 +66749,7 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &sender, "/compact");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Native Codex compaction"), "{text}");
+        assert!(text.contains("Native Claude compaction"), "{text}");
         assert!(text.contains("Baton stored summary"), "{text}");
         assert!(text.contains("native unavailable"), "{text}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
@@ -66752,7 +66761,19 @@ exit 1
             .notice
             .as_deref()
             .unwrap_or("")
-            .contains("has no native compaction"));
+            .contains("no claude session yet"));
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(
+                &state.thread.id,
+                ProviderId::Claude,
+                "native-c1",
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(compact_native_reason(&state), None);
 
         state.thread.current_provider = ProviderId::Codex;
         assert!(compact_native_reason(&state)

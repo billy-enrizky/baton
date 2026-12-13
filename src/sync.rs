@@ -129,6 +129,15 @@ where
             return Ok(output);
         };
         let expression = &after[..end];
+        if let Some(secret) = expression.strip_prefix("secret:") {
+            let secret = secret.trim();
+            if !crate::mcp_secret::valid_name(secret) {
+                return Err(format!("invalid secret reference ${{{expression}}}"));
+            }
+            output.push_str(&format!("${{secret:{secret}}}"));
+            rest = &after[end + 1..];
+            continue;
+        }
         let (name, default) = if let Some(name) = expression.strip_prefix("env:") {
             (name, None)
         } else if let Some((name, default)) = expression.split_once(":-") {
@@ -153,6 +162,45 @@ where
     Ok(output)
 }
 
+fn expand_mcp_secrets<F>(value: &str, lookup: &F) -> std::result::Result<String, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut output = String::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("${secret:") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + "${secret:".len()..];
+        let Some(end) = after.find('}') else {
+            return Err("unterminated secret reference".to_string());
+        };
+        let name = after[..end].trim();
+        if !crate::mcp_secret::valid_name(name) {
+            return Err(format!("invalid secret reference ${{secret:{name}}}"));
+        }
+        match lookup(name).filter(|secret| !secret.is_empty()) {
+            Some(secret) => output.push_str(&secret),
+            None => {
+                return Err(format!(
+                    "missing MCP secret {name}; set it with /mcp secret set {name}"
+                ))
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    Ok(output)
+}
+
+fn expand_value<F, S>(value: &str, lookup: &F, secrets: &S) -> std::result::Result<String, String>
+where
+    F: Fn(&str) -> Option<String>,
+    S: Fn(&str) -> Option<String>,
+{
+    let expanded = expand_mcp_value(value, lookup)?;
+    expand_mcp_secrets(&expanded, secrets)
+}
+
 pub(crate) fn valid_header_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -174,9 +222,14 @@ pub(crate) fn validate_remote_url(url: &str) -> std::result::Result<(), String> 
     Ok(())
 }
 
-fn resolve_mcp_registry_with<F>(registry: &BatonMcpRegistry, lookup: F) -> McpSyncPlan
+fn resolve_mcp_registry_with<F, S>(
+    registry: &BatonMcpRegistry,
+    lookup: F,
+    secrets: S,
+) -> McpSyncPlan
 where
     F: Fn(&str) -> Option<String>,
+    S: Fn(&str) -> Option<String>,
 {
     let mut servers = BTreeMap::new();
     let mut skipped = Vec::new();
@@ -198,9 +251,9 @@ where
             continue;
         }
         let expanded = (|| -> std::result::Result<McpServerConfig, String> {
-            let command = expand_mcp_value(&server.command, &lookup)?;
+            let command = expand_value(&server.command, &lookup, &secrets)?;
             let url = match &server.url {
-                Some(url) => Some(expand_mcp_value(url, &lookup)?),
+                Some(url) => Some(expand_value(url, &lookup, &secrets)?),
                 None => None,
             };
             let has_command = !command.trim().is_empty();
@@ -219,11 +272,11 @@ where
                     }
                     let mut args = Vec::with_capacity(server.args.len());
                     for arg in &server.args {
-                        args.push(expand_mcp_value(arg, &lookup)?);
+                        args.push(expand_value(arg, &lookup, &secrets)?);
                     }
                     let mut env = BTreeMap::new();
                     for (key, value) in &server.env {
-                        env.insert(key.clone(), expand_mcp_value(value, &lookup)?);
+                        env.insert(key.clone(), expand_value(value, &lookup, &secrets)?);
                     }
                     Ok(McpServerConfig {
                         command,
@@ -245,7 +298,7 @@ where
                         if !valid_header_name(key) {
                             return Err(format!("invalid header name {key}"));
                         }
-                        headers.insert(key.clone(), expand_mcp_value(value, &lookup)?);
+                        headers.insert(key.clone(), expand_value(value, &lookup, &secrets)?);
                     }
                     Ok(McpServerConfig {
                         command: String::new(),
@@ -276,7 +329,11 @@ where
 /// env, url, and header values. A disabled, unsafe, ambiguous, or incomplete
 /// server is left out and named in `skipped`.
 pub fn resolve_mcp_registry(registry: &BatonMcpRegistry) -> McpSyncPlan {
-    resolve_mcp_registry_with(registry, |name| std::env::var(name).ok())
+    resolve_mcp_registry_with(
+        registry,
+        |name| std::env::var(name).ok(),
+        crate::mcp_secret::load,
+    )
 }
 
 pub fn mcp_registry_path(home: &Path) -> PathBuf {
@@ -1383,7 +1440,7 @@ mod tests {
                 "https://gateway.example.com/mcp".to_string(),
             ),
         ]);
-        let plan = resolve_mcp_registry_with(&registry, |name| values.get(name).cloned());
+        let plan = resolve_mcp_registry_with(&registry, |name| values.get(name).cloned(), |_| None);
         assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
         let server = plan.servers.get("demo").unwrap();
         assert_eq!(server.command, "/usr/bin/demo");
@@ -1440,7 +1497,7 @@ mod tests {
                 ..server("npx")
             },
         );
-        let plan = resolve_mcp_registry_with(&registry, |_| None);
+        let plan = resolve_mcp_registry_with(&registry, |_| None, |_| None);
         assert!(plan.servers.is_empty(), "{:?}", plan.servers);
         let reasons: BTreeMap<_, _> = plan
             .skipped
@@ -1480,7 +1537,7 @@ mod tests {
                 ..McpServerConfig::remote("https://example.com/mcp")
             },
         );
-        let plan = resolve_mcp_registry_with(&registry, |_| None);
+        let plan = resolve_mcp_registry_with(&registry, |_| None, |_| None);
         assert!(plan.servers.is_empty(), "{:?}", plan.servers);
         let reasons: BTreeMap<_, _> = plan
             .skipped
@@ -1500,6 +1557,85 @@ mod tests {
     }
 
     #[test]
+    fn mcp_registry_expands_secret_references_in_every_field() {
+        let mut registry = BatonMcpRegistry::default();
+        registry.servers.insert(
+            "demo".to_string(),
+            McpServerConfig {
+                args: vec!["--token".to_string(), "${secret:ARG}".to_string()],
+                env: BTreeMap::from([("AUTH".to_string(), "Bearer ${secret:TOKEN}".to_string())]),
+                ..server("${secret:BIN}")
+            },
+        );
+        registry.servers.insert(
+            "remote".to_string(),
+            McpServerConfig {
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer ${secret:TOKEN}".to_string(),
+                )]),
+                ..McpServerConfig::remote("https://example.test/${secret:PATH}")
+            },
+        );
+        let secrets = BTreeMap::from([
+            ("BIN".to_string(), "/usr/bin/demo".to_string()),
+            ("ARG".to_string(), "arg-secret".to_string()),
+            ("TOKEN".to_string(), "sk-secret".to_string()),
+            ("PATH".to_string(), "mcp".to_string()),
+        ]);
+        let plan =
+            resolve_mcp_registry_with(&registry, |_| None, |name| secrets.get(name).cloned());
+        assert!(plan.skipped.is_empty(), "{:?}", plan.skipped);
+        let demo = plan.servers.get("demo").unwrap();
+        assert_eq!(demo.command, "/usr/bin/demo");
+        assert_eq!(demo.args, ["--token", "arg-secret"]);
+        assert_eq!(demo.env["AUTH"], "Bearer sk-secret");
+        let remote = plan.servers.get("remote").unwrap();
+        assert_eq!(remote.url.as_deref(), Some("https://example.test/mcp"));
+        assert_eq!(remote.headers["Authorization"], "Bearer sk-secret");
+    }
+
+    #[test]
+    fn a_missing_secret_skips_the_server_with_its_name() {
+        let mut registry = BatonMcpRegistry::default();
+        registry.servers.insert(
+            "remote".to_string(),
+            McpServerConfig {
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer ${secret:MISSING}".to_string(),
+                )]),
+                ..McpServerConfig::remote("https://example.test/mcp")
+            },
+        );
+        let plan = resolve_mcp_registry_with(&registry, |_| None, |_| None);
+        assert!(plan.servers.is_empty());
+        assert_eq!(plan.skipped.len(), 1);
+        assert!(
+            plan.skipped[0]
+                .reason
+                .contains("missing MCP secret MISSING"),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    #[test]
+    fn a_bad_secret_name_is_skipped() {
+        let mut registry = BatonMcpRegistry::default();
+        registry
+            .servers
+            .insert("demo".to_string(), server("npx ${secret:bad name}"));
+        let plan = resolve_mcp_registry_with(&registry, |_| None, |_| None);
+        assert!(plan.servers.is_empty());
+        assert!(
+            plan.skipped[0].reason.contains("invalid secret reference"),
+            "{:?}",
+            plan.skipped
+        );
+    }
+
+    #[test]
     fn mcp_registry_skips_disabled_missing_and_unsafe_servers() {
         let mut registry = BatonMcpRegistry::default();
         let mut disabled = server("npx");
@@ -1511,7 +1647,7 @@ mod tests {
         registry
             .servers
             .insert("Bad.Name".to_string(), server("npx"));
-        let plan = resolve_mcp_registry_with(&registry, |_| None);
+        let plan = resolve_mcp_registry_with(&registry, |_| None, |_| None);
         assert!(plan.servers.is_empty());
         assert!(plan.skipped.iter().any(|row| {
             row.name == "disabled" && row.reason == "disabled" && !row.keep_existing

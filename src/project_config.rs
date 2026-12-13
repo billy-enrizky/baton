@@ -23,6 +23,16 @@ pub const MAX_TERMINAL_COMMAND_CHARS: usize = 1024;
 struct ProjectConfigFile {
     #[serde(default)]
     worktree: WorktreeSection,
+    #[serde(default)]
+    turn: TurnSection,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct TurnSection {
+    #[serde(default)]
+    before: Vec<String>,
+    #[serde(default)]
+    after: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -70,10 +80,20 @@ pub struct ProjectTeardown {
 /// Both command sections, read for a trust prompt. Either section may be
 /// empty: a config that only cleans up, or only sets up, is still trustable.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTurnHooks {
+    pub path: PathBuf,
+    pub before: Vec<String>,
+    pub after: Vec<String>,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectTrust {
     pub path: PathBuf,
     pub setup: Vec<String>,
     pub teardown: Vec<String>,
+    pub turn_before: Vec<String>,
+    pub turn_after: Vec<String>,
     pub sha256: String,
 }
 
@@ -121,6 +141,36 @@ pub fn read_teardown(project_dir: &Path) -> Result<Option<ProjectTeardown>> {
     }))
 }
 
+/// Reads the optional `turn.before` and `turn.after` sections. A missing file
+/// or two empty sections return None. The caller must compare `sha256` with the
+/// project trust row before running anything.
+pub fn read_turn_hooks(project_dir: &Path) -> Result<Option<ProjectTurnHooks>> {
+    let Some((path, bytes)) = read_config_bytes(project_dir)? else {
+        return Ok(None);
+    };
+    let file: ProjectConfigFile = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{} is not valid project JSON", path.display()))?;
+    if file.turn.before.is_empty() && file.turn.after.is_empty() {
+        return Ok(None);
+    }
+    let before = if file.turn.before.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.turn.before, "turn.before")?
+    };
+    let after = if file.turn.after.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.turn.after, "turn.after")?
+    };
+    Ok(Some(ProjectTurnHooks {
+        path,
+        before,
+        after,
+        sha256: config_digest(&bytes),
+    }))
+}
+
 /// Reads both command sections for a trust prompt. A missing file returns
 /// None; an empty section stays empty instead of failing the other section.
 pub fn read_trust(project_dir: &Path) -> Result<Option<ProjectTrust>> {
@@ -139,10 +189,22 @@ pub fn read_trust(project_dir: &Path) -> Result<Option<ProjectTrust>> {
     } else {
         validated_commands(file.worktree.teardown, "teardown")?
     };
+    let turn_before = if file.turn.before.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.turn.before, "turn.before")?
+    };
+    let turn_after = if file.turn.after.is_empty() {
+        Vec::new()
+    } else {
+        validated_commands(file.turn.after, "turn.after")?
+    };
     Ok(Some(ProjectTrust {
         path,
         setup,
         teardown,
+        turn_before,
+        turn_after,
         sha256: config_digest(&bytes),
     }))
 }
@@ -345,6 +407,33 @@ mod tests {
         assert!(trust.setup.is_empty());
         assert_eq!(trust.teardown, vec!["echo clean"]);
         assert_eq!(trust.sha256.len(), 64);
+    }
+
+    #[test]
+    fn reads_turn_hooks_and_keeps_unknown_keys() {
+        let project = tempfile::tempdir().unwrap();
+        write(
+            project.path(),
+            r#"{"turn":{"before":["  cargo fmt  "],"after":["cargo test"]},"future":{"x":1}}"#,
+        );
+        let hooks = read_turn_hooks(project.path()).unwrap().unwrap();
+        assert_eq!(hooks.before, vec!["cargo fmt"]);
+        assert_eq!(hooks.after, vec!["cargo test"]);
+        assert_eq!(hooks.sha256.len(), 64);
+        let trust = read_trust(project.path()).unwrap().unwrap();
+        assert_eq!(trust.turn_before, vec!["cargo fmt"]);
+        assert_eq!(trust.turn_after, vec!["cargo test"]);
+        assert!(trust.setup.is_empty());
+        assert!(trust.teardown.is_empty());
+    }
+
+    #[test]
+    fn turn_hooks_are_optional_and_reject_an_empty_command() {
+        let project = tempfile::tempdir().unwrap();
+        write(project.path(), r#"{"worktree":{"setup":["echo setup"]}}"#);
+        assert!(read_turn_hooks(project.path()).unwrap().is_none());
+        write(project.path(), r#"{"turn":{"before":[""]}}"#);
+        assert!(read_turn_hooks(project.path()).is_err());
     }
 
     #[test]

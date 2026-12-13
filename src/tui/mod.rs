@@ -1756,6 +1756,8 @@ enum Overlay {
         name: String,
         commands: Vec<String>,
         teardown: Vec<String>,
+        turn_before: Vec<String>,
+        turn_after: Vec<String>,
         sha256: String,
         error: Option<String>,
     },
@@ -16580,6 +16582,8 @@ fn handle_key(
                                 name: project.name.clone(),
                                 commands: trust.setup,
                                 teardown: trust.teardown,
+                                turn_before: trust.turn_before,
+                                turn_after: trust.turn_after,
                                 sha256: trust.sha256,
                                 error: None,
                             };
@@ -16652,6 +16656,8 @@ fn handle_key(
             name,
             commands,
             teardown,
+            turn_before,
+            turn_after,
             sha256,
             error,
         } => match key.code {
@@ -16670,6 +16676,8 @@ fn handle_key(
                                     name,
                                     commands,
                                     teardown,
+                                    turn_before,
+                                    turn_after,
                                     sha256,
                                     error: Some(message),
                                 };
@@ -16692,6 +16700,8 @@ fn handle_key(
                     name,
                     commands,
                     teardown,
+                    turn_before,
+                    turn_after,
                     sha256,
                     error,
                 };
@@ -26132,6 +26142,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 name,
                 commands,
                 teardown,
+                turn_before,
+                turn_after,
                 sha256,
                 error,
             } => draw_project_trust_confirm(
@@ -26142,6 +26154,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     name,
                     commands,
                     teardown,
+                    turn_before,
+                    turn_after,
                     sha256,
                 },
                 error.as_deref(),
@@ -35360,6 +35374,8 @@ struct TrustPrompt<'a> {
     name: &'a str,
     commands: &'a [String],
     teardown: &'a [String],
+    turn_before: &'a [String],
+    turn_after: &'a [String],
     sha256: &'a str,
 }
 
@@ -35374,6 +35390,8 @@ fn draw_project_trust_confirm(
         name,
         commands,
         teardown,
+        turn_before,
+        turn_after,
         sha256,
     } = prompt;
     let mut lines: Vec<Line> = vec![
@@ -35418,9 +35436,35 @@ fn draw_project_trust_confirm(
             ));
         }
     }
-    if commands.is_empty() && teardown.is_empty() {
+    if !turn_before.is_empty() && shown < 12 {
         lines.push(Line::styled(
-            "no setup or teardown commands",
+            "turn.before runs before each provider turn",
+            Style::default().fg(COLORS.muted),
+        ));
+        for command in turn_before.iter().take(12 - shown) {
+            shown += 1;
+            lines.push(Line::styled(
+                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                Style::default().fg(COLORS.text),
+            ));
+        }
+    }
+    if !turn_after.is_empty() && shown < 12 {
+        lines.push(Line::styled(
+            "turn.after runs after each completed turn",
+            Style::default().fg(COLORS.muted),
+        ));
+        for command in turn_after.iter().take(12 - shown) {
+            lines.push(Line::styled(
+                format!("  $ {}", crate::sanitize::sanitize_single_line(command)),
+                Style::default().fg(COLORS.text),
+            ));
+        }
+    }
+    if commands.is_empty() && teardown.is_empty() && turn_before.is_empty() && turn_after.is_empty()
+    {
+        lines.push(Line::styled(
+            "no setup, teardown, or turn hook commands",
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -70203,6 +70247,34 @@ exit 1
                 .is_none(),
             "the successful setup clears the marker"
         );
+    }
+
+    #[test]
+    fn project_trust_prompt_lists_turn_hooks() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::ProjectTrustConfirm {
+            root: "/repo".into(),
+            name: "probe".into(),
+            commands: Vec::new(),
+            teardown: Vec::new(),
+            turn_before: vec!["echo before".into()],
+            turn_after: vec!["echo after".into()],
+            sha256: "a".repeat(64),
+            error: None,
+        };
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(
+            text.contains("turn.before runs before each provider turn"),
+            "{text}"
+        );
+        assert!(text.contains("$ echo before"), "{text}");
+        assert!(
+            text.contains("turn.after runs after each completed turn"),
+            "{text}"
+        );
+        assert!(text.contains("$ echo after"), "{text}");
     }
 
     #[test]

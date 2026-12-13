@@ -1,8 +1,50 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-12. Sections dated before this status are historical.
+Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-13 v0.4.258 adds native Claude compaction
+
+Release `v0.4.258`, tag `0aa96d6ea14244af518ef8a4e071271227d2bdce`, run
+[49072257852](https://github.com/billy-enrizky/baton/actions/runs/49072257852)
+completed in 7 minutes 9 seconds and is immutable. It carries PR 1464 and the
+version PR 1465. `/compact` now offers Native Claude compaction beside Native
+Codex compaction and the Baton stored summary. Native Claude compaction
+resumes the stored stream-json session, sends the CLI its own `/compact`
+command, requires a root `compact_boundary`, and reports
+`native compaction finished`. A failed `compact_result` or a missing boundary
+reports the provider text. It needs a stored Claude session and no running
+turn, and the adapter waits at most 120 seconds. The stored summary remains the
+fallback and keeps spent tokens.
+
+Archive SHA-256 values: aarch64 macOS
+`030655a316fe634fe8b4e93296f5a70ba14c1271d5072e0e86dc0ccf32e1ae12`, x86_64
+macOS `1cedf55eab6f63b8d00b497dd6261a83acd085e1de4aa799107b8003a77fe69b`,
+aarch64 Linux `50846a9f1d750df7f1ab938d80464fcd075d65ed2e20df803576f86b87d6b27b`,
+x86_64 Linux `4c519e89075e78471e385088fe5863b97ceefaa31faa59eaea5cc90841a1ea01`,
+x86_64 Windows
+`202bb2252dc2bab4d20b08d092065790c8f9425ae3d4b9ab6439d9ce915e4a7a`.
+Installed binary SHA-256 is
+`862601a9d2ac997147c82d6eec8b46260de4bd9170b36d3c539d86c98bbfac07`. Curl and
+Homebrew both report 0.4.258 at `0aa96d6e`, `brew test baton` passed, and the
+tap is at `d0829bd`.
+
+The installed native Claude compact probe passed all seven checks: composer,
+one short fake Claude turn, the picker naming Native Claude compaction, a
+resumed invocation carrying `--resume native-c1`, the `/compact` user frame,
+and the `native compaction finished` notice. The installed native Codex
+compact probe still passed all six checks. The installed 70-column slash sweep
+passed all 67 commands with zero missing or forbidden; its binary commit is
+the release tag and its provenance mismatch with main is expected because
+test-only PR 1466 landed after the tag. The installed API matrix passed Codex
+in 1.2 seconds, Claude in 4.6 seconds, Grok in 3.2 seconds, OpenCode in 2.3
+seconds, and Antigravity in 1.6 seconds; Cursor remains login-blocked. The
+release CI passed 17 Claude adapter tests, 14 Codex adapter tests, 7 TUI
+compact tests, format debt 487, clippy debt 56, and 0 missing doc links. The
+compaction-state-machine gate passed its safe run and all three mutants. The
+sub-minute CI target remains open; the longest release PR job was 1 minute 13
+seconds and the full crate compile remains the floor.
 
 ## 2026-12-12 v0.4.257 adds native Codex context compaction
 

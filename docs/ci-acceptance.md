@@ -165,6 +165,29 @@ expanded Claude, Codex, and OpenCode headers, the registry keeping the
 reference, the CLI-set reload, and the removal path. The installed MCP project
 probe passed 20/20 at `mcp-project-probe-1797173891`.
 
+## 2026-12-13 v0.4.276 authenticates a private ACP Registry
+
+Release `v0.4.276`, tag `9a2265f2abb6aaca66ac38a46c6736f851f706f6`, run
+[49126572517](https://github.com/billy-enrizky/baton/actions/runs/49126572517)
+completed in 7 minutes 7 seconds and is immutable. It carries PR 1537.
+`BATON_ACP_REGISTRY_TOKEN` sends `Authorization: Bearer` to the validated
+registry URL, and `BATON_ACP_REGISTRY_URL` selects the index. Redirects stay
+disabled so the token cannot follow a redirect to another host. The Real
+registry CLI probe reads a fixture with the token and gets 401 without it.
+
+Archive SHA-256 values: aarch64 macOS
+`0ab5daec64fafcadf63af6a4e64e12c415441e5785a575fa473768821363221f`, x86_64
+macOS `92085dc64468c322f5d15fa33d465ed48f6a6b2a8ac08611617027e12e315b71`,
+aarch64 Linux `4dcd5d49602c84d92e344642df9c187bd76334023818023703694dca9033dbda`,
+x86_64 Linux `4d48870b429c40d849c82b10916d56a11588dac55e295b369aae1593d68d86f0`,
+x86_64 Windows
+`65bc078932816308852f1d29f4e603e94f6d40192d28ae1e9fa7f97f2da18508`.
+Installed binary SHA-256 is
+`cb5df91ee75b0d83a9ad1beb6b3f560c271f7f55aca1fac7d40d6ce9ed47528d`. Curl and
+Homebrew both report 0.4.276 at `9a2265f2` with the same digest, `brew test
+baton` passed, and the tap is at `de32b74`. The installed registry auth probe
+passed 6/6 at `registry-auth-1797175442`.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

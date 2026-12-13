@@ -2,14 +2,141 @@
 //! A setup record is read from the repository identity root, so a linked
 //! worktree cannot bring its own untrusted config into an automatic run.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::project_config::ProjectSetup;
 use crate::shell::{self, ShellResult};
 use crate::store::BatonStore;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWorktreeSetup {
+    pub source_root: PathBuf,
+    pub worktree: PathBuf,
+}
+
+const PENDING_SETUP_DIR: &str = "pending-worktree-setup";
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn pending_setup_key(worktree: &Path) -> String {
+    let path = canonical_or_original(worktree);
+    Sha256::digest(path.to_string_lossy().as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub fn pending_setup_path(home: &Path, worktree: &Path) -> PathBuf {
+    home.join(PENDING_SETUP_DIR)
+        .join(format!("{}.json", pending_setup_key(worktree)))
+}
+
+/// Reads the durable marker for one checkout. A malformed marker or one that
+/// names another checkout fails closed so a turn cannot start on a worktree
+/// whose setup state is unknown.
+pub fn pending_setup(home: &Path, worktree: &Path) -> Result<Option<PendingWorktreeSetup>> {
+    let path = pending_setup_path(home, worktree);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let pending: PendingWorktreeSetup = serde_json::from_slice(&bytes)
+        .with_context(|| format!("cannot parse pending setup marker {}", path.display()))?;
+    if canonical_or_original(&pending.worktree) != canonical_or_original(worktree) {
+        anyhow::bail!(
+            "pending setup marker {} names {} instead of {}",
+            path.display(),
+            pending.worktree.display(),
+            worktree.display()
+        );
+    }
+    Ok(Some(pending))
+}
+
+/// Collects markers for a single worktree or for the repository checkouts
+/// directly below a multi-repository task folder.
+pub fn pending_setups_for_root(home: &Path, root: &Path) -> Result<Vec<PendingWorktreeSetup>> {
+    if !home.join(PENDING_SETUP_DIR).is_dir() {
+        return Ok(Vec::new());
+    }
+    if let Some(pending) = pending_setup(home, root)? {
+        return Ok(vec![pending]);
+    }
+    let mut checkouts = Vec::new();
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("cannot scan {}", root.display())),
+    };
+    for entry in entries.take(64) {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            checkouts.push(entry.path());
+        }
+    }
+    checkouts.sort();
+    let mut found = Vec::new();
+    for checkout in checkouts {
+        if let Some(pending) = pending_setup(home, &checkout)? {
+            found.push(pending);
+        }
+    }
+    Ok(found)
+}
+
+/// Records that a checkout still owes its trusted setup. The caller keeps the
+/// turn usable but reports the warning when the marker cannot be written.
+pub fn mark_pending(home: &Path, source_root: &Path, worktree: &Path) -> Option<String> {
+    let pending = PendingWorktreeSetup {
+        source_root: canonical_or_original(source_root),
+        worktree: canonical_or_original(worktree),
+    };
+    let path = pending_setup_path(home, &pending.worktree);
+    if let Some(parent) = path.parent() {
+        if let Err(error) = std::fs::create_dir_all(parent) {
+            return Some(format!(
+                "cannot create pending setup directory {}: {error}",
+                parent.display()
+            ));
+        }
+    }
+    let bytes = match serde_json::to_vec(&pending) {
+        Ok(bytes) => bytes,
+        Err(error) => return Some(format!("cannot encode pending setup marker: {error}")),
+    };
+    if let Err(error) = std::fs::write(&path, bytes) {
+        return Some(format!(
+            "cannot write pending setup marker {}: {error}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    None
+}
+
+pub fn clear_pending(home: &Path, worktree: &Path) -> Option<String> {
+    let path = pending_setup_path(home, worktree);
+    match std::fs::remove_file(&path) {
+        Ok(()) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(format!(
+            "cannot clear pending setup marker {}: {error}",
+            path.display()
+        )),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SetupDecision {
@@ -419,6 +546,69 @@ mod tests {
                 &event,
             )
             .unwrap();
+    }
+
+    #[test]
+    fn pending_setup_markers_round_trip_and_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        assert!(pending_setup(home.path(), worktree.path())
+            .unwrap()
+            .is_none());
+
+        assert!(mark_pending(home.path(), source.path(), worktree.path()).is_none());
+        let pending = pending_setup(home.path(), worktree.path())
+            .unwrap()
+            .expect("marker exists");
+        assert_eq!(
+            pending.source_root,
+            std::fs::canonicalize(source.path()).unwrap()
+        );
+        assert_eq!(
+            pending.worktree,
+            std::fs::canonicalize(worktree.path()).unwrap()
+        );
+        assert!(clear_pending(home.path(), worktree.path()).is_none());
+        assert!(pending_setup(home.path(), worktree.path())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn pending_setup_scan_finds_task_folder_checkouts() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let task_folder = tempfile::tempdir().unwrap();
+        let first = task_folder.path().join("first");
+        let second = task_folder.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        assert!(mark_pending(home.path(), source.path(), &first).is_none());
+        assert!(mark_pending(home.path(), source.path(), &second).is_none());
+
+        let pending = pending_setups_for_root(home.path(), task_folder.path()).unwrap();
+        assert_eq!(pending.len(), 2, "{pending:?}");
+        assert_eq!(pending[0].worktree, std::fs::canonicalize(first).unwrap());
+        assert_eq!(pending[1].worktree, std::fs::canonicalize(second).unwrap());
+    }
+
+    #[test]
+    fn a_malformed_or_mismatched_pending_marker_fails_closed() {
+        let home = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let path = pending_setup_path(home.path(), worktree.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(pending_setup(home.path(), worktree.path()).is_err());
+
+        let other = tempfile::tempdir().unwrap();
+        let mismatched = PendingWorktreeSetup {
+            source_root: other.path().to_path_buf(),
+            worktree: other.path().to_path_buf(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        assert!(pending_setup(home.path(), worktree.path()).is_err());
     }
 
     #[test]

@@ -2786,6 +2786,10 @@ fn run_worker_inner(
             report: report.clone(),
         });
         if was_cancelled || failed {
+            let pending_warning =
+                crate::project_setup::mark_pending(home, &setup.source_root, &worktree.path)
+                    .map(|warning| format!("; {warning}"))
+                    .unwrap_or_default();
             let failure = report
                 .commands
                 .last()
@@ -2812,9 +2816,9 @@ fn run_worker_inner(
                     status: if was_cancelled { "cancelled" } else { "failed" }.to_string(),
                     text: None,
                     error: Some(if was_cancelled {
-                        "orchestration cancelled during worktree setup".to_string()
+                        format!("orchestration cancelled during worktree setup{pending_warning}")
                     } else {
-                        format!("worktree setup failed: {failure}")
+                        format!("worktree setup failed: {failure}{pending_warning}")
                     }),
                     pr_url: None,
                     merged_at: None,

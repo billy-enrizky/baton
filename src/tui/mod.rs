@@ -33772,6 +33772,19 @@ fn spawn_prepared_setups(
                     None => warning,
                 });
             }
+            if let Some(worktree) = item.worktree.as_deref() {
+                let pending_warning = if report.status == "completed" {
+                    crate::project_setup::clear_pending(&home, worktree)
+                } else {
+                    crate::project_setup::mark_pending(&home, &item.project_root, worktree)
+                };
+                if let Some(warning) = pending_warning {
+                    warnings.push(match item.label.as_deref() {
+                        Some(label) => format!("{label}: {warning}"),
+                        None => warning,
+                    });
+                }
+            }
             if report.status != "completed" {
                 status = report.status;
                 break;
@@ -67911,6 +67924,72 @@ exit 1
                 event.action == "project.setup" && event.actor == "tui" && event.result == "failed"
             }),
             "{audit:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_worktree_setup_marks_the_checkout_and_a_success_clears_it() {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        let config = source.path().join("baton.json");
+        std::fs::write(&config, r#"{"worktree":{"setup":["exit 7"]}}"#).unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let setup = crate::project_config::read(source.path()).unwrap();
+        spawn_prepared_setups(
+            &mut state,
+            store.clone(),
+            "worktree task".into(),
+            vec![PreparedSetup {
+                label: None,
+                project_root: source.path().to_path_buf(),
+                run_dir: worktree.path().to_path_buf(),
+                worktree: Some(worktree.path().to_path_buf()),
+                setup,
+            }],
+        );
+        drain_setup_events(&mut state);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("setup failed"));
+        assert!(
+            crate::project_setup::pending_setup(home.path(), worktree.path())
+                .unwrap()
+                .is_some(),
+            "the failed setup leaves a marker for the next turn"
+        );
+
+        std::fs::write(
+            &config,
+            r#"{"worktree":{"setup":["printf recovered > recovered.txt"]}}"#,
+        )
+        .unwrap();
+        let setup = crate::project_config::read(source.path()).unwrap();
+        spawn_prepared_setups(
+            &mut state,
+            store,
+            "worktree task".into(),
+            vec![PreparedSetup {
+                label: None,
+                project_root: source.path().to_path_buf(),
+                run_dir: worktree.path().to_path_buf(),
+                worktree: Some(worktree.path().to_path_buf()),
+                setup,
+            }],
+        );
+        drain_setup_events(&mut state);
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("recovered.txt")).unwrap(),
+            "recovered"
+        );
+        assert!(
+            crate::project_setup::pending_setup(home.path(), worktree.path())
+                .unwrap()
+                .is_none(),
+            "the successful setup clears the marker"
         );
     }
 

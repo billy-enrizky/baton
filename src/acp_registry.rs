@@ -16,6 +16,7 @@ use std::time::Duration;
 
 pub const DEFAULT_REGISTRY_URL: &str =
     "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
+pub const REGISTRY_TOKEN_ENV: &str = "BATON_ACP_REGISTRY_TOKEN";
 pub const MAX_REGISTRY_BYTES: usize = 1024 * 1024;
 pub const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
@@ -490,6 +491,17 @@ pub fn validate_registry_url(url: &str) -> Result<reqwest::Url> {
 }
 
 pub fn fetch(url: &str) -> Result<RegistryIndex> {
+    let token = std::env::var(REGISTRY_TOKEN_ENV)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty());
+    fetch_with_token(url, token.as_deref())
+}
+
+/// Fetches the index with an optional bearer token. The token is sent only to
+/// the validated registry URL, and redirects stay disabled so it cannot leak
+/// to another host.
+pub fn fetch_with_token(url: &str, token: Option<&str>) -> Result<RegistryIndex> {
     let parsed = validate_registry_url(url)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -501,8 +513,11 @@ pub fn fetch(url: &str) -> Result<RegistryIndex> {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("cannot create the registry client")?;
-        let response = client
-            .get(parsed)
+        let mut request = client.get(parsed);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = request
             .send()
             .await
             .context("cannot reach the ACP Registry")?;
@@ -1041,6 +1056,55 @@ mod tests {
         let (url, server) = serve_once("", MAX_REGISTRY_BYTES + 1);
         assert!(fetch(&url).is_err());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn fetch_sends_a_bearer_token_only_when_configured() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        fn serve(required: Option<&'static str>) -> (String, thread::JoinHandle<bool>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let handle = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
+                let authorized = required.is_none_or(|token| {
+                    request.contains(&format!(
+                        "authorization: bearer {}",
+                        token.to_ascii_lowercase()
+                    ))
+                });
+                let (status, body) = if authorized {
+                    ("200 OK", FIXTURE)
+                } else {
+                    ("401 Unauthorized", "")
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                authorized
+            });
+            (format!("http://{address}/registry.json"), handle)
+        }
+
+        let (url, server) = serve(Some("probe-token"));
+        let index = fetch_with_token(&url, Some("probe-token")).unwrap();
+        assert_eq!(index.agents.len(), 3);
+        assert!(server.join().unwrap());
+
+        let (url, server) = serve(Some("probe-token"));
+        assert!(fetch_with_token(&url, None).is_err());
+        assert!(!server.join().unwrap());
+
+        let (url, server) = serve(None);
+        assert!(fetch_with_token(&url, None).is_ok());
+        assert!(server.join().unwrap());
     }
 
     fn tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {

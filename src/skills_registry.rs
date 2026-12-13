@@ -36,6 +36,7 @@ pub struct RegistryIndex {
 pub struct InstallOutcome {
     pub path: PathBuf,
     pub already: bool,
+    pub updated: bool,
     pub version: String,
 }
 
@@ -184,9 +185,13 @@ pub fn install(
     skill: &RegistrySkill,
     harness: &str,
     project: Option<&Path>,
+    update: bool,
 ) -> Result<InstallOutcome> {
     if !matches!(harness, "claude" | "codex") {
         bail!("skill harness must be claude or codex");
+    }
+    if update && project.is_none() {
+        bail!("--update requires --project");
     }
     if !crate::skills::is_safe_skill_name(&skill.name) {
         bail!("registry skill name cannot be installed");
@@ -214,22 +219,23 @@ pub fn install(
         std::fs::rename(&root, &source).with_context(|| {
             format!("cannot stage skill {} from {}", skill.name, root.display())
         })?;
-        let (path, already) = match project {
-            Some(project) => match crate::skills::install_skill(
-                project,
-                &source,
-                harness,
-                crate::skills::SkillInstallMode::Install,
-            )? {
-                crate::skills::SkillInstallOutcome::Installed { destination, .. } => {
-                    (destination, false)
-                }
+        let mode = if update {
+            crate::skills::SkillInstallMode::Update
+        } else {
+            crate::skills::SkillInstallMode::Install
+        };
+        let (path, already, updated) = match project {
+            Some(project) => match crate::skills::install_skill(project, &source, harness, mode)? {
+                crate::skills::SkillInstallOutcome::Installed {
+                    destination,
+                    updated,
+                } => (destination, false, updated),
                 crate::skills::SkillInstallOutcome::AlreadyInstalled(destination) => {
-                    (destination, true)
+                    (destination, true, false)
                 }
                 crate::skills::SkillInstallOutcome::NotInstalled(destination) => {
                     bail!(
-                        "project skill destination disappeared: {}",
+                        "project skill is not installed; run without --update: {}",
                         destination.display()
                     )
                 }
@@ -245,10 +251,10 @@ pub fn install(
                 };
                 match crate::skills::publish_skill(&source, &root)? {
                     crate::skills::SkillPublishOutcome::Published(destination) => {
-                        (destination, false)
+                        (destination, false, false)
                     }
                     crate::skills::SkillPublishOutcome::AlreadyPublished(destination) => {
-                        (destination, true)
+                        (destination, true, false)
                     }
                 }
             }
@@ -256,6 +262,7 @@ pub fn install(
         Ok(InstallOutcome {
             path,
             already,
+            updated,
             version: skill.version.clone(),
         })
     })();

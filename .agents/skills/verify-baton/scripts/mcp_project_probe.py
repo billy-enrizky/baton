@@ -133,6 +133,35 @@ def main() -> int:
         )
         after = json.loads((repo / ".mcp.json").read_text())
         checks["file removed"] = set(after.get("mcpServers", {})) == {"proj"}
+        os.write(master, b"/mcp\r")
+        checks["action picker"] = wait_for(
+            master,
+            "MCP servers | enter select",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        for _ in range(3):
+            os.write(master, b"\x1b[B")
+            probe.pump(master, 0.05, transcript)
+        os.write(master, b"\r")
+        checks["toggle picker"] = wait_for(
+            master,
+            "toggle MCP server | enter flip",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        checks["toggle project row"] = wait_for(
+            master,
+            "proj | project .mcp.json",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

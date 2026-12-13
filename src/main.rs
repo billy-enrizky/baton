@@ -1,8 +1,9 @@
 use baton::{
     acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
-    exec_events, files, grants, grep, host, inbox, keychain, linear, mcp, orchestrate, paths,
-    process, project_config, project_setup, provider_runtime, resume, roles, runtime, sanitize,
-    scanner, schedule, serve, shell, status, store, tasks, tui, types, usage, worktree,
+    exec_events, files, grants, grep, host, inbox, keychain, linear, mcp, mcp_secret, orchestrate,
+    paths, process, project_config, project_setup, provider_runtime, resume, roles, runtime,
+    sanitize, scanner, schedule, serve, shell, status, store, sync, tasks, tui, types, usage,
+    worktree,
 };
 
 use anyhow::{Context, Result};
@@ -3278,6 +3279,49 @@ fn main_result(started: Instant) -> Result<()> {
             Ok(())
         }
         cli::Commands::Secret { command } => match command {
+            cli::SecretCommand::Set { name } => {
+                use std::io::Read;
+                let mut secret = String::new();
+                std::io::stdin().read_to_string(&mut secret)?;
+                let secret = secret.trim_end_matches(['\r', '\n']);
+                mcp_secret::set(&name, secret)?;
+                println!("stored MCP secret {name}");
+                Ok(())
+            }
+            cli::SecretCommand::Remove { name } => {
+                mcp_secret::remove(&name)?;
+                println!("removed MCP secret {name}");
+                Ok(())
+            }
+            cli::SecretCommand::List { json } => {
+                let registry = sync::load_mcp_registry(&home)?;
+                let rows = mcp_secret::referenced_names(&registry)
+                    .into_iter()
+                    .map(|name| (name.clone(), mcp_secret::stored(&name)))
+                    .collect::<Vec<_>>();
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": 1,
+                            "secrets": rows
+                                .iter()
+                                .map(|(name, stored)| serde_json::json!({
+                                    "name": name,
+                                    "stored": stored,
+                                }))
+                                .collect::<Vec<_>>(),
+                        }))?
+                    );
+                } else if rows.is_empty() {
+                    println!("no MCP secret references in the registry");
+                } else {
+                    for (name, stored) in rows {
+                        println!("{name} | {}", if stored { "stored" } else { "missing" });
+                    }
+                }
+                Ok(())
+            }
             cli::SecretCommand::Check { json } => {
                 let rows = ProviderId::all()
                     .iter()

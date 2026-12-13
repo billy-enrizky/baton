@@ -32,6 +32,7 @@ pub mod keymap;
 pub mod linear;
 pub mod mcp;
 pub mod mcp_oauth;
+pub mod mcp_secret;
 pub mod memory;
 pub mod memory_files;
 pub mod models;

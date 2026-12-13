@@ -13,6 +13,13 @@ the startup, idle CPU, quiet terminal pane, typing, slash, RSS, and provider
 turn budgets. A merged regression now fails a job on the push that introduced
 it instead of waiting for the next nightly run.
 
+The first push-triggered run,
+[49100680538](https://github.com/billy-enrizky/baton/actions/runs/49100680538)
+on `108de87d`, completed in 3 minutes and passed every step: startup, idle
+CPU, idle CPU with a quiet terminal pane, typing, slash, RSS, provider turn
+latency, all-harness orchestrate sync, and dirty checkpoint and final-only
+sync.
+
 
 ## 2026-12-13 v0.4.266 shows project servers in the toggle picker
 

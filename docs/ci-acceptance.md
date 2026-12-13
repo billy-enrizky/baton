@@ -4,6 +4,48 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.253 fixes the background worktree picker
+
+Release `v0.4.253`, tag `1f46513df54c5d7b326ce08fb13fd539d880f574`, run
+[49056815483](https://github.com/billy-enrizky/baton/actions/runs/49056815483)
+completed in 8 minutes 11 seconds and is immutable. It carries PR 1443 and
+supersedes v0.4.252, which was published with two picker defects found by the
+real TUI probes: the loading branch replaced the overlay with `None` and did
+not restore it, and the `p` reload was overwritten by the generic
+reconstruction. The tap never pointed at v0.4.252. The fixed picker restores
+itself in the loading branch, queues and replays keys pressed while loading,
+and lets `p` start a fresh request without the stale reconstruction.
+
+The release also carries the v0.4.252 work: `task_folder_status` reads
+dirtiness with one `worktree_status` call and merged state with one
+`merge-base --is-ancestor` against the cached target branch, with the project
+identity cached per source. A 10-folder benchmark with the Git wrapper fell
+from 50 to 22 Git processes and from 1302 ms to 581 ms median. The picker now
+opens before the scan finishes.
+
+Archive SHA-256 values: aarch64 macOS
+`469e01b436a9f56af7c2a115d5dddc33faeb76a54a2dce918a113bbf672b7567`, x86_64
+macOS `3e1fd9b7547015f62002a3f7e12a866d9b5606cc8cd181b13ad98c0417b86183`,
+aarch64 Linux `536630ef463e4c7cdd77c10fbf6cad8581332bc8adad0f25a280bcee6c86d6a0`,
+x86_64 Linux `927195e4a2f63c3e72b48b529d15b66e1785144d8ebc712d637cf88159d172c6`,
+x86_64 Windows
+`a274f223cc892a224f7bf7b9c7623757af0e8fcc0c67b04d7244700701b3a4f5`.
+Installed binary SHA-256 is
+`0ae3b2f74bce3668a540d97d055783b37afb3a739371564e903a43e58ca9d9af`. Curl and
+Homebrew both report 0.4.253 at `1f46513d`, `brew test baton` passed, and the
+tap is at `a974652`.
+
+The installed worktree picker opened with its header and loading row at 45 ms
+and the filled list at 842 ms with ten task folders. The installed scope,
+report, clean, and switch probes passed. The installed pending-setup probe
+passed. The installed ICA harness matrix `harness-matrix-1797129817-9afb2506`
+passed Codex at 1.2 seconds, Claude at 4.0 seconds, Grok at 3.5 seconds,
+OpenCode at 4.2 seconds, and Antigravity at 2.2 seconds; Cursor remains
+blocked on its native login requirement. The installed 70-column slash sweep
+`slash-sweep-1797129841-26822` passed all 67 commands with zero missing and
+zero forbidden. The sub-minute CI target remains open; the longest jobs on the
+release PR were about 1 minute 10 seconds.
+
 ## 2026-12-12 v0.4.251 lists worktrees faster and keeps paused state
 
 Release `v0.4.251`, tag `84c035932348402d6fbdfe2e625f58c9e0a59f1a`, run

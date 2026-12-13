@@ -3063,7 +3063,6 @@ pub fn run_tui(
 
     let mut spinner_frame = 0usize;
     let mut redraw = false;
-    let mut last_terminal_draw = Instant::now();
     let mut terminal_frame_pending = false;
     // A frame counter lets a PTY probe prove that a burst of input paints once
     // instead of once per event. It is off unless explicitly requested.
@@ -3075,7 +3074,7 @@ pub fn run_tui(
     // by about 250 ms; the frame is fully built by this point.
     terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
     frames_drawn += 1;
-    last_terminal_draw = Instant::now();
+    let mut last_terminal_draw = Instant::now();
     while !state.quit {
         // Engine lifecycle first. A TurnStarted applied after a provider
         // question would clear the freshly queued overlay before it renders.
@@ -26305,7 +26304,10 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
     match action {
         "list" => {
             let plan = sync::resolve_mcp_registry(&registry);
-            if registry.servers.is_empty() {
+            let project = sync::load_project_mcp_servers(std::path::Path::new(&state.thread.cwd));
+            let project_error = project.as_ref().err().map(|error| error.to_string());
+            let project = project.unwrap_or_default();
+            if registry.servers.is_empty() && project.is_empty() && project_error.is_none() {
                 state.notice = Some(
                     "no MCP servers configured. Use /mcp add <name> <command> [args...] or /mcp add <name> --url <url>".into(),
                 );
@@ -26321,6 +26323,15 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                         )
                     })
                     .collect();
+                for (name, server) in &project {
+                    lines.push(format!(
+                        "  {name}: {} | project .mcp.json",
+                        mcp_server_summary(server)
+                    ));
+                }
+                if let Some(error) = project_error {
+                    lines.push(format!("  project .mcp.json: {error}"));
+                }
                 if !plan.skipped.is_empty() {
                     lines.push(format!("  skipped: {}", mcp_skipped_summary(&plan.skipped)));
                 }
@@ -42101,6 +42112,37 @@ mod tests {
         handle_mcp_command(&mut state, "toggle", &[]);
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("usage: /mcp toggle <name>"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_list_includes_project_servers_from_the_dot_mcp_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"proj":{"command":"npx","args":["-y","p"]}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(&mut state, "list", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("proj:"), "{notice}");
+        assert!(notice.contains("project .mcp.json"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_list_names_a_malformed_project_file() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".mcp.json"), "{not json").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(&mut state, "list", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("project .mcp.json:"), "{notice}");
     }
 
     #[test]

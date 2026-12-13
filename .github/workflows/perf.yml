@@ -2,9 +2,12 @@ name: Performance
 
 # The budgets are measured on a standard Linux runner because that is the runner
 # this repository can use. They are recorded once on this machine class and then
-# checked nightly; the job is separate from CI so pull-request feedback keeps its
-# one-minute path while the budgets still fail a job.
+# checked nightly and on every push to main; the job is separate from CI so
+# pull-request feedback keeps its one-minute path while the budgets still fail a
+# job.
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "17 8 * * *"
   workflow_dispatch:

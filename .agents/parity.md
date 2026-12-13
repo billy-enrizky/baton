@@ -63,7 +63,7 @@ The 2026-12-12 second refresh moved T3 from `e05d775a4` to `96f5c65757` (91 comm
 | Source | Commit | Adopt slice | Evidence at the new pin |
 |---|---|---|---|
 | T3 | `cdc1f9ebde` | Keep a turn unsettled while ACP background terminals still run. | `T3:packages/provider-acp/src/server/adapter.ts`, `T3:packages/effect-acp/src/protocol.ts`, `T3:packages/effect-acp/src/compat.ts` |
-| T3 | `d264d9ce06` | Persist worktree setup-pending after a failed post-checkout hook so a later turn retries setup. | `T3:apps/server/src/workspace/restoreMissingWorktree.ts`, `T3:apps/server/src/orchestration-v2/ProviderTurnStartService.ts` |
+| T3 | `d264d9ce06` | Persist worktree setup-pending after a failed post-checkout hook so a later turn retries setup. Implemented in PR 1426; see the Equivalent row below. | `T3:apps/server/src/workspace/restoreMissingWorktree.ts`, `T3:apps/server/src/orchestration-v2/ProviderTurnStartService.ts` |
 | T3 | `e9eb84cf3f` | Stop waiting forever when a killed child survives SIGKILL in uninterruptible sleep. | `T3:apps/server/src/processRunner.ts` |
 | T3 | `344483e7d1` | Show a forked Claude skill subagent's result, not only its task name. | `T3:apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts` |
 | T3 | `38bf07b487` | Keep the slash suggestion list after leading whitespace. | Implemented in PR 1398; `T3:packages/shared/src/composerTrigger.ts` |

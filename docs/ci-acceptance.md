@@ -4,6 +4,41 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.249 recognizes an Antigravity rebuild failure
+
+Release `v0.4.249`, tag `30c0bfd55a5969952fbeb90b6479022fd190fd10`, run
+[49043170785](https://github.com/billy-enrizky/baton/actions/runs/49043170785)
+completed in 8 minutes 30 seconds and is immutable. It carries PR 1423.
+Antigravity can report a lost session as the non-warning message `Agent
+connection was lost and could not be re-established: Failed to rebuild agent:
+...`. Baton now recognizes that exact prefix at the start of the whole notice as
+a provider failure, so the existing session-loss classifier fails the turn and
+retires the isolated child. A prose mention that contains the text stays
+ordinary assistant output. Archive SHA-256 values: aarch64 macOS
+`ba4e1decdb6624c8a3f8d8165948bd905bee9d139356cfe9bcec5997c81e5791`, x86_64
+macOS `89dec7305bc2d16b06cc6902a824d7f9b8ff05ff7b9149253717f68fc9395d9e`,
+aarch64 Linux `065d1148bf6b6553623ff04c83e2be11c15c3aeed62b473eea199ba855c7c61f`,
+x86_64 Linux `de065b628cb39e33c8ea1205e489f8cf49a3012cb4b0b1220e6e5106df417736`,
+x86_64 Windows
+`d8c61d6c095fe317c9ef83b6ae519b66f746c9825a46cc06812f3c2eb91a917c`.
+Installed binary SHA-256 is
+`6b622c644c88d26363309d510d13dc1d6e9cb1e31214bbb4a439c9fbbc6c5352`. Curl and
+Homebrew both report 0.4.249 at `30c0bfd5`, `brew test baton` passed, and the
+tap is at `ba8fd8e`.
+
+The installed custom harness matrix `harness-matrix-1797120563-f489c208` passed
+Codex at 1.2 seconds, Claude at 4.2 seconds, Grok at 4.3 seconds, OpenCode at
+4.2 seconds, and Antigravity at 3.8 seconds; Cursor remains blocked on its
+native login requirement. The installed terminal-mode probe passed every check:
+the terminal header is visible, the status names terminal mode, no duplicate
+banner is painted, the command runs in the orchestrator thread, and the command,
+output, and exit status are stored. The palette probe
+`palette-probe-1797120594` passed with a provenance match. The installed
+70-column slash sweep `slash-sweep-1797120595-31520` passed all 67 commands with
+zero missing and zero forbidden and a provenance match. The whole-message
+failure test passed with both the rebuild notice and a prose lookalike. The
+sub-minute CI target remains open; the full crate test compile remains the floor.
+
 ## 2026-12-12 v0.4.248 keeps an ACP turn open for background terminals
 
 Release `v0.4.248`, tag `05ed3f97f7a6a1db5d0f75b4f41a5ea034f8687d`, run

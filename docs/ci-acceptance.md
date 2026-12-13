@@ -4,6 +4,43 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.261 cancels a task folder mid-clone and rolls back
+
+Release `v0.4.261`, tag `fd5bcd191122735b64320003f81c6b416f919b02`, run
+[49086275362](https://github.com/billy-enrizky/baton/actions/runs/49086275362)
+completed in 8 minutes 56 seconds and is immutable. It carries PR 1483.
+`/worktree` with several `--repo` paths now creates the task folder on a
+worker thread. Ctrl+C sets a cancel flag, the running `git worktree add` and
+every child in its process group are killed, and rollback removes every
+checkout this call claimed, including the one interrupted mid-write, plus the
+branch it made. A branch another process created after planning stays.
+Rollback commands are bounded, and an incomplete rollback keeps the marker
+for `worktrees --clean --force`. A second `/worktree` is refused while one
+runs, and quitting cancels the background creation.
+
+Archive SHA-256 values: aarch64 macOS
+`a921584912c5f3ebf204ebab79dba3b2694167b844cade6fd9ddf9ef340e4071`, x86_64
+macOS `3956ed81bdeb317f05dbbdc8c8b8ba6cb880c2c17522d92b189951c49159441b`,
+aarch64 Linux `2f14bcab64164a5c7e4ff5456dee73cfadcdaa2e0853062570270161e4007a9a`,
+x86_64 Linux `43e768129615f1ba2c212b8d0dafc4c9ee5cc6529e93744b19a0cc999aa33f53`,
+x86_64 Windows
+`74d1e0b53a61b85a02e6ef26f1c25adc64f63229947659441a866452cd3bcc04`.
+Installed binary SHA-256 is
+`bf32a5115af059cfc29faa8c00aee0a3c8c594b039d6832178e032cd731f9b1f`. Curl and
+Homebrew both report 0.4.261 at `fd5bcd19`, `brew test baton` passed, and the
+tap is at `23b4b19`.
+
+The installed worktree cancel probe passed all 11 checks in 0.528 seconds:
+the composer was ready, the creating notice appeared, the hook clone reached
+the never-answering server, Ctrl+C showed the cancelled notice, the cancel
+finished within 5 seconds, the clone closed, the task folder was removed, and
+both repositories kept one worktree and no `baton/*` branch. The feature PR CI
+passed all four lib shards, both integration shards, Check, Build, Selection
+guard, and Verify. Format debt is 487 and clippy debt is 56. The TLA
+task-folder gate passes the new `CancelCheckout` transition and the
+`CancelSkipRollback` mutant. The sub-minute CI target remains open; the
+feature PR's slowest job was 1 minute 2 seconds.
+
 ## 2026-12-13 v0.4.260 fails a missing-model worker without hanging
 
 Release `v0.4.260`, tag `45b1d8125f9a5b341b1a51368b0df509bfc7ee38`, run

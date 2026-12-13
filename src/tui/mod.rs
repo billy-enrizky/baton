@@ -2412,6 +2412,9 @@ pub struct TuiState {
     background_tasks: Vec<BackgroundTask>,
     overlay: Overlay,
     approvals: Vec<ApprovalState>,
+    /// Threads whose current turn the user stopped. A steer rejected after the
+    /// stop is queued instead of starting a new turn.
+    interrupted_threads: std::collections::HashSet<String>,
     questions: Vec<QuestionState>,
     review: Option<ReviewState>,
     plans: std::collections::HashMap<
@@ -2734,6 +2737,7 @@ pub fn run_tui(
         background_tasks: Vec::new(),
         overlay: Overlay::None,
         approvals: Vec::new(),
+        interrupted_threads: std::collections::HashSet::new(),
         questions: Vec::new(),
         review: None,
         plans: std::collections::HashMap::new(),
@@ -3962,6 +3966,7 @@ fn apply_engine_event(
             state.tool_lines.clear();
         }
         EngineEvent::TurnStarted { thread_id } => {
+            state.interrupted_threads.remove(&thread_id);
             // A provider can emit a question alongside the start of a turn.
             // Start must not clear it; terminal events own request cleanup.
             if let Some(child) = state.multi.as_mut().and_then(|multi| {
@@ -4322,6 +4327,14 @@ fn apply_engine_event(
                     enqueue_message(state, store, text);
                     state.notice = Some(format!(
                         "steer not delivered ({reason}); queued for after this turn ({} waiting)",
+                        state.queued_messages.len()
+                    ));
+                } else if state.interrupted_threads.contains(&thread_id) {
+                    // The user stopped this turn while the steer was in flight.
+                    // Queue it instead of starting a turn they did not ask for.
+                    enqueue_message(state, store, text);
+                    state.notice = Some(format!(
+                        "steer not delivered ({reason}); queued after the stop ({} waiting)",
                         state.queued_messages.len()
                     ));
                 } else {
@@ -10852,6 +10865,7 @@ fn handle_key(
     }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if state.running {
+            state.interrupted_threads.insert(state.thread.id.clone());
             let _ = engine_command_sender.send(EngineCommand::Interrupt {
                 thread_id: state.thread.id.clone(),
             });
@@ -19533,6 +19547,7 @@ fn handle_composer_key(
         }
         KeyCode::Esc => {
             if state.running {
+                state.interrupted_threads.insert(state.thread.id.clone());
                 let _ = engine_command_sender.send(EngineCommand::Interrupt {
                     thread_id: state.thread.id.clone(),
                 });
@@ -39066,6 +39081,7 @@ mod tests {
             background_tasks: Vec::new(),
             overlay: Overlay::None,
             approvals: Vec::new(),
+            interrupted_threads: std::collections::HashSet::new(),
             questions: Vec::new(),
             review: None,
             plans: std::collections::HashMap::new(),
@@ -50166,6 +50182,82 @@ JSON
         assert!(receiver.try_recv().is_err(), "the queue waits for the turn");
         assert_eq!(state.queued_messages, vec!["queued prompt".to_string()]);
         assert!(state.notice.as_deref().unwrap_or("").contains("wait"));
+    }
+
+    #[test]
+    fn ctrl_c_marks_the_thread_stopped() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.running = true;
+        let thread_id = state.thread.id.clone();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(state.interrupted_threads.contains(&thread_id));
+        match receiver.try_recv().expect("an interrupt is sent") {
+            EngineCommand::Interrupt { thread_id: id } => assert_eq!(id, thread_id),
+            _ => panic!("expected an interrupt command"),
+        }
+    }
+
+    #[test]
+    fn a_late_steer_after_stop_is_queued_not_submitted() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.interrupted_threads.insert(thread_id.clone());
+        let (engine_command_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::SteerRejected {
+                thread_id,
+                text: "redirect".into(),
+                reason: "the turn ended before the harness took the message".into(),
+            },
+            &engine_command_sender,
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "a stopped turn must not start a new one"
+        );
+        assert_eq!(state.queued_messages, vec!["redirect".to_string()]);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_queued_messages(&state.thread.id)
+                .unwrap(),
+            vec!["redirect".to_string()]
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("queued after the stop"));
+    }
+
+    #[test]
+    fn a_new_turn_clears_the_stop_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = state.thread.id.clone();
+        state.interrupted_threads.insert(thread_id.clone());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::TurnStarted { thread_id },
+            &engine_command_sender,
+        );
+        assert!(state.interrupted_threads.is_empty());
     }
 
     #[test]

@@ -2,8 +2,8 @@ use baton::{
     acp_registry, activity, adapters, attach, audit, checkpoints, claim, cli, config, doctor,
     exec_events, files, grants, grep, host, inbox, keychain, linear, mcp, mcp_secret, orchestrate,
     paths, process, project_config, project_setup, provider_runtime, resume, roles, runtime,
-    sanitize, scanner, schedule, serve, shell, status, store, sync, tasks, tui, types, usage,
-    worktree,
+    sanitize, scanner, schedule, serve, shell, skills_registry, status, store, sync, tasks, tui,
+    types, usage, worktree,
 };
 
 use anyhow::{Context, Result};
@@ -3278,6 +3278,98 @@ fn main_result(started: Instant) -> Result<()> {
             }
             Ok(())
         }
+        cli::Commands::Skills { command } => match command {
+            cli::SkillsCommand::Search { query, url, json } => {
+                let Some(url) = url.or_else(skills_registry::default_url) else {
+                    anyhow::bail!(
+                        "set {} or pass --url for the skill registry",
+                        skills_registry::REGISTRY_URL_ENV
+                    );
+                };
+                let index = skills_registry::fetch(&url)?;
+                let found = skills_registry::search(&index, &query.join(" "));
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": 1,
+                            "skills": found.iter().map(|skill| serde_json::json!({
+                                "name": skill.name,
+                                "version": skill.version,
+                                "description": skill.description,
+                                "archive": skill.archive,
+                                "sha256": skill.sha256,
+                            })).collect::<Vec<_>>(),
+                        }))?
+                    );
+                } else if found.is_empty() {
+                    println!("no skills match the registry query");
+                } else {
+                    for skill in found {
+                        if skill.description.is_empty() {
+                            println!("{} | {}", skill.name, skill.version);
+                        } else {
+                            println!("{} | {} | {}", skill.name, skill.version, skill.description);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            cli::SkillsCommand::Install {
+                name,
+                url,
+                harness,
+                project,
+                json,
+            } => {
+                if !matches!(harness.as_str(), "claude" | "codex") {
+                    anyhow::bail!("skill harness must be claude or codex");
+                }
+                let Some(url) = url.or_else(skills_registry::default_url) else {
+                    anyhow::bail!(
+                        "set {} or pass --url for the skill registry",
+                        skills_registry::REGISTRY_URL_ENV
+                    );
+                };
+                let index = skills_registry::fetch(&url)?;
+                let skill = index
+                    .skills
+                    .iter()
+                    .find(|skill| skill.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("skill {name} is not in the registry"))?;
+                let outcome = skills_registry::install(
+                    &home,
+                    skill,
+                    &harness,
+                    if project { Some(cwd.as_path()) } else { None },
+                )?;
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "schema_version": 1,
+                            "name": skill.name,
+                            "version": outcome.version,
+                            "path": outcome.path.display().to_string(),
+                            "already_installed": outcome.already,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{} {} {} into {}",
+                        if outcome.already {
+                            "already installed"
+                        } else {
+                            "installed"
+                        },
+                        skill.name,
+                        outcome.version,
+                        outcome.path.display()
+                    );
+                }
+                Ok(())
+            }
+        },
         cli::Commands::Secret { command } => match command {
             cli::SecretCommand::Set { name } => {
                 use std::io::Read;

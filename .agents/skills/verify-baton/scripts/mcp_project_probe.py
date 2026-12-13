@@ -122,6 +122,17 @@ def main() -> int:
             set(servers) == {"proj", "added"}
             and servers["added"].get("args") == ["-y", "added-server"]
         )
+        os.write(master, b"/mcp remove --project added\r")
+        checks["remove notice"] = wait_for(
+            master,
+            "removed project MCP server added",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        after = json.loads((repo / ".mcp.json").read_text())
+        checks["file removed"] = set(after.get("mcpServers", {})) == {"proj"}
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

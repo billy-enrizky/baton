@@ -63,7 +63,25 @@ pub struct ProcessCheck {
 }
 
 #[derive(Debug, Clone)]
+pub struct InstallationCheck {
+    /// The binary running this report.
+    pub executable: Option<PathBuf>,
+    /// The `baton` that PATH resolves to.
+    pub on_path: Option<PathBuf>,
+}
+
+impl InstallationCheck {
+    pub fn shadowed(&self) -> bool {
+        match (&self.executable, &self.on_path) {
+            (Some(current), Some(on_path)) => !same_file(current, on_path),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DoctorReport {
+    pub install: InstallationCheck,
     pub home: PathBuf,
     pub cwd: PathBuf,
     pub db_path: PathBuf,
@@ -83,7 +101,14 @@ pub struct DoctorReport {
 }
 
 pub fn build(home: &Path, cwd: &Path, store: &BatonStore) -> Result<DoctorReport> {
-    build_with_lookup(home, cwd, store, find_executable)
+    build_with_installation(
+        home,
+        cwd,
+        store,
+        find_executable,
+        std::env::current_exe().ok(),
+        find_executable("baton"),
+    )
 }
 
 fn build_with_lookup(
@@ -91,6 +116,17 @@ fn build_with_lookup(
     cwd: &Path,
     store: &BatonStore,
     lookup: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<DoctorReport> {
+    build_with_installation(home, cwd, store, lookup, None, None)
+}
+
+fn build_with_installation(
+    home: &Path,
+    cwd: &Path,
+    store: &BatonStore,
+    lookup: impl Fn(&str) -> Option<PathBuf>,
+    install_executable: Option<PathBuf>,
+    install_on_path: Option<PathBuf>,
 ) -> Result<DoctorReport> {
     let config = resolve_config(home, cwd);
     let mut warnings_from_config: Option<String> = None;
@@ -155,9 +191,21 @@ fn build_with_lookup(
     );
     let resources = crate::resources::HostResources::sample(home);
     let pressure = crate::resources::observe_pressure(home, &resources, &crate::store::now_iso());
+    let install = InstallationCheck {
+        executable: install_executable,
+        on_path: install_on_path,
+    };
     let mut warnings = Vec::new();
     if let Some(warning) = warnings_from_config {
         warnings.push(warning);
+    }
+    if install.shadowed() {
+        warnings.push(format!(
+            "baton on PATH is {} but this binary is {}; run {} --version and put the intended install earlier in PATH",
+            install.on_path.as_ref().unwrap().display(),
+            install.executable.as_ref().unwrap().display(),
+            install.on_path.as_ref().unwrap().display()
+        ));
     }
     for agent in &configured_agents {
         if !agent.installed() {
@@ -198,6 +246,7 @@ fn build_with_lookup(
     }
 
     Ok(DoctorReport {
+        install,
         home: home.to_path_buf(),
         cwd: cwd.to_path_buf(),
         db_path,
@@ -269,6 +318,29 @@ pub fn render(report: &DoctorReport) -> String {
                 .default_provider
                 .map(|provider| provider.to_string())
                 .unwrap_or_else(|| "none".to_string())
+        ),
+        format!(
+            "binary: {}",
+            report
+                .install
+                .executable
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        ),
+        format!(
+            "binary on PATH: {} ({})",
+            report
+                .install
+                .on_path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            if report.install.shadowed() {
+                "shadowed"
+            } else {
+                "current"
+            }
         ),
     ];
     let ready = report
@@ -432,6 +504,11 @@ pub fn to_json(report: &DoctorReport) -> serde_json::Value {
             "exists": report.config_exists,
             "default_provider": report.default_provider.map(|provider| provider.as_str()),
         },
+        "install": {
+            "executable": report.install.executable.as_ref().map(|path| path.display().to_string()),
+            "on_path": report.install.on_path.as_ref().map(|path| path.display().to_string()),
+            "shadowed": report.install.shadowed(),
+        },
         "providers": providers,
         "resources": crate::resources::to_json(&report.resources),
         "pressure": {
@@ -539,6 +616,13 @@ pub fn provider_install_hint(provider: ProviderId) -> String {
     )
 }
 
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
 /// Returns the install hint only when the provider binary is missing.
 pub fn missing_provider_hint(provider: ProviderId) -> Option<String> {
     find_executable(provider.binary_name())
@@ -552,6 +636,10 @@ mod tests {
 
     fn report() -> DoctorReport {
         DoctorReport {
+            install: InstallationCheck {
+                executable: Some(PathBuf::from("/home/billy/.local/bin/baton")),
+                on_path: Some(PathBuf::from("/home/billy/.local/bin/baton")),
+            },
             home: PathBuf::from("/home/billy/.baton"),
             cwd: PathBuf::from("/work"),
             db_path: PathBuf::from("/home/billy/.baton/baton.sqlite"),
@@ -649,6 +737,85 @@ mod tests {
         let text = render(&report);
         assert!(text.contains("configured agents: 1"), "{text}");
         assert!(text.contains("my-agent: missing"), "{text}");
+    }
+
+    #[test]
+    fn a_shadowing_baton_is_named_in_text_and_json() {
+        let home = tempfile::tempdir().unwrap();
+        let current = home.path().join("current-baton");
+        let shadow = home.path().join("shadow-baton");
+        std::fs::write(&current, "current").unwrap();
+        std::fs::write(&shadow, "shadow").unwrap();
+        let store = crate::store::BatonStore::memory().unwrap();
+        let report = build_with_installation(
+            home.path(),
+            home.path(),
+            &store,
+            |_| None,
+            Some(current.clone()),
+            Some(shadow.clone()),
+        )
+        .unwrap();
+        assert!(report.install.shadowed());
+        assert!(report.warnings.iter().any(|warning| {
+            warning.contains(&shadow.display().to_string())
+                && warning.contains(&current.display().to_string())
+        }));
+        let text = render(&report);
+        assert!(text.contains("binary on PATH:"), "{text}");
+        assert!(text.contains("shadowed"), "{text}");
+        let value = to_json(&report);
+        assert_eq!(value["install"]["shadowed"], true);
+        assert_eq!(value["install"]["on_path"], shadow.display().to_string());
+        assert_eq!(
+            value["install"]["executable"],
+            current.display().to_string()
+        );
+    }
+
+    #[test]
+    fn a_matching_baton_on_path_is_not_shadowed() {
+        let home = tempfile::tempdir().unwrap();
+        let current = home.path().join("baton");
+        std::fs::write(&current, "current").unwrap();
+        let store = crate::store::BatonStore::memory().unwrap();
+        let report = build_with_installation(
+            home.path(),
+            home.path(),
+            &store,
+            |_| None,
+            Some(current.clone()),
+            Some(current.clone()),
+        )
+        .unwrap();
+        assert!(!report.install.shadowed());
+        assert!(!report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("baton on PATH is")));
+        assert!(render(&report).contains("(current)"));
+        assert_eq!(to_json(&report)["install"]["shadowed"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_to_the_current_binary_is_not_shadowed() {
+        let home = tempfile::tempdir().unwrap();
+        let current = home.path().join("baton");
+        let link = home.path().join("baton-link");
+        std::fs::write(&current, "current").unwrap();
+        std::os::unix::fs::symlink(&current, &link).unwrap();
+        let store = crate::store::BatonStore::memory().unwrap();
+        let report = build_with_installation(
+            home.path(),
+            home.path(),
+            &store,
+            |_| None,
+            Some(current),
+            Some(link),
+        )
+        .unwrap();
+        assert!(!report.install.shadowed());
     }
 
     #[test]

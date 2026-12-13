@@ -9783,7 +9783,7 @@ fn apply_memory_action(
             }
             let desired = !listing.auto_memory.user_enabled.unwrap_or(true);
             match crate::memory_files::toggle_auto_memory(&state.memory_environment, desired) {
-                Ok(path) => {
+                Ok(paths) => {
                     let mut refreshed = crate::memory_files::discover(
                         std::path::Path::new(&state.thread.cwd),
                         &state.memory_environment,
@@ -9791,9 +9791,10 @@ fn apply_memory_action(
                     crate::memory_files::apply_policy(&mut refreshed, state.policy.as_ref());
                     let effective = refreshed.auto_memory.enabled;
                     let mut notice = format!(
-                        "auto-memory user setting {} | saved in {}",
+                        "auto-memory user setting {} | saved in {} and {}",
                         if desired { "on" } else { "off" },
-                        path.display()
+                        paths.claude.display(),
+                        paths.codex.display()
                     );
                     if effective != desired {
                         notice.push_str(&format!(

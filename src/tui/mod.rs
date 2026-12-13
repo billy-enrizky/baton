@@ -33320,14 +33320,11 @@ fn draw_usage_report(
         scroll.min(lines.len() - visible)
     };
     let header = if title == "limits" {
-        "limits | ↑↓ scroll | r refresh a harness | esc close"
+        "limits | ↑↓ scroll | r refresh a harness | esc close".to_string()
     } else {
-        "report | ↑↓ scroll | esc close"
+        format!("{title} | ↑↓ scroll | esc close")
     };
-    let mut rendered = vec![Line::styled(
-        header.to_string(),
-        Style::default().fg(COLORS.muted),
-    )];
+    let mut rendered = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
     for line in lines.iter().skip(start).take(visible) {
         let safe = crate::sanitize::sanitize_terminal_text(line);
         rendered.push(fit_picker_row(

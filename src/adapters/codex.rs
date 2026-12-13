@@ -1755,6 +1755,16 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_file_marker_becomes_a_relative_mention() {
+        let input = codex_turn_input("read\n[file: notes.txt]").unwrap();
+        assert_eq!(input[0]["type"], "text");
+        assert_eq!(input[0]["text"], "read");
+        assert_eq!(input[1]["type"], "mention");
+        assert_eq!(input[1]["name"], "notes.txt");
+        assert_eq!(input[1]["path"], "notes.txt");
+    }
+
+    #[test]
     fn image_markers_become_local_image_inputs() {
         let root = tempfile::tempdir().unwrap();
         let image = root.path().join("shot.png");

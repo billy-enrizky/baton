@@ -21,6 +21,34 @@ latency, all-harness orchestrate sync, and dirty checkpoint and final-only
 sync.
 
 
+## 2026-12-13 v0.4.267 sends Codex staged files as mention inputs
+
+Release `v0.4.267`, tag `753edc8f2b6d72e92c11756f5ae9f815726ed263`, run
+[49102493818](https://github.com/billy-enrizky/baton/actions/runs/49102493818)
+completed in 7 minutes 41 seconds and is immutable. It carries PR 1507. The
+Codex adapter turns `[file: path]` markers into `mention` inputs and removes
+them from the text. `/file` allows a Codex or OpenCode 2 single-harness thread;
+Claude and orchestrate threads still refuse.
+
+Archive SHA-256 values: aarch64 macOS
+`bf473c13a016136352615e2ea0a25feb3208e3c2f2e4b8bedd6b2b4e8d85ff6e`, x86_64
+macOS `1ce5f63b81999fa0c3d67bc032654fb6d69608e657577daa29ffad835481ea0c`,
+aarch64 Linux `ac048ca0e39903467637c4327a61eaa8663fd825028e056c74d802b39317f920`,
+x86_64 Linux `41c4fcb97f426a0a133c4411f24758a9c0d0f81f16be1708cdbd5a016444a012`,
+x86_64 Windows
+`18d4e8cbdbb13478b1af48d23387db4c6adcd4c0d65382159ec2cf8248c70a23`.
+Installed binary SHA-256 is
+`b917a8957686f1ad4410591b582b1209692a08bd0bc5f7113b564357d066958f`. Curl and
+Homebrew both report 0.4.267 at `753edc8f`, `brew test baton` passed, and the
+tap is at `bd14f6e`.
+
+The installed Codex file probe passed all five checks at
+`codex-file-probe-1797160897`: the composer, the completed turn, the file in
+the transcript, the `mention` input with the staged path, and the text without
+the marker. The feature PR CI passed all four lib shards, both integration
+shards, Check, Build, Selection guard, and Verify. Format debt is 487 and
+clippy debt is 56.
+
 ## 2026-12-13 v0.4.266 shows project servers in the toggle picker
 
 Release `v0.4.266`, tag `a52f1f2ba12a5d65464874d6a5851280b2867cdc`, run

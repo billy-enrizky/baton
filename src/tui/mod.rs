@@ -3063,7 +3063,6 @@ pub fn run_tui(
 
     let mut spinner_frame = 0usize;
     let mut redraw = false;
-    let mut last_terminal_draw = Instant::now();
     let mut terminal_frame_pending = false;
     // A frame counter lets a PTY probe prove that a burst of input paints once
     // instead of once per event. It is off unless explicitly requested.
@@ -3075,7 +3074,7 @@ pub fn run_tui(
     // by about 250 ms; the frame is fully built by this point.
     terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
     frames_drawn += 1;
-    last_terminal_draw = Instant::now();
+    let mut last_terminal_draw = Instant::now();
     while !state.quit {
         // Engine lifecycle first. A TurnStarted applied after a provider
         // question would clear the freshly queued overlay before it renders.
@@ -26305,7 +26304,10 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
     match action {
         "list" => {
             let plan = sync::resolve_mcp_registry(&registry);
-            if registry.servers.is_empty() {
+            let project = sync::load_project_mcp_servers(std::path::Path::new(&state.thread.cwd));
+            let project_error = project.as_ref().err().map(|error| error.to_string());
+            let project = project.unwrap_or_default();
+            if registry.servers.is_empty() && project.is_empty() && project_error.is_none() {
                 state.notice = Some(
                     "no MCP servers configured. Use /mcp add <name> <command> [args...] or /mcp add <name> --url <url>".into(),
                 );
@@ -26321,6 +26323,15 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                         )
                     })
                     .collect();
+                for (name, server) in &project {
+                    lines.push(format!(
+                        "  {name}: {} | project .mcp.json",
+                        mcp_server_summary(server)
+                    ));
+                }
+                if let Some(error) = project_error {
+                    lines.push(format!("  project .mcp.json: {error}"));
+                }
                 if !plan.skipped.is_empty() {
                     lines.push(format!("  skipped: {}", mcp_skipped_summary(&plan.skipped)));
                 }
@@ -26328,12 +26339,14 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             }
         }
         "add" => {
-            let usage = "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]...";
-            if args.len() < 2 {
+            let project = args.first().is_some_and(|arg| arg == "--project");
+            let offset = usize::from(project);
+            let usage = "usage: /mcp add [--project] <name> <command> [args...] | /mcp add [--project] <name> --url <url> [--header Name=value]...";
+            if args.len() < offset + 2 {
                 state.notice = Some(usage.into());
                 return;
             }
-            let name = args[0].clone();
+            let name = args[offset].clone();
             if let Err(error) = sync::validate_mcp_server_name(&name) {
                 state.notice = Some(format!("invalid MCP server name: {error}"));
                 return;
@@ -26342,7 +26355,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
             let mut server_args: Vec<String> = Vec::new();
             let mut url: Option<String> = None;
             let mut headers = std::collections::BTreeMap::new();
-            let mut index = 1;
+            let mut index = offset + 1;
             while index < args.len() {
                 if !command.is_empty() {
                     server_args.extend(args[index..].iter().cloned());
@@ -26419,29 +26432,63 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                     server
                 }
             };
-            registry.servers.insert(name.clone(), server);
-            match sync::save_mcp_registry(&state.home, &registry) {
-                Ok(()) => {
-                    state.notice = Some(format!(
-                        "added MCP server {name}. Run /mcp sync to push to all harnesses"
-                    ))
+            if project {
+                match sync::add_project_mcp_server(
+                    std::path::Path::new(&state.thread.cwd),
+                    &name,
+                    &server,
+                ) {
+                    Ok(path) => {
+                        state.notice = Some(format!(
+                            "added project MCP server {name} to {}",
+                            path.display()
+                        ))
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot save project MCP server: {error}"))
+                    }
                 }
-                Err(error) => state.notice = Some(format!("cannot save: {error}")),
+            } else {
+                registry.servers.insert(name.clone(), server);
+                match sync::save_mcp_registry(&state.home, &registry) {
+                    Ok(()) => {
+                        state.notice = Some(format!(
+                            "added MCP server {name}. Run /mcp sync to push to all harnesses"
+                        ))
+                    }
+                    Err(error) => state.notice = Some(format!("cannot save: {error}")),
+                }
             }
         }
-        "remove" => match args.first() {
-            Some(name) => {
-                if registry.servers.remove(name).is_some() {
-                    match sync::save_mcp_registry(&state.home, &registry) {
-                        Ok(()) => state.notice = Some(format!("removed MCP server {name}")),
-                        Err(error) => state.notice = Some(format!("cannot save: {error}")),
+        "remove" => {
+            let project = args.first().is_some_and(|arg| arg == "--project");
+            let offset = usize::from(project);
+            let Some(name) = args.get(offset) else {
+                state.notice = Some("usage: /mcp remove [--project] <name>".into());
+                return;
+            };
+            if project {
+                match sync::remove_project_mcp_server(std::path::Path::new(&state.thread.cwd), name)
+                {
+                    Ok(path) => {
+                        state.notice = Some(format!(
+                            "removed project MCP server {name} from {}",
+                            path.display()
+                        ))
                     }
-                } else {
-                    state.notice = Some(format!("no MCP server named {name}"));
+                    Err(error) => {
+                        state.notice = Some(format!("cannot remove project MCP server: {error}"))
+                    }
                 }
+            } else if registry.servers.remove(name).is_some() {
+                match sync::save_mcp_registry(&state.home, &registry) {
+                    Ok(()) => state.notice = Some(format!("removed MCP server {name}")),
+                    Err(error) => state.notice = Some(format!("cannot save: {error}")),
+                }
+            } else {
+                state.notice = Some(format!("no MCP server named {name}"));
             }
-            None => state.notice = Some("usage: /mcp remove <name>".into()),
-        },
+        }
         "toggle" => {
             let Some(name) = args.first() else {
                 state.notice = Some("usage: /mcp toggle <name>".into());
@@ -42101,6 +42148,103 @@ mod tests {
         handle_mcp_command(&mut state, "toggle", &[]);
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("usage: /mcp toggle <name>"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_list_includes_project_servers_from_the_dot_mcp_json() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"proj":{"command":"npx","args":["-y","p"]}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(&mut state, "list", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("proj:"), "{notice}");
+        assert!(notice.contains("project .mcp.json"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_remove_project_deletes_only_the_named_server() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"keep":{"command":"keep"},"drop":{"command":"drop"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(
+            &mut state,
+            "remove",
+            &["--project".to_string(), "drop".to_string()],
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("removed project MCP server drop"),
+            "{notice}"
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project.path().join(".mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(value["mcpServers"].get("drop").is_none());
+        assert_eq!(value["mcpServers"]["keep"]["command"], "keep");
+        assert!(!crate::sync::mcp_registry_path(home.path()).exists());
+    }
+
+    #[test]
+    fn mcp_add_project_writes_only_the_project_file() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(
+            &mut state,
+            "add",
+            &[
+                "--project".to_string(),
+                "proj".to_string(),
+                "npx".to_string(),
+                "-y".to_string(),
+                "project-server".to_string(),
+            ],
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("added project MCP server proj"), "{notice}");
+        assert!(
+            !crate::sync::mcp_registry_path(home.path()).exists(),
+            "the global registry is untouched"
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project.path().join(".mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value["mcpServers"]["proj"]["command"], "npx");
+        assert_eq!(
+            value["mcpServers"]["proj"]["args"],
+            serde_json::json!(["-y", "project-server"])
+        );
+    }
+
+    #[test]
+    fn mcp_list_names_a_malformed_project_file() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".mcp.json"), "{not json").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        handle_mcp_command(&mut state, "list", &[]);
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("project .mcp.json:"), "{notice}");
     }
 
     #[test]

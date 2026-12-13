@@ -294,6 +294,93 @@ pub fn load_mcp_registry(home: &Path) -> Result<BatonMcpRegistry> {
         .with_context(|| format!("{} is not a valid MCP registry", path.display()))
 }
 
+/// Claude reads project-scoped MCP servers from `.mcp.json` at the project
+/// root. Baton shows them so `/mcp list` is not blind to servers the harness
+/// will load; the project owns the file.
+pub fn project_mcp_path(cwd: &Path) -> PathBuf {
+    cwd.join(".mcp.json")
+}
+
+pub fn load_project_mcp_servers(cwd: &Path) -> Result<BTreeMap<String, McpServerConfig>> {
+    let path = project_mcp_path(cwd);
+    if !path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let contents = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let value: Value = serde_json::from_str(&contents)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let Some(servers) = value.get("mcpServers") else {
+        return Ok(BTreeMap::new());
+    };
+    serde_json::from_value(servers.clone())
+        .with_context(|| format!("{} has an invalid mcpServers map", path.display()))
+}
+
+/// Adds one server to the project root `.mcp.json` and preserves every other
+/// key and server already in the file. Baton only appends here; the project
+/// owns the rest of the document.
+pub fn add_project_mcp_server(cwd: &Path, name: &str, server: &McpServerConfig) -> Result<PathBuf> {
+    validate_mcp_server_name(name)?;
+    let path = project_mcp_path(cwd);
+    let mut value: Value = if path.is_file() {
+        let contents = std::fs::read_to_string(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        serde_json::from_str(&contents)
+            .with_context(|| format!("{} is not valid JSON", path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let Some(object) = value.as_object_mut() else {
+        anyhow::bail!("{} is not a JSON object", path.display());
+    };
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}));
+    let Some(servers) = servers.as_object_mut() else {
+        anyhow::bail!("{} mcpServers is not an object", path.display());
+    };
+    servers.insert(name.to_string(), serde_json::to_value(server)?);
+    write_project_mcp_value(&path, &value)?;
+    Ok(path)
+}
+
+/// Removes one server from the project root `.mcp.json` and preserves every
+/// other key and server.
+pub fn remove_project_mcp_server(cwd: &Path, name: &str) -> Result<PathBuf> {
+    let path = project_mcp_path(cwd);
+    if !path.is_file() {
+        anyhow::bail!("no project MCP file at {}", path.display());
+    }
+    let contents = std::fs::read_to_string(&path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    let mut value: Value = serde_json::from_str(&contents)
+        .with_context(|| format!("{} is not valid JSON", path.display()))?;
+    let Some(servers) = value.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+        anyhow::bail!("{} has no mcpServers map", path.display());
+    };
+    if servers.remove(name).is_none() {
+        anyhow::bail!("no project MCP server named {name}");
+    }
+    write_project_mcp_value(&path, &value)?;
+    Ok(path)
+}
+
+fn write_project_mcp_value(path: &Path, value: &Value) -> Result<()> {
+    let temp = path.with_file_name(format!(".mcp.json.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        std::fs::write(&temp, format!("{}\n", serde_json::to_string_pretty(value)?))
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 pub fn save_mcp_registry(home: &Path, registry: &BatonMcpRegistry) -> Result<()> {
     use std::io::Write;
     std::fs::create_dir_all(home).with_context(|| format!("cannot create {}", home.display()))?;
@@ -1670,6 +1757,84 @@ mod tests {
         std::fs::write(mcp_registry_path(home.path()), "{not json").unwrap();
         let error = load_mcp_registry(home.path()).unwrap_err().to_string();
         assert!(error.contains("not a valid MCP registry"), "{error}");
+    }
+
+    #[test]
+    fn project_mcp_file_lists_servers_and_ignores_extra_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"local":{"command":"npx","args":["-y","x"]},"remote":{"type":"http","url":"https://example.test/mcp","headers":{"X-Test":"1"}}}}"#,
+        )
+        .unwrap();
+        let servers = load_project_mcp_servers(dir.path()).unwrap();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers["local"].command, "npx");
+        assert_eq!(servers["local"].args, vec!["-y", "x"]);
+        assert_eq!(
+            servers["remote"].url.as_deref(),
+            Some("https://example.test/mcp")
+        );
+        assert!(servers["local"].enabled);
+    }
+
+    #[test]
+    fn adding_a_project_server_preserves_other_keys_and_existing_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"keep":{"command":"keep"}},"other":{"x":1}}"#,
+        )
+        .unwrap();
+        let path =
+            add_project_mcp_server(dir.path(), "new", &McpServerConfig::stdio("npx")).unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(value["mcpServers"]["keep"]["command"], "keep");
+        assert_eq!(value["mcpServers"]["new"]["command"], "npx");
+        assert_eq!(value["other"]["x"], 1);
+    }
+
+    #[test]
+    fn removing_a_project_server_preserves_other_keys_and_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"mcpServers":{"keep":{"command":"keep"},"drop":{"command":"drop"}},"other":{"x":1}}"#,
+        )
+        .unwrap();
+        let path = remove_project_mcp_server(dir.path(), "drop").unwrap();
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(value["mcpServers"].get("drop").is_none());
+        assert_eq!(value["mcpServers"]["keep"]["command"], "keep");
+        assert_eq!(value["other"]["x"], 1);
+        let error = remove_project_mcp_server(dir.path(), "missing")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("no project MCP server named missing"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn adding_a_project_server_refuses_a_non_object_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".mcp.json"), "[]").unwrap();
+        let error = add_project_mcp_server(dir.path(), "new", &McpServerConfig::stdio("npx"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(".mcp.json"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_project_mcp_file_is_empty_and_a_malformed_one_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_project_mcp_servers(dir.path()).unwrap().is_empty());
+        std::fs::write(dir.path().join(".mcp.json"), "{not json").unwrap();
+        let error = load_project_mcp_servers(dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(".mcp.json"), "{error}");
     }
 
     #[cfg(unix)]

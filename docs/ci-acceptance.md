@@ -4,6 +4,95 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.265 removes a project MCP server
+
+Release `v0.4.265`, tag `da7f26c96ab10f6d47185b058f8516bfdf8f7f06`, run
+[49096837332](https://github.com/billy-enrizky/baton/actions/runs/49096837332)
+completed in 8 minutes 25 seconds and is immutable. It carries PR 1499.
+`/mcp remove --project <name>` deletes only the named server from the project
+`.mcp.json`, preserves every other key and server, and leaves the global
+registry untouched. It pairs with `/mcp add --project` and shares the atomic
+project-file write.
+
+Archive SHA-256 values: aarch64 macOS
+`cac26db31e2e5d54d94855292e5f51a9e9e9ba6fc4a31537a9463385aff65566`, x86_64
+macOS `4f15d6f2353d4b5e7516ed14f5f2e759762a31c014948fa197a70d88b7c1eef8`,
+aarch64 Linux `6fa9a2b13392ef8bccce7efeb1a033b0656dbacbba2c6f97e2c7071a3f32bc7b`,
+x86_64 Linux `f10cd8a5e5d280d62e0e159e72f0576038384a6e328a7e59cb179a77df7d35f0`,
+x86_64 Windows
+`51f0044c8800c08cd21c63a1ed3d0f3da863bf03c7bf58d37075db0b3be2a951`.
+Installed binary SHA-256 is
+`f4e8f2fe83aec9c8b219094a94bc7c3edc8c3df89e1686174f565e49aa0efe10`. Curl and
+Homebrew both report 0.4.265 at `da7f26c9`, `brew test baton` passed, and the
+tap is at `aa5300a`.
+
+The installed project MCP probe passed all eight checks at
+`mcp-project-probe-1797157264`: composer, project row, scope marker, add
+notice, added row, file keeping both servers, remove notice, and the file
+keeping only the original. The feature PR CI passed all four lib shards, both
+integration shards, Check, Build, Selection guard, and Verify. Format debt is
+487 and clippy debt is 56.
+
+## 2026-12-13 v0.4.264 adds a project MCP server and drains the paged terminal
+
+Release `v0.4.264`, tag `cd36b1aec4f1f652947292956ab001a3d5c49c52`, run
+[49095233440](https://github.com/billy-enrizky/baton/actions/runs/49095233440)
+completed in 7 minutes 34 seconds and is immutable. It carries PR 1496.
+`/mcp add --project <name> ...` appends one server to the project `.mcp.json`,
+preserves every other key and existing server, and leaves the global registry
+untouched. The same PR drains the paged terminal before the search assertion,
+fixing a loaded-runner race that lost line-30.
+
+Archive SHA-256 values: aarch64 macOS
+`852c6aca3cc9ab91d2e677e98eacb4ae009b3affbf5906d0c23f487801482cf9`, x86_64
+macOS `0d960f94516f4785f4e0f7800125500ab942f99531e9073a031878abf10ff427`,
+aarch64 Linux `90e2f791c3fe02e3178bcd7bd062536b57f20f74d64215a43114ae8a2157cacd`,
+x86_64 Linux `1c5d63e0e9bf08863345f0c2f33ef7f5d9d82e281f694a9f34775b140876bf9d`,
+x86_64 Windows
+`b76008b1f2a9cdc1b18111c3bb3bf844efc1732326bb5f9e22f1d39e572a0b8a`.
+Installed binary SHA-256 is
+`4b4d75db6f0d722da0a44f2f91754cf86bbcf62eab33f5c5ce0fbc287e6f02fc`. Curl and
+Homebrew both report 0.4.264 at `cd36b1ae`, `brew test baton` passed, and the
+tap is at `a8e688a`.
+
+The installed project MCP probe passed all six checks at
+`mcp-project-probe-1797156173`: the composer, the project row, the scope
+marker, the add notice, the added row, and the file keeping both servers. The
+feature PR CI passed all four lib shards, both integration shards, Check,
+Build, Selection guard, and Verify. Format debt is 487 and clippy debt is 56.
+The sub-minute CI target remains open; the release PR's slowest job was 1
+minute 21 seconds.
+
+## 2026-12-13 v0.4.263 shows project .mcp.json servers in /mcp list
+
+Release `v0.4.263`, tag `6b9651a7b763a711d305547f19dc741a908e39c6`, run
+[49093111230](https://github.com/billy-enrizky/baton/actions/runs/49093111230)
+completed in 9 minutes 14 seconds and is immutable. It carries PR 1493.
+`/mcp list` reads the project root `.mcp.json`, shows each server with a
+`project .mcp.json` marker, and names a malformed file without hiding the
+global servers. The project file stays read-only in Baton.
+
+Archive SHA-256 values: aarch64 macOS
+`7d6f26e8095c0021b461046495602a7870ad28c8b77178bf9b49d5d35a29fc1a`, x86_64
+macOS `067b56b3c2cec249691415a105d436a93d9b1d3a0f1d88c86f98388bb1c648ed`,
+aarch64 Linux `69311d85618d33d166319a370719751727269756c33fe19d5bbaeac3bbdac135`,
+x86_64 Linux `37c193b8aef6372e542cddeeb0f5c567ad9b6bffaaed348afc12aa6930126799`,
+x86_64 Windows
+`30c1e62557be19aefb693ec42a9f2bc2886a8e9e0a44f455a5fc8c59c0b789bb`.
+Installed binary SHA-256 is
+`4c6a9b166bec362fa578d698510341fd5ba81a079713f551e482b87e8c37ad9c`. Curl and
+Homebrew both report 0.4.263 at `6b9651a7`, `brew test baton` passed, and the
+tap is at `a8924f5`.
+
+The installed project MCP probe passed all three checks at
+`mcp-project-probe-1797154897`: the composer, the project row, and the
+`project .mcp.json` marker. The installed startup probe passed 15 of 15 warm
+samples at p50 19.13 ms and p95 21.88 ms, and the installed worktree cancel
+probe passed all 11 checks in 0.530 seconds. The feature PR CI passed all four
+lib shards, both integration shards, Check, Build, Selection guard, and Verify.
+Format debt is 487 and clippy debt is 56. The sub-minute CI target remains
+open; the release PR's slowest job was 1 minute 21 seconds.
+
 ## 2026-12-13 v0.4.262 paints the first frame before the event loop waits
 
 Release `v0.4.262`, tag `a2c200373a714b40af6e62eca068d995e19071af`, run

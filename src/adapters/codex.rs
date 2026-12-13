@@ -7,7 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{oneshot, Mutex as AsyncMutex};
 
-use crate::adapters::{standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter, ForkSessionInput, LineReader, LineWriter, ModelListInput, RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves, TurnEvent, TurnEventSender, TurnStartInput};
+use crate::adapters::{
+    standard_approval_choices, ActiveTurn, AdapterLifecycle, AdapterTurnGuard, BatonAdapter,
+    CompactSessionInput, ForkSessionInput, LineReader, LineWriter, ModelListInput,
+    RevertSessionInput, SteerFuture, SteerHandle, SteerOutcome, SteerRequest, TransportHalves,
+    TurnEvent, TurnEventSender, TurnStartInput,
+};
 use crate::config::auth_signature;
 use crate::types::{
     ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer, QuestionOption,
@@ -1279,6 +1284,87 @@ impl BatonAdapter for CodexAdapter {
         self.notification_receiver = Some(receiver);
         *runtime.current_emit.lock().await = None;
         *runtime.active_turn.lock().await = None;
+        result
+    }
+
+    async fn compact_session(&mut self, input: CompactSessionInput) -> Result<bool> {
+        let runtime = self.ensure_runtime(&input.auth_env).await?;
+        self.ensure_initialized(&runtime).await?;
+        if runtime.active_turn.lock().await.is_some() {
+            anyhow::bail!("cannot compact while a codex turn is running");
+        }
+        self.request(
+            &runtime,
+            "thread/resume",
+            json!({ "threadId": input.native_session_id, "excludeTurns": true }),
+        )
+        .await?;
+        self.request(
+            &runtime,
+            "thread/compact/start",
+            json!({ "threadId": input.native_session_id }),
+        )
+        .await?;
+        let mut receiver = match self.notification_receiver.take() {
+            Some(receiver) => receiver,
+            None => anyhow::bail!("codex notification receiver missing"),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        let result: Result<bool> = loop {
+            let wait = tokio::time::timeout_at(deadline, receiver.recv()).await;
+            let (method, params) = match wait {
+                Ok(Some(event)) => event,
+                Ok(None) => break Err(anyhow::anyhow!("codex app-server connection closed")),
+                Err(_) => {
+                    break Err(anyhow::anyhow!(
+                        "codex compaction did not finish within 120 seconds"
+                    ))
+                }
+            };
+            let thread = params.get("threadId").and_then(Value::as_str).unwrap_or("");
+            if thread != input.native_session_id {
+                continue;
+            }
+            match method.as_str() {
+                "turn/completed" => {
+                    let status = params
+                        .pointer("/turn/status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("completed");
+                    let error = params
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str);
+                    match status {
+                        "completed" => break Ok(true),
+                        "interrupted" => {
+                            break Err(anyhow::anyhow!("codex compaction was interrupted"))
+                        }
+                        "failed" => {
+                            break Err(anyhow::anyhow!(
+                                "{}",
+                                error.unwrap_or("codex compaction failed")
+                            ))
+                        }
+                        other => {
+                            break Err(anyhow::anyhow!(
+                                "codex compaction ended with status {other}"
+                            ))
+                        }
+                    }
+                }
+                "turn/failed" => {
+                    let error = params
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .or_else(|| params.get("error").and_then(Value::as_str))
+                        .unwrap_or("codex compaction failed");
+                    break Err(anyhow::anyhow!("{error}"));
+                }
+                "turn/started" | "item/started" | "item/completed" => {}
+                _ => {}
+            }
+        };
+        self.notification_receiver = Some(receiver);
         result
     }
 

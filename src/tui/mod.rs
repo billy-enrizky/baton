@@ -936,6 +936,13 @@ struct FileRefCache {
     error: Option<String>,
 }
 
+enum CompactEvent {
+    Finished {
+        request: u64,
+        result: anyhow::Result<bool>,
+    },
+}
+
 enum NativeRewindEvent {
     Done {
         request: u64,
@@ -1358,6 +1365,9 @@ enum Overlay {
         title: String,
         lines: Vec<String>,
         scroll: usize,
+    },
+    CompactPicker {
+        selected: usize,
     },
     WorktreePicker {
         selected: usize,
@@ -2503,6 +2513,10 @@ pub struct TuiState {
     orchestration_sender: std::sync::mpsc::Sender<OrchestrationEvent>,
     native_rewind_sender: std::sync::mpsc::Sender<NativeRewindEvent>,
     native_rewind_running: bool,
+    compact_sender: std::sync::mpsc::Sender<CompactEvent>,
+    compact_receiver: std::sync::mpsc::Receiver<CompactEvent>,
+    compact_request: u64,
+    compact_running: bool,
     native_rewind_request: u64,
     native_rewind_deadline: Option<Instant>,
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
@@ -2637,6 +2651,7 @@ pub fn run_tui(
     let custom_commands = discover_custom_commands(&home, &thread.cwd);
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
+    let (compact_sender, compact_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
     let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
@@ -2810,6 +2825,10 @@ pub fn run_tui(
         orchestration_sender,
         native_rewind_sender,
         native_rewind_running: false,
+        compact_sender,
+        compact_receiver,
+        compact_request: 0,
+        compact_running: false,
         native_rewind_request: 0,
         native_rewind_deadline: None,
         files_picker_sender,
@@ -3036,6 +3055,10 @@ pub fn run_tui(
             redraw = true;
         }
         if expire_native_rewind(&mut state) {
+            redraw = true;
+        }
+        while let Ok(event) = state.compact_receiver.try_recv() {
+            apply_compact_event(&mut state, event);
             redraw = true;
         }
         let mut files_events = Vec::new();
@@ -11507,6 +11530,31 @@ fn handle_key(
                 }
             }
         }
+        Overlay::CompactPicker { mut selected } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Down | KeyCode::Char('j') => {
+                selected = (selected + 1) % 2;
+                state.overlay = Overlay::CompactPicker { selected };
+            }
+            KeyCode::Enter => {
+                if selected == 0 {
+                    match compact_native_reason(state) {
+                        Some(reason) => {
+                            state.notice = Some(reason);
+                            state.overlay = Overlay::CompactPicker { selected };
+                        }
+                        None => {
+                            state.overlay = Overlay::None;
+                            start_native_compact(state);
+                        }
+                    }
+                } else {
+                    state.overlay = Overlay::None;
+                    compact_stored_history(state, store);
+                }
+            }
+            _ => state.overlay = Overlay::CompactPicker { selected },
+        },
         Overlay::PlanView { mut scroll } => {
             let max = state.plan_scroll_max.get();
             scroll = scroll.min(max);
@@ -16763,6 +16811,105 @@ fn rewind_choices(state: &TuiState) -> Vec<(i64, String)> {
         .collect()
 }
 
+fn compact_native_reason(state: &TuiState) -> Option<String> {
+    if state.thread.current_provider != ProviderId::Codex {
+        return Some(format!(
+            "{} has no native compaction; use the stored summary",
+            state.thread.current_provider
+        ));
+    }
+    match state
+        .store
+        .lock()
+        .unwrap()
+        .get_provider_session(&state.thread.id, ProviderId::Codex)
+    {
+        Ok(Some(_)) => None,
+        Ok(None) => Some("no codex session yet; send a turn first".into()),
+        Err(error) => Some(format!("cannot read the codex session: {error}")),
+    }
+}
+
+fn compact_stored_history(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
+    if state.running {
+        state.notice = Some("interrupt the current turn before compacting".into());
+        return;
+    }
+    let messages: Vec<(String, String)> = state
+        .history
+        .iter()
+        .map(|message| (message.role.clone(), message.text.clone()))
+        .collect();
+    if messages.len() < 4 {
+        state.notice = Some("not enough conversation to compact".into());
+        return;
+    }
+    let summary = crate::memory::build_compact_summary(&messages, 8000);
+    let thread_id = state.thread.id.clone();
+    let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
+    match result {
+        Ok(turn) => {
+            state.history = store
+                .lock()
+                .unwrap()
+                .list_messages(&thread_id)
+                .unwrap_or_default();
+            state.scroll_offset = 0;
+            state.notice = Some(format!(
+                "compacted {} messages into turn {turn}; usage history is kept",
+                messages.len()
+            ));
+        }
+        Err(error) => state.notice = Some(format!("cannot compact: {error}")),
+    }
+}
+
+fn start_native_compact(state: &mut TuiState) {
+    if state.compact_running {
+        state.notice = Some("a native compaction is already running".into());
+        return;
+    }
+    if state.running {
+        state.notice = Some("interrupt the current turn before compacting natively".into());
+        return;
+    }
+    state.compact_running = true;
+    state.compact_request = state.compact_request.wrapping_add(1);
+    let request = state.compact_request;
+    state.notice = Some("compacting codex natively...".into());
+    let home = state.home.clone();
+    let source = state.thread.clone();
+    let sender = state.compact_sender.clone();
+    std::thread::spawn(move || {
+        let result = (|| -> anyhow::Result<bool> {
+            let store = BatonStore::open(&home.join("baton.sqlite"))?;
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            let recorder_store =
+                Arc::new(Mutex::new(BatonStore::open(&home.join("baton.sqlite"))?));
+            let recorder = crate::process::ProcessRecorder::new(recorder_store, source.cwd.clone());
+            runtime.block_on(crate::provider_runtime::compact_codex_session(
+                &store, &home, &source, recorder,
+            ))
+        })();
+        let _ = sender.send(CompactEvent::Finished { request, result });
+    });
+}
+
+fn apply_compact_event(state: &mut TuiState, event: CompactEvent) {
+    let CompactEvent::Finished { request, result } = event;
+    if request != state.compact_request {
+        return;
+    }
+    state.compact_running = false;
+    state.notice = Some(match result {
+        Ok(true) => "native compaction finished".into(),
+        Ok(false) => "this harness cannot compact natively".into(),
+        Err(error) => format!("native compaction failed: {error}"),
+    });
+}
+
 fn native_rewind_timeout() -> std::time::Duration {
     std::env::var("BATON_NATIVE_REWIND_TIMEOUT_SECS")
         .ok()
@@ -21740,33 +21887,11 @@ fn handle_command(
             }
         },
         "/compact" => {
-            let messages: Vec<(String, String)> = state
-                .history
-                .iter()
-                .map(|message| (message.role.clone(), message.text.clone()))
-                .collect();
-            if messages.len() < 4 {
-                state.notice = Some("not enough conversation to compact".into());
-            } else {
-                let summary = crate::memory::build_compact_summary(&messages, 8000);
-                let thread_id = state.thread.id.clone();
-                let result = store.lock().unwrap().compact_thread(&thread_id, &summary);
-                match result {
-                    Ok(turn) => {
-                        state.history = store
-                            .lock()
-                            .unwrap()
-                            .list_messages(&thread_id)
-                            .unwrap_or_default();
-                        state.scroll_offset = 0;
-                        state.notice = Some(format!(
-                            "compacted {} messages into turn {turn}; usage history is kept",
-                            messages.len()
-                        ));
-                    }
-                    Err(error) => state.notice = Some(format!("cannot compact: {error}")),
-                }
+            if !args.is_empty() {
+                state.notice = Some("use /compact with no arguments".into());
+                return;
             }
+            state.overlay = Overlay::CompactPicker { selected: 0 };
         }
         "/context" => {
             let messages: Vec<&crate::store::MessageRow> = state.history.iter().collect();
@@ -24844,6 +24969,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
+            Overlay::CompactPicker { .. } => 8,
             Overlay::WorktreePicker {
                 entries, loading, ..
             } => {
@@ -25137,6 +25263,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::RetryPicker { selected, choices } => {
                 draw_retry_picker(frame, chunks[2], state, choices, *selected)
+            }
+            Overlay::CompactPicker { selected } => {
+                draw_compact_picker(frame, chunks[2], state, *selected)
             }
             Overlay::CodeConfirm { turn, .. } => draw_code_confirm(frame, chunks[2], *turn),
             Overlay::SwitchPicker { selected } => {
@@ -36539,6 +36668,52 @@ fn draw_retry_picker(
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn draw_compact_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
+    let native = compact_native_reason(state);
+    let mut lines = vec![Line::styled(
+        format!(
+            "compact | enter run | {}/2 | esc close",
+            selected.saturating_add(1)
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let rows = [
+        (
+            "Native Codex compaction",
+            if native.is_none() {
+                "asks codex to compact its own context"
+            } else {
+                "unavailable for this thread"
+            },
+        ),
+        (
+            "Baton stored summary",
+            "replaces stored history with a local summary",
+        ),
+    ];
+    for (index, (label, detail)) in rows.iter().enumerate() {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(format!("{cursor} {label}  {detail}"), style));
+    }
+    if let Some(reason) = native {
+        lines.push(Line::styled(
+            format!("native unavailable: {reason}"),
+            Style::default().fg(COLORS.warning),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_handoff_preview(frame: &mut ratatui::Frame, area: Rect, pending: &HandoffPrompt) {
     let mut lines = vec![
         Line::styled(
@@ -39218,6 +39393,10 @@ mod tests {
             orchestration_sender: std::sync::mpsc::channel().0,
             native_rewind_sender: std::sync::mpsc::channel().0,
             native_rewind_running: false,
+            compact_sender: std::sync::mpsc::channel().0,
+            compact_receiver: std::sync::mpsc::channel().1,
+            compact_request: 0,
+            compact_running: false,
             native_rewind_request: 0,
             native_rewind_deadline: None,
             files_picker_sender,
@@ -66487,6 +66666,22 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/compact");
+        assert!(
+            matches!(state.overlay, Overlay::CompactPicker { selected: 0 }),
+            "the compact picker opens first"
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Down),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
         let notice = state.notice.as_deref().unwrap_or("");
         assert!(notice.contains("usage history is kept"), "{notice}");
 
@@ -66504,6 +66699,71 @@ exit 1
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].text, "compact");
         assert_eq!(state.history.len(), 2);
+    }
+
+    #[test]
+    fn a_native_compact_event_settles_the_notice_and_ignores_a_stale_request() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.compact_running = true;
+        state.compact_request = 2;
+        apply_compact_event(
+            &mut state,
+            CompactEvent::Finished {
+                request: 1,
+                result: Ok(true),
+            },
+        );
+        assert!(state.compact_running, "a stale result is ignored");
+        apply_compact_event(
+            &mut state,
+            CompactEvent::Finished {
+                request: 2,
+                result: Ok(true),
+            },
+        );
+        assert!(!state.compact_running);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("native compaction finished"));
+    }
+
+    #[test]
+    fn compact_picker_names_both_paths_and_refuses_native_when_unavailable() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Claude;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/compact");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("Native Codex compaction"), "{text}");
+        assert!(text.contains("Baton stored summary"), "{text}");
+        assert!(text.contains("native unavailable"), "{text}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(
+            state.overlay,
+            Overlay::CompactPicker { selected: 0 }
+        ));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("has no native compaction"));
+
+        state.thread.current_provider = ProviderId::Codex;
+        assert!(compact_native_reason(&state)
+            .unwrap_or_default()
+            .contains("no codex session"));
+        store
+            .lock()
+            .unwrap()
+            .upsert_provider_session(&state.thread.id, ProviderId::Codex, "native-1", None, None)
+            .unwrap();
+        assert_eq!(compact_native_reason(&state), None);
     }
 
     #[test]

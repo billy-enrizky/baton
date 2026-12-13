@@ -4,6 +4,47 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.251 lists worktrees faster and keeps paused state
+
+Release `v0.4.251`, tag `84c035932348402d6fbdfe2e625f58c9e0a59f1a`, run
+[49051178933](https://github.com/billy-enrizky/baton/actions/runs/49051178933)
+completed in 9 minutes 23 seconds and is immutable. It carries PR 1430 through
+PR 1435. Managed worktree listing now reads branch, head, and dirtiness from
+one `git status --porcelain=v2 --branch` call, caches the main checkout's
+target branch and the project identity per repository root, and reads a linked
+worktree's `.git` file for its repository root. A local 20-worktree release
+benchmark fell from 140 to 42 Git processes and from 3619 ms to 983 ms median.
+A forced cleanup now keeps a checkout with `MERGE_HEAD`, `CHERRY_PICK_HEAD`,
+`REVERT_HEAD`, or `MERGE_AUTOSTASH` and reports the reason, even under
+`--force`; an inspection failure fails closed. Archive SHA-256 values: aarch64
+macOS `d1ef546bca8d24161755d9789ab8390557bcb2fa8378d1e95afade63a2bd677c`,
+x86_64 macOS
+`a7587b4944ef08e37aae018b9613071d3749a0816a5528836bde6f996d0b568a`, aarch64
+Linux `dd611913c5b192944b6a2b12cf0bdb96597da75ad0b573c0c7e363cc435bd61d`,
+x86_64 Linux `827d3ddc75e637ddd02ea1f8a6fdc7aa0cd7890b186f59d8065ddb99004b10a8`,
+x86_64 Windows
+`9aebf72cf24070e18b836325de89772601cfd04079d3bd7550768b338be3a54a`.
+Installed binary SHA-256 is
+`77bcd9bfb911dc916c84ab313ed396e3809211ff3ef66ecdbd48c336230cb6f2`. Curl and
+Homebrew both report 0.4.251 at `84c03593`, `brew test baton` passed, and the
+tap is at `8c7cd91`.
+
+The installed custom harness matrix `harness-matrix-1797126163-c6f986a1` passed
+Codex at 1.3 seconds, Claude at 4.0 seconds, Grok at 3.5 seconds, OpenCode at
+2.3 seconds, and Antigravity at 3.0 seconds; Cursor remains blocked on its
+native login requirement. An earlier matrix run alongside the slash sweep
+recorded OpenCode as timed out at 180 seconds; the sequential rerun passed.
+The installed `pending-setup-probe-1797125948-22206` failed a trusted setup
+once, found the durable marker, ran a real `baton exec` against a fake Codex
+app server that checked the retried setup file during `turn/start`, and saw the
+marker clear. The installed paused-cleanup probe created a real merge conflict,
+saw `baton worktrees --clean --force --json` keep the checkout with a paused
+merge reason, aborted the merge, and saw the next forced cleanup remove it. The
+installed 70-column slash sweep `slash-sweep-1797125950-22643` passed all 67
+commands with zero missing and zero forbidden. The sub-minute CI target remains
+open; `Test (lib-1)` and `Check` were the longest jobs on the release PRs at
+about 1 minute 1 second.
+
 ## 2026-12-12 v0.4.250 retries a pending worktree setup
 
 Release `v0.4.250`, tag `f791a2b25059d22e1764df41f2a08da8083af69d`, run

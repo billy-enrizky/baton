@@ -52793,6 +52793,7 @@ JSON
                 second.path().display()
             ),
         );
+        finish_task_folder_creation(&mut state, &store);
         assert!(matches!(state.overlay, Overlay::ProjectSetup { .. }));
         drain_setup_events(&mut state);
 
@@ -52885,6 +52886,7 @@ JSON
                 second.path().display()
             ),
         );
+        finish_task_folder_creation(&mut state, &store);
         let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");
@@ -52969,6 +52971,7 @@ JSON
                 second.path().display()
             ),
         );
+        finish_task_folder_creation(&mut state, &store);
         let record = crate::worktree::read_task_folder(std::path::Path::new(&state.thread.cwd))
             .expect("task folder marker")
             .expect("valid marker");

@@ -4,6 +4,30 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.282 completes the projects verbs and names the skills registry key
+
+Release `v0.4.282`, tag `1d2a8089afd09f9d56722f758e3c1a97dbf58375`, run
+[49143748261](https://github.com/billy-enrizky/baton/actions/runs/49143748261)
+completed in 8 minutes 40 seconds and is immutable. It carries PR 1557.
+`/projects ` now completes `add` and `clone` with descriptions that match the
+handler, and the `/skills` usage line names `s registry` with the other picker
+keys. Tests `project_commands_offer_their_usage_verbs` and
+`skills_usage_names_the_registry_key` pin both.
+
+Archive SHA-256 values: aarch64 macOS
+`adcf1c82c34413f4c2fa341ad4e07480dee819ff01fda2482b4deb48212ad35c`, x86_64
+macOS `3d8517c324be39eb538d10777fc120feb84fdd627efd4394f62bbb8acce78537`,
+aarch64 Linux `0082ee9063635ebd9d62af54f8af7715549d67654354ef41d1ca0eb0ddd24175`,
+x86_64 Linux `00306fc1a655ccde9bfd022d6b5b45b09618a1874c34d0801c86a79343dd8aeb`,
+x86_64 Windows
+`cbf2c977d39d1e0367d58c788a41695ffb38da97c2012b4a0612e6149e1ba20f`.
+Installed binary SHA-256 is
+`a77c7253b9b4ffd78ae06a330af4eb137fad93aa4361318398528a91808ab258`. Curl and
+Homebrew both report 0.4.282 at `1d2a8089` with the same digest, `brew test
+baton` passed, and the tap is at `6dca736`. The installed binary passed a fresh
+`/projects` sweep at `slash-sweep-1797199289-77553` and a fresh `/skills` sweep
+at `slash-sweep-1797199293-77729`.
+
 ## 2026-12-13 v0.4.281 accepts the limits and usage picker choices as arguments
 
 Release `v0.4.281`, tag `b7b5564b543bfa7ea8b9fa7f581b1f9eecb4f8c1`, run

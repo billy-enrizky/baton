@@ -88,6 +88,15 @@ pub fn file_marker(path: &Path) -> String {
     format!("{FILE_MARKER_PREFIX}{}]", path.display())
 }
 
+/// A file marker that stays project-relative when the file is inside `cwd`.
+/// The stored prompt and every handoff then avoid the home directory.
+pub fn file_marker_for(cwd: &Path, path: &Path) -> String {
+    let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let shown = absolute.strip_prefix(&root).unwrap_or(&absolute);
+    format!("{FILE_MARKER_PREFIX}{}]", shown.display())
+}
+
 pub fn file_media_type(path: &Path) -> &'static str {
     match path
         .extension()
@@ -308,6 +317,22 @@ mod tests {
         assert_eq!(
             file_media_type(Path::new("binary.bin")),
             "application/octet-stream"
+        );
+    }
+
+    #[test]
+    fn a_file_inside_the_project_gets_a_relative_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let inside = root.path().join("notes.txt");
+        std::fs::write(&inside, "x").unwrap();
+        assert_eq!(file_marker_for(root.path(), &inside), "[file: notes.txt]");
+        let outside = tempfile::tempdir().unwrap();
+        let out = outside.path().join("out.txt");
+        std::fs::write(&out, "x").unwrap();
+        let marker = file_marker_for(root.path(), &out);
+        assert!(
+            marker.contains(outside.path().to_str().unwrap()),
+            "{marker}"
         );
     }
 

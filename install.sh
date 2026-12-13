@@ -152,4 +152,10 @@ case ":${PATH}:" in
         say "  export PATH=\"${INSTALL_DIR}:\$PATH\""
         ;;
 esac
+resolved=$(command -v baton 2>/dev/null || true)
+if [ -n "$resolved" ] && ! [ "$resolved" -ef "${INSTALL_DIR}/${binary_name}" ]; then
+    resolved_version=$("$resolved" --version 2>/dev/null | head -n 1 || true)
+    warn "baton on PATH is ${resolved}${resolved_version:+ (${resolved_version})}, not ${INSTALL_DIR}/${binary_name}"
+    warn "put ${INSTALL_DIR} before $(dirname "$resolved") in PATH, or remove ${resolved}"
+fi
 say "Harness CLIs you want to drive still need to be on PATH. Run: baton doctor"

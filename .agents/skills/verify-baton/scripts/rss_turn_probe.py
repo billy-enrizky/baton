@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import pty
@@ -16,7 +17,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from tui_probe import Screen, pump, reap, set_size  # noqa: E402
 
-BINARY = Path("target/debug/baton").resolve()
 BUDGET_BYTES = 200 * 1024 * 1024
 PROMPT = "Reply with exactly the text RSS DONE and nothing else. Do not use tools."
 
@@ -38,6 +38,13 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default="target/debug/baton")
+    args = parser.parse_args()
+    binary = Path(args.binary).resolve()
+    if not binary.is_file():
+        print(f"missing binary: {binary}", file=sys.stderr)
+        return 2
     root = Path(tempfile.mkdtemp(prefix="baton-rss-turn-"))
     home = root / "home"
     workdir = root / "project"
@@ -54,8 +61,8 @@ def main() -> int:
     if pid == 0:
         os.chdir(workdir)
         os.execvpe(
-            str(BINARY),
-            [str(BINARY), "--yolo", "--mode", "single"],
+            str(binary),
+            [str(binary), "--yolo", "--mode", "single"],
             {
                 **os.environ,
                 "BATON_HOME": str(home),
@@ -100,11 +107,12 @@ def main() -> int:
         checks["turn peak under budget"] = peak > 0 and peak < BUDGET_BYTES
     finally:
         try:
-            for ch in "/quit":
-                os.write(master, ch.encode())
-                pump(master, 0.01, transcript)
-            os.write(master, b"\r")
-            time.sleep(0.5)
+            # Let the final answer settle before the quit key, and send the
+            # command as one write so the slash suggestion list cannot swallow
+            # the Enter.
+            time.sleep(0.3)
+            os.write(master, b"/quit\r")
+            pump(master, 0.5, transcript)
         except OSError:
             pass
         exit_code = reap(pid, 10)

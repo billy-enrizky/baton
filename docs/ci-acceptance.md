@@ -4,6 +4,34 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.278 installs pinned skills from a remote registry
+
+Release `v0.4.278`, tag `461a1f3ce6be838ebd630ce9066f60b679a94521`, run
+[49133705019](https://github.com/billy-enrizky/baton/actions/runs/49133705019)
+completed in 8 minutes 35 seconds and is immutable. It carries PR 1544.
+`baton skills search` and `baton skills install` read a JSON index from `--url`
+or `BATON_SKILLS_REGISTRY_URL`, rank an exact name first, then a prefix, then a
+name or description match, require a 64-hex SHA-256, and install into a project
+or global root through the existing skill install paths, so a repeat is
+idempotent. The index and archive must use HTTPS or loopback HTTP with
+redirects disabled; extraction accepts only regular files and directories with
+relative paths, no `..`, at most 4096 entries and 64 MiB expanded, and staging
+is removed after install. This release does not include the `/skills` registry
+browser, which merged after the tag and ships next.
+
+Archive SHA-256 values: aarch64 macOS
+`4cfa6f37723e5d44ab4364205d50075db2f414709dcba5c7fda643e70d93af70`, x86_64
+macOS `02e89648a0fb025ec3f4af58b6d9ec53786c0ad612ec989173b6c4f66f26e544`,
+aarch64 Linux `ea668fb17b5fb886ce98883a9f25dda4cb02b9db52ec4f54bd630129b24099d1`,
+x86_64 Linux `55471c0411571c85d676b6fe4c6c1dce97df4151709ebf6ca3258293c12b2cae`,
+x86_64 Windows
+`e3843a3d03ba5359899810dd2827e1a3a2b6acb769bf4b556e7b1290504fde82`.
+Installed binary SHA-256 is
+`9fe6899807c2adbfa1fa040fb9082ecfa77839d7be96b28d3a29dcc70b474835`. Curl and
+Homebrew both report 0.4.278 at `461a1f3c` with the same digest, `brew test
+baton` passed, and the tap is at `0139783`. The installed binary passed
+`skills_registry_probe.py --skip-tui` 11/11 at `skills-registry-1797179862`.
+
 ## 2026-12-13 v0.4.270 writes auto-memory settings for Claude and Codex
 
 Release `v0.4.270`, tag `5647d3af30588bcdc52b4f67ff196fdbe7e5f48b`, run

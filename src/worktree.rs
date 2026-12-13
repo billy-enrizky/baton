@@ -1028,6 +1028,82 @@ pub fn clean_managed_entry_with_teardown(
     cleanup
 }
 
+const PAUSED_OPERATION_MARKERS: [(&str, &str); 4] = [
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("MERGE_AUTOSTASH", "autostash"),
+];
+
+fn paused_operations(path: &Path) -> Result<Vec<&'static str>> {
+    let mut args = vec!["rev-parse", "--path-format=absolute"];
+    for (marker, _) in PAUSED_OPERATION_MARKERS {
+        args.push("--git-path");
+        args.push(marker);
+    }
+    let output = Command::new("git")
+        .args(&args)
+        .current_dir(path)
+        .output()
+        .with_context(|| format!("cannot inspect paused operations in {}", path.display()))?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "cannot inspect paused operations in {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut found = Vec::new();
+    for ((_, name), line) in PAUSED_OPERATION_MARKERS.iter().zip(text.lines()) {
+        let file = PathBuf::from(line.trim());
+        let file = if file.is_absolute() {
+            file
+        } else {
+            path.join(file)
+        };
+        if file.exists() {
+            found.push(*name);
+        }
+    }
+    Ok(found)
+}
+
+fn paused_operation_skip(entry: &ManagedWorktree) -> Option<WorktreeSkip> {
+    let paths: Vec<PathBuf> = match &entry.task_folder {
+        Some(record) => record
+            .repositories
+            .iter()
+            .map(|repository| PathBuf::from(&repository.path))
+            .filter(|path| path.is_dir())
+            .collect(),
+        None => vec![entry.path.clone()],
+    };
+    for path in paths {
+        match paused_operations(&path) {
+            Ok(operations) if operations.is_empty() => {}
+            Ok(operations) => {
+                return Some(WorktreeSkip {
+                    path: path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: format!(
+                        "a paused {} is in progress; resolve or abort it before cleaning",
+                        operations.join(", ")
+                    ),
+                })
+            }
+            Err(error) => {
+                return Some(WorktreeSkip {
+                    path: path.clone(),
+                    branch: entry.branch.clone(),
+                    reason: format!("cannot prove there is no paused operation: {error:#}"),
+                })
+            }
+        }
+    }
+    None
+}
+
 pub fn clean_managed_entry_with_hook(
     entry: &ManagedWorktree,
     force: bool,
@@ -1064,6 +1140,10 @@ pub fn clean_managed_entry_with_hook(
                 branch: entry.branch.clone(),
                 reason: "task folder branch is not merged".to_string(),
             });
+            return cleanup;
+        }
+        if let Some(skip) = paused_operation_skip(entry) {
+            cleanup.skipped.push(skip);
             return cleanup;
         }
         if !run_before_remove(&mut cleanup, entry, before_remove) {
@@ -1107,6 +1187,10 @@ pub fn clean_managed_entry_with_hook(
                 reason: format!("cannot remove directory: {remove_error}"),
             }),
         }
+        return cleanup;
+    }
+    if let Some(skip) = paused_operation_skip(entry) {
+        cleanup.skipped.push(skip);
         return cleanup;
     }
     if entry.dirty && !force {
@@ -3174,6 +3258,81 @@ mod tests {
         assert_eq!(slugify("  Fix: billing / mobile  "), "fix-billing-mobile");
         assert_eq!(slugify("!!!"), "task");
         assert!(slugify(&"a".repeat(100)).len() <= 40);
+    }
+
+    fn pause_a_merge(worktree: &Path, source: &Path, branch: &str) {
+        std::fs::write(worktree.join("a.txt"), "worker\n").unwrap();
+        commit_changes(worktree, "worker change").unwrap().unwrap();
+        std::fs::write(source.join("a.txt"), "main\n").unwrap();
+        git(source, &["commit", "-q", "-am", "main change"]).unwrap();
+        assert!(
+            git_optional(worktree, &["merge", branch]).is_none(),
+            "the merge must pause on a conflict"
+        );
+        assert!(worktree.join(".git").is_file());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_worktree_with_a_paused_merge() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        let branch = git(root.path(), &["branch", "--show-current"]).unwrap();
+        let wt = create(home.path(), &repo_root, "run-paused", "paused task").unwrap();
+        pause_a_merge(&wt.path, root.path(), &branch);
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused merge"),
+            "{cleanup:?}"
+        );
+        assert!(wt.path.exists());
+
+        assert!(git_optional(&wt.path, &["merge", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!wt.path.exists());
+    }
+
+    #[test]
+    fn force_cleanup_keeps_a_task_folder_with_a_paused_merge() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-paused-folder",
+            "Paused folder",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let checkout = Path::new(&record.repositories[0].path);
+        let branch = git(
+            Path::new(&record.repositories[0].source),
+            &["branch", "--show-current"],
+        )
+        .unwrap();
+        pause_a_merge(checkout, Path::new(&record.repositories[0].source), &branch);
+
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert!(cleanup.removed.is_empty(), "{cleanup:?}");
+        assert!(
+            cleanup.skipped[0].reason.contains("paused merge"),
+            "{cleanup:?}"
+        );
+        assert!(Path::new(&record.path).exists());
+
+        assert!(git_optional(checkout, &["merge", "--abort"]).is_some());
+        let entry = list_managed(home.path()).unwrap().pop().unwrap();
+        let cleanup = clean_managed_entry(&entry, true, &[]);
+        assert_eq!(cleanup.removed.len(), 1, "{cleanup:?}");
+        assert!(!Path::new(&record.path).exists());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,106 @@ use crate::types::{PermissionMode, ProviderId, RateLimitInfo, TurnPhase, TurnUsa
 pub type SharedStore = Arc<Mutex<BatonStore>>;
 pub type SharedAdapter = Arc<tokio::sync::Mutex<Box<dyn BatonAdapter>>>;
 pub type ThreadTurnEventSender = std::sync::mpsc::Sender<(String, TurnEvent)>;
+
+/// Runs every pending trusted setup for the turn's checkout before the
+/// provider starts. A marker survives cancellation or failure, so the next
+/// turn retries the same exact checkout instead of silently continuing on a
+/// half-prepared worktree.
+async fn retry_pending_worktree_setup(
+    store: &SharedStore,
+    home: &std::path::Path,
+    cwd: &std::path::Path,
+    cancel_receiver: &mut tokio::sync::watch::Receiver<bool>,
+    engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
+) -> Result<()> {
+    let pending = crate::project_setup::pending_setups_for_root(home, cwd)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+        text: format!(
+            "worktree setup is pending for {} checkout(s); running the trusted setup",
+            pending.len()
+        ),
+    }));
+    for item in pending {
+        let decision = {
+            let guard = store.lock().unwrap();
+            crate::project_setup::trusted_setup(&guard, &item.source_root)?
+        };
+        let setup = match decision {
+            crate::project_setup::SetupDecision::Trusted(setup) => setup,
+            crate::project_setup::SetupDecision::NoConfig => {
+                let _ = crate::project_setup::clear_pending(home, &item.worktree);
+                continue;
+            }
+            crate::project_setup::SetupDecision::Untrusted { sha256 } => {
+                anyhow::bail!(
+                    "pending worktree setup for {} needs trust for config {}",
+                    item.worktree.display(),
+                    &sha256[..12.min(sha256.len())]
+                );
+            }
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_watch = cancel.clone();
+        let mut receiver = cancel_receiver.clone();
+        let watcher = tokio::spawn(async move {
+            while !*receiver.borrow() {
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+            if *receiver.borrow() {
+                cancel_for_watch.store(true, Ordering::Relaxed);
+            }
+        });
+        let shell = crate::shell::default_shell();
+        let run_dir = item.worktree.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            crate::project_setup::run_with_cancel(
+                &shell,
+                &run_dir,
+                &setup,
+                Some(cancel.as_ref()),
+                |_| {},
+            )
+        })
+        .await;
+        watcher.abort();
+        let report = report
+            .map_err(|error| anyhow::anyhow!("pending worktree setup task failed: {error}"))?;
+        let warning = {
+            let guard = store.lock().unwrap();
+            crate::project_setup::write_audit(
+                &guard,
+                home,
+                crate::audit::HOST_ENGINE_ACTOR,
+                &item.source_root,
+                &report,
+                Some(&item.worktree),
+            )
+        };
+        if let Some(warning) = warning {
+            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+                text: format!("pending worktree setup audit warning: {warning}"),
+            }));
+        }
+        if report.status != "completed" {
+            anyhow::bail!(
+                "pending worktree setup {} for {}; it will retry on the next turn",
+                report.status,
+                item.worktree.display()
+            );
+        }
+        if let Some(warning) = crate::project_setup::clear_pending(home, &item.worktree) {
+            let _ = engine_event_sender.send(EngineEvent::Turn(TurnEvent::Notice {
+                text: format!("pending worktree setup warning: {warning}"),
+            }));
+        }
+    }
+    Ok(())
+}
 
 pub enum EngineCommand {
     Submit {
@@ -1851,6 +1952,14 @@ async fn execute_turn(
     }
     turn_ledger.set_phase(TurnPhase::Running);
     let _ = engine_event_sender.send(EngineEvent::TurnStarted { thread_id: thread_id.to_string() });
+    retry_pending_worktree_setup(
+        store,
+        home,
+        std::path::Path::new(&cwd_for_checkpoint),
+        &mut cancel_receiver,
+        engine_event_sender,
+    )
+    .await?;
 
     // Snapshot the worktree before the turn so its own edits can be diffed.
     // A clean tree is exactly HEAD, so its commit id is the start snapshot and
@@ -6490,5 +6599,113 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[cfg(unix)]
+    fn trust_setup(store: &BatonStore, source_root: &std::path::Path) {
+        let setup = crate::project_config::read(source_root).unwrap();
+        let root = std::fs::canonicalize(source_root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let event = crate::audit::event(
+            crate::audit::LOCAL_CLI_ACTOR,
+            "test",
+            Some(&root),
+            None,
+            crate::audit::AuditAction::ProjectTrust,
+            &serde_json::json!({ "config_sha256": setup.sha256 }),
+        )
+        .unwrap();
+        store
+            .set_project_trust(&root, Some(&setup.sha256), &crate::store::now_iso(), &event)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn prepare_pending_setup(
+        command: &str,
+    ) -> (
+        tempfile::TempDir,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        SharedStore,
+    ) {
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(
+            source.path().join(crate::project_config::CONFIG_FILE),
+            format!(r#"{{"worktree":{{"setup":[{command:?}]}}}}"#),
+        )
+        .unwrap();
+        let store = BatonStore::memory().unwrap();
+        trust_setup(&store, source.path());
+        let store: SharedStore = Arc::new(Mutex::new(store));
+        assert!(
+            crate::project_setup::mark_pending(home.path(), source.path(), worktree.path())
+                .is_none()
+        );
+        (home, source, worktree, store)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pending_worktree_setup_runs_before_the_turn_and_clears() {
+        let (home, source, worktree, store) =
+            prepare_pending_setup("printf retried > setup.txt").await;
+        let (cancel_sender, mut cancel_receiver) = tokio::sync::watch::channel(false);
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let result = retry_pending_worktree_setup(
+            &store,
+            home.path(),
+            worktree.path(),
+            &mut cancel_receiver,
+            &event_sender,
+        )
+        .await;
+        drop(cancel_sender);
+        result.expect("the pending setup succeeds");
+        assert_eq!(
+            std::fs::read_to_string(worktree.path().join("setup.txt")).unwrap(),
+            "retried"
+        );
+        assert!(
+            crate::project_setup::pending_setup(home.path(), worktree.path())
+                .unwrap()
+                .is_none(),
+            "the marker clears only after setup completes"
+        );
+        let events: Vec<EngineEvent> = event_receiver.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            EngineEvent::Turn(TurnEvent::Notice { text }) if text.contains("setup is pending")
+        )));
+        drop(source);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_pending_worktree_setup_keeps_the_marker_for_the_next_turn() {
+        let (home, source, worktree, store) = prepare_pending_setup("exit 7").await;
+        let (_cancel_sender, mut cancel_receiver) = tokio::sync::watch::channel(false);
+        let (event_sender, _event_receiver) = std::sync::mpsc::channel();
+        let error = retry_pending_worktree_setup(
+            &store,
+            home.path(),
+            worktree.path(),
+            &mut cancel_receiver,
+            &event_sender,
+        )
+        .await
+        .expect_err("a failed setup refuses the turn");
+        assert!(error.to_string().contains("failed"), "{error:#}");
+        assert!(
+            crate::project_setup::pending_setup(home.path(), worktree.path())
+                .unwrap()
+                .is_some(),
+            "the marker survives the failed setup"
+        );
+        drop(source);
     }
 }

@@ -7871,7 +7871,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/settings", _) => Some("settings (no arguments)"),
         ("/keymap", _) => Some("keymap (no arguments; opens the keymap picker)"),
         ("/skills", _) => Some(
-            "skills [filter] (enter insert | i install | u update | d remove | p publish | x off/on)",
+            "skills [filter] (enter insert | s registry | i install | u update | d remove | p publish | x off/on)",
         ),
         ("/rename", _) => Some("rename <title>"),
         ("/snippets", _) => Some(
@@ -8611,6 +8611,20 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     format!("unarchive {}", thread.title),
                 );
             }
+        }
+        "/projects" => {
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "add",
+                "register an existing project directory",
+            );
+            push_suggestion(
+                &mut suggestions,
+                command,
+                "clone",
+                "clone a repository and register it",
+            );
         }
         "/usage" => {
             let words: Vec<&str> = state.input.split_whitespace().collect();
@@ -71355,6 +71369,27 @@ exit 1
             assert!(text.contains(label), "{label} missing: {text}");
         }
         assert_eq!(text.matches('❯').count(), 1, "{text}");
+    }
+
+    #[test]
+    fn project_commands_offer_their_usage_verbs() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.input = "/projects ".into();
+        let offered = first_args(&argument_suggestions(&state, "/projects"), "/projects");
+        for verb in ["add", "clone"] {
+            assert!(
+                offered.contains(&verb.to_string()),
+                "/projects completion omits {verb}: {offered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skills_usage_names_the_registry_key() {
+        let usage = command_usage("/skills ").expect("skills has a usage line");
+        assert!(usage.contains("s registry"), "{usage}");
     }
 
     #[test]

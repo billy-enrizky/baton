@@ -103,6 +103,21 @@ pub fn prompt_for_provider_from_in(
     current_message: Option<&str>,
     cwd: &std::path::Path,
 ) -> String {
+    let mentions_from = current_message
+        .and_then(|text| prompt.rfind(text))
+        .unwrap_or(0);
+    prompt_for_provider_at(provider, prompt, mentions_from, cwd)
+}
+
+/// Rewrites a Claude mention at or after a caller-computed byte offset. A
+/// prompt with a protected prefix, such as a role contract before a task,
+/// passes the prefix length so only the task text can dispatch a skill.
+pub fn prompt_for_provider_at(
+    provider: ProviderId,
+    prompt: &str,
+    mentions_from: usize,
+    cwd: &std::path::Path,
+) -> String {
     if provider != ProviderId::Claude {
         return prompt.to_string();
     }
@@ -111,9 +126,6 @@ pub fn prompt_for_provider_from_in(
         .filter(|skill| skill.source == "claude")
         .map(|skill| skill.name)
         .collect::<Vec<_>>();
-    let mentions_from = current_message
-        .and_then(|text| prompt.rfind(text))
-        .unwrap_or(0);
     rewrite_claude_prompt_from(prompt, &known, mentions_from)
 }
 
@@ -237,6 +249,27 @@ mod tests {
         assert_eq!(
             prompt_for_provider(ProviderId::Codex, "please $review this"),
             "please $review this"
+        );
+    }
+    #[test]
+    fn a_task_offset_keeps_the_role_prefix_out_of_dispatch() {
+        let cwd = tempfile::tempdir().unwrap();
+        let skill = cwd.path().join(".claude/skills/demo");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        let prefix = "Role policy mentions $demo.\n\n";
+        let only_role = format!("{prefix}Do the task.");
+        assert_eq!(
+            prompt_for_provider_at(ProviderId::Claude, &only_role, prefix.len(), cwd.path()),
+            only_role
+        );
+        let with_task = format!("{prefix}Use $demo build the docs.");
+        let rewritten =
+            prompt_for_provider_at(ProviderId::Claude, &with_task, prefix.len(), cwd.path());
+        assert!(rewritten.starts_with("/demo "), "{rewritten}");
+        assert!(
+            rewritten.contains("Role policy mentions $demo."),
+            "{rewritten}"
         );
     }
 }

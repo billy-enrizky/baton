@@ -23,6 +23,7 @@ use crate::config::{
 };
 use crate::handoff::git_branch_label;
 use crate::inbox::{self, InboxItem};
+use crate::mcp_secret;
 use crate::orchestrate::{self, IntegrateReport, OrchestrationProgress, RunReport, ShipReport};
 use crate::runtime::{ensure_persisted, EngineCommand, EngineEvent};
 use crate::store::{
@@ -1486,6 +1487,14 @@ enum Overlay {
     McpRemovePicker {
         selected: usize,
         rows: Vec<McpRemoveRow>,
+    },
+    McpSecretsPicker {
+        selected: usize,
+        rows: Vec<(String, bool)>,
+    },
+    McpSecretInput {
+        name: String,
+        value: String,
     },
     KeymapPicker {
         selected: usize,
@@ -13333,6 +13342,30 @@ fn handle_key(
                             return;
                         }
                     };
+                    let rows = mcp_secret::referenced_names(&registry)
+                        .into_iter()
+                        .map(|name| {
+                            let stored = mcp_secret::stored(&name);
+                            (name, stored)
+                        })
+                        .collect::<Vec<_>>();
+                    if rows.is_empty() {
+                        state.notice = Some(
+                            "no MCP secret references in the registry; add one as ${secret:NAME}"
+                                .into(),
+                        );
+                    } else {
+                        state.overlay = Overlay::McpSecretsPicker { selected: 0, rows };
+                    }
+                }
+                4 => {
+                    let registry = match sync::load_mcp_registry(&state.home) {
+                        Ok(registry) => registry,
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read MCP registry: {error}"));
+                            return;
+                        }
+                    };
                     let project = match sync::load_project_mcp_servers(std::path::Path::new(
                         &state.thread.cwd,
                     )) {
@@ -13359,7 +13392,7 @@ fn handle_key(
                         };
                     }
                 }
-                4 => {
+                5 => {
                     let registry = match sync::load_mcp_registry(&state.home) {
                         Ok(registry) => registry,
                         Err(error) => {
@@ -13534,6 +13567,89 @@ fn handle_key(
             }
             _ => {
                 state.overlay = Overlay::McpRemovePicker { selected, rows };
+            }
+        },
+        Overlay::McpSecretsPicker {
+            mut selected,
+            mut rows,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !rows.is_empty() {
+                    selected = (selected + rows.len() - 1) % rows.len();
+                    state.overlay = Overlay::McpSecretsPicker { selected, rows };
+                }
+            }
+            KeyCode::Down => {
+                if !rows.is_empty() {
+                    selected = (selected + 1) % rows.len();
+                    state.overlay = Overlay::McpSecretsPicker { selected, rows };
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some((name, _)) = rows.get(selected).cloned() {
+                    state.overlay = Overlay::McpSecretInput {
+                        name,
+                        value: String::new(),
+                    };
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some((name, _)) = rows.get(selected).cloned() {
+                    match mcp_secret::remove(&name) {
+                        Ok(()) => {
+                            rows[selected].1 = false;
+                            state.notice = Some(format!("removed MCP secret {name}"));
+                        }
+                        Err(error) => {
+                            state.notice =
+                                Some(format!("cannot remove MCP secret {name}: {error}"));
+                        }
+                    }
+                }
+                state.overlay = Overlay::McpSecretsPicker { selected, rows };
+            }
+            KeyCode::Char('r') => {
+                match mcp_secret_rows(state) {
+                    Ok(next) => rows = next,
+                    Err(error) => state.notice = Some(error),
+                }
+                state.overlay = Overlay::McpSecretsPicker { selected, rows };
+            }
+            _ => {
+                state.overlay = Overlay::McpSecretsPicker { selected, rows };
+            }
+        },
+        Overlay::McpSecretInput { name, mut value } => match key.code {
+            KeyCode::Esc => {
+                let rows = mcp_secret_rows(state).unwrap_or_default();
+                state.overlay = Overlay::McpSecretsPicker { selected: 0, rows };
+            }
+            KeyCode::Enter => match mcp_secret::set(&name, &value) {
+                Ok(()) => {
+                    state.notice = Some(format!("stored MCP secret {name}"));
+                    let rows = mcp_secret_rows(state).unwrap_or_default();
+                    state.overlay = Overlay::McpSecretsPicker { selected: 0, rows };
+                }
+                Err(error) => {
+                    state.notice = Some(format!("cannot store MCP secret {name}: {error}"));
+                    state.overlay = Overlay::McpSecretInput { name, value };
+                }
+            },
+            KeyCode::Backspace => {
+                value.pop();
+                state.overlay = Overlay::McpSecretInput { name, value };
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT)
+                    && value.chars().count() < 4096 =>
+            {
+                value.push(character);
+                state.overlay = Overlay::McpSecretInput { name, value };
+            }
+            _ => {
+                state.overlay = Overlay::McpSecretInput { name, value };
             }
         },
         Overlay::KeymapPicker {
@@ -25427,6 +25543,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 servers, project, ..
             } => (servers.len() + project.len()).min(8) + 4,
             Overlay::McpRemovePicker { rows, .. } => rows.len().min(8) + 4,
+            Overlay::McpSecretsPicker { rows, .. } => rows.len().min(8) + 4,
+            Overlay::McpSecretInput { .. } => 5,
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
@@ -25731,6 +25849,12 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             } => draw_mcp_toggle_picker(frame, chunks[2], servers, project, *selected),
             Overlay::McpRemovePicker { selected, rows } => {
                 draw_mcp_remove_picker(frame, chunks[2], rows, *selected)
+            }
+            Overlay::McpSecretsPicker { selected, rows } => {
+                draw_mcp_secrets_picker(frame, chunks[2], rows, *selected)
+            }
+            Overlay::McpSecretInput { name, value } => {
+                draw_mcp_secret_input(frame, chunks[2], name, value)
             }
             Overlay::KeymapPicker {
                 selected,
@@ -26534,6 +26658,18 @@ fn snippet_source(state: &TuiState, short: &str) -> Option<&'static str> {
         .into_iter()
         .find(|(path, _)| path.exists())
         .map(|(_, scope)| scope)
+}
+
+fn mcp_secret_rows(state: &TuiState) -> Result<Vec<(String, bool)>, String> {
+    let registry = sync::load_mcp_registry(&state.home)
+        .map_err(|error| format!("cannot read MCP registry: {error}"))?;
+    Ok(mcp_secret::referenced_names(&registry)
+        .into_iter()
+        .map(|name| {
+            let stored = mcp_secret::stored(&name);
+            (name, stored)
+        })
+        .collect())
 }
 
 fn mcp_skipped_summary(skipped: &[sync::SkippedMcpServer]) -> String {
@@ -27674,10 +27810,11 @@ const KEYMAP_ACTIONS: [(&str, &str); 7] = [
     ("new_thread", "start a new thread"),
 ];
 
-const MCP_PICKER_ACTIONS: [&str; 5] = [
+const MCP_PICKER_ACTIONS: [&str; 6] = [
     "list servers",
     "add server",
     "remove a server",
+    "manage secrets",
     "toggle a server",
     "sync to all harnesses",
 ];
@@ -27936,6 +28073,81 @@ fn draw_mcp_remove_picker(
             Style::default().fg(COLORS.muted),
         ));
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_mcp_secrets_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[(String, bool)],
+    selected: usize,
+) {
+    let count = rows.len();
+    let selected = selected.min(count.saturating_sub(1));
+    let header = if count == 0 {
+        "MCP secrets | esc close".to_string()
+    } else {
+        format!(
+            "MCP secrets | {}/{} | s set | d remove | r reload | esc close",
+            selected + 1,
+            count
+        )
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let (start, visible) = picker_window(count, selected, (area.height as usize).saturating_sub(3));
+    for (index, (name, stored)) in rows.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {} | {}",
+                crate::sanitize::sanitize_single_line(name),
+                if *stored { "stored" } else { "missing" }
+            ),
+            style,
+        ));
+    }
+    if count == 0 {
+        lines.push(Line::styled(
+            "no ${secret:NAME} references in the registry",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_mcp_secret_input(frame: &mut ratatui::Frame, area: Rect, name: &str, value: &str) {
+    let masked = "*".repeat(value.chars().count().min(48));
+    let lines = vec![
+        Line::styled(
+            format!("set MCP secret {name} | enter save | esc cancel"),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!(
+                "value: {}{}",
+                masked,
+                if value.is_empty() { "(empty)" } else { "" }
+            ),
+            Style::default().fg(COLORS.text),
+        ),
+        Line::styled(
+            "stored in the OS keychain; never shown in the transcript",
+            Style::default().fg(COLORS.muted),
+        ),
+    ];
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
@@ -42659,7 +42871,7 @@ mod tests {
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.cwd = project.path().display().to_string();
-        state.overlay = Overlay::McpPicker { selected: 3 };
+        state.overlay = Overlay::McpPicker { selected: 4 };
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let Overlay::McpTogglePicker { project, .. } = &state.overlay else {
@@ -42841,6 +43053,70 @@ mod tests {
         handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("no MCP servers to remove"), "{notice}");
+    }
+
+    #[test]
+    fn mcp_secrets_action_with_an_empty_registry_reports_no_references() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpPicker { selected: 3 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no MCP secret references"));
+    }
+
+    #[test]
+    fn mcp_secret_input_masks_the_value() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpSecretInput {
+            name: "TOKEN".into(),
+            value: "sk-secret".into(),
+        };
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("set MCP secret TOKEN"), "{text}");
+        assert!(text.contains("*********"), "{text}");
+        assert!(!text.contains("sk-secret"), "{text}");
+    }
+
+    #[test]
+    fn mcp_secret_input_collects_characters_and_backspaces() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpSecretInput {
+            name: "TOKEN".into(),
+            value: String::new(),
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('a')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('b')));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Backspace));
+        let Overlay::McpSecretInput { value, .. } = &state.overlay else {
+            panic!("the input stays open");
+        };
+        assert_eq!(value, "a");
+    }
+
+    #[test]
+    fn mcp_secrets_picker_draws_stored_and_missing_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpSecretsPicker {
+            selected: 0,
+            rows: vec![("A".into(), true), ("B".into(), false)],
+        };
+        let text = buffer_lines(&render_state(&state, 100, 40)).join("\n");
+        assert!(text.contains("MCP secrets | 1/2"), "{text}");
+        assert!(text.contains("A | stored"), "{text}");
+        assert!(text.contains("B | missing"), "{text}");
     }
 
     #[test]

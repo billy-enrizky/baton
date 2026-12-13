@@ -14,7 +14,16 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import Screen, binary_identity, pump, read_available, set_size, unique_suffix, wait_for
+from tui_probe import (
+    Screen,
+    binary_identity,
+    pump,
+    read_available,
+    reap,
+    set_size,
+    unique_suffix,
+    wait_for,
+)
 
 COMMANDS = [
     ("/help", ["Type what you want to do"]),
@@ -132,33 +141,21 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
     return "\n".join(screen.lines())
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/debug/baton")
-    parser.add_argument("--width", type=int, default=120)
-    parser.add_argument("--height", type=int, default=40)
-    parser.add_argument("--timeout", type=float, default=15.0)
-    parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
-    args = parser.parse_args()
-
-    binary = Path(args.binary).resolve()
-    if not binary.is_file():
-        print(f"missing binary: {binary}", file=sys.stderr)
-        return 2
-
-    home = tempfile.mkdtemp(prefix="baton-sweep-home-")
-    workdir = tempfile.mkdtemp(prefix="baton-sweep-cwd-")
-    claude_config = Path(home) / "claude-config"
-    codex_config = Path(home) / "codex-config"
-    for root, name in ((claude_config, "claude-demo"), (codex_config, "codex-demo")):
+def prepare_state(home: Path, workdir: Path, dirty: bool = False) -> None:
+    home.mkdir(parents=True, exist_ok=True)
+    workdir.mkdir(parents=True, exist_ok=True)
+    for root, name in (
+        (home / "claude-config", "claude-demo"),
+        (home / "codex-config", "codex-demo"),
+    ):
         skill = root / "skills" / name
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
-    (Path(home) / "config.json").write_text(
+    (home / "config.json").write_text(
         json.dumps({"defaultProvider": "claude"}) + "\n"
     )
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=workdir, check=True)
-    (Path(workdir) / "README.md").write_text("# sweep\n")
+    (workdir / "README.md").write_text("# sweep\n")
     subprocess.run(
         ["git", "config", "user.email", "sweep@example.com"], cwd=workdir, check=True
     )
@@ -168,56 +165,152 @@ def main() -> int:
     )
     subprocess.run(["git", "add", "."], cwd=workdir, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=workdir, check=True)
+    if dirty:
+        # `/worktree` refuses a clean source checkout. A fresh sweep needs the
+        # same untracked state that the single-session sweep reaches after
+        # `/init` writes its memory file.
+        (workdir / "dirty.txt").write_text("dirty\n")
 
-    evidence = Path(args.evidence_dir) / f"slash-sweep-{unique_suffix()}"
-    evidence.mkdir(parents=True, exist_ok=True)
+
+def spawn_tui(
+    binary: Path,
+    home: Path,
+    workdir: Path,
+    width: int,
+    height: int,
+    timeout: float,
+    settle: float,
+) -> tuple[int, int, bytearray]:
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(workdir)
         env = os.environ.copy()
-        env["BATON_HOME"] = home
+        env["BATON_HOME"] = str(home)
         env["TERM"] = "xterm-256color"
-        env["CLAUDE_CONFIG_DIR"] = str(claude_config)
-        env["CODEX_HOME"] = str(codex_config)
+        env["CLAUDE_CONFIG_DIR"] = str(home / "claude-config")
+        env["CODEX_HOME"] = str(home / "codex-config")
         env["BATON_CLIPBOARD_COMMAND"] = "cat"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
         os.execvpe(str(binary), [str(binary)], env)
-
+    set_size(master, width, height)
     transcript = bytearray()
-    missing: list[str] = []
-    forbidden: list[str] = []
-    exit_code = None
-    try:
-        set_size(master, args.width, args.height)
-        if not wait_for(master, "Ask anything", args.timeout, transcript):
-            raise RuntimeError("TUI did not show its composer")
-        pump(master, 3.0, transcript)
-        for index, (command, required) in enumerate(COMMANDS):
-            # The after-a-space rule is owned by the Rust test
-            # `every_slash_command_answers_after_a_space`: it checks every
-            # registered command against its suggestions and usage line
-            # without the state leakage of one long PTY session. This sweep
-            # proves the rendered surface after Enter.
-            os.write(master, command.encode())
-            pump(master, 0.6, transcript)
-            os.write(master, b"\r")
-            # Provider, picker, and store work can queue behind a burst on a
-            # loaded host; match the startup timeout instead of a tight 5 s.
-            deadline = time.time() + args.timeout
-            while time.time() < deadline:
-                data = read_available(master)
-                if data:
-                    transcript.extend(data)
-                screen = screen_text(transcript, args.width, args.height)
-                if all(value in screen for value in required):
-                    break
-                time.sleep(0.05)
-            pump(master, 0.2, transcript)
-            screen = screen_text(transcript, args.width, args.height)
-            normalized = " ".join(screen.split())
+    if not wait_for(master, "Ask anything", timeout, transcript):
+        os.close(master)
+        try:
+            reap(pid, 1)
+        except Exception:
+            pass
+        raise RuntimeError("TUI did not show its composer")
+    pump(master, settle, transcript)
+    return pid, master, transcript
+
+
+def run_one_command(
+    master: int,
+    transcript: bytearray,
+    command: str,
+    required: list[str],
+    width: int,
+    height: int,
+    timeout: float,
+) -> str:
+    os.write(master, command.encode())
+    pump(master, 0.6, transcript)
+    os.write(master, b"\r")
+    # Provider, picker, and store work can queue behind a burst on a loaded
+    # host; match the startup timeout instead of a tight 5 s.
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = read_available(master)
+        if data:
+            transcript.extend(data)
+        screen = screen_text(transcript, width, height)
+        if all(value in screen for value in required):
+            break
+        time.sleep(0.05)
+    pump(master, 0.2, transcript)
+    return screen_text(transcript, width, height)
+
+
+def run_model_harness_checks(
+    master: int,
+    transcript: bytearray,
+    width: int,
+    height: int,
+    evidence: Path,
+    index: int,
+    command: str,
+    missing: list[str],
+) -> None:
+    # The first screen picks the harness; Enter opens that harness's model
+    # list. Every harness must offer its catalog, not just the current one.
+    for position, (harness, first_model) in enumerate(MODEL_HARNESSES):
+        if position > 0:
+            os.write(master, b"\x1b")
+            pump(master, 0.3, transcript)
+            os.write(master, b"/model\r")
+            pump(master, 0.8, transcript)
+            for _ in range(position):
+                os.write(master, b"\x1b[B")
+                pump(master, 0.15, transcript)
+        os.write(master, b"\r")
+        pump(master, 1.2, transcript)
+        model_screen = screen_text(transcript, width, height)
+        normalized_models = " ".join(model_screen.split())
+        for value in ["models |", "enter", first_model]:
+            if value not in normalized_models:
+                missing.append(f"{command} {harness} models: {value}")
+        if model_screen.count("❯") != 1:
+            missing.append(f"{command} {harness} model list paints one cursor")
+        (evidence / f"{index:02d}b-model-{harness}.txt").write_text(
+            model_screen + "\n"
+        )
+
+
+def run_fresh(
+    binary: Path,
+    args: argparse.Namespace,
+    evidence: Path,
+    missing: list[str],
+    forbidden: list[str],
+) -> int:
+    exit_code = 0
+    selected = [
+        (index, command, required)
+        for index, (command, required) in enumerate(COMMANDS)
+        if args.only in command
+    ]
+    for index, command, required in selected:
+        root = Path(tempfile.mkdtemp(prefix="baton-sweep-fresh-"))
+        home = root / "home"
+        workdir = root / "repo"
+        pid = None
+        master = None
+        transcript = bytearray()
+        try:
+            prepare_state(home, workdir, dirty=True)
+            pid, master, transcript = spawn_tui(
+                binary,
+                home,
+                workdir,
+                args.width,
+                args.height,
+                args.timeout,
+                settle=1.0,
+            )
+            screen = run_one_command(
+                master,
+                transcript,
+                command,
+                required,
+                args.width,
+                args.height,
+                args.timeout,
+            )
             name = re.sub(r"[^A-Za-z0-9_.-]+", "_", command.strip("/")).strip("_") or "root"
             (evidence / f"{index:02d}-{name}.txt").write_text(screen + "\n")
+            normalized = " ".join(screen.split())
             for value in required:
                 if " ".join(value.split()) not in normalized:
                     missing.append(f"{command}: {value}")
@@ -225,70 +318,194 @@ def main() -> int:
                 if value in screen:
                     forbidden.append(f"{command}: {value}")
             # A picker paints exactly one cursor. Two means every row claims
-            # to be selected, which is the defect the model probe found once.
+            # to be selected, which the model probe found once.
             if screen.count("❯") > 1:
                 forbidden.append(f"{command}: more than one picker cursor")
             if command == "/model":
-                # The first screen picks the harness; Enter opens that
-                # harness's model list. Every harness must offer its catalog,
-                # not just the harness the thread currently uses.
-                for position, (harness, first_model) in enumerate(MODEL_HARNESSES):
-                    if position > 0:
-                        os.write(master, b"\x1b")
-                        pump(master, 0.3, transcript)
-                        os.write(master, b"/model\r")
-                        pump(master, 0.8, transcript)
-                        for _ in range(position):
-                            os.write(master, b"\x1b[B")
-                            pump(master, 0.15, transcript)
-                    os.write(master, b"\r")
-                    pump(master, 1.2, transcript)
-                    model_screen = screen_text(transcript, args.width, args.height)
-                    normalized_models = " ".join(model_screen.split())
-                    for value in ["models |", "enter", first_model]:
-                        if value not in normalized_models:
-                            missing.append(f"{command} {harness} models: {value}")
-                    if model_screen.count("❯") != 1:
-                        missing.append(f"{command} {harness} model list paints one cursor")
-                    (evidence / f"{index:02d}b-model-{harness}.txt").write_text(
-                        model_screen + "\n"
+                run_model_harness_checks(
+                    master,
+                    transcript,
+                    args.width,
+                    args.height,
+                    evidence,
+                    index,
+                    command,
+                    missing,
+                )
+            if command != "/exit":
+                if command.startswith("/term"):
+                    # Esc belongs to the child here, so close the pane the way
+                    # a user does, then return focus to the composer. The pane
+                    # kill can block the event loop while it reaps the child.
+                    os.write(master, b"\x07")
+                    pump(master, 1.5, transcript)
+                    (evidence / f"{index:02d}c-term-closed.txt").write_text(
+                        screen_text(transcript, args.width, args.height) + "\n"
                     )
-            if command == "/exit":
-                break
-            if command.startswith("/term"):
-                # Esc belongs to the child here, so close the pane the way a
-                # user does.
-                os.write(master, b"\x07")
-            else:
-                os.write(master, b"\x1b")
-            pump(master, 0.4, transcript)
-        pump(master, 1.0, transcript)
-        deadline = time.time() + 3.0
-        waited = 0
-        status = 0
-        while time.time() < deadline:
-            waited, status = os.waitpid(pid, os.WNOHANG)
-            if waited:
-                break
-            time.sleep(0.1)
-        if not waited:
-            missing.append("/exit: TUI did not exit")
-        else:
-            exit_code = os.waitstatus_to_exitcode(status)
-    except Exception as error:  # noqa: BLE001
-        missing.append(f"sweep error: {error}")
-    finally:
+                    os.write(master, b"\x1b")
+                    pump(master, 0.3, transcript)
+                else:
+                    os.write(master, b"\x1b")
+                    pump(master, 0.2, transcript)
+                os.write(master, b"/quit\r")
+                pump(master, 1.0, transcript)
+                if command.startswith("/term"):
+                    (evidence / f"{index:02d}d-term-quit.txt").write_text(
+                        screen_text(transcript, args.width, args.height) + "\n"
+                    )
+            code = reap(pid, 5)
+            if code != 0:
+                missing.append(f"{command}: exit code {code}")
+                exit_code = code
+        except Exception as error:  # noqa: BLE001
+            missing.append(f"{command}: sweep error: {error}")
+            exit_code = 1
+            if pid is not None:
+                try:
+                    reap(pid, 1)
+                except Exception:
+                    pass
+        finally:
+            if master is not None:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+            shutil.rmtree(root, ignore_errors=True)
+    return exit_code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--binary", default="target/debug/baton")
+    parser.add_argument("--width", type=int, default=120)
+    parser.add_argument("--height", type=int, default=40)
+    parser.add_argument("--timeout", type=float, default=15.0)
+    parser.add_argument("--evidence-dir", default="local_docs/verification/evidence")
+    parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="start a fresh TUI and a fresh store for every command",
+    )
+    parser.add_argument(
+        "--only",
+        default="",
+        help="run only commands whose text contains this value",
+    )
+    args = parser.parse_args()
+
+    binary = Path(args.binary).resolve()
+    if not binary.is_file():
+        print(f"missing binary: {binary}", file=sys.stderr)
+        return 2
+
+    evidence = Path(args.evidence_dir) / f"slash-sweep-{unique_suffix()}"
+    evidence.mkdir(parents=True, exist_ok=True)
+    missing: list[str] = []
+    forbidden: list[str] = []
+    if args.only and not args.fresh:
+        print("--only requires --fresh", file=sys.stderr)
+        return 2
+    selected_count = sum(1 for command, _ in COMMANDS if args.only in command)
+    if selected_count == 0:
+        print(f"no command contains {args.only!r}", file=sys.stderr)
+        return 2
+    exit_code = None
+
+    if args.fresh:
+        exit_code = run_fresh(binary, args, evidence, missing, forbidden)
+    else:
+        home = Path(tempfile.mkdtemp(prefix="baton-sweep-home-"))
+        workdir = Path(tempfile.mkdtemp(prefix="baton-sweep-cwd-"))
+        prepare_state(home, workdir)
+        pid, master, transcript = spawn_tui(
+            binary,
+            home,
+            workdir,
+            args.width,
+            args.height,
+            args.timeout,
+            settle=3.0,
+        )
         try:
-            os.close(master)
-        except OSError:
-            pass
-        shutil.rmtree(home, ignore_errors=True)
-        shutil.rmtree(workdir, ignore_errors=True)
+            for index, (command, required) in enumerate(COMMANDS):
+                # The after-a-space rule is owned by the Rust test
+                # `every_slash_command_answers_after_a_space`: it checks every
+                # registered command against its suggestions and usage line
+                # without the state leakage of one long PTY session. This sweep
+                # proves the rendered surface after Enter.
+                screen = run_one_command(
+                    master,
+                    transcript,
+                    command,
+                    required,
+                    args.width,
+                    args.height,
+                    args.timeout,
+                )
+                name = re.sub(r"[^A-Za-z0-9_.-]+", "_", command.strip("/")).strip("_") or "root"
+                (evidence / f"{index:02d}-{name}.txt").write_text(screen + "\n")
+                normalized = " ".join(screen.split())
+                for value in required:
+                    if " ".join(value.split()) not in normalized:
+                        missing.append(f"{command}: {value}")
+                for value in FORBIDDEN:
+                    if value in screen:
+                        forbidden.append(f"{command}: {value}")
+                # A picker paints exactly one cursor. Two means every row
+                # claims to be selected, which is the defect the model probe
+                # found once.
+                if screen.count("❯") > 1:
+                    forbidden.append(f"{command}: more than one picker cursor")
+                if command == "/model":
+                    run_model_harness_checks(
+                        master,
+                        transcript,
+                        args.width,
+                        args.height,
+                        evidence,
+                        index,
+                        command,
+                        missing,
+                    )
+                if command == "/exit":
+                    break
+                if command.startswith("/term"):
+                    # Esc belongs to the child here, so close the pane the way
+                    # a user does.
+                    os.write(master, b"\x07")
+                else:
+                    os.write(master, b"\x1b")
+                pump(master, 0.4, transcript)
+            pump(master, 1.0, transcript)
+            deadline = time.time() + 3.0
+            waited = 0
+            status = 0
+            while time.time() < deadline:
+                waited, status = os.waitpid(pid, os.WNOHANG)
+                if waited:
+                    break
+                time.sleep(0.1)
+            if not waited:
+                missing.append("/exit: TUI did not exit")
+            else:
+                exit_code = os.waitstatus_to_exitcode(status)
+        except Exception as error:  # noqa: BLE001
+            missing.append(f"sweep error: {error}")
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+            shutil.rmtree(home, ignore_errors=True)
+            shutil.rmtree(workdir, ignore_errors=True)
 
     summary = {
         "passed": not missing and not forbidden and exit_code == 0,
         "binary": binary_identity(binary),
         "commands": len(COMMANDS),
+        "selected": selected_count,
+        "fresh": args.fresh,
         "missing": missing,
         "forbidden": forbidden,
         "exit_code": exit_code,
@@ -300,4 +517,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

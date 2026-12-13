@@ -280,6 +280,7 @@ def run_fresh(
         (index, command, required)
         for index, (command, required) in enumerate(COMMANDS)
         if args.only in command
+        and (args.of == 1 or index % args.of == args.shard)
     ]
     for index, command, required in selected:
         root = Path(tempfile.mkdtemp(prefix="baton-sweep-fresh-"))
@@ -392,6 +393,18 @@ def main() -> int:
         default="",
         help="run only commands whose text contains this value",
     )
+    parser.add_argument(
+        "--shard",
+        type=int,
+        default=0,
+        help="zero-based shard index over the selected command list",
+    )
+    parser.add_argument(
+        "--of",
+        type=int,
+        default=1,
+        help="number of shards to split the selected command list into",
+    )
     args = parser.parse_args()
 
     binary = Path(args.binary).resolve()
@@ -406,7 +419,14 @@ def main() -> int:
     if args.only and not args.fresh:
         print("--only requires --fresh", file=sys.stderr)
         return 2
-    selected_count = sum(1 for command, _ in COMMANDS if args.only in command)
+    if args.of < 1 or args.shard < 0 or args.shard >= args.of:
+        print("--shard must satisfy 0 <= shard < --of", file=sys.stderr)
+        return 2
+    selected_count = sum(
+        1
+        for index, (command, _) in enumerate(COMMANDS)
+        if args.only in command and (args.of == 1 or index % args.of == args.shard)
+    )
     if selected_count == 0:
         print(f"no command contains {args.only!r}", file=sys.stderr)
         return 2
@@ -429,6 +449,8 @@ def main() -> int:
         )
         try:
             for index, (command, required) in enumerate(COMMANDS):
+                if args.of != 1 and index % args.of != args.shard:
+                    continue
                 # The after-a-space rule is owned by the Rust test
                 # `every_slash_command_answers_after_a_space`: it checks every
                 # registered command against its suggestions and usage line

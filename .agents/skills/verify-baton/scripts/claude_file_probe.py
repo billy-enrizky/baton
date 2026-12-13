@@ -174,6 +174,7 @@ def main() -> int:
             and str(document.get("source", {}).get("data", "")).startswith("JVBERi0")
         )
         checks["text clean"] = "summarize" in text and "[file:" not in text
+        checks["no home path"] = str(root) not in log.read_text()
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

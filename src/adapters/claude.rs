@@ -249,7 +249,7 @@ impl ClaudeAdapter {
     }
 
     pub const CONVERSATION_NOT_FOUND: &'static str = "No conversation found with session ID:";
-    fn user_message(prompt: &str) -> Result<Value> {
+    fn user_message(prompt: &str, cwd: &Path) -> Result<Value> {
         let (text, images) = crate::attachments::split_image_markers(prompt);
         let (text, files) = crate::attachments::split_file_markers(&text);
         let mut content = Vec::new();
@@ -268,8 +268,14 @@ impl ClaudeAdapter {
             }));
         }
         for path in files {
-            if crate::attachments::file_media_type(&path) == "application/pdf" {
-                let (media_type, data) = crate::attachments::read_document_base64(&path)?;
+            let absolute = if path.is_absolute() {
+                path.clone()
+            } else {
+                cwd.join(&path)
+            };
+            if crate::attachments::file_media_type(&absolute) == "application/pdf" {
+                let (media_type, data) =
+                    crate::attachments::read_document_base64(&absolute)?;
                 content.push(json!({
                     "type": "document",
                     "source": {
@@ -720,7 +726,7 @@ impl BatonAdapter for ClaudeAdapter {
             permission_mode,
             auth_env: input.auth_env.clone(),
         };
-        let message = Self::user_message("/compact")?;
+        let message = Self::user_message("/compact", Path::new(&input.cwd))?;
         let (mut reader, mut writer) = (self.spawner)(&turn_input, Some(&session))?;
         if let Err(error) = writer.write_line(&serde_json::to_string(&message)?).await {
             let _ = writer.shutdown().await;
@@ -804,7 +810,7 @@ impl BatonAdapter for ClaudeAdapter {
             // loader reads the global config before the first turn.
             let _ = crate::sync::trust_claude_workspace(&cwd);
         }
-        let user_message = Self::user_message(&input.prompt)?;
+        let user_message = Self::user_message(&input.prompt, Path::new(&input.cwd))?;
         let thread_id = input.thread_id.clone();
         let (mut reader, writer) = (self.spawner)(&input, session.as_ref())?;
         let writer_handle = self.writer.clone();
@@ -1356,7 +1362,7 @@ mod tests {
             crate::attachments::file_marker(&pdf),
             crate::attachments::file_marker(&note)
         );
-        let message = ClaudeAdapter::user_message(&prompt).unwrap();
+        let message = ClaudeAdapter::user_message(&prompt, root.path()).unwrap();
         let content = message["message"]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[0]["text"], "read these");
@@ -1383,6 +1389,25 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_pdf_marker_resolves_against_the_thread_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        let pdf = root.path().join("report.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        let message = ClaudeAdapter::user_message("read\n[file: report.pdf]", root.path()).unwrap();
+        let content = message["message"]["content"].as_array().unwrap();
+        let document = content
+            .iter()
+            .find(|block| block["type"] == "document")
+            .expect("the relative PDF becomes a document block");
+        assert_eq!(document["source"]["media_type"], "application/pdf");
+        assert!(document["source"]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("JVBERi0"));
+        assert!(!message.to_string().contains(root.path().to_str().unwrap()));
+    }
+
+    #[test]
     fn image_markers_become_base64_image_blocks() {
         let root = tempfile::tempdir().unwrap();
         let image = root.path().join("shot.png");
@@ -1391,7 +1416,7 @@ mod tests {
             "describe this\n{}",
             crate::attachments::image_marker(&image)
         );
-        let message = ClaudeAdapter::user_message(&prompt).unwrap();
+        let message = ClaudeAdapter::user_message(&prompt, root.path()).unwrap();
         let content = message["message"]["content"].as_array().unwrap();
         assert_eq!(content[0]["type"], "text");
         assert_eq!(content[0]["text"], "describe this");
@@ -1402,11 +1427,12 @@ mod tests {
         assert!(!message.to_string().contains("[image: "));
 
         let image_only =
-            ClaudeAdapter::user_message(&crate::attachments::image_marker(&image)).unwrap();
+            ClaudeAdapter::user_message(&crate::attachments::image_marker(&image), root.path())
+                .unwrap();
         let content = image_only["message"]["content"].as_array().unwrap();
         assert_eq!(content.len(), 1);
         assert_eq!(content[0]["type"], "image");
-        assert!(ClaudeAdapter::user_message("[image: /missing.png]").is_err());
+        assert!(ClaudeAdapter::user_message("[image: /missing.png]", root.path()).is_err());
     }
 
     #[test]

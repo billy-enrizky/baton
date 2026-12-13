@@ -19086,7 +19086,10 @@ fn dispatch_message_with_drain(
         }
         for path in state.pending_files.drain(..) {
             marked.push('\n');
-            marked.push_str(&crate::attachments::file_marker(&path));
+            marked.push_str(&crate::attachments::file_marker_for(
+                std::path::Path::new(&state.thread.cwd),
+                &path,
+            ));
         }
         text = marked;
     }
@@ -49604,7 +49607,7 @@ JSON
                 format!(
                     "read these\n{}\n{}",
                     crate::attachments::image_marker(&image),
-                    crate::attachments::file_marker(&file)
+                    "[file: report.pdf]"
                 )
             ),
             _ => panic!("expected submit"),
@@ -49636,10 +49639,9 @@ JSON
             .try_recv()
             .expect("the Codex file prompt submits")
         {
-            EngineCommand::Submit { text, .. } => assert_eq!(
-                text,
-                format!("read this\n{}", crate::attachments::file_marker(&file))
-            ),
+            EngineCommand::Submit { text, .. } => {
+                assert_eq!(text, "read this\n[file: report.pdf]".to_string())
+            }
             _ => panic!("expected submit"),
         }
         assert!(state.pending_files.is_empty());
@@ -49668,10 +49670,9 @@ JSON
             .try_recv()
             .expect("the Claude file prompt submits")
         {
-            EngineCommand::Submit { text, .. } => assert_eq!(
-                text,
-                format!("read this\n{}", crate::attachments::file_marker(&file))
-            ),
+            EngineCommand::Submit { text, .. } => {
+                assert_eq!(text, "read this\n[file: report.pdf]".to_string())
+            }
             _ => panic!("expected submit"),
         }
         assert!(state.pending_files.is_empty());
@@ -49701,7 +49702,11 @@ JSON
             "a refused attachment must not submit"
         );
         assert_eq!(state.pending_files, vec![file], "the staging survives");
-        assert!(state.notice.as_deref().unwrap_or("").contains("Codex, Claude, or OpenCode 2"));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Codex, Claude, or OpenCode 2"));
     }
 
     #[test]

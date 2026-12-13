@@ -4,6 +4,47 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.250 retries a pending worktree setup
+
+Release `v0.4.250`, tag `f791a2b25059d22e1764df41f2a08da8083af69d`, run
+[49046612162](https://github.com/billy-enrizky/baton/actions/runs/49046612162)
+completed in 6 minutes 58 seconds and is immutable. It carries PR 1426 and PR
+1427. A trusted worktree setup that failed or was cancelled now leaves a
+durable pending marker under `$BATON_HOME/pending-worktree-setup`, keyed by the
+SHA-256 of the canonical checkout and mode 0600. The next turn started in that
+checkout reruns the trusted setup before the provider starts, writes a
+`project.setup` audit row, and clears the marker only when the setup completes.
+A repeated failure keeps the marker and fails the turn with the reason. A
+malformed or mismatched marker fails closed, a repository with no config clears
+a stale marker, and an untrusted config fails the turn with the pending digest.
+The TUI, `baton task`, task folders, and orchestration workers mark and clear
+the marker, and the JSON reports `pending_setup_warning`. The
+`pending-worktree-setup-state-machine` TLA+ gate passes with `ProviderOnPending`,
+`ClearOnFailure`, `ClearOnCancel`, and `MalformedAccepted` mutants. Archive
+SHA-256 values: aarch64 macOS
+`85170bc37ab7cc5eea1aaffd254563e0314c9820fd8e1045437842efe57a7e80`, x86_64
+macOS `ae834dabc9d4e39df0b4fb839cfead0d9410c95a96e0b2c18970c9bc15f198a7`,
+aarch64 Linux `bf3156dcfa2ee9715007f62432d60cd6a724ff1d6b340653dd35bae4a1fafe25`,
+x86_64 Linux `b0ee8d1110db9f110b806c7faf5c8c35f98c230b9f30e9638a036793ed801885`,
+x86_64 Windows
+`6de626ed30bf6eed64d39c0387ab9885ddab4de0b5701405a698d642866c1c83`.
+Installed binary SHA-256 is
+`29103b1b71621f1e3897d002e548aa1c16bfdf030a6a033f28735d8dddd6891c`. Curl and
+Homebrew both report 0.4.250 at `f791a2b2`, `brew test baton` passed, and the
+tap is at `6ad858a`.
+
+The installed custom harness matrix `harness-matrix-1797122936-336db2db` passed
+Codex at 1.2 seconds, Claude at 4.5 seconds, Grok at 2.9 seconds, OpenCode at
+2.1 seconds, and Antigravity at 1.9 seconds; Cursor remains blocked on its
+native login requirement. The installed pending-setup probe created a
+single-repository task folder whose trusted setup failed once, found exactly
+one pending marker, ran `baton exec` against a fake Codex harness, saw the
+setup retry write its file, and saw the marker cleared after the completed
+retry. The installed 70-column slash sweep `slash-sweep-1797122801-50559`
+passed all 67 commands with zero missing and zero forbidden. The sub-minute CI
+target remains open; `Test (lib-1)` was the longest job on the release PRs at
+about 1 minute 8 seconds.
+
 ## 2026-12-12 v0.4.249 recognizes an Antigravity rebuild failure
 
 Release `v0.4.249`, tag `30c0bfd55a5969952fbeb90b6479022fd190fd10`, run

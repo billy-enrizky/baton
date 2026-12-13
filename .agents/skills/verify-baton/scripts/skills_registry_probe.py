@@ -21,11 +21,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tui_probe import pump, reap, set_size, wait_for  # noqa: E402
+from tui_probe import Screen, pump, reap, set_size, wait_for  # noqa: E402
 
 
-def archive() -> bytes:
-    body = b"# Deploy\n\nShip the project.\n"
+def archive(body: bytes = b"# Deploy\n\nShip the project.\n") -> bytes:
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         info = tarfile.TarInfo("deploy/SKILL.md")
@@ -135,6 +134,53 @@ def main() -> int:
             repeat.returncode == 0 and json.loads(repeat.stdout)["already_installed"] is True
         )
 
+        updated_body = b"# Deploy v2\n\nShip the project twice.\n"
+        updated_payload = archive(updated_body)
+        updated_digest = hashlib.sha256(updated_payload).hexdigest()
+        updated_index = {
+            "skills": [
+                {
+                    "name": "deploy",
+                    "version": "2.0.0",
+                    "description": "Ship the project",
+                    "archive": f"{base}/deploy.tgz",
+                    "sha256": updated_digest,
+                }
+            ]
+        }
+        Handler.archive_bytes = updated_payload
+        Handler.index = json.dumps(updated_index).encode()
+        update = subprocess.run(
+            [
+                str(binary),
+                "skills",
+                "install",
+                "deploy",
+                "--harness",
+                "codex",
+                "--project",
+                "--update",
+                "--json",
+            ],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        checks["update exit"] = update.returncode == 0
+        checks["update rewrote the file"] = destination.read_text() == updated_body.decode()
+        checks["update reports updated"] = json.loads(update.stdout)["updated"] is True
+        update_without_project = subprocess.run(
+            [str(binary), "skills", "install", "deploy", "--update"],
+            cwd=project,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        checks["update requires project"] = update_without_project.returncode != 0
+
         global_install = subprocess.run(
             [str(binary), "skills", "install", "deploy", "--harness", "claude", "--json"],
             cwd=project,
@@ -168,7 +214,8 @@ def main() -> int:
         if not args.skip_tui:
             # TUI leg: /skills opens, s browses the registry, a filter narrows it,
             # and Enter installs the row into the project root.
-            Handler.index = json.dumps(index).encode()
+            Handler.index = json.dumps(updated_index).encode()
+            Handler.archive_bytes = updated_payload
             shutil.rmtree(project / ".codex" / "skills" / "deploy", ignore_errors=True)
             pid, master = pty.fork()
             if pid == 0:
@@ -190,14 +237,26 @@ def main() -> int:
                 os.write(master, b"deploy")
                 pump(master, 1.0, transcript)
                 text = bytes(transcript).decode("utf-8", "replace")
-                checks["tui filter shows the row"] = "deploy 1.2.3" in text
+                checks["tui filter shows the row"] = "deploy 2.0.0" in text
                 os.write(master, b"\r")
                 checks["tui install notice"] = wait_for(
-                    master, "installed deploy 1.2.3", 25, transcript
+                    master, "installed deploy 2.0.0", 25, transcript
                 )
                 checks["tui installed file"] = any(
                     (project / harness / "skills" / "deploy" / "SKILL.md").is_file()
                     for harness in (".codex", ".claude")
+                )
+                os.write(master, b"s")
+                checks["tui registry reopens"] = wait_for(
+                    master, "Skill Registry", 15, transcript
+                )
+                pump(master, 2.0, transcript)
+                os.write(master, b"u")
+                pump(master, 3.0, transcript)
+                screen = Screen(120, 34)
+                screen.feed(bytes(transcript).decode("utf-8", "replace"))
+                checks["tui update notice"] = any(
+                    "updated deploy 2.0.0" in line for line in screen.lines()
                 )
             finally:
                 try:

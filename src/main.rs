@@ -3320,10 +3320,14 @@ fn main_result(started: Instant) -> Result<()> {
                 url,
                 harness,
                 project,
+                update,
                 json,
             } => {
                 if !matches!(harness.as_str(), "claude" | "codex") {
                     anyhow::bail!("skill harness must be claude or codex");
+                }
+                if update && !project {
+                    anyhow::bail!("--update requires --project");
                 }
                 let Some(url) = url.or_else(skills_registry::default_url) else {
                     anyhow::bail!(
@@ -3342,6 +3346,7 @@ fn main_result(started: Instant) -> Result<()> {
                     skill,
                     &harness,
                     if project { Some(cwd.as_path()) } else { None },
+                    update,
                 )?;
                 if json {
                     println!(
@@ -3352,6 +3357,7 @@ fn main_result(started: Instant) -> Result<()> {
                             "version": outcome.version,
                             "path": outcome.path.display().to_string(),
                             "already_installed": outcome.already,
+                            "updated": outcome.updated,
                         }))?
                     );
                 } else {
@@ -3359,6 +3365,8 @@ fn main_result(started: Instant) -> Result<()> {
                         "{} {} {} into {}",
                         if outcome.already {
                             "already installed"
+                        } else if outcome.updated {
+                            "updated"
                         } else {
                             "installed"
                         },

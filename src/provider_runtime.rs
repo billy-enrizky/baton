@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::adapters::opencode::{OpenCodeAdapter, OpenCodeChild, OpenCodeSpawner};
+use crate::adapters::CompactSessionInput;
 use crate::adapters::{
     BatonAdapter, CodexAdapter, ForkSessionInput, RevertSessionInput, TransportHalves,
 };
@@ -416,6 +417,35 @@ pub async fn revert_codex_session(
                 rollout_path: session.rollout_path,
             },
             before_turn_id,
+            auth_env: provider_auth_env(&provider_config),
+        })
+        .await;
+    let _ = adapter.dispose().await;
+    result
+}
+
+/// Ask Codex to compact its own native thread. The provider response is a
+/// normal turn lifecycle with a context-compaction item; the adapter waits for
+/// that turn to complete.
+pub async fn compact_codex_session(
+    store: &BatonStore,
+    home: &Path,
+    source: &ThreadRow,
+    recorder: ProcessRecorder,
+) -> Result<bool> {
+    if source.current_provider != ProviderId::Codex {
+        anyhow::bail!("native compaction is implemented for codex only");
+    }
+    let session = store
+        .get_provider_session(&source.id, ProviderId::Codex)?
+        .ok_or_else(|| anyhow::anyhow!("source thread has no codex session"))?;
+    let provider_config = pinned_provider_config(store, home, source, ProviderId::Codex)?;
+    let adapter = build_codex_adapter_with_recorder(&PathBuf::from(&source.cwd), recorder);
+    let mut adapter = adapter.lock().await;
+    let result = adapter
+        .compact_session(CompactSessionInput {
+            thread_id: source.id.clone(),
+            native_session_id: session.native_session_id,
             auth_env: provider_auth_env(&provider_config),
         })
         .await;

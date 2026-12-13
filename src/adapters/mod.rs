@@ -239,6 +239,13 @@ pub struct RevertSessionInput {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompactSessionInput {
+    pub thread_id: String,
+    pub native_session_id: String,
+    pub auth_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ForkSessionInput {
     pub cwd: String,
     pub model: String,
@@ -719,6 +726,11 @@ pub trait BatonAdapter: Send {
     /// Provider-native conversation rollback. Returning false means the
     /// provider cannot revert its own history.
     async fn revert_session(&mut self, _input: RevertSessionInput) -> Result<bool> {
+        Ok(false)
+    }
+    /// Provider-native context compaction. Returning false means the provider
+    /// cannot compact its own history.
+    async fn compact_session(&mut self, _input: CompactSessionInput) -> Result<bool> {
         Ok(false)
     }
     /// Starts a runtime before the first turn. The default is a no-op for

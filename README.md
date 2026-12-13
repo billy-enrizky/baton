@@ -488,7 +488,7 @@ Type `/` to see commands. Typing a command followed by a space always answers: i
 | `/rewind` | Restore a turn and optionally the code; `--native` uses a Codex or OpenCode native rollback, and a rollback that cannot finish within 30 seconds fails with the reason (`BATON_NATIVE_REWIND_TIMEOUT_SECS` changes the deadline) |
 | `/retry` | Retry a failed or unverified turn on the same harness |
 | `/queue` | Inspect, send, edit, delete, reorder, or clear queued follow-ups |
-| `/compact` | Compact the conversation |
+| `/compact` | Compact the conversation; opens a picker for native Codex compaction or a local stored summary |
 
 ### 7.5 Orchestration
 

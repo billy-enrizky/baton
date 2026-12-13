@@ -4,6 +4,31 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.281 accepts the limits and usage picker choices as arguments
+
+Release `v0.4.281`, tag `b7b5564b543bfa7ea8b9fa7f581b1f9eecb4f8c1`, run
+[49142296940](https://github.com/billy-enrizky/baton/actions/runs/49142296940)
+completed in 8 minutes 27 seconds and is immutable. It carries PR 1554 and PR
+1555. `/limits <provider>` refreshes one harness directly and completes every
+provider; `/usage [this|all] [day|model|provider]` opens the matching report
+directly and completes the scope and grouping. PR 1557, which completes the
+`/projects` verbs and names the `/skills` registry key in its usage line, merged
+after the tag and ships next.
+
+Archive SHA-256 values: aarch64 macOS
+`272e1f598a34594148b013704e207edc5d55f30363ceba5fc4f59cf36d20cefb`, x86_64
+macOS `dedc7109da0e1a7df17ef83f7c0fc87484c2995b542ef4120c84050f68b70779`,
+aarch64 Linux `6b6f451b277a6d2ac19d65061d557c0958a188e6acdf79c7a3d7b8e9a3752f9c`,
+x86_64 Linux `0c29611011e42051ea8c108d6c24eb56b04ba6f2f8894b98fc43e2c3265954bb`,
+x86_64 Windows
+`2737dd2311e1034f743be3817f330c93ed168adfb2ae0aebf641a2c28cb2e38e`.
+Installed binary SHA-256 is
+`62af652cb56017811809e27385c1330223f94e3eff4f274f609b05d9f745acf5`. Curl and
+Homebrew both report 0.4.281 at `b7b5564b` with the same digest, `brew test
+baton` passed, and the tap is at `82bd466`. The installed TUI passed
+`/limits claude` at `verify-baton-1797184431-12359` and
+`/usage all model` at `verify-baton-1797184443-12518`.
+
 ## 2026-12-13 v0.4.280 updates a project skill from the registry
 
 Release `v0.4.280`, tag `a2467b5cfa01ce8db4dd33be6713dc9fd55833e3`, run

@@ -595,6 +595,11 @@ pub enum Commands {
     Login { provider: String },
     /// Sign out of a provider
     Logout { provider: String },
+    /// Search or install versioned skills from a remote registry
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCommand,
+    },
     /// Inspect where each provider's API key comes from, without printing it
     Secret {
         #[command(subcommand)]
@@ -1103,6 +1108,36 @@ pub enum HostCommand {
 }
 
 #[derive(Subcommand, Clone)]
+pub enum SkillsCommand {
+    /// Search the registry index
+    Search {
+        query: Vec<String>,
+        /// Registry index URL; defaults to BATON_SKILLS_REGISTRY_URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Emit a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install one registry skill into a project or global harness root
+    Install {
+        name: String,
+        /// Registry index URL; defaults to BATON_SKILLS_REGISTRY_URL
+        #[arg(long)]
+        url: Option<String>,
+        /// Harness root: claude or codex
+        #[arg(long, default_value = "codex")]
+        harness: String,
+        /// Install into the current project instead of the global root
+        #[arg(long)]
+        project: bool,
+        /// Emit a JSON object
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Clone)]
 pub enum SecretCommand {
     /// Report each provider's credential source and presence
     Check {
@@ -1151,6 +1186,38 @@ pub enum MemoriesCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skills_commands_parse_search_and_install() {
+        let parsed = Cli::try_parse_from(["baton", "skills", "search", "deploy"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Skills {
+                command: SkillsCommand::Search { query, .. }
+            }) if query == vec!["deploy"]
+        ));
+        let parsed = Cli::try_parse_from([
+            "baton",
+            "skills",
+            "install",
+            "deploy",
+            "--harness",
+            "codex",
+            "--project",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Skills {
+                command: SkillsCommand::Install {
+                    name,
+                    harness,
+                    project: true,
+                    ..
+                }
+            }) if name == "deploy" && harness == "codex"
+        ));
+    }
 
     #[test]
     fn secret_commands_parse_set_remove_and_list() {

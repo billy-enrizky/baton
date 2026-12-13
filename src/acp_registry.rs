@@ -1073,7 +1073,10 @@ mod tests {
                 let read = stream.read(&mut request).unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]).to_ascii_lowercase();
                 let authorized = required.is_none_or(|token| {
-                    request.contains(&format!("authorization: bearer {}", token.to_ascii_lowercase()))
+                    request.contains(&format!(
+                        "authorization: bearer {}",
+                        token.to_ascii_lowercase()
+                    ))
                 });
                 let (status, body) = if authorized {
                     ("200 OK", FIXTURE)

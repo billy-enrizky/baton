@@ -4,6 +4,36 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.270 writes auto-memory settings for Claude and Codex
+
+Release `v0.4.270`, tag `5647d3af30588bcdc52b4f67ff196fdbe7e5f48b`, run
+[49109197078](https://github.com/billy-enrizky/baton/actions/runs/49109197078)
+completed in 8 minutes 43 seconds and is immutable. It carries PR 1516. The
+`/memory` auto-memory toggle now validates the Claude settings JSON and the
+Codex `config.toml` before writing either file, then writes Claude
+`autoMemoryEnabled` and Codex `[memories] generate_memories` and
+`use_memories` in one action. Unknown keys survive in both files, and a
+malformed file on either side stops the toggle before the other file changes.
+The picker notice names both paths.
+
+Archive SHA-256 values: aarch64 macOS
+`e0c175662dde93523166e82baef7b41647e087a757f72efc2c2fc33c36185ff0`, x86_64
+macOS `5da9343e2b8522c75691dddd2ad4f326a89142ac8e528b972c5ff1460a30b65d`,
+aarch64 Linux `329b7c77c73c0b6a246ff6f8fa8331513760bb3e0154aaa0acaacd536d723fbe`,
+x86_64 Linux `7b0a417f6dc5d0ba667cd49c7cbc99239a8f20b6346d43b5720f4600d456d093`,
+x86_64 Windows
+`b677b082b55a4534bd0722f1bf53816456df3b96b92cfe590c76bc7597bc81fa`.
+Installed binary SHA-256 is
+`7013caa3828b1b425a3aff446f3ad313582c1e5b91a4b1f2a9450fda437613b8`. Curl and
+Homebrew both report 0.4.270 at `5647d3af` with the same digest, `brew test
+baton` passed, and the tap is at `3e64c27`.
+
+The installed auto-memory probe passed all eight checks at
+`auto-memory-probe-1797165298`: the picker, the toggle notice, the Claude key,
+the Codex keys, and the preserved unknown keys in both files. The feature PR
+CI passed all four lib shards, both integration shards, Check, Build, Selection
+guard, and Verify. Format debt is 487 and clippy debt is 56.
+
 ## 2026-12-13 Performance budgets run on every push to main
 
 The `Performance` workflow now triggers on every push to `main` as well as its

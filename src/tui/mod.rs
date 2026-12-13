@@ -8766,6 +8766,51 @@ fn rate_limit_guidance(provider: ProviderId) -> Option<&'static str> {
     }
 }
 
+/// The soonest future reset across every cached provider snapshot, so the
+/// report answers "when does capacity come back?" without reading each row.
+fn earliest_rate_limit_reset(
+    state: &TuiState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(ProviderId, String, i64)> {
+    let mut earliest: Option<(ProviderId, String, i64)> = None;
+    for provider in PROVIDERS {
+        let Some(info) = state.rate_limits.get(&provider) else {
+            continue;
+        };
+        let mut windows: Vec<(String, Option<i64>)> = Vec::new();
+        if let Some(window) = info.primary.as_ref() {
+            windows.push((
+                rate_limit_length(window.window_duration_mins),
+                window.resets_at,
+            ));
+        }
+        if let Some(window) = info.secondary.as_ref() {
+            windows.push((
+                rate_limit_length(window.window_duration_mins),
+                window.resets_at,
+            ));
+        }
+        for window in &info.windows {
+            windows.push((window.label.clone(), window.resets_at));
+        }
+        for (label, resets_at) in windows {
+            let Some(resets_at) = resets_at else {
+                continue;
+            };
+            if resets_at <= now.timestamp() {
+                continue;
+            }
+            if earliest
+                .as_ref()
+                .is_none_or(|(_, _, current)| resets_at < *current)
+            {
+                earliest = Some((provider, label, resets_at));
+            }
+        }
+    }
+    earliest
+}
+
 fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     let now = chrono::Utc::now();
     let mut ordered = vec![state.thread.current_provider];
@@ -8852,6 +8897,12 @@ fn rate_limit_lines(state: &TuiState) -> Vec<String> {
     }
     if !seen {
         lines.insert(0, "no rate-limit data yet".into());
+    }
+    if let Some((provider, label, resets_at)) = earliest_rate_limit_reset(state, now) {
+        lines.push(format!(
+            "next reset | {provider} {label}{}",
+            rate_limit_reset(Some(resets_at), now)
+        ));
     }
     if let Some(provider) = state.limits_refreshing {
         lines.push(format!("refreshing rate limits from {provider}"));
@@ -57132,6 +57183,53 @@ exit 1
         );
         handle_command(&mut state, &store, &engine_command_sender, "/limits extra");
         assert_eq!(state.notice.as_deref(), Some("use /limits"));
+    }
+
+    fn snapshot_with_reset(resets_at: i64) -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: Some("probe".into()),
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent: 10,
+                window_duration_mins: Some(300),
+                resets_at: Some(resets_at),
+            }),
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[test]
+    fn limits_show_the_soonest_future_reset_across_harnesses() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let now = chrono::Utc::now().timestamp();
+        state
+            .rate_limits
+            .insert(ProviderId::Claude, snapshot_with_reset(now + 7_200));
+        state
+            .rate_limits
+            .insert(ProviderId::Codex, snapshot_with_reset(now + 3_600));
+        let text = rate_limit_lines(&state).join("\n");
+        assert!(text.contains("next reset | codex 5h"), "{text}");
+    }
+
+    #[test]
+    fn limits_do_not_roll_up_a_past_reset() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let now = chrono::Utc::now().timestamp();
+        state
+            .rate_limits
+            .insert(ProviderId::Claude, snapshot_with_reset(now - 60));
+        let text = rate_limit_lines(&state).join("\n");
+        assert!(!text.contains("next reset |"), "{text}");
     }
 
     #[test]

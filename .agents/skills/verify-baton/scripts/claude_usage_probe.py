@@ -192,6 +192,7 @@ def main() -> int:
         checks.append(("five hour label", "primary | 5h window | 42% used" in rendered))
         checks.append(("seven day label", "secondary | 168h window | 17% used" in rendered))
         checks.append(("reset countdown", "(in " in rendered and "resets " in rendered))
+        checks.append(("reset roll-up", "next reset | claude 5h" in rendered))
         request = Handler.requests[0] if Handler.requests else {}
         (evidence / "request.json").write_text(json.dumps(Handler.requests, indent=2) + "\n")
         checks.append(("bearer token", request.get("authorization") == "Bearer probe-token"))

@@ -4,6 +4,45 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.254 fails a silent OpenCode turn
+
+Release `v0.4.254`, tag `d21648a4bbb4a1aed91ea6ab970d0ed82f8f0153`, run
+[49060984086](https://github.com/billy-enrizky/baton/actions/runs/49060984086)
+completed in 8 minutes 27 seconds and is immutable. It carries PR 1446 through
+PR 1451. An OpenCode turn whose prompt was admitted but whose event stream
+stayed silent held the TUI spinner forever, as seen with a missing local
+subscription login. The turn loop now applies a 120 second inactivity timeout,
+posts OpenCode's session interrupt endpoint with a 5 second cap, and fails with
+`opencode produced no events for 120 seconds; the turn was stopped`.
+`BATON_OPENCODE_IDLE_SECS` changes the window, and a V1 prompt submission error
+now fails the turn. The release also passes internal planner, worker, and
+reviewer prompts after `--` and fixes three verification probes: the memory
+locked-detail row, the cancelled tool row separator, and the transient
+auto-continue notice.
+
+Archive SHA-256 values: aarch64 macOS
+`356c854113c2387f8c754a8b073c8bd6ee6c6b406f257a3583caeccd36a87588`, x86_64
+macOS `212cf0ba8d69f130c4cd680210b668a1bf2fb90f03e3833d758a71ecbe9d10a9`,
+aarch64 Linux `ec3c99795f9cc87f913b89d91722ae06806c09e32bf5b6d877875c69c5d0bbb2`,
+x86_64 Linux `4cf048e3c1da74925af52043309b3d4aca7cb1d0043d08303173fcd749c90604`,
+x86_64 Windows
+`4a2ee56c1830935b85e86b62e5a66841d56ddd805334143ca087073fb8613ef3`.
+Installed binary SHA-256 is
+`7936f3c884df1a5a4205161d61d45c521b75666edbea6d74fe30984122e60c60`. Curl and
+Homebrew both report 0.4.254 at `d21648a4`, `brew test baton` passed, and the
+tap is at `50c171b`.
+
+The installed OpenCode no-event turn with `BATON_OPENCODE_IDLE_SECS=2` exited 1
+in 3.6 seconds with phase `failed` and the stopped-turn error; the same turn
+hung past 60 seconds before the release. The installed API harness matrix
+`harness-matrix-1797132667-93ead561` passed Codex at 1.2 seconds, Claude at 4.0
+seconds, Grok at 4.1 seconds, OpenCode at 2.4 seconds, and Antigravity at 2.0
+seconds, so a working OpenCode turn is unaffected by the timeout; Cursor
+remains blocked on its native login requirement. The installed
+`cancelled_tool_probe`, `memory_policy_probe`, and
+`auto_continuation_probe` all passed. The sub-minute CI target remains open;
+the longest release PR job was about 1 minute 3 seconds.
+
 ## 2026-12-12 v0.4.253 fixes the background worktree picker
 
 Release `v0.4.253`, tag `1f46513df54c5d7b326ce08fb13fd539d880f574`, run

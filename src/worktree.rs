@@ -665,7 +665,34 @@ fn git_optional(cwd: &Path, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Reads the worktree's own `.git` marker before asking Git. A main checkout
+/// has a `.git` directory, and a linked worktree has a `gitdir:` file whose
+/// path is `<common>/worktrees/<name>`. A nested directory or an unusual
+/// layout returns None and falls back to the two `rev-parse` calls.
+fn repo_root_from_dot_git(path: &Path) -> Option<PathBuf> {
+    let marker = path.join(".git");
+    if marker.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let content = std::fs::read_to_string(&marker).ok()?;
+    let git_dir = content.strip_prefix("gitdir: ")?.trim();
+    let git_dir = Path::new(git_dir);
+    let git_dir = if git_dir.is_absolute() {
+        git_dir.to_path_buf()
+    } else {
+        path.join(git_dir)
+    };
+    let worktrees = git_dir.parent()?;
+    if worktrees.file_name().and_then(|name| name.to_str()) != Some("worktrees") {
+        return None;
+    }
+    worktrees.parent()?.parent().map(Path::to_path_buf)
+}
+
 fn repo_root_of_worktree(path: &Path) -> Option<PathBuf> {
+    if let Some(root) = repo_root_from_dot_git(path) {
+        return Some(root);
+    }
     let common = git_optional(
         path,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -693,12 +720,43 @@ fn task_folder_projects(record: &TaskFolderRecord) -> Vec<String> {
     projects
 }
 
+fn worktree_status(path: &Path) -> Option<(Option<String>, Option<String>, bool)> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v2", "--branch"])
+        .current_dir(path)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut branch = None;
+    let mut head = None;
+    let mut dirty = false;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("# branch.oid ") {
+            if value != "(initial)" {
+                head = Some(value.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("# branch.head ") {
+            if value != "(detached)" {
+                branch = Some(value.to_string());
+            }
+        } else if !line.starts_with('#') {
+            dirty = true;
+        }
+    }
+    Some((branch, head, dirty))
+}
+
 pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
     let root = home.join("worktrees");
     if !root.is_dir() {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
+    let mut targets: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut identities: HashMap<PathBuf, String> = HashMap::new();
     for run in std::fs::read_dir(&root)? {
         let run = run?;
         if !run.file_type()?.is_dir() {
@@ -750,16 +808,16 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
                 None => {}
             }
             let repo_root = repo_root_of_worktree(&path);
-            let branch = git_optional(&path, &["rev-parse", "--abbrev-ref", "HEAD"])
-                .filter(|branch| branch != "HEAD");
-            let head = git_optional(&path, &["rev-parse", "HEAD"]);
-            let dirty = git_optional(&path, &["status", "--porcelain"])
-                .map(|status| !status.is_empty())
-                .unwrap_or(true);
-            let target = repo_root
-                .as_ref()
-                .and_then(|root| git_optional(root, &["branch", "--show-current"]))
-                .filter(|target| !target.is_empty());
+            let (branch, head, dirty) = worktree_status(&path).unwrap_or((None, None, true));
+            let target = repo_root.as_ref().and_then(|root| {
+                targets
+                    .entry(root.clone())
+                    .or_insert_with(|| {
+                        git_optional(root, &["branch", "--show-current"])
+                            .filter(|target| !target.is_empty())
+                    })
+                    .clone()
+            });
             let merged = match (&repo_root, &head, target.as_deref()) {
                 (Some(root), Some(head), Some(target)) => Command::new("git")
                     .args(["merge-base", "--is-ancestor", head, target])
@@ -777,10 +835,15 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             let projects = repo_root
                 .as_ref()
                 .map(|root| {
-                    project_identity_root(root)
-                        .unwrap_or_else(|| root.clone())
-                        .to_string_lossy()
-                        .to_string()
+                    identities
+                        .entry(root.clone())
+                        .or_insert_with(|| {
+                            project_identity_root(root)
+                                .unwrap_or_else(|| root.clone())
+                                .to_string_lossy()
+                                .to_string()
+                        })
+                        .clone()
                 })
                 .into_iter()
                 .collect();
@@ -3062,6 +3125,48 @@ mod tests {
         assert!(git(&wt.path, &["status", "--porcelain"]).unwrap().is_empty());
         remove(&wt).unwrap();
         assert!(root.path().join("node_modules").is_dir());
+    }
+
+    #[test]
+    fn repo_root_from_dot_git_reads_main_and_linked_worktrees() {
+        let root = repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo_root = repo_root(root.path()).unwrap();
+        assert_eq!(
+            repo_root_from_dot_git(root.path()).as_deref(),
+            Some(root.path())
+        );
+        let linked = create(home.path(), &repo_root, "run-root", "root task").unwrap();
+        assert_eq!(
+            repo_root_from_dot_git(&linked.path).as_deref(),
+            Some(repo_root.as_path())
+        );
+        let nested = linked.path.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        assert!(repo_root_from_dot_git(&nested).is_none());
+        remove(&linked).unwrap();
+    }
+
+    #[test]
+    fn worktree_status_reads_branch_head_and_dirt_in_one_pass() {
+        let root = repo();
+        let expected_branch = git(root.path(), &["branch", "--show-current"]).unwrap();
+        let expected_head = git(root.path(), &["rev-parse", "HEAD"]).unwrap();
+        let (branch, head, dirty) = worktree_status(root.path()).expect("clean status");
+        assert_eq!(branch.as_deref(), Some(expected_branch.as_str()));
+        assert_eq!(head.as_deref(), Some(expected_head.as_str()));
+        assert!(!dirty);
+
+        std::fs::write(root.path().join("dirty.txt"), "x\n").unwrap();
+        let (_, _, dirty) = worktree_status(root.path()).expect("dirty status");
+        assert!(dirty);
+        std::fs::remove_file(root.path().join("dirty.txt")).unwrap();
+
+        git(root.path(), &["checkout", "-q", "--detach"]).unwrap();
+        let (branch, head, dirty) = worktree_status(root.path()).expect("detached status");
+        assert!(branch.is_none(), "{branch:?}");
+        assert!(head.is_some());
+        assert!(!dirty);
     }
 
     #[test]

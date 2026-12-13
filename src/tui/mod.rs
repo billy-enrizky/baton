@@ -851,6 +851,13 @@ enum FilesPickerEvent {
     },
 }
 
+enum WorktreePickerEvent {
+    Loaded {
+        request: u64,
+        result: Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>), String>,
+    },
+}
+
 struct SessionsPickerEvent {
     provider: Option<ProviderId>,
     result: Result<Vec<crate::scanner::DiscoveredSession>, String>,
@@ -1352,6 +1359,8 @@ enum Overlay {
         selected: usize,
         entries: Vec<crate::worktree::ManagedWorktree>,
         shipped: Vec<String>,
+        loading: bool,
+        request: u64,
     },
     WorktreeRename {
         folder: std::path::PathBuf,
@@ -2490,6 +2499,9 @@ pub struct TuiState {
     files_picker_sender: std::sync::mpsc::Sender<FilesPickerEvent>,
     files_picker_receiver: std::sync::mpsc::Receiver<FilesPickerEvent>,
     files_picker_request: u64,
+    worktree_picker_sender: std::sync::mpsc::Sender<WorktreePickerEvent>,
+    worktree_picker_receiver: std::sync::mpsc::Receiver<WorktreePickerEvent>,
+    worktree_picker_request: u64,
     sessions_picker_sender: std::sync::mpsc::Sender<SessionsPickerEvent>,
     sessions_picker_receiver: std::sync::mpsc::Receiver<SessionsPickerEvent>,
     files_picker_include_ignored: bool,
@@ -2616,6 +2628,7 @@ pub fn run_tui(
     let (orchestration_sender, orchestration_receiver) = std::sync::mpsc::channel();
     let (native_rewind_sender, native_rewind_receiver) = std::sync::mpsc::channel();
     let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+    let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
     let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
     let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
     let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -2789,6 +2802,9 @@ pub fn run_tui(
         files_picker_sender,
         files_picker_receiver,
         files_picker_request: 0,
+        worktree_picker_sender,
+        worktree_picker_receiver,
+        worktree_picker_request: 0,
         sessions_picker_sender,
         sessions_picker_receiver,
         files_picker_include_ignored: false,
@@ -3014,6 +3030,10 @@ pub fn run_tui(
         }
         for event in files_events {
             apply_files_picker_event(&mut state, event);
+        }
+        while let Ok(event) = state.worktree_picker_receiver.try_recv() {
+            apply_worktree_picker_event(&mut state, event);
+            redraw = true;
         }
         while let Ok(event) = state.sessions_picker_receiver.try_recv() {
             apply_sessions_picker_event(&mut state, event);
@@ -11193,7 +11213,15 @@ fn handle_key(
             mut selected,
             mut entries,
             mut shipped,
+            loading,
+            request,
         } => {
+            if loading {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                    state.overlay = Overlay::None;
+                }
+                return;
+            }
             let mut keep = true;
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => keep = false,
@@ -11327,6 +11355,8 @@ fn handle_key(
                     selected,
                     entries,
                     shipped,
+                    loading: false,
+                    request,
                 };
             }
         }
@@ -20490,6 +20520,8 @@ fn reopen_worktree_picker(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) 
                 selected: 0,
                 entries,
                 shipped,
+                loading: false,
+                request: state.worktree_picker_request,
             };
         }
         Err(error) => {
@@ -20569,6 +20601,7 @@ fn apply_worktree_cleanup_event(
         selected,
         entries: current,
         shipped: current_shipped,
+        ..
     } = &mut state.overlay
     {
         *selected = (*selected).min(entries.len().saturating_sub(1));
@@ -20577,17 +20610,19 @@ fn apply_worktree_cleanup_event(
     }
 }
 
-fn load_worktree_picker(
-    state: &TuiState,
+fn list_worktree_picker_entries(
+    home: &std::path::Path,
     store: &Arc<Mutex<BatonStore>>,
+    project: Option<&str>,
+    project_only: bool,
 ) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
-    let mut entries = crate::worktree::list_managed(&state.home)?;
+    let mut entries = crate::worktree::list_managed(home)?;
     entries.sort_by(|left, right| left.path.cmp(&right.path));
-    if let Some(project) = worktree_project_scope(state) {
-        if state.worktree_project_only {
-            entries.retain(|entry| entry.projects.iter().any(|root| root == &project));
+    if let Some(project) = project {
+        if project_only {
+            entries.retain(|entry| entry.projects.iter().any(|root| root == project));
         } else {
-            entries.sort_by_key(|entry| !entry.projects.iter().any(|root| root == &project));
+            entries.sort_by_key(|entry| !entry.projects.iter().any(|root| root == project));
         }
     }
     let shipped = store
@@ -20596,6 +20631,76 @@ fn load_worktree_picker(
         .shipped_worktree_branches()
         .unwrap_or_default();
     Ok((entries, shipped))
+}
+
+fn load_worktree_picker(
+    state: &TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+) -> anyhow::Result<(Vec<crate::worktree::ManagedWorktree>, Vec<String>)> {
+    list_worktree_picker_entries(
+        &state.home,
+        store,
+        worktree_project_scope(state).as_deref(),
+        state.worktree_project_only,
+    )
+}
+
+fn open_worktree_picker_async(state: &mut TuiState) {
+    state.worktree_picker_request = state.worktree_picker_request.wrapping_add(1);
+    let request = state.worktree_picker_request;
+    state.overlay = Overlay::WorktreePicker {
+        selected: 0,
+        entries: Vec::new(),
+        shipped: Vec::new(),
+        loading: true,
+        request,
+    };
+    let home = state.home.clone();
+    let store = Arc::clone(&state.store);
+    let project = worktree_project_scope(state);
+    let project_only = state.worktree_project_only;
+    let sender = state.worktree_picker_sender.clone();
+    std::thread::spawn(move || {
+        let result = list_worktree_picker_entries(&home, &store, project.as_deref(), project_only)
+            .map_err(|error| error.to_string());
+        let _ = sender.send(WorktreePickerEvent::Loaded { request, result });
+    });
+}
+
+fn apply_worktree_picker_event(state: &mut TuiState, event: WorktreePickerEvent) {
+    let WorktreePickerEvent::Loaded { request, result } = event;
+    let waiting = matches!(
+        &state.overlay,
+        Overlay::WorktreePicker {
+            loading: true,
+            request: current,
+            ..
+        } if *current == request
+    );
+    if !waiting {
+        return;
+    }
+    match result {
+        Ok((entries, shipped)) => {
+            if let Overlay::WorktreePicker {
+                selected,
+                entries: current,
+                shipped: current_shipped,
+                loading,
+                ..
+            } = &mut state.overlay
+            {
+                *selected = 0;
+                *current = entries;
+                *current_shipped = shipped;
+                *loading = false;
+            }
+        }
+        Err(error) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!("cannot list worktrees: {error}"));
+        }
+    }
 }
 
 /// Starts an unsaved draft thread in `cwd`. The draft becomes durable on the
@@ -22373,18 +22478,7 @@ fn handle_command(
                 state.notice = Some("use /worktrees with no arguments".into());
                 return;
             }
-            let (entries, shipped) = match load_worktree_picker(state, store) {
-                Ok(loaded) => loaded,
-                Err(error) => {
-                    state.notice = Some(format!("cannot list worktrees: {error}"));
-                    return;
-                }
-            };
-            state.overlay = Overlay::WorktreePicker {
-                selected: 0,
-                entries,
-                shipped,
-            };
+            open_worktree_picker_async(state);
         }
         "/fork" => {
             let exists = match store.lock().unwrap().get_thread(&state.thread.id) {
@@ -24635,7 +24729,15 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::Help { .. } => HELP_VIEW_ROWS + 3,
             Overlay::UsagePicker { .. } => USAGE_CHOICES.len() + 4,
             Overlay::UsageReport { lines, .. } => lines.len().min(12) + 3,
-            Overlay::WorktreePicker { entries, .. } => entries.len().min(9) + 7,
+            Overlay::WorktreePicker {
+                entries, loading, ..
+            } => {
+                if *loading {
+                    8
+                } else {
+                    entries.len().min(9) + 7
+                }
+            }
             Overlay::WorktreeRename { .. } => 6,
             Overlay::PlanView { .. } => current_plan(state)
                 .map(|plan| plan_preview_rows(plan) + 4 + usize::from(plan.explanation.is_some()))
@@ -25462,6 +25564,8 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 selected,
                 entries,
                 shipped,
+                loading,
+                ..
             } => draw_worktree_picker(
                 frame,
                 chunks[2],
@@ -25470,6 +25574,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 *selected,
                 worktree_project_scope(state).as_deref(),
                 state.worktree_project_only,
+                *loading,
             ),
             Overlay::PlanView { scroll } => draw_plan_view(frame, chunks[2], state, *scroll),
             Overlay::ChangesView { scroll, turn } => {
@@ -32538,6 +32643,7 @@ fn draw_worktree_picker(
     selected: usize,
     project: Option<&str>,
     project_only: bool,
+    loading: bool,
 ) {
     let width = area.width.saturating_sub(2) as usize;
     let scope = match (project, project_only) {
@@ -32551,16 +32657,19 @@ fn draw_worktree_picker(
         (Some(_), false) => "all projects | p project".to_string(),
         (None, _) => "all projects".to_string(),
     };
+    let count = if loading {
+        "loading".to_string()
+    } else {
+        entries.len().to_string()
+    };
     let header_rows = fit_header_rows(
         &format!(
-            "worktrees | {} | {scope} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close",
-            entries.len()
+            "worktrees | {count} | {scope} | ↑↓ select | enter new thread | s switch | n rename | r restore | c clean | esc close"
         ),
         &format!(
-            "worktrees | {} | {scope} | ↑↓ | enter | s switch | n rename | r restore | c clean | esc",
-            entries.len()
+            "worktrees | {count} | {scope} | ↑↓ | enter | s switch | n rename | r restore | c clean | esc"
         ),
-        &format!("worktrees | {} | {scope} | ↑↓ | enter | esc", entries.len()),
+        &format!("worktrees | {count} | {scope} | ↑↓ | enter | esc"),
         "s switch | n rename | r restore | c clean",
         width,
     );
@@ -32568,7 +32677,12 @@ fn draw_worktree_picker(
         .into_iter()
         .map(|row| Line::styled(row, Style::default().fg(COLORS.muted)))
         .collect();
-    if entries.is_empty() {
+    if loading {
+        lines.push(Line::styled(
+            "loading worktrees...",
+            Style::default().fg(COLORS.text),
+        ));
+    } else if entries.is_empty() {
         lines.push(Line::styled(
             if project.is_some() && project_only {
                 "no managed worktrees for this project"
@@ -38775,6 +38889,24 @@ mod tests {
         });
     }
 
+    fn finish_worktree_picker_load(state: &mut TuiState) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            while let Ok(event) = state.worktree_picker_receiver.try_recv() {
+                apply_worktree_picker_event(state, event);
+            }
+            let loading = matches!(state.overlay, Overlay::WorktreePicker { loading: true, .. });
+            if !loading {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worktree load timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     fn test_state(
         home: &std::path::Path,
         store: &Arc<Mutex<BatonStore>>,
@@ -38798,6 +38930,7 @@ mod tests {
             .list_queued_messages(&thread.id)
             .unwrap_or_default();
         let (files_picker_sender, files_picker_receiver) = std::sync::mpsc::channel();
+        let (worktree_picker_sender, worktree_picker_receiver) = std::sync::mpsc::channel();
         let (sessions_picker_sender, sessions_picker_receiver) = std::sync::mpsc::channel();
         let (registry_picker_sender, registry_picker_receiver) = std::sync::mpsc::channel();
         let (file_ref_sender, file_ref_receiver) = std::sync::mpsc::channel();
@@ -38972,6 +39105,9 @@ mod tests {
             files_picker_sender,
             files_picker_receiver,
             files_picker_request: 0,
+            worktree_picker_sender,
+            worktree_picker_receiver,
+            worktree_picker_request: 0,
             sessions_picker_sender,
             sessions_picker_receiver,
             files_picker_include_ignored: false,
@@ -52776,6 +52912,101 @@ exit 1
     }
 
     #[test]
+    fn worktrees_command_opens_a_loading_picker_before_the_scan_finishes() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        assert!(matches!(
+            &state.overlay,
+            Overlay::WorktreePicker {
+                loading: true,
+                entries,
+                ..
+            } if entries.is_empty()
+        ));
+        finish_worktree_picker_load(&mut state);
+        assert!(matches!(
+            &state.overlay,
+            Overlay::WorktreePicker {
+                loading: false,
+                entries,
+                shipped,
+                ..
+            } if entries.is_empty() && shipped.is_empty()
+        ));
+    }
+
+    #[test]
+    fn a_stale_worktree_load_does_not_replace_a_newer_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        let first = match &state.overlay {
+            Overlay::WorktreePicker { request, .. } => *request,
+            _ => panic!("expected the worktree picker"),
+        };
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        let second = match &state.overlay {
+            Overlay::WorktreePicker { request, .. } => *request,
+            _ => panic!("expected the worktree picker"),
+        };
+        assert_ne!(first, second);
+        apply_worktree_picker_event(
+            &mut state,
+            WorktreePickerEvent::Loaded {
+                request: first,
+                result: Ok((Vec::new(), Vec::new())),
+            },
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::WorktreePicker {
+                loading: true,
+                request,
+                ..
+            } if *request == second
+        ));
+        apply_worktree_picker_event(
+            &mut state,
+            WorktreePickerEvent::Loaded {
+                request: second,
+                result: Ok((Vec::new(), Vec::new())),
+            },
+        );
+        assert!(matches!(
+            &state.overlay,
+            Overlay::WorktreePicker { loading: false, .. }
+        ));
+    }
+
+    #[test]
+    fn escape_closes_a_loading_worktree_picker_and_drops_its_event() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &sender, "/worktrees");
+        let request = match &state.overlay {
+            Overlay::WorktreePicker { request, .. } => *request,
+            _ => panic!("expected the worktree picker"),
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        apply_worktree_picker_event(
+            &mut state,
+            WorktreePickerEvent::Loaded {
+                request,
+                result: Ok((Vec::new(), Vec::new())),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
     fn worktrees_command_opens_the_managed_picker() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -52783,11 +53014,13 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
 
         let Overlay::WorktreePicker {
             selected,
             entries,
             shipped,
+            ..
         } = &state.overlay
         else {
             panic!("expected the worktree picker");
@@ -52846,6 +53079,7 @@ exit 1
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
             panic!("expected the worktree picker");
         };
@@ -52931,6 +53165,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -52964,6 +53199,7 @@ exit 1
         let mut state = test_state(home.path(), &store, Vec::new());
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53024,6 +53260,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
 
         let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
             panic!("expected the worktree picker");
@@ -53048,6 +53285,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53082,6 +53320,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53109,6 +53348,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
 
         assert!(
@@ -53164,6 +53404,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53207,6 +53448,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53251,6 +53493,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         let Overlay::WorktreePicker { entries, .. } = &state.overlay else {
             panic!("expected the worktree picker");
         };
@@ -53312,6 +53555,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53365,6 +53609,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53389,6 +53634,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,
@@ -53414,6 +53660,7 @@ exit 1
         let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         handle_command(&mut state, &store, &engine_command_sender, "/worktrees");
+        finish_worktree_picker_load(&mut state);
         handle_key(
             &mut state,
             &store,

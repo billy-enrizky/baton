@@ -1480,6 +1480,10 @@ enum Overlay {
         /// Project `.mcp.json` servers, shown read-only beside the global rows.
         project: Vec<String>,
     },
+    McpRemovePicker {
+        selected: usize,
+        rows: Vec<McpRemoveRow>,
+    },
     KeymapPicker {
         selected: usize,
         capturing: bool,
@@ -13171,13 +13175,46 @@ fn handle_key(
                     state.notice = Some(format!("MCP servers:\n{}", lines.join("\n")));
                 }
                 1 => {
+                    state.overlay = Overlay::None;
+                    state.set_input("/mcp add ".into());
                     state.notice = Some(
-                        "usage: /mcp add <name> <command> [args...] | /mcp add <name> --url <url> [--header Name=value]..."
+                        "type a name and a command, or a name and --url <url> [--header Name=value]"
                             .into(),
                     );
                 }
                 2 => {
-                    state.notice = Some("usage: /mcp remove <name> (typed command)".into());
+                    let registry = match sync::load_mcp_registry(&state.home) {
+                        Ok(registry) => registry,
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read MCP registry: {error}"));
+                            return;
+                        }
+                    };
+                    let mut rows: Vec<McpRemoveRow> = registry
+                        .servers
+                        .keys()
+                        .map(|name| McpRemoveRow {
+                            name: name.clone(),
+                            project: false,
+                        })
+                        .collect();
+                    match sync::load_project_mcp_servers(std::path::Path::new(&state.thread.cwd)) {
+                        Ok(servers) => rows.extend(servers.keys().map(|name| McpRemoveRow {
+                            name: name.clone(),
+                            project: true,
+                        })),
+                        Err(error) => {
+                            state.notice = Some(format!("cannot read project .mcp.json: {error}"));
+                        }
+                    }
+                    if rows.is_empty() {
+                        state.notice = Some(
+                            "no MCP servers to remove. Use /mcp add <name> <command> [args...]"
+                                .into(),
+                        );
+                    } else {
+                        state.overlay = Overlay::McpRemovePicker { selected: 0, rows };
+                    }
                 }
                 3 => {
                     let registry = match sync::load_mcp_registry(&state.home) {
@@ -13320,6 +13357,74 @@ fn handle_key(
                     servers,
                     project,
                 };
+            }
+        },
+        Overlay::McpRemovePicker {
+            mut selected,
+            mut rows,
+        } => match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Up => {
+                if !rows.is_empty() {
+                    selected = (selected + rows.len() - 1) % rows.len();
+                    state.overlay = Overlay::McpRemovePicker { selected, rows };
+                }
+            }
+            KeyCode::Down => {
+                if !rows.is_empty() {
+                    selected = (selected + 1) % rows.len();
+                    state.overlay = Overlay::McpRemovePicker { selected, rows };
+                }
+            }
+            KeyCode::Enter => {
+                let Some(row) = rows.get(selected).cloned() else {
+                    return;
+                };
+                let (removed, notice) = if row.project {
+                    match sync::remove_project_mcp_server(
+                        std::path::Path::new(&state.thread.cwd),
+                        &row.name,
+                    ) {
+                        Ok(path) => (
+                            true,
+                            format!(
+                                "removed project MCP server {} from {}",
+                                row.name,
+                                path.display()
+                            ),
+                        ),
+                        Err(error) => (false, format!("cannot remove project MCP server: {error}")),
+                    }
+                } else {
+                    match sync::load_mcp_registry(&state.home) {
+                        Ok(mut registry) => {
+                            if registry.servers.remove(&row.name).is_some() {
+                                match sync::save_mcp_registry(&state.home, &registry) {
+                                    Ok(()) => (true, format!("removed MCP server {}", row.name)),
+                                    Err(error) => (false, format!("cannot save: {error}")),
+                                }
+                            } else {
+                                (true, format!("no MCP server named {}", row.name))
+                            }
+                        }
+                        Err(error) => (false, format!("cannot read MCP registry: {error}")),
+                    }
+                };
+                state.notice = Some(notice);
+                if removed {
+                    rows.remove(selected);
+                    if selected >= rows.len() && selected > 0 {
+                        selected -= 1;
+                    }
+                }
+                state.overlay = if rows.is_empty() {
+                    Overlay::None
+                } else {
+                    Overlay::McpRemovePicker { selected, rows }
+                };
+            }
+            _ => {
+                state.overlay = Overlay::McpRemovePicker { selected, rows };
             }
         },
         Overlay::KeymapPicker {
@@ -25211,6 +25316,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::McpTogglePicker {
                 servers, project, ..
             } => (servers.len() + project.len()).min(8) + 4,
+            Overlay::McpRemovePicker { rows, .. } => rows.len().min(8) + 4,
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
@@ -25513,6 +25619,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 servers,
                 project,
             } => draw_mcp_toggle_picker(frame, chunks[2], servers, project, *selected),
+            Overlay::McpRemovePicker { selected, rows } => {
+                draw_mcp_remove_picker(frame, chunks[2], rows, *selected)
+            }
             Overlay::KeymapPicker {
                 selected,
                 capturing,
@@ -27454,11 +27563,17 @@ const KEYMAP_ACTIONS: [(&str, &str); 7] = [
 
 const MCP_PICKER_ACTIONS: [&str; 5] = [
     "list servers",
-    "add server (typed)",
-    "remove server (typed)",
+    "add server",
+    "remove a server",
     "toggle a server",
     "sync to all harnesses",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpRemoveRow {
+    name: String,
+    project: bool,
+}
 
 fn handle_keymap_capture(
     state: &mut TuiState,
@@ -27652,6 +27767,59 @@ fn draw_mcp_toggle_picker(
                 "  {} | project .mcp.json",
                 crate::sanitize::sanitize_single_line(name)
             ),
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_mcp_remove_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    rows: &[McpRemoveRow],
+    selected: usize,
+) {
+    let count = rows.len();
+    let selected = selected.min(count.saturating_sub(1));
+    let header = if count == 0 {
+        "remove MCP server | esc close".to_string()
+    } else {
+        format!(
+            "remove MCP server | {}/{} | enter remove | esc close",
+            selected + 1,
+            count
+        )
+    };
+    let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let (start, visible) = picker_window(count, selected, (area.height as usize).saturating_sub(3));
+    for (index, row) in rows.iter().enumerate().skip(start).take(visible) {
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        let cursor = if index == selected { "❯" } else { " " };
+        let scope = if row.project {
+            "project .mcp.json"
+        } else {
+            "global"
+        };
+        lines.push(Line::styled(
+            format!(
+                "{cursor} {} | {scope}",
+                crate::sanitize::sanitize_single_line(&row.name)
+            ),
+            style,
+        ));
+    }
+    if count == 0 {
+        lines.push(Line::styled(
+            "no MCP servers to remove",
             Style::default().fg(COLORS.muted),
         ));
     }
@@ -42347,6 +42515,154 @@ mod tests {
             panic!("the picker stays open after a flip");
         };
         assert_eq!(servers[0], ("alpha".to_string(), false));
+    }
+
+    #[test]
+    fn mcp_add_action_prefills_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpPicker { selected: 1 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert_eq!(state.input, "/mcp add ");
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("type a name"));
+    }
+
+    #[test]
+    fn mcp_remove_picker_lists_global_and_project_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::sync::mcp_registry_path(home.path()),
+            r#"{"alpha":{"command":"npx"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"proj":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        state.overlay = Overlay::McpPicker { selected: 2 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let Overlay::McpRemovePicker { rows, .. } = &state.overlay else {
+            panic!("expected the remove picker");
+        };
+        assert_eq!(
+            rows,
+            &vec![
+                McpRemoveRow {
+                    name: "alpha".into(),
+                    project: false,
+                },
+                McpRemoveRow {
+                    name: "proj".into(),
+                    project: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_remove_picker_removes_the_selected_project_server() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(".mcp.json"),
+            r#"{"mcpServers":{"proj":{"command":"npx"},"other":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().display().to_string();
+        state.overlay = Overlay::McpRemovePicker {
+            selected: 0,
+            rows: vec![
+                McpRemoveRow {
+                    name: "proj".into(),
+                    project: true,
+                },
+                McpRemoveRow {
+                    name: "other".into(),
+                    project: true,
+                },
+            ],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(
+            notice.contains("removed project MCP server proj"),
+            "{notice}"
+        );
+        let value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(project.path().join(".mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(value["mcpServers"].get("proj").is_none());
+        assert!(value["mcpServers"].get("other").is_some());
+        let Overlay::McpRemovePicker { selected, rows } = &state.overlay else {
+            panic!("the picker stays open with the remaining row");
+        };
+        assert_eq!(*selected, 0);
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn mcp_remove_picker_removes_the_selected_global_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            crate::sync::mcp_registry_path(home.path()),
+            r#"{"alpha":{"command":"npx"},"beta":{"command":"npx"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpRemovePicker {
+            selected: 0,
+            rows: vec![
+                McpRemoveRow {
+                    name: "alpha".into(),
+                    project: false,
+                },
+                McpRemoveRow {
+                    name: "beta".into(),
+                    project: false,
+                },
+            ],
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("removed MCP server alpha"), "{notice}");
+        let registry = crate::sync::load_mcp_registry(home.path()).unwrap();
+        assert!(!registry.servers.contains_key("alpha"));
+        assert!(registry.servers.contains_key("beta"));
+        let Overlay::McpRemovePicker { rows, .. } = &state.overlay else {
+            panic!("the picker stays open with the remaining row");
+        };
+        assert_eq!(rows[0].name, "beta");
+    }
+
+    #[test]
+    fn mcp_remove_picker_reports_when_nothing_is_configured() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::McpPicker { selected: 2 };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("no MCP servers to remove"), "{notice}");
     }
 
     #[test]
@@ -57710,7 +58026,7 @@ exit 1
         check(&mut state, "settings", "harness | read-only");
 
         state.overlay = Overlay::McpPicker { selected: 1 };
-        check(&mut state, "mcp", "add server (typed)");
+        check(&mut state, "mcp", "add server");
 
         state.overlay = Overlay::RolesPicker {
             selected: 1,

@@ -4,6 +4,39 @@ Status of record: 2026-12-12. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-12 v0.4.257 adds native Codex context compaction
+
+Release `v0.4.257`, tag `42c8c22c02e41e7c66b2d24251baf0704cf4b125`, run
+[49068959702](https://github.com/billy-enrizky/baton/actions/runs/49068959702)
+completed in 8 minutes 52 seconds and is immutable. It carries PR 1461.
+`/compact` now opens a picker with Native Codex compaction and the Baton stored
+summary. Native compaction resumes the stored Codex thread, sends
+`thread/compact/start`, follows the context-compaction turn lifecycle, and
+reports `native compaction finished`. It needs a stored Codex session and no
+running turn, and the adapter waits at most 120 seconds. The stored summary
+remains the fallback and keeps spent tokens.
+
+Archive SHA-256 values: aarch64 macOS
+`8810f13eb3cc5e0d5ac6e3422cc09b144a7353089fad464412eaa656a0258402`, x86_64
+macOS `73534056e681e8cbcfb5cc4169aeb98a18493c4153839201b975565055db5433`,
+aarch64 Linux `0c34a545e9ddfe65607ec0bad011facf8359336b70c57e41c25f5a3c69c4a960`,
+x86_64 Linux `577b82d52b90293dfc7b0ec19ba02673ed234d54373dc781046624d3ae812a96`,
+x86_64 Windows
+`b12a35b7aac4d9d9968bbeb35ad1674bf524f1871e61356cf76c9ff365c44db8`.
+Installed binary SHA-256 is
+`3383ee9d9366a36a8e0893dfacf3b8f27169ab398db1ed46c6493e2c4035e482`. Curl and
+Homebrew both report 0.4.257 at `42c8c22c`, `brew test baton` passed, and the
+tap is at `2309fd9`.
+
+The installed native compact probe passed all six checks: composer, one short
+fake Codex turn, the picker, `thread/compact/start` with the `native-t1`
+thread, the context-compaction lifecycle, and the `native compaction finished`
+notice. It spends no model tokens. The release CI passed 7 compact tests and
+14 Codex adapter tests, including the adapter compact lifecycle, the picker
+native gate, the stale compact event, and the stored summary path. The
+sub-minute CI target remains open; the longest release PR job was about 1
+minute 10 seconds.
+
 ## 2026-12-12 v0.4.256 bounds a native rewind
 
 Release `v0.4.256`, tag `e16a01affc3504e1d1ee6291d6472c208a7b8a0f`, run

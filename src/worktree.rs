@@ -707,12 +707,22 @@ fn repo_root_of_worktree(path: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
-fn task_folder_projects(record: &TaskFolderRecord) -> Vec<String> {
+fn task_folder_projects(
+    record: &TaskFolderRecord,
+    identities: &mut HashMap<PathBuf, String>,
+) -> Vec<String> {
     let mut projects = Vec::new();
     for repository in &record.repositories {
         let source = Path::new(&repository.source);
-        let root = project_identity_root(source).unwrap_or_else(|| source.to_path_buf());
-        let root = root.to_string_lossy().to_string();
+        let root = identities
+            .entry(source.to_path_buf())
+            .or_insert_with(|| {
+                project_identity_root(source)
+                    .unwrap_or_else(|| source.to_path_buf())
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .clone();
         if !projects.contains(&root) {
             projects.push(root);
         }
@@ -772,8 +782,8 @@ pub fn list_managed(home: &Path) -> Result<Vec<ManagedWorktree>> {
             let task_name = task.file_name().to_string_lossy().to_string();
             match read_task_folder(&path) {
                 Some(Ok(record)) => {
-                    let (dirty, merged, error) = task_folder_status(&record);
-                    let projects = task_folder_projects(&record);
+                    let (dirty, merged, error) = task_folder_status(&record, &mut targets);
+                    let projects = task_folder_projects(&record, &mut identities);
                     entries.push(ManagedWorktree {
                         path,
                         run: run_name.clone(),
@@ -1914,7 +1924,10 @@ fn rollback_renamed(old_branch: &str, renamed: &[TaskFolderRepository]) -> Vec<S
 /// Dirty and merged status for the whole task folder. A missing checkout, an
 /// unfinished marker, or a branch that is not an ancestor of its source's
 /// current branch makes the folder ineligible for an unforced clean.
-fn task_folder_status(record: &TaskFolderRecord) -> (bool, bool, Option<String>) {
+fn task_folder_status(
+    record: &TaskFolderRecord,
+    targets: &mut HashMap<PathBuf, Option<String>>,
+) -> (bool, bool, Option<String>) {
     if record.state != TASK_FOLDER_READY {
         return (
             true,
@@ -1933,27 +1946,33 @@ fn task_folder_status(record: &TaskFolderRecord) -> (bool, bool, Option<String>)
             error = Some(format!("missing checkout {}", repo.path));
             continue;
         }
-        if git_optional(path, &["status", "--porcelain"])
-            .map(|status| !status.is_empty())
+        if worktree_status(path)
+            .map(|(_, _, dirty)| dirty)
             .unwrap_or(true)
         {
             dirty = true;
         }
         let source = Path::new(&repo.source);
-        let head = git_optional(
-            source,
-            &["rev-parse", &format!("refs/heads/{}", record.branch)],
-        );
-        let target =
-            git_optional(source, &["branch", "--show-current"]).filter(|branch| !branch.is_empty());
-        let is_merged = match (head, target) {
-            (Some(head), Some(target)) => Command::new("git")
-                .args(["merge-base", "--is-ancestor", &head, &target])
+        let target = targets
+            .entry(source.to_path_buf())
+            .or_insert_with(|| {
+                git_optional(source, &["branch", "--show-current"])
+                    .filter(|branch| !branch.is_empty())
+            })
+            .clone();
+        let is_merged = match target {
+            Some(target) => Command::new("git")
+                .args([
+                    "merge-base",
+                    "--is-ancestor",
+                    &format!("refs/heads/{}", record.branch),
+                    &target,
+                ])
                 .current_dir(source)
                 .output()
                 .map(|output| output.status.success())
                 .unwrap_or(false),
-            _ => false,
+            None => false,
         };
         if !is_merged {
             merged = false;
@@ -2262,6 +2281,30 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn task_folder_listing_marks_an_unmerged_branch() {
+        let home = tempfile::tempdir().unwrap();
+        let first = repo();
+        let second = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-unmerged-folder",
+            "Unmerged folder",
+            &[first.path().to_path_buf(), second.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let record = create_task_folder(plan).unwrap();
+        let checkout = Path::new(&record.repositories[0].path);
+        std::fs::write(checkout.join("new.txt"), "x\n").unwrap();
+        commit_changes(checkout, "task work").unwrap().unwrap();
+
+        let listed = list_managed(home.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].dirty, "{listed:?}");
+        assert!(!listed[0].merged, "{listed:?}");
     }
 
     #[test]

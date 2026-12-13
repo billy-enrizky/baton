@@ -162,6 +162,7 @@ def main() -> int:
             mention
             and mention.get("name") == "notes.txt"
             and str(mention.get("path", "")).endswith("notes.txt")
+            and not str(mention.get("path", "")).startswith("/")
         )
         checks["marker removed"] = text == "summarize"
         (evidence / "screen.txt").write_text(

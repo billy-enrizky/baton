@@ -70,20 +70,30 @@ pub struct OpenCodeAdapter {
 /// Build the v2 prompt body. Image markers become `PromptInputFileAttachment`
 /// entries with a local `file://` URI and their real media type, so OpenCode
 /// receives the same path-based file attachment its own UI uses.
-fn prompt_body(prompt: &str) -> Result<Value> {
+fn prompt_body(prompt: &str, cwd: &std::path::Path) -> Result<Value> {
     let (text, images) = crate::attachments::split_image_markers(prompt);
     let (text, attachments) = crate::attachments::split_file_markers(&text);
     let mut prompt_value = json!({ "text": text });
     let mut files = Vec::new();
     for path in images {
-        crate::attachments::validate_image_path(&path)?;
-        let mime = crate::attachments::image_media_type(&path)?;
-        files.push(attachment_part(path, mime, "image")?);
+        let absolute = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        crate::attachments::validate_image_path(&absolute)?;
+        let mime = crate::attachments::image_media_type(&absolute)?;
+        files.push(attachment_part(absolute, mime, "image")?);
     }
     for path in attachments {
-        crate::attachments::validate_file_path(&path)?;
-        let mime = crate::attachments::file_media_type(&path);
-        files.push(attachment_part(path, mime, "file")?);
+        let absolute = if path.is_absolute() {
+            path
+        } else {
+            cwd.join(path)
+        };
+        crate::attachments::validate_file_path(&absolute)?;
+        let mime = crate::attachments::file_media_type(&absolute);
+        files.push(attachment_part(absolute, mime, "file")?);
     }
     if files.is_empty() {
         return Ok(json!({ "prompt": prompt_value }));
@@ -990,7 +1000,7 @@ impl BatonAdapter for OpenCodeAdapter {
                     .post(&runtime, &format!("/api/session/{session_id}/model"), body)
                     .await;
                 // opencode >= 2 wraps the prompt text and accepts file parts.
-                let prompt_body = prompt_body(&input.prompt)?;
+                let prompt_body = prompt_body(&input.prompt, std::path::Path::new(&input.cwd))?;
                 let admitted = self
                     .post(
                         &runtime,
@@ -1285,10 +1295,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let image = root.path().join("shot.png");
         std::fs::write(&image, b"png").unwrap();
-        let body = prompt_body(&format!(
-            "describe this\n{}",
-            crate::attachments::image_marker(&image)
-        ))
+        let body = prompt_body(
+            &format!(
+                "describe this\n{}",
+                crate::attachments::image_marker(&image)
+            ),
+            root.path(),
+        )
         .unwrap();
         assert_eq!(body["prompt"]["text"], "describe this");
         assert_eq!(body["prompt"]["files"][0]["mime"], "image/png");
@@ -1304,10 +1317,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("notes.txt");
         std::fs::write(&file, b"hello").unwrap();
-        let body = prompt_body(&format!(
-            "read this\n{}",
-            crate::attachments::file_marker(&file)
-        ))
+        let body = prompt_body(
+            &format!("read this\n{}", crate::attachments::file_marker(&file)),
+            root.path(),
+        )
         .unwrap();
         assert_eq!(body["prompt"]["text"], "read this");
         assert_eq!(body["prompt"]["files"][0]["mime"], "text/plain");
@@ -1319,17 +1332,29 @@ mod tests {
     }
 
     #[test]
+    fn prompt_body_resolves_a_relative_file_against_the_thread_cwd() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("notes.txt"), b"hello").unwrap();
+        let body = prompt_body("read\n[file: notes.txt]", root.path()).unwrap();
+        assert_eq!(body["prompt"]["text"], "read");
+        assert_eq!(body["prompt"]["files"][0]["name"], "notes.txt");
+        let uri = body["prompt"]["files"][0]["uri"].as_str().unwrap();
+        assert!(uri.ends_with("/notes.txt"), "{uri}");
+    }
+
+    #[test]
     fn prompt_body_without_images_has_no_files_list() {
-        let body = prompt_body("hello").unwrap();
+        let body = prompt_body("hello", std::path::Path::new(".")).unwrap();
         assert_eq!(body["prompt"]["text"], "hello");
         assert!(body["prompt"].get("files").is_none());
     }
 
     #[test]
     fn prompt_body_refuses_a_missing_image() {
-        let error = prompt_body(&crate::attachments::image_marker(std::path::Path::new(
-            "/definitely/missing/shot.png",
-        )))
+        let error = prompt_body(
+            &crate::attachments::image_marker(std::path::Path::new("/definitely/missing/shot.png")),
+            std::path::Path::new("."),
+        )
         .unwrap_err()
         .to_string();
         assert!(error.contains("cannot read image"), "{error}");

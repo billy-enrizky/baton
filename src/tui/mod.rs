@@ -168,7 +168,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/file",
-        "attach a local file to the next prompt on an OpenCode 2 single-harness thread: /file <path> | /file clear",
+        "attach a local file to the next prompt on a Codex or OpenCode 2 single-harness thread: /file <path> | /file clear",
     ),
     (
         "/effort",
@@ -21422,11 +21422,14 @@ fn paste_clipboard_image(state: &mut TuiState) {
 
 /// Non-image file parts are an OpenCode 2 feature; other harnesses get text only.
 const FILE_ATTACHMENT_SUPPORT: &str =
-    "file attachments are supported on an OpenCode 2 single-harness thread";
+    "file attachments are supported on a Codex or OpenCode 2 single-harness thread";
 
 fn file_attachments_allowed(state: &TuiState) -> bool {
     state.thread.session_mode == SessionMode::Single
-        && state.thread.current_provider == ProviderId::OpenCode
+        && matches!(
+            state.thread.current_provider,
+            ProviderId::Codex | ProviderId::OpenCode
+        )
 }
 
 fn stage_file(state: &mut TuiState, path: std::path::PathBuf) {
@@ -49490,7 +49493,11 @@ JSON
             &format!("/file {}", file.display()),
         );
         assert!(state.pending_files.is_empty());
-        assert!(state.notice.as_deref().unwrap_or("").contains("OpenCode 2"));
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Codex or OpenCode 2"));
     }
 
     #[test]
@@ -49607,11 +49614,43 @@ JSON
     }
 
     #[test]
-    fn staged_files_refuse_a_thread_that_cannot_carry_them() {
+    fn staged_files_submit_on_a_codex_thread() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
         state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("report.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+        state.pending_files = vec![file.clone()];
+        let (engine_command_sender, mut engine_command_receiver) =
+            tokio::sync::mpsc::unbounded_channel();
+        state.set_input("read this".into());
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        match engine_command_receiver
+            .try_recv()
+            .expect("the Codex file prompt submits")
+        {
+            EngineCommand::Submit { text, .. } => assert_eq!(
+                text,
+                format!("read this\n{}", crate::attachments::file_marker(&file))
+            ),
+            _ => panic!("expected submit"),
+        }
+        assert!(state.pending_files.is_empty());
+    }
+
+    #[test]
+    fn staged_files_refuse_a_thread_that_cannot_carry_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Claude;
         state.thread.session_mode = SessionMode::Single;
         let file = home.path().join("report.pdf");
         std::fs::write(&file, b"%PDF-1.4").unwrap();

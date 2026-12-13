@@ -53,8 +53,9 @@ def main() -> int:
     workdir.mkdir()
     (workdir / "README.md").write_text("roles picker probe\n")
     editor = root / "editor"
-    editor.write_text("#!/bin/sh\nexit 0\n")
+    editor.write_text("#!/bin/sh\nprintf '%s' \"$1\" > \"$BATON_PROBE_EDITOR_MARKER\"\nexit 0\n")
     editor.chmod(0o755)
+    editor_marker = root / "editor-marker"
 
     evidence = Path(args.evidence_dir) / f"roles-picker-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -65,6 +66,7 @@ def main() -> int:
         env["BATON_HOME"] = str(home)
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = str(editor)
+        env["BATON_PROBE_EDITOR_MARKER"] = str(editor_marker)
         env.pop("EDITOR", None)
         os.execvpe(str(binary), [str(binary)], env)
 
@@ -89,19 +91,17 @@ def main() -> int:
         checks.append(("prompt file created", prompt.is_file()))
         prompt_text = prompt.read_text() if prompt.is_file() else ""
         checks.append(("prompt file has the default prompt", len(prompt_text.strip()) > 0))
+        deadline = time.time() + args.timeout
+        while time.time() < deadline and not editor_marker.is_file():
+            pump(master, 0.1, transcript)
+        checks.append(("editor opened the prompt", editor_marker.is_file()))
         checks.append(
             (
-                "prompt open notice",
-                wait_for_screen(
-                    master,
-                    "opening",
-                    args.timeout,
-                    transcript,
-                    args.width,
-                    args.height,
-                ),
+                "editor received the prompt path",
+                editor_marker.is_file() and editor_marker.read_text() == str(prompt),
             )
         )
+        editor_marker.unlink(missing_ok=True)
 
         type_keys(master, "/roles", transcript)
         os.write(master, b"\r")

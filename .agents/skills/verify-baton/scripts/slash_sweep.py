@@ -89,7 +89,10 @@ COMMANDS = [
     ),
     ("/git review", ["Review |", "Approve", "Request changes", "Comment"]),
     ("/git merge", ["Merge |", "Squash", "Merge", "Rebase"]),
-    ("/compact", ["not enough conversation to compact"]),
+    # `/compact` opens a picker. On a fresh Claude thread the native path is
+    # unavailable, so Enter leaves the picker with the reason instead of
+    # running the stored summary.
+    ("/compact", ["Native Claude compaction", "Baton stored summary", "native unavailable"]),
     ("/init", ["created"]),
     ("/export", ["nothing to export"]),
     ("/copy", ["no assistant replies to copy yet"]),

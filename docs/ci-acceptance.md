@@ -4,6 +4,34 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.266 shows project servers in the toggle picker
+
+Release `v0.4.266`, tag `a52f1f2ba12a5d65464874d6a5851280b2867cdc`, run
+[49099322511](https://github.com/billy-enrizky/baton/actions/runs/49099322511)
+completed in 8 minutes 44 seconds and is immutable. It carries PR 1502. The
+primary `/mcp` action picker's Toggle view shows project `.mcp.json` servers as
+read-only rows beside the global toggles; the cursor and Enter stay on global
+servers, and each project row names the file that owns it.
+
+Archive SHA-256 values: aarch64 macOS
+`4eff39b1c70662618342750529d5c07d83bd0f1379e7435b7fa9dc659754f7f3`, x86_64
+macOS `9a299e4d9ab1f5f2ab8aab0bd7ae77ac9a7d3ae1b8e4505488f1632e77d69630`,
+aarch64 Linux `f4962d89797e2e2707d1c9017c3a790b33da5dca39b52598c8adea848afa0374`,
+x86_64 Linux `b8cac353610cf75e62e4472a785dbacae053e2bc5390063eda6ecff28b9ba25b`,
+x86_64 Windows
+`881c353e6070195714a029f3a7ffd266696930badc8da53520620ce7f2488a83`.
+Installed binary SHA-256 is
+`d65e71ac2417ceb35d6dbd0549ee056041113be74b7f6954c2d42463179521a5`. Curl and
+Homebrew both report 0.4.266 at `a52f1f2b`, `brew test baton` passed, and the
+tap is at `4a3dd6d`.
+
+The installed project MCP probe passed all 11 checks at
+`mcp-project-probe-1797158892`: composer, list row, scope marker, add notice,
+added row, file keeping both servers, remove notice, file keeping only the
+original, action picker, toggle picker, and the read-only project row. The
+feature PR CI passed all four lib shards, both integration shards, Check,
+Build, Selection guard, and Verify. Format debt is 487 and clippy debt is 56.
+
 ## 2026-12-13 v0.4.265 removes a project MCP server
 
 Release `v0.4.265`, tag `da7f26c96ab10f6d47185b058f8516bfdf8f7f06`, run

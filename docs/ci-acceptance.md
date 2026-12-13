@@ -65,8 +65,9 @@ but far under the 50 ms absolute budget. The 0.4.257 release measured 10.91 ms
 p50 and 11.10 ms p95 on the same host, so the gap predates 0.4.258. Idle CPU
 was 0.00 percent p50 and 0.00 percent max over five two-second windows. Turn
 latency was 150.9 ms first chunk p50, 169.1 ms p95, and 1819.3 ms process,
-inside the baseline. RSS was 29.6 MB idle and 31.7 MB turn peak against a
-200 MB budget, with no provider process row surviving quit.
+inside the baseline. RSS was 17.8 MB idle and 18.7 MB turn peak against a
+200 MB budget, measured with `rss_turn_probe.py --binary ~/.local/bin/baton`;
+no provider process row survived quit and the TUI exited 0.
 
 The sub-minute CI target remains open; the longest release PR job was 1 minute 13
 seconds and the full crate compile remains the floor.

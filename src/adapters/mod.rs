@@ -242,6 +242,10 @@ pub struct RevertSessionInput {
 pub struct CompactSessionInput {
     pub thread_id: String,
     pub native_session_id: String,
+    pub cwd: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
     pub auth_env: Vec<(String, String)>,
 }
 

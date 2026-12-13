@@ -4,6 +4,36 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.264 adds a project MCP server and drains the paged terminal
+
+Release `v0.4.264`, tag `cd36b1aec4f1f652947292956ab001a3d5c49c52`, run
+[49095233440](https://github.com/billy-enrizky/baton/actions/runs/49095233440)
+completed in 7 minutes 34 seconds and is immutable. It carries PR 1496.
+`/mcp add --project <name> ...` appends one server to the project `.mcp.json`,
+preserves every other key and existing server, and leaves the global registry
+untouched. The same PR drains the paged terminal before the search assertion,
+fixing a loaded-runner race that lost line-30.
+
+Archive SHA-256 values: aarch64 macOS
+`852c6aca3cc9ab91d2e677e98eacb4ae009b3affbf5906d0c23f487801482cf9`, x86_64
+macOS `0d960f94516f4785f4e0f7800125500ab942f99531e9073a031878abf10ff427`,
+aarch64 Linux `90e2f791c3fe02e3178bcd7bd062536b57f20f74d64215a43114ae8a2157cacd`,
+x86_64 Linux `1c5d63e0e9bf08863345f0c2f33ef7f5d9d82e281f694a9f34775b140876bf9d`,
+x86_64 Windows
+`b76008b1f2a9cdc1b18111c3bb3bf844efc1732326bb5f9e22f1d39e572a0b8a`.
+Installed binary SHA-256 is
+`4b4d75db6f0d722da0a44f2f91754cf86bbcf62eab33f5c5ce0fbc287e6f02fc`. Curl and
+Homebrew both report 0.4.264 at `cd36b1ae`, `brew test baton` passed, and the
+tap is at `a8e688a`.
+
+The installed project MCP probe passed all six checks at
+`mcp-project-probe-1797156173`: the composer, the project row, the scope
+marker, the add notice, the added row, and the file keeping both servers. The
+feature PR CI passed all four lib shards, both integration shards, Check,
+Build, Selection guard, and Verify. Format debt is 487 and clippy debt is 56.
+The sub-minute CI target remains open; the release PR's slowest job was 1
+minute 21 seconds.
+
 ## 2026-12-13 v0.4.263 shows project .mcp.json servers in /mcp list
 
 Release `v0.4.263`, tag `6b9651a7b763a711d305547f19dc741a908e39c6`, run

@@ -98,6 +98,30 @@ def main() -> int:
             args.width,
             args.height,
         )
+        os.write(master, b"/mcp add --project added npx -y added-server\r")
+        checks["add notice"] = wait_for(
+            master,
+            "added project MCP server added",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        os.write(master, b"/mcp list\r")
+        checks["added row"] = wait_for(
+            master,
+            "added:",
+            args.timeout,
+            transcript,
+            args.width,
+            args.height,
+        )
+        written = json.loads((repo / ".mcp.json").read_text())
+        servers = written.get("mcpServers", {})
+        checks["file keeps both"] = (
+            set(servers) == {"proj", "added"}
+            and servers["added"].get("args") == ["-y", "added-server"]
+        )
         (evidence / "screen.txt").write_text(
             screen_text(transcript, args.width, args.height) + "\n"
         )

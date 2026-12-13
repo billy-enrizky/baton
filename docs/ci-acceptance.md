@@ -4,6 +4,16 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 Performance budgets run on every push to main
+
+The `Performance` workflow now triggers on every push to `main` as well as its
+nightly schedule. It stays separate from pull-request CI, so PR feedback keeps
+its one-minute path. The same standard Linux runner class records and checks
+the startup, idle CPU, quiet terminal pane, typing, slash, RSS, and provider
+turn budgets. A merged regression now fails a job on the push that introduced
+it instead of waiting for the next nightly run.
+
+
 ## 2026-12-13 v0.4.266 shows project servers in the toggle picker
 
 Release `v0.4.266`, tag `a52f1f2ba12a5d65464874d6a5851280b2867cdc`, run

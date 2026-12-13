@@ -171,11 +171,57 @@ def run_manager(
             os.write(master, b"d")
             if not wait_for(master, "removed MCP secret TOKEN", args.timeout, transcript, args.width, args.height):
                 return False, screen_text(transcript, args.width, args.height)
+        rendered = screen_text(transcript, args.width, args.height)
         os.write(master, b"\x1b")
         wait_for(master, "Ask anything", 2.0, transcript, args.width, args.height)
-        return True, screen_text(transcript, args.width, args.height)
+        return True, rendered
     finally:
         try:
+            os.write(master, b"/quit\r")
+            pump(master, 0.3, transcript)
+        except OSError:
+            pass
+        try:
+            reap(pid, 5)
+        except Exception:
+            pass
+
+
+def run_manager_reload(binary: Path, env: Env, workdir: Path, args) -> tuple[bool, str]:
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(workdir)
+        os.execvpe(str(binary), [str(binary)], env.child_env())
+    set_size(master, args.width, args.height)
+    transcript = bytearray()
+    try:
+        if not wait_for(master, "Ask anything", args.timeout, transcript, args.width, args.height):
+            return False, screen_text(transcript, args.width, args.height)
+        os.write(master, b"/mcp\r")
+        wait_for(master, "MCP servers | enter select", args.timeout, transcript, args.width, args.height)
+        for _ in range(3):
+            os.write(master, b"\x1b[B")
+            pump(master, 0.05, transcript)
+        os.write(master, b"\r")
+        if not wait_for(master, "TOKEN | missing", args.timeout, transcript, args.width, args.height):
+            return False, screen_text(transcript, args.width, args.height)
+        result = subprocess.run(
+            [str(binary), "secret", "set", "TOKEN"],
+            input="sk-secret\n",
+            text=True,
+            capture_output=True,
+            env=env.child_env(),
+            timeout=30,
+        )
+        if result.returncode != 0:
+            return False, screen_text(transcript, args.width, args.height)
+        os.write(master, b"r")
+        ok = wait_for(master, "TOKEN | stored", args.timeout, transcript, args.width, args.height)
+        return ok, screen_text(transcript, args.width, args.height)
+    finally:
+        try:
+            os.write(master, b"\x1b")
+            pump(master, 0.2, transcript)
             os.write(master, b"/quit\r")
             pump(master, 0.3, transcript)
         except OSError:
@@ -235,6 +281,10 @@ def main() -> int:
         text = opencode.read_text() if opencode.is_file() else ""
         checks["opencode header expanded"] = "Bearer sk-secret" in text
         checks["stored registry keeps reference"] = "${secret:TOKEN}" in (stored.home / "mcp.json").read_text()
+
+        reload_env = Env(root / "reload")
+        ok, screen = run_manager_reload(binary, reload_env, workdir, args)
+        checks["manager reload sees a cli set"] = ok
 
         ok, screen = run_manager(binary, stored, workdir, args, remove=True)
         checks["manager removed"] = ok and "removed MCP secret TOKEN" in screen

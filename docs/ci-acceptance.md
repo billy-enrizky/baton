@@ -27,7 +27,7 @@ tap is at `b24abd7`.
 
 The installed startup probe passed all four checks: 15 warm samples, p50
 22.16 ms and p95 28.17 ms to the first composer frame, against the 250/500 ms
-ledger budget. The installed harness matrix also passed Codex in 1.7 s, Claude in 4.0 s, Grok in 3.1 s, OpenCode in 2.3 s, and Antigravity in 1.9 s through API; Cursor 2026.11.22 remains login-blocked with `Not logged in`. The same probe on the installed 0.4.261 measured p50 284.85 ms
+ledger budget. The installed harness matrix also passed Codex in 1.7 s, Claude in 4.0 s, Grok in 3.1 s, OpenCode in 2.3 s, and Antigravity in 1.9 s through API; Cursor 2026.11.22 remains login-blocked with `Not logged in`. The installed performance probes passed: typing p50 9.3 ms and p95 9.5 ms, slash p50 1.72 ms and p95 2.00 ms, idle CPU 0.00% p50 and maximum, RSS 17.9 MB idle and 19.1 MB turn peak with no surviving provider row, and reply sync 101 to 128 ms emit-to-screen across Codex, Claude, ACP, and OpenCode. The orchestrator probe measured orchestrating at 142 ms, all worker rows at 340 ms, the picker at 70 ms, the opened worker at 70 ms, and tab switches at 2 to 5 ms. The same probe on the installed 0.4.261 measured p50 284.85 ms
 and p95 289.6 ms. The installed worktree cancel probe also passed all 11
 checks in 0.538 seconds. The feature PR CI passed all four lib shards, both
 integration shards, Check, Build, Selection guard, and Verify. Format debt is

@@ -6378,3 +6378,24 @@ Archive SHA-256: `de5437e1` (arm mac), `1644c381` (intel mac), `1f04ded0`
 (arm linux), `cfbaac0d` (intel linux), `dd9d9889` (Windows). `brew test`
 passed, and the installed `skills_sources_probe.py` passed 5 of 5 at
 `skills-sources-1797265333` with provenance true.
+
+## 2026-12-14 MCP live reply release
+
+PR 1634 merged with every gate green after four Check reruns on the runner
+flake; the healthy run completed Check in 59 seconds. The release PR hit the
+same flake on five reruns, and a close and reopen produced a fresh run with
+Check at 1 minute 1 second.
+
+Release v0.4.307 ran in 49353832326 and finished in 8 minutes 14 seconds.
+The tap is 7224178, and both install paths report
+`baton 0.4.307 (156d95bf7509f4bf396f71cab67e5626802108fa)` with binary
+SHA-256 `86fc8ec187e2f43fbd84a1fc2e9dc082aa65e6fae70a77e3ef8921d3fe85fa23`.
+Archive SHA-256: `18fbd61a` (arm mac), `0a0a3e21` (intel mac), `2896e44d`
+(arm linux), `3ba1a00b` (intel linux), `3f0ec496` (Windows). `brew test`
+passed, and the installed `mcp_live_text_probe.py` passed 6 of 6 at
+`mcp-live-text-1797271503` with provenance true.
+
+The live store was still on user_version 23 behind a running TUI, so the
+migration was proved on a consistent snapshot: `baton threads --json` exited
+0 with 34 threads, the copy reported user_version 25, and the `live_replies`
+table existed.

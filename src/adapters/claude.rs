@@ -24,6 +24,16 @@ pub type ClaudeSpawner = Arc<
 
 type SharedWriter = Arc<AsyncMutex<Option<Box<dyn LineWriter>>>>;
 
+#[derive(Debug, Clone)]
+struct ClaudeActiveTool {
+    tool: String,
+    backgrounded: bool,
+}
+
+fn tool_can_move_to_background(tool: &str) -> bool {
+    matches!(tool, "Bash" | "PowerShell" | "Task" | "Agent")
+}
+
 #[derive(Debug, Default)]
 struct ClaudeBackgroundState {
     roster: HashMap<String, (BackgroundTaskKind, Option<String>)>,
@@ -78,6 +88,15 @@ pub struct ClaudeAdapter {
     spawner: ClaudeSpawner,
     lifecycle: AdapterLifecycle,
     background: HashMap<String, ClaudeBackgroundState>,
+    /// Tool calls still running in each thread. A steer uses these ids to ask
+    /// Claude to move foreground work to the background so it can read the
+    /// steer without waiting for the tool result.
+    active_tools: Arc<AsyncMutex<HashMap<String, HashMap<String, ClaudeActiveTool>>>>,
+    /// Control-request replies keyed by request id. The stream loop resolves
+    /// these when Claude answers a background-task request.
+    background_requests: Arc<AsyncMutex<HashMap<String, oneshot::Sender<bool>>>>,
+    /// Tool ids with a background move already in flight, shared across steers.
+    background_moves: Arc<Mutex<HashSet<String>>>,
     usage: crate::claude_usage::ClaudeUsageProbe,
 }
 
@@ -89,6 +108,98 @@ async fn write_value(writer: &SharedWriter, value: &Value) -> Result<()> {
     writer.write_line(&serde_json::to_string(value)?).await
 }
 
+async fn request_background_task(
+    writer: &SharedWriter,
+    pending: &Arc<AsyncMutex<HashMap<String, oneshot::Sender<bool>>>>,
+    tool_use_id: &str,
+) -> bool {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let (sender, receiver) = oneshot::channel();
+    pending.lock().await.insert(request_id.clone(), sender);
+    let request = json!({
+        "type": "control_request",
+        "request_id": request_id,
+        "request": {
+            "subtype": "background_tasks",
+            "tool_use_id": tool_use_id,
+        }
+    });
+    if write_value(writer, &request).await.is_err() {
+        pending.lock().await.remove(&request_id);
+        return false;
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(2), receiver).await {
+        Ok(Ok(backgrounded)) => backgrounded,
+        _ => {
+            pending.lock().await.remove(&request_id);
+            false
+        }
+    }
+}
+
+/// Ask Claude to move the foreground tools to the background after a steer is
+/// written. The steer is already queued, so this work stays off the caller's
+/// path; a false reply can mean the CLI has not registered the task yet.
+fn schedule_steer_background_moves(
+    thread_id: String,
+    writer: SharedWriter,
+    active_tools: Arc<AsyncMutex<HashMap<String, HashMap<String, ClaudeActiveTool>>>>,
+    background_requests: Arc<AsyncMutex<HashMap<String, oneshot::Sender<bool>>>>,
+    background_moves: Arc<Mutex<HashSet<String>>>,
+) {
+    tokio::spawn(async move {
+        let candidates = {
+            let tools = active_tools.lock().await;
+            tools
+                .get(&thread_id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|(_, tool)| {
+                            tool_can_move_to_background(&tool.tool) && !tool.backgrounded
+                        })
+                        .map(|(id, _)| id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        for tool_use_id in candidates {
+            let key = format!("{thread_id}:{tool_use_id}");
+            if !background_moves.lock().unwrap().insert(key.clone()) {
+                continue;
+            }
+            loop {
+                let still_foreground = {
+                    let tools = active_tools.lock().await;
+                    tools
+                        .get(&thread_id)
+                        .and_then(|entries| entries.get(&tool_use_id))
+                        .is_some_and(|tool| !tool.backgrounded)
+                };
+                if !still_foreground {
+                    break;
+                }
+                if request_background_task(&writer, &background_requests, &tool_use_id).await {
+                    let mut tools = active_tools.lock().await;
+                    if let Some(tool) = tools
+                        .get_mut(&thread_id)
+                        .and_then(|entries| entries.get_mut(&tool_use_id))
+                    {
+                        tool.backgrounded = true;
+                    }
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            background_moves.lock().unwrap().remove(&key);
+        }
+    });
+}
+
 impl ClaudeAdapter {
     pub fn new(spawner: ClaudeSpawner) -> ClaudeAdapter {
         ClaudeAdapter {
@@ -98,6 +209,9 @@ impl ClaudeAdapter {
             spawner,
             lifecycle: AdapterLifecycle::new(),
             background: HashMap::new(),
+            active_tools: Arc::new(AsyncMutex::new(HashMap::new())),
+            background_requests: Arc::new(AsyncMutex::new(HashMap::new())),
+            background_moves: Arc::new(Mutex::new(HashSet::new())),
             usage: crate::claude_usage::ClaudeUsageProbe::from_env(),
         }
     }
@@ -672,9 +786,15 @@ impl BatonAdapter for ClaudeAdapter {
     fn steer_handle(&self) -> Option<SteerHandle> {
         let writer = self.writer.clone();
         let active = self.active_turn.clone();
+        let active_tools = self.active_tools.clone();
+        let background_requests = self.background_requests.clone();
+        let background_moves = self.background_moves.clone();
         Some(Arc::new(move |request: SteerRequest| -> SteerFuture {
             let writer = writer.clone();
             let active = active.clone();
+            let active_tools = active_tools.clone();
+            let background_requests = background_requests.clone();
+            let background_moves = background_moves.clone();
             Box::pin(async move {
                 let current = match active.try_lock() {
                     Ok(current) => current.clone(),
@@ -694,8 +814,18 @@ impl BatonAdapter for ClaudeAdapter {
                         "content": [ { "type": "text", "text": request.text } ]
                     }
                 });
+                let thread_id = request.thread_id.clone();
                 match write_value(&writer, &message).await {
-                    Ok(()) => SteerOutcome::Delivered,
+                    Ok(()) => {
+                        schedule_steer_background_moves(
+                            thread_id,
+                            writer.clone(),
+                            active_tools.clone(),
+                            background_requests.clone(),
+                            background_moves.clone(),
+                        );
+                        SteerOutcome::Delivered
+                    }
                     Err(error) => SteerOutcome::Unavailable(error.to_string()),
                 }
             })
@@ -821,10 +951,15 @@ impl BatonAdapter for ClaudeAdapter {
             native_thread_id: input.thread_id.clone(),
             native_turn_id: None,
         });
+        self.active_tools
+            .lock()
+            .await
+            .insert(thread_id.clone(), HashMap::new());
         self.lifecycle.turn_running(&input.thread_id);
         let writer = writer_handle;
         if let Err(error) = write_value(&writer, &user_message).await {
             *self.active_turn.lock().await = None;
+            self.active_tools.lock().await.remove(&thread_id);
             let mut guard = self.writer.lock().await;
             if let Some(mut writer) = guard.take() {
                 let _ = writer.shutdown().await;
@@ -987,10 +1122,27 @@ impl BatonAdapter for ClaudeAdapter {
                                         .filter(|id| !id.is_empty())
                                         .map(str::to_string);
                                     if let Some(id) = call_id.as_ref() {
+                                        let backgrounded = block
+                                            .get("input")
+                                            .and_then(|input| input.get("run_in_background"))
+                                            .and_then(Value::as_bool)
+                                            .unwrap_or(false);
                                         tool_calls.insert(
                                             id.clone(),
                                             (tool.clone(), detail.clone(), subagent.clone()),
                                         );
+                                        self.active_tools
+                                            .lock()
+                                            .await
+                                            .entry(thread_id.clone())
+                                            .or_default()
+                                            .insert(
+                                                id.clone(),
+                                                ClaudeActiveTool {
+                                                    tool: tool.clone(),
+                                                    backgrounded,
+                                                },
+                                            );
                                     }
                                     if let Some(name) = subagent {
                                         let _ = emit.send(TurnEvent::SubagentStarted {
@@ -1025,6 +1177,14 @@ impl BatonAdapter for ClaudeAdapter {
                                 let id = block.get("tool_use_id").and_then(Value::as_str).unwrap_or("");
                                 let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                                 if let Some((tool, detail, subagent)) = tool_calls.remove(id) {
+                                    if let Some(tools) = self
+                                        .active_tools
+                                        .lock()
+                                        .await
+                                        .get_mut(&thread_id)
+                                    {
+                                        tools.remove(id);
+                                    }
                                     if let Some(name) = subagent {
                                         let _ = emit.send(TurnEvent::SubagentFinished {
                                             id: (!id.is_empty()).then_some(id.to_string()),
@@ -1043,6 +1203,23 @@ impl BatonAdapter for ClaudeAdapter {
                                 }
                             }
                         }
+                    }
+                }
+                "control_response" => {
+                    let response = message.get("response").cloned().unwrap_or(Value::Null);
+                    let request_id = response
+                        .get("request_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let backgrounded = response.get("subtype").and_then(Value::as_str)
+                        == Some("success")
+                        && response
+                            .get("response")
+                            .and_then(|value| value.get("backgrounded"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true);
+                    if let Some(sender) = self.background_requests.lock().await.remove(request_id) {
+                        let _ = sender.send(backgrounded);
                     }
                 }
                 "control_request" => {
@@ -1186,6 +1363,7 @@ impl BatonAdapter for ClaudeAdapter {
         // Background commands belong to this process. Once it exits no task
         // can still be running, so the roster cannot outlive the turn.
         self.background.remove(&thread_id);
+        self.active_tools.lock().await.remove(&thread_id);
         let _ = emit.send(TurnEvent::BackgroundTasks { tasks: Vec::new() });
 
         if bypass_refused {

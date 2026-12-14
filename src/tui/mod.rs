@@ -339,7 +339,7 @@ fn help_all_text() -> String {
         "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
     );
     help.push_str(
-        "\nf7 selects transcript lines: up/down move, y copies the cursor line, v anchors a range, Y copies it, esc closes",
+        "\nf7 selects transcript lines: up/down move, y copies the cursor line, v anchors a range, Y copies it, o opens the first http or https URL on the line, esc closes",
     );
     help
 }
@@ -4021,8 +4021,10 @@ fn enter_transcript_select(state: &mut TuiState) {
         .set(Some(TranscriptSelect { line, anchor: None }));
     sync_transcript_select_selection(state);
     ensure_transcript_select_visible(state, line);
-    state.notice =
-        Some("transcript select | up/down move | v anchor | y line | Y range | esc close".into());
+    state.notice = Some(
+        "transcript select | up/down move | v anchor | y line | Y range | o open | esc close"
+            .into(),
+    );
 }
 
 fn exit_transcript_select(state: &mut TuiState, notice: Option<String>) {
@@ -4095,6 +4097,199 @@ fn copy_transcript_select(state: &mut TuiState, range: bool) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranscriptUrlError {
+    Missing,
+    UnsupportedScheme(String),
+    Invalid,
+}
+
+impl TranscriptUrlError {
+    fn notice(&self, line: usize) -> String {
+        match self {
+            Self::Missing => format!("no URL on transcript line {}", line + 1),
+            Self::UnsupportedScheme(scheme) => {
+                format!("cannot open {scheme} link; only http and https URLs open")
+            }
+            Self::Invalid => format!("no openable URL on transcript line {}", line + 1),
+        }
+    }
+}
+
+/// Trims sentence punctuation and a closing bracket that has no matching
+/// opening bracket inside the URL.
+fn trim_transcript_url(url: &str) -> &str {
+    let mut end = url.len();
+    while let Some(character) = url[..end].chars().next_back() {
+        let body = &url[..end - character.len_utf8()];
+        let trim = matches!(character, '.' | ',' | ';' | ':' | '!' | '?')
+            || match character {
+                ')' => !body.contains('('),
+                ']' => !body.contains('['),
+                '}' => !body.contains('{'),
+                '>' => !body.contains('<'),
+                '"' => !body.contains('"'),
+                '\'' => !body.contains('\''),
+                _ => false,
+            };
+        if !trim {
+            break;
+        }
+        end -= character.len_utf8();
+    }
+    &url[..end]
+}
+
+/// Finds the first absolute URL in a plain transcript line. Only http and
+/// https open; any other scheme is refused by name.
+fn transcript_line_url(line: &str) -> Result<String, TranscriptUrlError> {
+    let bytes = line.as_bytes();
+    let mut search = 0;
+    let mut unsupported = None;
+    let mut invalid = false;
+    while let Some(found) = line[search..].find("://") {
+        let separator = search + found;
+        let mut start = separator;
+        while start > 0 {
+            let previous = bytes[start - 1];
+            if previous.is_ascii_alphanumeric() || matches!(previous, b'+' | b'-' | b'.') {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        search = separator + 3;
+        let scheme = &line[start..separator];
+        let Some(first) = scheme.as_bytes().first() else {
+            continue;
+        };
+        if !first.is_ascii_alphabetic() {
+            continue;
+        }
+        let tail = &line[separator + 3..];
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let url_end = separator + 3 + trim_transcript_url(&tail[..end]).len();
+        let url = &line[start..url_end];
+        if url.is_empty() {
+            invalid = true;
+            continue;
+        }
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            unsupported.get_or_insert_with(|| scheme.to_ascii_lowercase());
+            continue;
+        }
+        let Some((_, rest)) = url.split_once("://") else {
+            invalid = true;
+            continue;
+        };
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if rest[..authority_end].is_empty()
+            || url.chars().any(|character| {
+                character.is_whitespace()
+                    || character == crate::sanitize::REPLACEMENT
+                    || crate::sanitize::is_forbidden_control(character)
+            })
+        {
+            invalid = true;
+            continue;
+        }
+        return Ok(url.to_string());
+    }
+    if let Some(scheme) = unsupported {
+        Err(TranscriptUrlError::UnsupportedScheme(scheme))
+    } else if invalid {
+        Err(TranscriptUrlError::Invalid)
+    } else {
+        Err(TranscriptUrlError::Missing)
+    }
+}
+
+fn url_opener_command(
+    url: &str,
+    override_command: Option<&std::ffi::OsStr>,
+) -> std::process::Command {
+    if let Some(override_command) = override_command {
+        if !override_command.to_string_lossy().trim().is_empty() {
+            let mut command = std::process::Command::new(override_command);
+            command.arg(url);
+            return command;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("rundll32.exe");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    }
+}
+
+fn spawn_url_opener(url: &str) -> Result<(), String> {
+    let override_command = std::env::var_os("BATON_OPEN_COMMAND");
+    spawn_url_opener_with(url, override_command.as_deref())
+}
+
+fn spawn_url_opener_with(
+    url: &str,
+    override_command: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let mut command = url_opener_command(url, override_command);
+    let program = command.get_program().to_string_lossy().into_owned();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn transcript_open_notice(state: &mut TuiState, notice: String) {
+    let stripped = crate::sanitize::strip_terminal_sequences(&notice);
+    state.notice = Some(crate::sanitize::sanitize_single_line(&stripped));
+}
+
+fn open_transcript_select_url(state: &mut TuiState) {
+    let Some(select) = state.transcript_select.get() else {
+        return;
+    };
+    let line = {
+        let view = state.transcript_view.borrow();
+        view.as_ref()
+            .and_then(|view| view.plain_line(select.line).map(str::to_string))
+    };
+    let Some(line) = line else {
+        transcript_open_notice(state, "no transcript line to open".into());
+        return;
+    };
+    let url = match transcript_line_url(&line) {
+        Ok(url) => url,
+        Err(error) => {
+            transcript_open_notice(state, error.notice(select.line));
+            return;
+        }
+    };
+    match spawn_url_opener(&url) {
+        Ok(()) => transcript_open_notice(state, format!("opened {url}")),
+        Err(error) => transcript_open_notice(state, format!("cannot open {url}: {error}")),
+    }
+}
+
 fn handle_transcript_select_key(state: &mut TuiState, key: KeyEvent) -> bool {
     let Some(select) = state.transcript_select.get() else {
         return false;
@@ -4132,6 +4327,7 @@ fn handle_transcript_select_key(state: &mut TuiState, key: KeyEvent) -> bool {
         KeyCode::Home if plain => move_transcript_select(state, 0),
         KeyCode::End if plain => move_transcript_select(state, total.saturating_sub(1)),
         KeyCode::Char('v') if plain => anchor_transcript_select(state),
+        KeyCode::Char('o') if plain => open_transcript_select_url(state),
         KeyCode::Char('Y') => copy_transcript_select(state, true),
         KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => {
             copy_transcript_select(state, true);
@@ -39030,7 +39226,7 @@ fn composer_hint(state: &TuiState) -> Option<String> {
             .map(|anchor| format!(" | anchor {}", anchor + 1))
             .unwrap_or_default();
         return Some(format!(
-            "transcript select | line {}/{total}{anchor} | up/down move | v anchor | y line | Y range | esc close",
+            "transcript select | line {}/{total}{anchor} | up/down move | v anchor | y line | Y range | o open | esc close",
             select.line + 1
         ));
     }
@@ -47028,6 +47224,131 @@ mod tests {
         assert!(
             state.scroll_offset > 0,
             "the oldest line must scroll into view"
+        );
+    }
+
+    #[test]
+    fn transcript_url_extracts_the_first_http_or_https_url() {
+        assert_eq!(
+            transcript_line_url("see https://example.com/one?x=1 and http://example.org/two"),
+            Ok("https://example.com/one?x=1".to_string())
+        );
+        assert_eq!(
+            transcript_line_url("HTTP://EXAMPLE.COM/path"),
+            Ok("HTTP://EXAMPLE.COM/path".to_string())
+        );
+        assert_eq!(
+            transcript_line_url("old ftp://example.com/file then https://example.com/new"),
+            Ok("https://example.com/new".to_string())
+        );
+    }
+
+    #[test]
+    fn transcript_url_trims_sentence_punctuation_and_unmatched_brackets() {
+        assert_eq!(
+            transcript_line_url("read (https://example.com/docs)."),
+            Ok("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            transcript_line_url("wiki https://example.com/Foo_(bar)."),
+            Ok("https://example.com/Foo_(bar)".to_string())
+        );
+        assert_eq!(
+            transcript_line_url("list https://example.com/a[1]!"),
+            Ok("https://example.com/a[1]".to_string())
+        );
+        assert_eq!(
+            transcript_line_url("quoted \"https://example.com/docs\""),
+            Ok("https://example.com/docs".to_string())
+        );
+    }
+
+    #[test]
+    fn transcript_url_refuses_an_unsupported_scheme() {
+        assert_eq!(
+            transcript_line_url("download ftp://example.com/file"),
+            Err(TranscriptUrlError::UnsupportedScheme("ftp".to_string()))
+        );
+        assert_eq!(
+            transcript_line_url("open file:///tmp/report"),
+            Err(TranscriptUrlError::UnsupportedScheme("file".to_string()))
+        );
+    }
+
+    #[test]
+    fn transcript_select_o_refuses_an_unsupported_scheme_and_a_line_without_a_url() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        transcript_select_view(
+            &mut state,
+            &["no links here", "ftp://example.com/file"],
+            0,
+            2,
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::empty()),
+        );
+        assert!(state.transcript_select.get().is_some());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("only http and https"),
+            "{:?}",
+            state.notice
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::empty()),
+        );
+        assert!(state.transcript_select.get().is_some());
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("no URL"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn transcript_url_opener_names_a_spawn_error() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing-opener");
+        let error = spawn_url_opener_with("https://example.com", Some(missing.as_os_str()))
+            .expect_err("a missing opener must fail");
+        assert!(error.contains("missing-opener"), "{error}");
+    }
+
+    #[test]
+    fn transcript_url_refuses_a_line_without_a_url() {
+        assert_eq!(
+            transcript_line_url("no links here"),
+            Err(TranscriptUrlError::Missing)
+        );
+        assert_eq!(
+            transcript_line_url("https://"),
+            Err(TranscriptUrlError::Invalid)
         );
     }
 

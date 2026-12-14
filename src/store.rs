@@ -580,6 +580,14 @@ const MEMORY_SCOPE_LIMIT: i64 = 200;
 pub const RECENT_FILE_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveReply {
+    pub text: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub turn: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileCooldownRow {
     pub provider: ProviderId,
     pub profile: String,
@@ -648,6 +656,19 @@ pub struct NewThread {
     pub current_model: Option<String>,
 }
 
+/// Keeps the tail of a live reply within the publish cap, on a character
+/// boundary.
+pub fn trim_live_text(text: &mut String) {
+    if text.len() <= BatonStore::MAX_LIVE_TEXT_BYTES {
+        return;
+    }
+    let mut start = text.len() - BatonStore::MAX_LIVE_TEXT_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+}
+
 pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -663,7 +684,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 24;
+pub const SCHEMA_VERSION: i64 = 25;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -767,6 +788,11 @@ CREATE TABLE IF NOT EXISTS profile_cooldowns (
   until TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (provider, profile)
+);
+CREATE TABLE IF NOT EXISTS live_replies (
+  thread_id TEXT PRIMARY KEY,
+  text TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1119,8 +1145,11 @@ SELECT
     profile_cooldowns.provider,
     profile_cooldowns.profile,
     profile_cooldowns.until,
-    profile_cooldowns.updated_at
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns
+    profile_cooldowns.updated_at,
+    live_replies.thread_id,
+    live_replies.text,
+    live_replies.updated_at
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, live_replies
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1179,6 +1208,9 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("profile_cooldowns", "profile"),
     ("profile_cooldowns", "until"),
     ("profile_cooldowns", "updated_at"),
+    ("live_replies", "thread_id"),
+    ("live_replies", "text"),
+    ("live_replies", "updated_at"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -3654,6 +3686,107 @@ impl BatonStore {
             });
         }
         Ok(cooldowns)
+    }
+
+    /// The largest live reply a host publishes. The same cap applies in
+    /// memory, so a long turn cannot grow either copy without bound.
+    pub const MAX_LIVE_TEXT_BYTES: usize = 64 * 1024;
+
+    /// A live reply older than this is not served: the host that wrote it is
+    /// gone, so the turn can no longer be running.
+    pub const LIVE_TEXT_MAX_AGE_SECONDS: i64 = 120;
+
+    /// Publishes the partial reply for a running turn. The serve host writes
+    /// it at a throttled rate so a standalone MCP reader sees the same text
+    /// as a socket client.
+    pub fn set_live_reply(&self, thread_id: &str, text: &str) -> Result<()> {
+        let mut text = text.to_string();
+        trim_live_text(&mut text);
+        if text.is_empty() {
+            return self.clear_live_reply(thread_id);
+        }
+        self.write_execute(
+            r#"INSERT INTO live_replies (thread_id, text, updated_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT (thread_id) DO UPDATE SET
+                 text = excluded.text,
+                 updated_at = excluded.updated_at"#,
+            params![thread_id, text, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_live_reply(&self, thread_id: &str) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM live_replies WHERE thread_id = ?",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Removes every published live reply. A host calls this at startup,
+    /// because no turn can still be running after it restarts.
+    pub fn clear_live_replies(&self) -> Result<()> {
+        self.write_execute("DELETE FROM live_replies", [])?;
+        Ok(())
+    }
+
+    /// One read returns the text and the metadata a client renders with it,
+    /// so a turn that starts between two queries cannot mix the rows.
+    pub fn live_reply_record(&self, thread_id: &str) -> Result<Option<LiveReply>> {
+        let row: Option<(String, String, String, Option<String>, i64)> = self
+            .db
+            .query_row(
+                r#"SELECT live_replies.text, live_replies.updated_at, threads.current_provider,
+                          COALESCE(
+                            (SELECT model FROM messages
+                             WHERE thread_id = live_replies.thread_id AND model IS NOT NULL
+                             ORDER BY id DESC LIMIT 1),
+                            threads.current_model
+                          ),
+                          COALESCE(
+                            (SELECT turn FROM messages
+                             WHERE thread_id = live_replies.thread_id
+                             ORDER BY id DESC LIMIT 1),
+                            0
+                          )
+                   FROM live_replies
+                   JOIN threads ON threads.id = live_replies.thread_id
+                   WHERE live_replies.thread_id = ?"#,
+                params![thread_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((text, updated_at, provider, model, turn)) = row else {
+            return Ok(None);
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let fresh = chrono::DateTime::parse_from_rfc3339(&updated_at)
+            .map(|instant| {
+                instant.timestamp()
+                    >= chrono::Utc::now().timestamp() - Self::LIVE_TEXT_MAX_AGE_SECONDS
+            })
+            .unwrap_or(false);
+        Ok(fresh.then_some(LiveReply {
+            text,
+            provider,
+            model,
+            turn,
+        }))
+    }
+
+    pub fn live_reply(&self, thread_id: &str) -> Result<Option<String>> {
+        Ok(self.live_reply_record(thread_id)?.map(|record| record.text))
     }
 
     /// Removes every reference to a deleted profile. Thread pins move to the
@@ -6955,6 +7088,108 @@ mod tests {
         }
         let store = BatonStore::open(&path).unwrap();
         assert!(store.list_profile_cooldowns().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn live_replies_set_read_cap_and_clear() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "live".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.set_live_reply(&thread.id, "partial").unwrap();
+        assert_eq!(
+            store.live_reply(&thread.id).unwrap().as_deref(),
+            Some("partial")
+        );
+        store
+            .set_live_reply(
+                &thread.id,
+                &"x".repeat(BatonStore::MAX_LIVE_TEXT_BYTES + 32),
+            )
+            .unwrap();
+        let capped = store.live_reply(&thread.id).unwrap().unwrap();
+        assert_eq!(capped.len(), BatonStore::MAX_LIVE_TEXT_BYTES);
+        assert!(capped.bytes().all(|byte| byte == b'x'));
+        store.clear_live_reply(&thread.id).unwrap();
+        assert_eq!(store.live_reply(&thread.id).unwrap(), None);
+        let second = store
+            .create_thread(NewThread {
+                title: "second".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.set_live_reply(&thread.id, "a").unwrap();
+        store.set_live_reply(&second.id, "b").unwrap();
+        store.clear_live_replies().unwrap();
+        assert_eq!(store.live_reply(&thread.id).unwrap(), None);
+        assert_eq!(store.live_reply(&second.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stale_live_reply_is_not_served() {
+        let store = BatonStore::memory().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "live".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.set_live_reply(&thread.id, "old").unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE live_replies SET updated_at = '2020-01-01T00:00:00Z' WHERE thread_id = ?",
+                params![thread.id],
+            )
+            .unwrap();
+        assert_eq!(store.live_reply(&thread.id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_schema_24_store_gains_the_live_replies_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            BatonStore::open(&path).unwrap();
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE live_replies; PRAGMA user_version = 24;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "live".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.set_live_reply(&thread.id, "partial").unwrap();
+        assert_eq!(
+            store.live_reply(&thread.id).unwrap().as_deref(),
+            Some("partial")
+        );
         let version: i64 = store
             .db
             .query_row("PRAGMA user_version", [], |row| row.get(0))

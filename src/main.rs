@@ -6482,6 +6482,9 @@ fn run_serve(
     }
     let turns = store.reconcile_running_turns(None)?;
     let runs = orchestrate::reconcile_abandoned_runs(&store)?;
+    // No turn can still be running after this host starts, so any live reply
+    // left by a crashed host is stale.
+    store.clear_live_replies()?;
     let socket_target = if stdio {
         None
     } else {

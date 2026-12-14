@@ -4,6 +4,30 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.284 completes project paths for file commands
+
+Release `v0.4.284`, tag `7fa7c7b14697eacfee29e882a88104f68e4e098a`, run
+[49181166297](https://github.com/billy-enrizky/baton/actions/runs/49181166297)
+completed in 8 minutes 17 seconds and is immutable. It carries PR 1563.
+`/file`, `/image`, and `/preview` build the shared project file index and offer
+ranked paths after the command: `/image` limits suggestions to png, jpg, jpeg,
+gif, and webp, `/file` skips paths with whitespace, `/preview` includes them,
+and `/file` and `/image` also offer `clear` while `/image` offers `paste`. A
+real TUI probe on the installed binary showed that the trailing-space key
+itself did not start the index, which PR 1566 fixes and ships next.
+
+Archive SHA-256 values: aarch64 macOS
+`ee908a014e9899cdee89fe935f4592a0afac2b221f1b671b0e1f09d327f49d51`, x86_64
+macOS `4053ec691259cb08ae7c037d83d802c6f78dc49f56aa5cbe777a68e2fe68debf`,
+aarch64 Linux `daa7da3a0aebe8051d1d705e10f5fb4cd0be3d50d52fa3428470c1754add9f11`,
+x86_64 Linux `0900a80e2f15e0398c94670f98f27fc22133df7ebdba50e02929a2c5f999f16b`,
+x86_64 Windows
+`be14c49fb3472132ac46a1808e16b9acb19e6de25111b465b5b3eb80a4b64a88`.
+Installed binary SHA-256 is
+`951c3e2bdf348d687120e5561b33b9875417e8f6e148e680f6af840235e92f4a`. Curl and
+Homebrew both report 0.4.284 at `7fa7c7b1` with the same digest, `brew test
+baton` passed, and the tap is at `52bd59c`.
+
 ## 2026-12-13 v0.4.283 contains timed-out children in a Windows job object
 
 Release `v0.4.283`, tag `6e4009c6410baf6c91b438736ed23dc5fa4eca23`, run

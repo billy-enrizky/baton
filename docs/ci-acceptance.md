@@ -4,6 +4,40 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 v0.4.311 id-only permission cards
+
+Release `v0.4.311`, tag `0fc8abccb3da6413ee8d494449eb7df3368684a0`, commit `f782428b0daf07dffa0f962d66047a8b6912e525`,
+run [49413720222](https://github.com/billy-enrizky/baton/actions/runs/49413720222)
+completed in 7 minutes 48 seconds and is immutable. It carries PR 1646.
+
+An ACP permission request that carries only a tool call id now names the tool
+and shows its command or path from the announced tool call. The ACP reader
+remembers the latest title, command, and path fields per id before it
+dispatches the request, so the update always precedes the request. The memory
+is capped at 400 characters per value and 256 tool calls and is cleared when a
+turn starts.
+
+Archive SHA-256 values: aarch64 macOS
+`74d2bd34a19cb77b683b1e45263c1cbed881dbad10b01a475334b5b9f46c2c57`, x86_64
+macOS `b8b36fc3abd4255094d70362571c02368c65f6be76add6a596bb2fca16e771b7`,
+aarch64 Linux `e3a2950ec1f9877f722b5726e99108f1eee33b6ca3f1f3bef7186ee55385f6b9`,
+x86_64 Linux `7ab65b7ef867703cdee2be743c2f05ffb5c316d15adb0ffb71232c550263215c`,
+x86_64 Windows
+`e6ee66340cb83277d36211ce288c2b1657ba02cdfd20760f3b0838dc6bf62bda`.
+Installed binary SHA-256 is
+`1a52e37b355aea04f082ba9c8f947daafd82fc1e5ad327b0466d056f46eb5d27`. Curl and
+Homebrew both report 0.4.311 at `f782428b`, and `brew test baton` passed. The
+tap is at `c357bc9`.
+
+Proof is the 2506 library tests including
+`an_id_only_permission_card_uses_the_remembered_tool_call`, 47 ACP adapter
+tests including the id-only request in
+`acp_adapter_maps_permission_decisions_to_options` through the real reader,
+format debt 487, clippy debt 57, the Windows target check, and the parity
+checker at 0 missing and 0 broken rows with the sixth-refresh pins. This slice
+has no installed PTY probe: the card rendering is unchanged and the
+integration test proves the summary text that feeds it.
+
 ## 2026-12-14 v0.4.310 ACP usage-limit retry
 
 Release `v0.4.310`, tag `29f5eec78ca4f05253142de449130d1ef2ec4fc0`, commit

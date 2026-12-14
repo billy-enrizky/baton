@@ -585,6 +585,12 @@ impl CodexAdapter {
         if thread_id != active_thread {
             return;
         }
+        if method == "hook/completed" {
+            for notice in hook_notices(params) {
+                let _ = emit.send(TurnEvent::Notice { text: notice });
+            }
+            return;
+        }
         if method == "turn/plan/updated" {
             let entries = params
                 .get("plan")
@@ -905,6 +911,54 @@ impl CodexAdapter {
             _ => {}
         }
     }
+}
+
+fn hook_notices(params: &Value) -> Vec<String> {
+    let Some(run) = params.get("run") else {
+        return Vec::new();
+    };
+    let event = run
+        .get("eventName")
+        .and_then(Value::as_str)
+        .unwrap_or("hook");
+    let source = run.get("source").and_then(Value::as_str).unwrap_or("");
+    let label = if source.is_empty() {
+        format!("{event} hook")
+    } else {
+        format!("{event} hook ({source})")
+    };
+    let entry_text = |kind: &str| {
+        run.get("entries")
+            .and_then(Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some(kind))
+                    .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+                    .map(crate::sanitize::strip_terminal_sequences)
+                    .map(|text| {
+                        crate::sanitize::sanitize_single_line(&text)
+                            .trim()
+                            .to_string()
+                    })
+                    .filter(|text| !text.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            })
+            .unwrap_or_default()
+    };
+    let mut notices = Vec::new();
+    let warning = entry_text("warning");
+    if !warning.is_empty() {
+        notices.push(format!("{label}: {warning}"));
+    }
+    if run.get("status").and_then(Value::as_str) == Some("stopped") {
+        let reason = entry_text("stop");
+        if !reason.is_empty() {
+            notices.push(format!("{label} stopped: {reason}"));
+        }
+    }
+    notices
 }
 
 #[async_trait]
@@ -1507,6 +1561,55 @@ fn rate_limit_response_info(response: &Value) -> Option<crate::types::RateLimitI
             .and_then(|limits| limits.get("codex")),
     )
     .or_else(|| rate_limit_info(response.get("rateLimits")))
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    #[test]
+    fn hook_warnings_strip_terminal_sequences_and_stay_readable() {
+        let params = serde_json::json!({
+            "threadId": "thread",
+            "turnId": "turn",
+            "run": {
+                "id": "run",
+                "eventName": "postToolUse",
+                "source": "project",
+                "status": "completed",
+                "entries": [
+                    {"kind": "warning", "text": "\u{1b}[31m[catellect]\u{1b}[0m hook failed\nsecond line"},
+                    {"kind": "stop", "text": "not used"}
+                ]
+            }
+        });
+        assert_eq!(
+            hook_notices(&params),
+            vec!["postToolUse hook (project): [catellect] hook failed second line"]
+        );
+    }
+
+    #[test]
+    fn a_stopped_hook_reports_its_reason_after_a_warning() {
+        let params = serde_json::json!({
+            "run": {
+                "id": "run",
+                "eventName": "preToolUse",
+                "status": "stopped",
+                "entries": [
+                    {"kind": "warning", "text": "careful"},
+                    {"kind": "stop", "text": "\u{1b}[33mdenied\u{1b}[0m"}
+                ]
+            }
+        });
+        assert_eq!(
+            hook_notices(&params),
+            vec![
+                "preToolUse hook: careful",
+                "preToolUse hook stopped: denied"
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

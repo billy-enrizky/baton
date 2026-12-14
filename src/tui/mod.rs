@@ -7413,9 +7413,6 @@ fn file_reference_token(input: &str, cursor: usize) -> Option<(usize, usize, Str
     let chars = input.chars().collect::<Vec<_>>();
     let cursor = cursor.min(chars.len());
     let start = (0..cursor).rev().find(|index| chars[*index] == '@')?;
-    if cursor - start < 2 {
-        return None;
-    }
     if start > 0 && !file_mention_boundary(chars[start - 1]) {
         return None;
     }
@@ -20743,15 +20740,12 @@ fn settle_run_from_report(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, 
     }
 }
 
-fn handle_composer_key(
+fn handle_composer_key_inner(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     key: KeyEvent,
 ) {
-    if !shell_mode_input(&state.input) {
-        ensure_file_reference_index(state);
-    }
     if state.secondary_diff.is_some() && state.diff_pane_visible.get() {
         let max = state.secondary_diff_scroll_max.get();
         match key.code {
@@ -21033,6 +21027,21 @@ struct MultiArgs {
     worktrees: bool,
     providers: Vec<ProviderId>,
     prompt: String,
+}
+
+/// Applies one composer key, then checks the new input for a file mention or
+/// a path command. Checking after the edit means `@` alone and `/file ` with a
+/// trailing space start the index on the key that created them.
+fn handle_composer_key(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    key: KeyEvent,
+) {
+    handle_composer_key_inner(state, store, engine_command_sender, key);
+    if !shell_mode_input(&state.input) {
+        ensure_file_reference_index(state);
+    }
 }
 
 fn split_multi_args(args: &[String]) -> MultiArgs {
@@ -68722,7 +68731,10 @@ exit 1
             Some((0, 7, "README".to_string()))
         );
         assert_eq!(file_reference_token("mail a@b", 8), None);
-        assert_eq!(file_reference_token("bare @", 6), None);
+        assert_eq!(
+            file_reference_token("bare @", 6),
+            Some((5, 6, String::new()))
+        );
         assert_eq!(file_reference_token("plain text", 10), None);
         assert_eq!(
             file_reference_token("see @浙", 6),
@@ -68848,6 +68860,48 @@ exit 1
         state.input = "/file ".to_string();
         state.input_cursor = state.input.chars().count();
         ensure_file_reference_index(&mut state);
+        assert_eq!(
+            state.file_ref.root.as_deref(),
+            Some(state.thread.cwd.as_str())
+        );
+        assert!(state.file_ref.loading);
+    }
+
+    #[test]
+    fn typing_at_starts_the_file_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input(String::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('@')),
+        );
+        assert_eq!(state.input, "@");
+        assert_eq!(
+            state.file_ref.root.as_deref(),
+            Some(state.thread.cwd.as_str())
+        );
+        assert!(state.file_ref.loading);
+    }
+
+    #[test]
+    fn typing_the_space_after_file_starts_the_file_index() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.set_input("/file".into());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char(' ')),
+        );
+        assert_eq!(state.input, "/file ");
         assert_eq!(
             state.file_ref.root.as_deref(),
             Some(state.thread.cwd.as_str())

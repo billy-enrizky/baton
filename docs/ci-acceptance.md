@@ -4,6 +4,34 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.286 fails closed on an unsafe managed settings file
+
+Release `v0.4.286`, tag `bfd5bf2a16f8604e3f3b3d88e864fdec80e5c4f7`, run
+[49186859156](https://github.com/billy-enrizky/baton/actions/runs/49186859156)
+completed in 9 minutes 30 seconds and is immutable. It carries PR 1572 and PR
+1570. `harness_config.rs` reads Claude settings layers through
+`read_json_layer`: a symlinked, non-regular, oversized (over 1 MiB), malformed,
+or foreign-owned managed settings file disables bypass permissions instead of
+being ignored. User and project layers keep the ignore-on-invalid behavior. PR
+1570's planner memory expansion stays as defense in depth; the coordinator
+already expanded `$memories` through `baton exec`, so the parity row still lists
+subagent memory as remaining.
+
+Archive SHA-256 values: aarch64 macOS
+`b579323ecf35a2f3bf311156a05d986ceca2dd0ee4cba21fe856f32b517dc6bd`, x86_64
+macOS `292993486cba2158e0652ea090baa7ae16968d1846ee32dd9384e20bf3e18bf0`,
+aarch64 Linux `bb70b98e441ef596bbc24372d8eb6484b0f129e9d58aa565e81f43c958b0dd4c`,
+x86_64 Linux `498782bebe249e1185cc56f0ddfdb3a37f3129f8afe9c9db8785e7aeee8b5a53`,
+x86_64 Windows
+`65363e24eebf68911bff9aa22df33955a6ecfdc62318771e2931a578d4ac8754`.
+Installed binary SHA-256 is
+`1bb93be45f47fe0680e56fc35e512b3a1c037e6799e1f29724a0cef9b5a75331`. Curl and
+Homebrew both report 0.4.286 at `bfd5bf2a` with the same digest, `brew test
+baton` passed, the tap is at `894ca02`, and the installed `baton doctor --json`
+exits 0. The managed path is an administrator location that needs root to write
+on this host, so the four managed-settings cases are proven by the 13
+harness_config unit tests rather than an installed mutation.
+
 ## 2026-12-13 v0.4.285 loads file completions on the opening key
 
 Release `v0.4.285`, tag `3c72d023bf871bad3b0357ae4aaa5054566148a6`, run

@@ -3010,7 +3010,7 @@ mod tests {
             profile: None,
             mode: AuthMode::Api,
             api_key: None,
-            api_key_env_name: "ANTHROPIC_API_KEY".to_string(),
+            api_key_env_name: "BATON_TEST_ABSENT_CLAUDE_KEY".to_string(),
             api_key_command: Vec::new(),
             api_base_url: None,
             api_source: Some(ApiSource::Bedrock),
@@ -3023,7 +3023,10 @@ mod tests {
         auth.api_source = Some(ApiSource::Direct);
         auth.api_env.clear();
         assert!(!api_credentials_present(&auth));
-        assert_eq!(describe_auth(&auth), "api (MISSING ANTHROPIC_API_KEY)");
+        assert_eq!(
+            describe_auth(&auth),
+            "api (MISSING BATON_TEST_ABSENT_CLAUDE_KEY)"
+        );
         auth.provider = ProviderId::Codex;
         auth.api_key_env_name = "BATON_TEST_ABSENT_CODEX_KEY".to_string();
         auth.api_source = Some(ApiSource::Bedrock);

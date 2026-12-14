@@ -338,6 +338,9 @@ fn help_all_text() -> String {
     help.push_str(
         "\npaste a multi-line prompt: it stays in the composer | typing during a turn steers it | enter on an empty composer sends the next queued message",
     );
+    help.push_str(
+        "\nf7 selects transcript lines: up/down move, y copies the cursor line, v anchors a range, Y copies it, esc closes",
+    );
     help
 }
 
@@ -1273,6 +1276,12 @@ impl TranscriptViewport {
 struct TranscriptPoint {
     line: usize,
     column: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranscriptSelect {
+    line: usize,
+    anchor: Option<usize>,
 }
 
 const PROFILE_MODES: [crate::config::AuthMode; 2] = [
@@ -2619,6 +2628,7 @@ pub struct TuiState {
     transcript_view: std::cell::RefCell<Option<TranscriptViewport>>,
     transcript_selection: std::cell::Cell<Option<(TranscriptPoint, TranscriptPoint)>>,
     transcript_anchor: std::cell::Cell<Option<TranscriptPoint>>,
+    transcript_select: std::cell::Cell<Option<TranscriptSelect>>,
     transcript_total: std::cell::Cell<usize>,
     transcript_viewport: std::cell::Cell<usize>,
     model_request_id: u64,
@@ -2945,6 +2955,7 @@ pub fn run_tui(
         transcript_view: std::cell::RefCell::new(None),
         transcript_selection: std::cell::Cell::new(None),
         transcript_anchor: std::cell::Cell::new(None),
+        transcript_select: std::cell::Cell::new(None),
         transcript_total: std::cell::Cell::new(0),
         transcript_viewport: std::cell::Cell::new(0),
         model_request_id: 0,
@@ -3623,6 +3634,9 @@ fn handle_mouse_with_store(
     mouse: crossterm::event::MouseEvent,
 ) {
     use crossterm::event::{MouseButton, MouseEventKind};
+    if state.transcript_select.get().is_some() {
+        return;
+    }
     if let (Some(store), MouseEventKind::Down(MouseButton::Left)) = (store, mouse.kind) {
         let hit = state
             .tab_hits
@@ -3907,6 +3921,225 @@ fn handle_paste(state: &mut TuiState, text: &str) {
 fn clear_transcript_selection(state: &mut TuiState) {
     state.transcript_selection.set(None);
     state.transcript_anchor.set(None);
+}
+
+fn transcript_select_available(state: &TuiState) -> bool {
+    matches!(state.overlay, Overlay::None)
+        && state.review.is_none()
+        && state.activity.is_none()
+        && state.orchestration_report.is_none()
+        && state.approvals.is_empty()
+        && state.questions.is_empty()
+        && !state.terminal_focus
+        && !state.running
+        && !state.submit_pending
+        && !state.orchestration_pending
+}
+
+fn transcript_select_line_length(state: &TuiState, line: usize) -> Option<usize> {
+    let view = state.transcript_view.borrow();
+    view.as_ref()
+        .and_then(|view| view.plain_line(line))
+        .map(|text| text.chars().count())
+}
+
+fn sync_transcript_select_selection(state: &mut TuiState) {
+    let Some(mut select) = state.transcript_select.get() else {
+        clear_transcript_selection(state);
+        return;
+    };
+    let total = state.transcript_total.get();
+    if total == 0 {
+        state.transcript_select.set(None);
+        clear_transcript_selection(state);
+        return;
+    }
+    let last_line = total.saturating_sub(1);
+    select.line = select.line.min(last_line);
+    if let Some(anchor) = select.anchor.as_mut() {
+        *anchor = (*anchor).min(last_line);
+    }
+    let anchor = select.anchor;
+    let start_line = anchor
+        .map(|anchor| anchor.min(select.line))
+        .unwrap_or(select.line);
+    let end_line = anchor
+        .map(|anchor| anchor.max(select.line))
+        .unwrap_or(select.line);
+    let end_column = transcript_select_line_length(state, end_line).unwrap_or(0);
+    state.transcript_select.set(Some(select));
+    state.transcript_selection.set(Some((
+        TranscriptPoint {
+            line: start_line,
+            column: 0,
+        },
+        TranscriptPoint {
+            line: end_line,
+            column: end_column,
+        },
+    )));
+    state
+        .transcript_anchor
+        .set(anchor.map(|line| TranscriptPoint { line, column: 0 }));
+}
+
+fn ensure_transcript_select_visible(state: &mut TuiState, line: usize) {
+    let total = state.transcript_total.get();
+    let viewport = state.transcript_viewport.get().max(1);
+    if total <= viewport {
+        state.scroll_offset = 0;
+        return;
+    }
+    let scroll = state.scroll_offset.min(total.saturating_sub(1));
+    let end = total.saturating_sub(scroll);
+    let start = end.saturating_sub(viewport);
+    if line < start {
+        state.scroll_offset = total.saturating_sub(line.saturating_add(viewport));
+    } else if line >= end {
+        state.scroll_offset = total.saturating_sub(line.saturating_add(1));
+    }
+}
+
+fn enter_transcript_select(state: &mut TuiState) {
+    let total = state.transcript_total.get();
+    if total == 0 {
+        state.notice = Some("there is no transcript to select".into());
+        return;
+    }
+    let line = {
+        let view = state.transcript_view.borrow();
+        view.as_ref()
+            .map(|view| {
+                view.content_start
+                    .saturating_add(view.content_rows.saturating_sub(1))
+                    .min(total.saturating_sub(1))
+            })
+            .unwrap_or(total.saturating_sub(1))
+    };
+    state
+        .transcript_select
+        .set(Some(TranscriptSelect { line, anchor: None }));
+    sync_transcript_select_selection(state);
+    ensure_transcript_select_visible(state, line);
+    state.notice =
+        Some("transcript select | up/down move | v anchor | y line | Y range | esc close".into());
+}
+
+fn exit_transcript_select(state: &mut TuiState, notice: Option<String>) {
+    state.transcript_select.set(None);
+    clear_transcript_selection(state);
+    if let Some(notice) = notice {
+        state.notice = Some(notice);
+    }
+}
+
+fn move_transcript_select(state: &mut TuiState, line: usize) {
+    let total = state.transcript_total.get();
+    if total == 0 {
+        exit_transcript_select(state, Some("there is no transcript to select".into()));
+        return;
+    }
+    let line = line.min(total.saturating_sub(1));
+    let Some(mut select) = state.transcript_select.get() else {
+        return;
+    };
+    select.line = line;
+    state.transcript_select.set(Some(select));
+    sync_transcript_select_selection(state);
+    ensure_transcript_select_visible(state, line);
+}
+
+fn anchor_transcript_select(state: &mut TuiState) {
+    let Some(mut select) = state.transcript_select.get() else {
+        return;
+    };
+    if select.anchor == Some(select.line) {
+        select.anchor = None;
+        state.notice = Some(format!("range anchor cleared at line {}", select.line + 1));
+    } else {
+        select.anchor = Some(select.line);
+        state.notice = Some(format!(
+            "range anchored at line {}; move then press Y to copy",
+            select.line + 1
+        ));
+    }
+    state.transcript_select.set(Some(select));
+    sync_transcript_select_selection(state);
+}
+
+fn copy_transcript_select(state: &mut TuiState, range: bool) {
+    let Some(select) = state.transcript_select.get() else {
+        return;
+    };
+    if range && select.anchor.is_none() {
+        state.notice = Some("press v to anchor a range before Y".into());
+        return;
+    }
+    sync_transcript_select_selection(state);
+    let Some((text, lines, chars)) = transcript_selection_text(state) else {
+        state.notice = Some("nothing to copy from the selected transcript lines".into());
+        return;
+    };
+    match crate::clipboard::copy(&text) {
+        Ok(()) => exit_transcript_select(
+            state,
+            Some(format!(
+                "copied {chars} character{} from {lines} transcript line{}",
+                if chars == 1 { "" } else { "s" },
+                if lines == 1 { "" } else { "s" }
+            )),
+        ),
+        Err(error) => {
+            state.notice = Some(format!("cannot copy transcript selection: {error}"));
+        }
+    }
+}
+
+fn handle_transcript_select_key(state: &mut TuiState, key: KeyEvent) -> bool {
+    let Some(select) = state.transcript_select.get() else {
+        return false;
+    };
+    let total = state.transcript_total.get();
+    if total == 0 {
+        exit_transcript_select(state, Some("transcript select closed".into()));
+        return true;
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Esc | KeyCode::F(7) => {
+            exit_transcript_select(state, Some("transcript select closed".into()));
+        }
+        KeyCode::Up | KeyCode::Char('k') if plain => {
+            move_transcript_select(state, select.line.saturating_sub(1));
+        }
+        KeyCode::Down | KeyCode::Char('j') if plain => {
+            move_transcript_select(
+                state,
+                select.line.saturating_add(1).min(total.saturating_sub(1)),
+            );
+        }
+        KeyCode::PageUp if plain => {
+            move_transcript_select(state, select.line.saturating_sub(10));
+        }
+        KeyCode::PageDown if plain => {
+            move_transcript_select(
+                state,
+                select.line.saturating_add(10).min(total.saturating_sub(1)),
+            );
+        }
+        KeyCode::Home if plain => move_transcript_select(state, 0),
+        KeyCode::End if plain => move_transcript_select(state, total.saturating_sub(1)),
+        KeyCode::Char('v') if plain => anchor_transcript_select(state),
+        KeyCode::Char('Y') => copy_transcript_select(state, true),
+        KeyCode::Char('y') if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            copy_transcript_select(state, true);
+        }
+        KeyCode::Char('y') if plain => copy_transcript_select(state, false),
+        _ => {}
+    }
+    true
 }
 
 /// Maps a screen cell to an absolute rendered transcript line. Only the
@@ -10774,6 +11007,8 @@ fn activate_thread(
     unarchive: bool,
 ) {
     state.file_preview = None;
+    state.transcript_select.set(None);
+    clear_transcript_selection(state);
     state.file_preview_scroll_max.set(0);
     let previous = state.thread.id.clone();
     let previous_cwd = state.thread.cwd.clone();
@@ -11608,6 +11843,15 @@ fn handle_key(
         }
         state.exit_armed = Some(now);
         state.notice = Some("press ctrl+c again to exit".into());
+        return;
+    }
+
+    if key.code == KeyCode::F(7) && transcript_select_available(state) {
+        enter_transcript_select(state);
+        return;
+    }
+    if state.transcript_select.get().is_some() {
+        handle_transcript_select_key(state, key);
         return;
     }
 
@@ -37532,6 +37776,7 @@ fn draw_transcript(frame: &mut ratatui::Frame, state: &TuiState, area: Rect, spi
         state.transcript_viewport.set(viewport);
         let previous_total = state.transcript_total.replace(total);
         if previous_total != total {
+            state.transcript_select.set(None);
             state.transcript_selection.set(None);
             state.transcript_anchor.set(None);
         }
@@ -38778,6 +39023,17 @@ fn context_warning(state: &TuiState) -> Option<String> {
 }
 
 fn composer_hint(state: &TuiState) -> Option<String> {
+    if let Some(select) = state.transcript_select.get() {
+        let total = state.transcript_total.get().max(1);
+        let anchor = select
+            .anchor
+            .map(|anchor| format!(" | anchor {}", anchor + 1))
+            .unwrap_or_default();
+        return Some(format!(
+            "transcript select | line {}/{total}{anchor} | up/down move | v anchor | y line | Y range | esc close",
+            select.line + 1
+        ));
+    }
     let command = state.input.split_whitespace().next().unwrap_or_default();
     if shell_mode_input(&state.input) {
         return Some(if state.shell_running {
@@ -41216,6 +41472,7 @@ mod tests {
             transcript_view: std::cell::RefCell::new(None),
             transcript_selection: std::cell::Cell::new(None),
             transcript_anchor: std::cell::Cell::new(None),
+            transcript_select: std::cell::Cell::new(None),
             transcript_total: std::cell::Cell::new(0),
             transcript_viewport: std::cell::Cell::new(0),
             model_request_id: 0,
@@ -46583,6 +46840,195 @@ mod tests {
         )));
         let (reversed, _, _) = transcript_selection_text(&state).expect("reversed selection");
         assert_eq!(reversed, text, "a reverse drag copies the same range");
+    }
+
+    fn transcript_select_view(
+        state: &mut TuiState,
+        lines: &[&str],
+        scroll: usize,
+        viewport: usize,
+    ) {
+        let total = lines.len();
+        let content_rows = viewport.min(total);
+        let content_start = total.saturating_sub(scroll).saturating_sub(content_rows);
+        *state.transcript_view.borrow_mut() = Some(TranscriptViewport {
+            area: Rect {
+                x: 0,
+                y: 0,
+                width: 20,
+                height: viewport as u16,
+            },
+            content_top: 0,
+            content_start,
+            content_rows,
+            total,
+            static_plain: std::rc::Rc::new(lines.iter().map(|line| (*line).to_string()).collect()),
+            static_len: total,
+            live_plain: Vec::new(),
+            worker_rows: Vec::new(),
+            planner_rows: None,
+        });
+        state.transcript_total.set(total);
+        state.transcript_viewport.set(viewport);
+        state.scroll_offset = scroll;
+    }
+
+    #[test]
+    fn transcript_select_copies_a_line_and_an_anchored_range() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        transcript_select_view(&mut state, &["alpha", "beta", "gamma"], 0, 2);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()),
+        );
+        let select = state.transcript_select.get().expect("selection mode");
+        assert_eq!(select.line, 2, "the cursor starts on the last visible line");
+        assert!(composer_hint(&state)
+            .unwrap_or_default()
+            .contains("transcript select"));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Up, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::empty()),
+        );
+        assert!(state.transcript_select.get().is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("1 transcript line"),
+            "{:?}",
+            state.notice
+        );
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::empty()),
+        );
+        assert_eq!(
+            state
+                .transcript_select
+                .get()
+                .and_then(|select| select.anchor),
+            Some(0)
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+        );
+        assert!(state.transcript_select.get().is_none());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("2 transcript lines"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn transcript_select_refuses_a_range_without_an_anchor() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        transcript_select_view(&mut state, &["alpha", "beta"], 0, 2);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+        );
+        assert!(state.transcript_select.get().is_some());
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("press v"),
+            "{:?}",
+            state.notice
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()),
+        );
+        assert!(state.transcript_select.get().is_none());
+    }
+
+    #[test]
+    fn transcript_select_scrolls_to_an_older_line() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let lines: Vec<String> = (1..=30).map(|index| format!("line {index}")).collect();
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        transcript_select_view(&mut state, &lines, 0, 10);
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::F(7), KeyModifiers::empty()),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::empty()),
+        );
+        assert_eq!(
+            state.transcript_select.get().map(|select| select.line),
+            Some(0)
+        );
+        assert!(
+            state.scroll_offset > 0,
+            "the oldest line must scroll into view"
+        );
     }
 
     #[test]

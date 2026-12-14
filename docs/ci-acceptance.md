@@ -4,6 +4,31 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 v0.4.298 store rewind reclaims 634880 bytes
+
+Release `v0.4.298`, tag `aaa5f0433f221b0735e48da35fce8457270eaf42`, run
+[49239423633](https://github.com/billy-enrizky/baton/actions/runs/49239423633)
+completed in 8 minutes 50 seconds and is immutable. It carries PR 1605. A fresh
+store enables incremental auto-vacuum, and a compact or rewind returns deleted
+pages.
+
+Archive SHA-256 values: aarch64 macOS
+`b6d21b83090ccc2ba0abbdd90c44707534dee7effaa4595a761cbccefd5aed0d`, x86_64
+macOS `f7e761376e19d3d3cfe09a84c196f0209400e0d58a87feab760e3bf908095717`,
+aarch64 Linux `695811ef696507b192f9256c6e2700dd2e54559b96fdc8147c7a16da71baf721`,
+x86_64 Linux `47d02cd95e3feb6fd648359efaa6a69fed74f9e388166b1926cc0c916eb081f5`,
+x86_64 Windows
+`575eb5386f54f8dc4058749be540c26b2cccc0195da7c07851ae4fa08b17d75e`.
+Installed binary SHA-256 is
+`0c085c683312388403bb0266526df549e00331adcc25f5ae94bf91a537a6a7de`. Curl and
+Homebrew both report 0.4.298 at `aaa5f043` with the same digest, `brew test
+baton` passed, and the tap is at `e7e8831`. The installed
+`store_vacuum_probe.py` passed 4/4 at `store-vacuum-1797235577`: auto-vacuum
+mode 2, freelist 0, and a database that fell from 1003520 to 368640 bytes,
+reclaiming 634880 bytes. The probe ran from the later probe commit, so
+repository provenance is false while the installed version and commit match
+the tag.
+
 ## 2026-12-14 new stores reclaim deleted history pages
 
 PR 1605 merged green. A fresh file store enables SQLite incremental

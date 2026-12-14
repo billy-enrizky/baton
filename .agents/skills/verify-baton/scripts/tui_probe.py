@@ -318,7 +318,7 @@ def main() -> int:
         "--key",
         action="append",
         default=[],
-        help="Extra key after the command: enter, esc, up, down, left, right, or a literal string.",
+        help="Extra key after the command: enter, esc, up, down, left, right, wait:<seconds>, or a literal string.",
     )
     parser.add_argument("--expect", action="append", default=[])
     parser.add_argument("--reject", action="append", default=[])
@@ -373,6 +373,9 @@ def main() -> int:
         pump(master, 0.8, transcript)
         debug("command sent")
         for key in args.key:
+            if key.startswith("wait:"):
+                pump(master, float(key.split(":", 1)[1]), transcript)
+                continue
             sequence = {
                 "enter": b"\r",
                 "esc": b"\x1b",

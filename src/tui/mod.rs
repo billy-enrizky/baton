@@ -2470,6 +2470,8 @@ pub struct TuiState {
     keymap_error: Option<String>,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
     host_pressure: Option<crate::resources::Badge>,
+    /// Blocks a held key from acting again right after it changed the view.
+    view_transition_guard: Option<crate::key_guard::KeyGuard>,
     host_pressure_levels: (
         crate::resources::Level,
         crate::resources::Level,
@@ -2846,6 +2848,7 @@ pub fn run_tui(
         keymap,
         keymap_error,
         host_pressure: None,
+        view_transition_guard: None,
         host_pressure_levels: (
             crate::resources::Level::None,
             crate::resources::Level::None,
@@ -11583,6 +11586,15 @@ fn dispatch_terminal_event(
     match event {
         Event::Key(key) => {
             if key.kind == KeyEventKind::Press {
+                let now = std::time::Instant::now();
+                let guarded = !crate::key_guard::is_interrupt(key)
+                    && state
+                        .view_transition_guard
+                        .as_mut()
+                        .is_some_and(|guard| guard.suppresses(key, key.kind, now));
+                if guarded {
+                    return;
+                }
                 if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
                     if input_owns_secret(state)
                         || matches!(
@@ -11598,7 +11610,13 @@ fn dispatch_terminal_event(
                         eprintln!("baton key: {:?} {:?}", key.code, key.modifiers);
                     }
                 }
+                let view_before = std::mem::discriminant(&state.overlay);
                 handle_key(state, store, engine_command_sender, key);
+                if !crate::key_guard::is_interrupt(key)
+                    && std::mem::discriminant(&state.overlay) != view_before
+                {
+                    state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(key, now));
+                }
             }
         }
         Event::Mouse(mouse) => handle_mouse_with_store(state, Some(store), mouse),
@@ -41796,6 +41814,7 @@ mod tests {
             keymap: Default::default(),
             keymap_error: None,
             host_pressure: None,
+            view_transition_guard: None,
             host_pressure_levels: (
                 crate::resources::Level::None,
                 crate::resources::Level::None,
@@ -64524,6 +64543,50 @@ exit 1
         handle_command(&mut state, &store, &engine_command_sender, "/status");
         let status = state.notice.as_deref().unwrap_or("");
         assert!(status.contains("profile: work"), "{status}");
+    }
+
+    #[test]
+    fn a_held_enter_does_not_confirm_the_view_it_opened() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"default"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/profile codex".to_string();
+
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(key(KeyCode::Enter)),
+        );
+        assert!(matches!(state.overlay, Overlay::ProfilePicker { .. }));
+
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(key(KeyCode::Enter)),
+        );
+
+        assert!(
+            matches!(state.overlay, Overlay::ProfilePicker { .. }),
+            "the held Enter must not apply a profile"
+        );
+        assert!(
+            !state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("profile set to"),
+            "{:?}",
+            state.notice
+        );
     }
 
     #[test]

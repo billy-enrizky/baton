@@ -8130,7 +8130,15 @@ fn compute_suggestions(state: &TuiState) -> Vec<CommandSuggestion> {
         .into_iter()
         .map(|(command, description)| CommandSuggestion {
             insert: (*command).to_string(),
-            description: (*description).to_string(),
+            description: if *command == "/model" {
+                let model = state.thread.current_model.as_deref().unwrap_or("default");
+                format!(
+                    "{description} | current: {}/{}",
+                    state.thread.provider_key, model
+                )
+            } else {
+                (*description).to_string()
+            },
             replace: None,
         })
         .collect()
@@ -66485,6 +66493,37 @@ exit 1
         assert!(
             choices.iter().any(|row| row.insert.starts_with("/auth codex")),
             "{choices:?}"
+        );
+    }
+
+    #[test]
+    fn the_model_suggestion_names_the_current_harness_and_model() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_model = Some("opus-5.5".to_string());
+        state.input = "/mod".to_string();
+        let suggestions = suggestions_for(&state);
+        let model = suggestions
+            .iter()
+            .find(|suggestion| suggestion.insert == "/model")
+            .expect("the model row");
+        assert!(
+            model.description.contains("current: claude/opus-5.5"),
+            "{}",
+            model.description
+        );
+
+        state.thread.current_model = None;
+        let suggestions = suggestions_for(&state);
+        let model = suggestions
+            .iter()
+            .find(|suggestion| suggestion.insert == "/model")
+            .expect("the model row");
+        assert!(
+            model.description.contains("current: claude/default"),
+            "{}",
+            model.description
         );
     }
 

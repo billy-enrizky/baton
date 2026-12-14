@@ -695,13 +695,16 @@ fn memory_path_row(label: &str, path: PathBuf, detail: &str) -> MemoryRow {
 }
 
 fn memory_import_row(label: &str, path: PathBuf, detail: &str, external: bool) -> MemoryRow {
-    let detail = if external {
-        format!("{detail} | external import")
+    let (label, detail) = if external {
+        (
+            format!("external {label}"),
+            format!("{detail} | external import"),
+        )
     } else {
-        detail.to_string()
+        (label.to_string(), detail.to_string())
     };
     MemoryRow {
-        label: label.to_string(),
+        label,
         detail,
         action: MemoryAction::OpenFile { path },
         external_import: external,

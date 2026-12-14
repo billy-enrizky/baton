@@ -112,6 +112,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Managed policy locked settings | `scripts/policy_settings_probe.py` | zero, drives `/settings` and `/status` under a policy |
 | Managed auto-memory policy and Claude turn environment | `scripts/memory_policy_probe.py`, `scripts/memory_policy_turn_probe.py` | zero, drives `/memory` and a fake Claude turn |
 | Claude `@` imports in `/memory` | `scripts/memory_import_probe.py` | zero, drives `/memory` with a project `CLAUDE.md` that imports `AGENTS.md` and an external `../outside.md`, and checks the external marker |
+| External memory import approval | `scripts/memory_import_approval_probe.py` | zero, drives `/memory` with an external `../outside.md`, selects the row, sees the approval screen, declines, reopens `/memory`, and proves the question does not repeat |
 | Codex project memory fallbacks | `scripts/codex_project_memory_probe.py` | zero, temp `CLAUDE_CONFIG_DIR` and `CODEX_HOME`; a trusted project `.codex/config.toml` replaces the user fallback list |
 | MCP keychain secrets | `scripts/mcp_secret_probe.py` | zero, fake keychain command and temp harness homes; the TUI sets and removes a secret, then `/mcp sync` expands it into Claude, Codex, and OpenCode configs |
 | ACP Registry bearer auth | `scripts/registry_auth_probe.py` | zero, local HTTP server; a configured token is sent and an unauthenticated request gets 401 |

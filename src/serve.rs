@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -440,6 +441,9 @@ pub struct EngineLink {
     approvals: Arc<Mutex<RemoteApprovals>>,
     questions: Arc<Mutex<RemoteQuestions>>,
     live: Arc<Mutex<LiveReplies>>,
+    /// Incremented on every clear. A publication captured before the clear
+    /// must not restore the text after it.
+    live_generation: Arc<AtomicU64>,
 }
 
 impl EngineLink {
@@ -458,6 +462,7 @@ impl EngineLink {
             approvals,
             questions,
             Arc::new(Mutex::new(LiveReplies::default())),
+            Arc::new(AtomicU64::new(0)),
         )
     }
 
@@ -468,6 +473,7 @@ impl EngineLink {
         approvals: Arc<Mutex<RemoteApprovals>>,
         questions: Arc<Mutex<RemoteQuestions>>,
         live: Arc<Mutex<LiveReplies>>,
+        live_generation: Arc<AtomicU64>,
     ) -> EngineLink {
         EngineLink {
             sender,
@@ -476,6 +482,7 @@ impl EngineLink {
             approvals,
             questions,
             live,
+            live_generation,
         }
     }
 
@@ -484,6 +491,7 @@ impl EngineLink {
     }
 
     fn clear_live(&self, thread: &str) {
+        self.live_generation.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut live) = self.live.lock() {
             live.clear(thread);
         }
@@ -826,6 +834,7 @@ fn start_engine(
     let approvals = Arc::new(Mutex::new(RemoteApprovals::default()));
     let questions = Arc::new(Mutex::new(RemoteQuestions::default()));
     let live = Arc::new(Mutex::new(LiveReplies::default()));
+    let live_generation = Arc::new(AtomicU64::new(0));
     let event_secrets = event_secrets(home, root);
     // The host has no UI to consume engine events. Turn events are read to
     // keep remote interactions alive and to drop them when their turn ends.
@@ -834,15 +843,53 @@ fn start_engine(
     let question_sink = questions.clone();
     let live_sink = live.clone();
     let live_store = store.clone();
+    let sink_generation = live_generation.clone();
+    let live_pending: Arc<
+        Mutex<std::collections::HashMap<String, (String, std::time::Instant, u64)>>,
+    > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let flush_pending = live_pending.clone();
+    let flush_store = store.clone();
+    let flush_generation = live_generation.clone();
+    // Deltas are coalesced for 250 ms, and a timer publishes the last text
+    // even when no further delta arrives, so a turn waiting on a tool or
+    // approval does not leave MCP readers behind the socket view.
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let due: Vec<(String, String, u64)> = {
+            let Ok(mut pending) = flush_pending.lock() else {
+                continue;
+            };
+            let now = std::time::Instant::now();
+            let ids: Vec<String> = pending
+                .iter()
+                .filter(|(_, (_, at, _))| *at <= now)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| {
+                    pending
+                        .remove(&id)
+                        .map(|(text, _, generation)| (id, text, generation))
+                })
+                .collect()
+        };
+        for (thread_id, text, generation) in due {
+            if generation != flush_generation.load(Ordering::SeqCst) {
+                continue;
+            }
+            if let Ok(store) = flush_store.lock() {
+                if generation == flush_generation.load(Ordering::SeqCst) {
+                    let _ = store.set_live_reply(&thread_id, &text);
+                }
+            }
+        }
+    });
     std::thread::spawn(move || {
-        // One store write per thread per interval: deltas arrive far faster
-        // than a reader needs, and the turn hot path must stay cheap.
-        let mut live_written: std::collections::HashMap<String, std::time::Instant> =
-            std::collections::HashMap::new();
         for (thread_id, mut event) in turn_event_receiver {
             crate::runtime::redact_turn_event(&mut event, &event_secrets);
             match event {
                 crate::adapters::TurnEvent::TextDelta { text } => {
+                    let generation = sink_generation.load(Ordering::SeqCst);
                     let current = if let Ok(mut live) = live_sink.lock() {
                         live.append(thread_id.as_str(), &text);
                         live.get(thread_id.as_str())
@@ -850,27 +897,31 @@ fn start_engine(
                         None
                     };
                     if let Some(current) = current {
-                        let now = std::time::Instant::now();
-                        let due = live_written
-                            .get(&thread_id)
-                            .map(|last| {
-                                now.duration_since(*last) >= std::time::Duration::from_millis(250)
-                            })
-                            .unwrap_or(true);
-                        if due {
-                            live_written.insert(thread_id.clone(), now);
-                            if let Ok(store) = live_store.lock() {
-                                let _ = store.set_live_reply(&thread_id, &current);
-                            }
+                        if let Ok(mut pending) = live_pending.lock() {
+                            pending.insert(
+                                thread_id.clone(),
+                                (
+                                    current,
+                                    std::time::Instant::now()
+                                        + std::time::Duration::from_millis(250),
+                                    generation,
+                                ),
+                            );
                         }
                     }
                 }
                 crate::adapters::TurnEvent::AssistantText { text } => {
+                    let generation = sink_generation.load(Ordering::SeqCst);
                     if let Ok(mut live) = live_sink.lock() {
                         live.set(thread_id.as_str(), &text);
                     }
+                    if let Ok(mut pending) = live_pending.lock() {
+                        pending.remove(&thread_id);
+                    }
                     if let Ok(store) = live_store.lock() {
-                        let _ = store.set_live_reply(&thread_id, &text);
+                        if generation == sink_generation.load(Ordering::SeqCst) {
+                            let _ = store.set_live_reply(&thread_id, &text);
+                        }
                     }
                 }
                 crate::adapters::TurnEvent::ApprovalRequest {
@@ -905,13 +956,16 @@ fn start_engine(
                     if let Ok(mut questions) = question_sink.lock() {
                         questions.clear_thread(&thread_id);
                     }
+                    sink_generation.fetch_add(1, Ordering::SeqCst);
                     if let Ok(mut live) = live_sink.lock() {
                         live.clear(thread_id.as_str());
+                    }
+                    if let Ok(mut pending) = live_pending.lock() {
+                        pending.remove(&thread_id);
                     }
                     if let Ok(store) = live_store.lock() {
                         let _ = store.clear_live_reply(&thread_id);
                     }
-                    live_written.remove(&thread_id);
                 }
                 _ => {}
             }
@@ -959,6 +1013,7 @@ fn start_engine(
             approvals,
             questions,
             live,
+            live_generation,
         ),
         thread,
     )
@@ -2086,8 +2141,11 @@ fn submit_request(
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
         return error_response(id, "internal", error.to_string());
     }
+    let accepted = engine.submit(thread_id, text, thread.permission_mode);
+    // The submit bumped the live generation before this clear, so a
+    // publication captured earlier cannot restore the row.
     let _ = store.clear_live_reply(thread_id);
-    if !engine.submit(thread_id, text, thread.permission_mode) {
+    if !accepted {
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
         return error_response(id, "internal", "the host engine is not running");
     }
@@ -2285,13 +2343,14 @@ fn retry_request(
         let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
         return error_response(id, "internal", error.to_string());
     }
-    let _ = store.clear_live_reply(thread_id);
-    if !engine.submit_retry(
+    let accepted = engine.submit_retry(
         thread_id,
         &prompt,
         thread.permission_mode,
         crate::types::ProviderKey::from(thread.current_provider),
-    ) {
+    );
+    let _ = store.clear_live_reply(thread_id);
+    if !accepted {
         let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
         return error_response(id, "internal", "the host engine is not running");
     }
@@ -3020,7 +3079,7 @@ fn messages(
             json!({
                 "thread_id": thread,
                 "turn": rows.last().map(|message| message.turn).unwrap_or(0),
-                "provider": row.current_provider.to_string(),
+                "provider": row.provider_key.as_str(),
                 "model": model,
                 "text": text,
                 "streaming": true,
@@ -3279,8 +3338,9 @@ fn fire_due_resumes_at(
                 continue;
             }
         };
+        let accepted = link.submit(&thread.id, &row.prompt, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
-        if !link.submit(&thread.id, &row.prompt, thread.permission_mode) {
+        if !accepted {
             eprintln!("baton: limit resume {short} was refused by the engine");
         }
         let _ = store.lock().unwrap().remove_pending_resume(&row.thread_id);
@@ -3453,8 +3513,9 @@ fn fire_due_schedules_at(
             (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
             _ => row.prompt.clone(),
         };
+        let accepted = link.submit(&thread.id, &text, thread.permission_mode);
         let _ = store.lock().unwrap().clear_live_reply(&thread.id);
-        if !link.submit(&thread.id, &text, thread.permission_mode) {
+        if !accepted {
             eprintln!(
                 "baton: schedule {short} could not start a turn for {}",
                 &thread.id[..8.min(thread.id.len())]

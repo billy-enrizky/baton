@@ -1083,19 +1083,16 @@ impl McpServer {
                     .unwrap_or(20)
                     .clamp(1, 200) as usize;
                 let messages = self.store.list_recent_messages(&thread.id, limit)?;
-                // A host publishes the partial reply for a running turn. The
-                // same object a socket client sees is readable here.
-                let live = self.store.live_reply(&thread.id)?.map(|text| {
-                    let model = messages
-                        .last()
-                        .and_then(|message| message.model.clone())
-                        .or_else(|| thread.current_model.clone());
+                // A host publishes the partial reply for a running turn. One
+                // store read returns the text and its metadata, so a turn that
+                // starts between queries cannot mix the rows.
+                let live = self.store.live_reply_record(&thread.id)?.map(|record| {
                     json!({
                         "thread_id": thread.id.clone(),
-                        "turn": messages.last().map(|message| message.turn).unwrap_or(0),
-                        "provider": thread.current_provider.to_string(),
-                        "model": model,
-                        "text": text,
+                        "turn": record.turn,
+                        "provider": record.provider,
+                        "model": record.model,
+                        "text": record.text,
                         "streaming": true,
                     })
                 });

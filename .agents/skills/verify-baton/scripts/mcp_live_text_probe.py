@@ -187,10 +187,13 @@ def main() -> int:
                 "capabilities": {},
                 "clientInfo": {"name": "live-probe", "version": "1"},
             },
+            timeout=8,
         )
         deadline = time.time() + 5
         while time.time() < deadline:
-            _, live_result = rpc.tool("baton_messages", {"thread": thread_id})
+            _, live_result = rpc.tool(
+                "baton_messages", {"thread": thread_id}, timeout=8
+            )
             live = live_result.get("live")
             if isinstance(live, dict) and "LIVE_PARTIAL" in str(live.get("text", "")):
                 break
@@ -208,7 +211,9 @@ def main() -> int:
         )
         deadline = time.time() + 15
         while time.time() < deadline:
-            _, final_result = rpc.tool("baton_messages", {"thread": thread_id})
+            _, final_result = rpc.tool(
+                "baton_messages", {"thread": thread_id}, timeout=8
+            )
             messages = final_result.get("messages") or []
             if final_result.get("live") is None and any(
                 "LIVE_PARTIAL LIVE_FINAL" in str(message.get("text", ""))

@@ -655,7 +655,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 22;
+pub const SCHEMA_VERSION: i64 = 23;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -814,6 +814,11 @@ CREATE TABLE IF NOT EXISTS memories (
   UNIQUE(scope, cwd, text)
 );
 CREATE INDEX IF NOT EXISTS memories_scope_cwd_idx ON memories (scope, cwd, id);
+CREATE TABLE IF NOT EXISTS memory_import_approvals (
+  project_root TEXT PRIMARY KEY,
+  decision TEXT NOT NULL CHECK (decision IN ('approved', 'declined')),
+  decided_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recent_files (
   project_path TEXT NOT NULL,
   path TEXT NOT NULL,
@@ -3045,6 +3050,38 @@ impl BatonStore {
 
     /// Adds a governed memory. Project memories are scoped to one cwd; global
     /// memories apply everywhere. An identical memory is returned as-is.
+    /// The remembered answer to the external-import question for a project.
+    pub fn memory_import_decision(&self, project_root: &str) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT decision FROM memory_import_approvals WHERE project_root = ?1",
+                [project_root],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_memory_import_decision(
+        &self,
+        project_root: &str,
+        decision: &str,
+        decided_at: &str,
+    ) -> Result<()> {
+        if !matches!(decision, "approved" | "declined") {
+            anyhow::bail!("memory import decision must be approved or declined");
+        }
+        self.write_execute(
+            "INSERT INTO memory_import_approvals (project_root, decision, decided_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_root) DO UPDATE SET
+               decision = excluded.decision,
+               decided_at = excluded.decided_at",
+            rusqlite::params![project_root, decision, decided_at],
+        )?;
+        Ok(())
+    }
+
     pub fn add_memory(&self, scope: &str, cwd: &str, text: &str) -> Result<i64> {
         let tx = self.write()?;
         let id = Self::insert_memory_on(&tx, scope, cwd, text)?;
@@ -6718,6 +6755,52 @@ mod tests {
         }
         let store = BatonStore::open(&path).unwrap();
         assert!(store.list_pending_resumes().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn memory_import_decisions_round_trip_and_replace() {
+        let store = BatonStore::memory().unwrap();
+        assert_eq!(store.memory_import_decision("/repo").unwrap(), None);
+        store
+            .set_memory_import_decision("/repo", "approved", "2026-12-13T00:00:00.000Z")
+            .unwrap();
+        assert_eq!(
+            store.memory_import_decision("/repo").unwrap().as_deref(),
+            Some("approved")
+        );
+        store
+            .set_memory_import_decision("/repo", "declined", "2026-12-13T00:01:00.000Z")
+            .unwrap();
+        assert_eq!(
+            store.memory_import_decision("/repo").unwrap().as_deref(),
+            Some("declined")
+        );
+        assert!(store
+            .set_memory_import_decision("/repo", "maybe", "later")
+            .is_err());
+    }
+
+    #[test]
+    fn a_schema_22_store_gains_the_memory_import_approvals_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert_eq!(store.memory_import_decision("/repo").unwrap(), None);
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE memory_import_approvals; PRAGMA user_version = 22;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(store.memory_import_decision("/repo").unwrap(), None);
         let version: i64 = store
             .db
             .query_row("PRAGMA user_version", [], |row| row.get(0))

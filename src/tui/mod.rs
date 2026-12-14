@@ -4859,6 +4859,7 @@ fn apply_engine_event(
         EngineEvent::RateLimitsLoaded {
             provider,
             request_id,
+            profile,
             info,
             error,
         } => {
@@ -4871,10 +4872,10 @@ fn apply_engine_event(
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits(provider, &info);
                     }
-                    record_profile_cooldown(state, provider, &info);
+                    state.notice = None;
+                    record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
                     state.rate_limits.insert(provider, *info);
                     state.limits_error = None;
-                    state.notice = None;
                 }
                 (None, Some(error)) => {
                     state.limits_error = Some((provider, error.clone()));
@@ -6750,7 +6751,8 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             }
             let info = *info;
             note_spend_warning(state, provider, &info);
-            record_profile_cooldown(state, provider, &info);
+            let profile = profile_cooldown_target(state, &state.thread.id, provider);
+            record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
             state.rate_limits.insert(provider, info);
             state.limits_error = None;
             if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
@@ -7100,7 +7102,13 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
             }
         }
         event if thread_id == state.thread.id => apply_turn_event(state, event),
-        event => apply_background_turn_event(state, &thread_id, event),
+        event => {
+            if let TurnEvent::RateLimits { provider, info } = &event {
+                let profile = profile_cooldown_target(state, &thread_id, *provider);
+                record_profile_cooldown(state, *provider, profile.as_deref(), info, false);
+            }
+            apply_background_turn_event(state, &thread_id, event);
+        }
     }
 }
 
@@ -22016,30 +22024,73 @@ fn limit_cooldown_after(info: &crate::types::RateLimitInfo, now: i64) -> Option<
     resets.into_iter().max()
 }
 
+/// The profile a thread's turn ran under: its pin, then the session that
+/// opened it, then the global choice. An empty pin names the provider entry.
+fn profile_cooldown_target(
+    state: &TuiState,
+    thread_id: &str,
+    provider: ProviderId,
+) -> Option<String> {
+    let store = state.store.lock().ok()?;
+    match store.get_thread_profile(thread_id, provider).ok().flatten() {
+        Some(pin) if pin.is_empty() => None,
+        Some(pin) => Some(pin),
+        None => store
+            .get_provider_session(thread_id, provider)
+            .ok()
+            .flatten()
+            .and_then(|session| session.profile)
+            .or_else(|| {
+                crate::config::load_config_file(&state.home)
+                    .and_then(|file| crate::config::active_profile_name(&file, provider))
+            }),
+    }
+}
+
 fn record_profile_cooldown(
     state: &mut TuiState,
     provider: ProviderId,
+    profile: Option<&str>,
     info: &crate::types::RateLimitInfo,
+    show_notice: bool,
 ) {
     let now = chrono::Utc::now();
     let Some(until) = limit_cooldown_after(info, now.timestamp()) else {
         return;
     };
-    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
-    let profile = effective_profile_choice(state, &file, provider).unwrap_or_default();
+    let profile = profile.unwrap_or("");
     let Some(until_at) = chrono::DateTime::from_timestamp(until, 0) else {
         return;
     };
     let until_text = until_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    if let Ok(guard) = state.store.lock() {
-        let _ = guard.set_profile_cooldown(provider, &profile, &until_text);
+    let stored = match state.store.lock() {
+        Ok(guard) => match guard.set_profile_cooldown(provider, profile, &until_text) {
+            Ok(()) => guard.get_profile_cooldown(provider, profile).ok().flatten(),
+            Err(error) => {
+                if show_notice {
+                    state.notice = Some(format!(
+                        "cannot record {provider} profile cooldown: {error}"
+                    ));
+                }
+                return;
+            }
+        },
+        Err(_) => return,
+    };
+    if !show_notice {
+        return;
     }
+    let effective = stored
+        .as_deref()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|instant| instant.timestamp())
+        .unwrap_or(until);
     let label = if profile.is_empty() {
-        "default".to_string()
+        "default"
     } else {
         profile
     };
-    let reset = rate_limit_reset(Some(until), now);
+    let reset = rate_limit_reset(Some(effective), now);
     state.notice = Some(format!(
         "{provider} profile {label} cooling | {}",
         reset.trim_start_matches(" | ")
@@ -32851,6 +32902,11 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
         crate::config::scoped_auth_entry(&file, provider, name)
             .and_then(|entry| entry.api_key_keychain.clone())
     });
+    let old_cooldown = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|store| store.get_profile_cooldown(provider, name).ok().flatten());
     let saved = crate::config::update_config_file(&state.home, true, |file| {
         was_active = crate::config::remove_profile(file, provider, name)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -32868,6 +32924,13 @@ fn delete_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> Res
     let (pins, sessions) = match saved {
         Ok(_) => cleared.unwrap_or((0, 0)),
         Err(error) => {
+            // The profile stays configured when the save fails, so its
+            // cooldown must survive the store cleanup that already ran.
+            if let Some(until) = old_cooldown {
+                if let Ok(store) = state.store.lock() {
+                    let _ = store.set_profile_cooldown(provider, name, &until);
+                }
+            }
             return Err(if cleared.is_some() {
                 format!("thread references were cleared but the config was not saved: {error}")
             } else {
@@ -59448,6 +59511,24 @@ exit 1
         }
     }
 
+    fn reached_rate_limits(reset: i64) -> crate::types::RateLimitInfo {
+        crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent: 100,
+                window_duration_mins: Some(300),
+                resets_at: Some(reset),
+            }),
+            secondary: None,
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
     fn gateway_rate_limits() -> crate::types::RateLimitInfo {
         crate::types::RateLimitInfo {
             plan_type: Some("Gateway".into()),
@@ -59962,6 +60043,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Codex,
                 request_id: 1,
+                profile: None,
                 info: Some(Box::new(codex_rate_limits())),
                 error: None,
             },
@@ -60020,6 +60102,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Codex,
                 request_id: 1,
+                profile: None,
                 info: Some(Box::new(codex_rate_limits())),
                 error: None,
             },
@@ -60036,6 +60119,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Claude,
                 request_id: 2,
+                profile: None,
                 info: Some(Box::new(newer)),
                 error: None,
             },
@@ -60083,6 +60167,7 @@ exit 1
             EngineEvent::RateLimitsLoaded {
                 provider: ProviderId::Claude,
                 request_id: 1,
+                profile: None,
                 info: None,
                 error: Some("adapter is busy".into()),
             },
@@ -64260,6 +64345,122 @@ exit 1
         assert_eq!(rows[0].profile, "work");
         assert!(state.notice.as_deref().unwrap_or("").contains("cooling"));
         assert_eq!(limit_cooldown_after(&info, now), Some(now + 3600));
+    }
+
+    #[test]
+    fn a_shorter_snapshot_keeps_the_stored_cooldown_deadline() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &later)
+            .unwrap();
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                info: Box::new(reached_rate_limits(now + 900)),
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].until, later, "a shorter snapshot cannot shorten it");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("in 1h"), "{notice}");
+    }
+
+    #[test]
+    fn a_rate_limit_response_cools_the_profile_it_queried() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}},"activeProfiles":{"codex":"personal"}}"#,
+        )
+        .unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.limits_request_id = 4;
+        state.limits_refreshing = Some(ProviderId::Codex);
+        let now = chrono::Utc::now().timestamp();
+
+        apply_engine_event(
+            &mut state,
+            &store,
+            EngineEvent::RateLimitsLoaded {
+                provider: ProviderId::Codex,
+                request_id: 4,
+                profile: Some("work".to_string()),
+                info: Some(Box::new(reached_rate_limits(now + 900))),
+                error: None,
+            },
+            &engine_command_sender,
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].profile, "work",
+            "the queried profile owns the cooldown"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("profile work cooling"), "{notice}");
+    }
+
+    #[test]
+    fn a_background_rate_limit_event_cools_its_thread_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let other = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "other".to_string(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_profile(&other.id, ProviderId::Codex, "work")
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+
+        apply_turn_event_for_thread(
+            &mut state,
+            other.id.clone(),
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                info: Box::new(reached_rate_limits(now + 900)),
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].profile, "work");
+        assert!(
+            !state.notice.as_deref().unwrap_or("").contains("cooling"),
+            "a background event sets no foreground notice"
+        );
     }
 
     #[test]

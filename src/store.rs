@@ -3606,6 +3606,24 @@ impl BatonStore {
         Ok(())
     }
 
+    /// The stored reset instant for one profile, or None when no cooldown row
+    /// exists. Consumers format this instant so a shorter snapshot never
+    /// reports a deadline earlier than the one the store enforces.
+    pub fn get_profile_cooldown(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+    ) -> Result<Option<String>> {
+        self.db
+            .query_row(
+                "SELECT until FROM profile_cooldowns WHERE provider = ? AND profile = ?",
+                params![provider.as_str(), profile],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn clear_profile_cooldown(&self, provider: ProviderId, profile: &str) -> Result<()> {
         self.write_execute(
             "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ?",

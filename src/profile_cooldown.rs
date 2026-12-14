@@ -75,19 +75,21 @@ pub fn first_usable(rows: &[String], cooling: &HashMap<String, i64>) -> Option<u
 /// Advances the global profile choice for `provider` when the active profile
 /// is cooling. The config write is transactional and refuses a malformed file.
 pub fn advance(home: &Path, store: &BatonStore, provider: ProviderId) -> Result<Advance> {
-    let file = config::load_config_file(home).unwrap_or_default();
-    let active_name = config::active_profile_name(&file, provider);
-    let active_key = active_name.as_deref().unwrap_or("");
+    // Decide under the config lease. A profile chosen by another writer after
+    // a lock-free read must not be overwritten by a stale replacement.
+    let mut transaction = config::ConfigTransaction::begin(home, true)?;
     let cooling = active(
         &store.list_profile_cooldowns()?,
         provider,
         chrono::Utc::now().timestamp(),
     );
+    let active_name = config::active_profile_name(transaction.file(), provider);
+    let active_key = active_name.as_deref().unwrap_or("");
     if !cooling.contains_key(active_key) {
         return Ok(Advance::NotCooling);
     }
     let active_label = active_name.unwrap_or_else(|| "default".to_string());
-    let rows = rows(&file, provider);
+    let rows = rows(transaction.file(), provider);
     let Some(next) = first_usable(&rows, &cooling).and_then(|index| rows.get(index).cloned())
     else {
         return Ok(Advance::AllCooling {
@@ -99,9 +101,8 @@ pub fn advance(home: &Path, store: &BatonStore, provider: ProviderId) -> Result<
     } else {
         Some(next.as_str())
     };
-    config::update_config_file(home, true, |file| {
-        config::set_active_profile(file, provider, selection)
-    })?;
+    config::set_active_profile(transaction.file_mut(), provider, selection)?;
+    transaction.commit()?;
     Ok(Advance::Moved {
         from: active_label,
         to: next,

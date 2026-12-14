@@ -4,6 +4,45 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 attach reads live reply text from a serve host
+
+PR 1610 merged green. The serve engine keeps one ephemeral live reply per
+thread. Text deltas append, whole assistant text replaces, and submit,
+completion, failure, or interruption clears the snapshot. The snapshot is
+redacted before insertion, capped at 64 KiB, and uses the stored message model
+when the thread has no pinned model. Socket `messages` responses carry one
+optional `live` object with `streaming: true`, provider, model, turn, and
+text. `attach --messages` and `attach --follow` print it, and `/remote` renders
+it. Standalone MCP reads still use stored rows only, so the parity row remains
+Partial.
+
+Proven by 2462 library tests, including the 64 KiB cap, socket live response,
+and remote view rendering. The real serve host probe
+`remote_live_text_probe.py` passed 6/6 at `remote-live-text-1797236565`. The
+new `live-text-state-machine` gate passes with `SubmitClearsLive` and
+`TerminalClearsLive` mutants. The Windows target check passes through the
+pinned rustup toolchain. Format debt is 487, clippy debt is 57, and the parity
+checker reports 0 missing and 0 broken rows.
+
+## 2026-12-14 v0.4.299 live reply text in attach
+
+Release `v0.4.299`, tag `501c83e2c2f866299b27265607caf7f78a331a30`, run
+[49244601079](https://github.com/billy-enrizky/baton/actions/runs/49244601079)
+completed in 8 minutes 29 seconds and is immutable. It carries PR 1610.
+
+Archive SHA-256 values: aarch64 macOS
+`4d5b8c0607cd45b58956d6311202883be59a2982203b243a94f1f12ce2aa9b67`, x86_64
+macOS `5d35ed22fcdd75327cba1032e4cc0b2ef811a9c8a0091d0bd851216fbab72f0b`,
+aarch64 Linux `8cfcecf2c8d2a0d73d139b5c1b24d96ed3ba7f07abbf2087b4b0dc72c557d73f`,
+x86_64 Linux `ffb8e0c0978a38d54213e9ff19477b004a366f81742dc232b45b9f6599e4ad45`,
+x86_64 Windows
+`9fe7a9ead6d6209bbb5cf1d237b2b4754f474ab9e870a76973688610c2082008`.
+Installed binary SHA-256 is
+`637b37ede2b97258de9c78251c3deeef5ef4d799c3f8e685b2e99645b9ee6623`. Curl and
+Homebrew both report 0.4.299 at `501c83e2` with the same digest, `brew test
+baton` passed, and the tap is at `0d3b9c2`. The installed
+`remote_live_text_probe.py` passed 6/6 at `remote-live-text-1797237601`.
+
 ## 2026-12-14 v0.4.298 store rewind reclaims 634880 bytes
 
 Release `v0.4.298`, tag `aaa5f0433f221b0735e48da35fce8457270eaf42`, run

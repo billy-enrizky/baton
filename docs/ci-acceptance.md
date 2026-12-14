@@ -6399,3 +6399,18 @@ The live store was still on user_version 23 behind a running TUI, so the
 migration was proved on a consistent snapshot: `baton threads --json` exited
 0 with 34 threads, the copy reported user_version 25, and the `live_replies`
 table existed.
+
+## 2026-12-14 MCP login release
+
+PR 1637 needed three Check attempts on the runner flake; the healthy run
+completed Check in 1 minute 15 seconds. The release PR completed Check in 1
+minute 6 seconds on its first attempt.
+
+Release v0.4.308 ran in 49363640837 and finished in 10 minutes 5 seconds.
+The tap is ed6ae5c, and both install paths report
+`baton 0.4.308 (bd8c5b5a07a72694e0b22f3e1aae46069f02c2d0)` with binary
+SHA-256 `b543823c56d93e3dde3cbdbb7f0ce172fbd6f861a47fc1eec78f3bb17e350add`.
+Archive SHA-256: `08394825` (arm mac), `1402b610` (intel mac), `b1c52560`
+(arm linux), `95dd2ec6` (intel linux), `def8ac82` (Windows). `brew test`
+passed, and the installed `mcp_login_probe.py` passed 4 of 4 at
+`mcp-login-1797274459` with provenance true.

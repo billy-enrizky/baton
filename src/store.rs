@@ -579,6 +579,14 @@ const MEMORY_TEXT_LIMIT: usize = 2000;
 const MEMORY_SCOPE_LIMIT: i64 = 200;
 pub const RECENT_FILE_LIMIT: usize = 200;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileCooldownRow {
+    pub provider: ProviderId,
+    pub profile: String,
+    pub until: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderProcessRow {
     pub pid: u32,
@@ -655,7 +663,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 23;
+pub const SCHEMA_VERSION: i64 = 24;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -752,6 +760,13 @@ CREATE TABLE IF NOT EXISTS thread_profiles (
   profile TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (thread_id, provider)
+);
+CREATE TABLE IF NOT EXISTS profile_cooldowns (
+  provider TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  until TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, profile)
 );
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1100,8 +1115,12 @@ SELECT
     orchestration_runs.owner_start,
     provider_processes.owner_start,
     provider_processes.host_id,
-    audit_events.target
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history
+    audit_events.target,
+    profile_cooldowns.provider,
+    profile_cooldowns.profile,
+    profile_cooldowns.until,
+    profile_cooldowns.updated_at
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1156,6 +1175,10 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("pending_resumes", "thread_id"),
     ("turn_auto_continuations", "created_at"),
     ("threads", "role"),
+    ("profile_cooldowns", "provider"),
+    ("profile_cooldowns", "profile"),
+    ("profile_cooldowns", "until"),
+    ("profile_cooldowns", "updated_at"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -3559,6 +3582,62 @@ impl BatonStore {
             .map_err(Into::into)
     }
 
+    /// Records the instant a provider profile becomes usable again. A later
+    /// instant extends an existing cooldown, and an earlier one cannot shorten
+    /// it.
+    pub fn set_profile_cooldown(
+        &self,
+        provider: ProviderId,
+        profile: &str,
+        until: &str,
+    ) -> Result<()> {
+        let now = now_iso();
+        self.write_execute(
+            r#"INSERT INTO profile_cooldowns (provider, profile, until, updated_at)
+               VALUES (?, ?, ?, ?)
+               ON CONFLICT (provider, profile) DO UPDATE SET
+                 until = CASE
+                   WHEN excluded.until > profile_cooldowns.until THEN excluded.until
+                   ELSE profile_cooldowns.until
+                 END,
+                 updated_at = excluded.updated_at"#,
+            params![provider.as_str(), profile, until, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_profile_cooldown(&self, provider: ProviderId, profile: &str) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_profile_cooldowns(&self) -> Result<Vec<ProfileCooldownRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT provider, profile, until, updated_at FROM profile_cooldowns ORDER BY provider, profile",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let provider: String = row.get(0)?;
+            Ok((provider, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        let mut cooldowns = Vec::new();
+        for row in rows {
+            let (provider, profile, until, updated_at) = row?;
+            let Some(provider) = ProviderId::parse(&provider) else {
+                continue;
+            };
+            cooldowns.push(ProfileCooldownRow {
+                provider,
+                profile,
+                until,
+                updated_at,
+            });
+        }
+        Ok(cooldowns)
+    }
+
     /// Removes every reference to a deleted profile. Thread pins move to the
     /// provider entry, and native sessions opened under that profile are
     /// deleted so a later turn cannot adopt the missing account. Returns
@@ -3579,6 +3658,10 @@ impl BatonStore {
         )?;
         let sessions = write.execute(
             "DELETE FROM provider_sessions WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
+        write.execute(
+            "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ?",
             params![provider.as_str(), profile],
         )?;
         write.commit()?;
@@ -3609,7 +3692,12 @@ impl BatonStore {
             params![provider.as_str(), to],
             |row| row.get(0),
         )?;
-        if pins_at_new > 0 || sessions_at_new > 0 {
+        let cooldown_at_new: i64 = write.query_row(
+            "SELECT COUNT(*) FROM profile_cooldowns WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), to],
+            |row| row.get(0),
+        )?;
+        if pins_at_new > 0 || sessions_at_new > 0 || cooldown_at_new > 0 {
             anyhow::bail!("profile {to} already has thread references");
         }
         let pins = write.execute(
@@ -3619,6 +3707,10 @@ impl BatonStore {
         let sessions = write.execute(
             "UPDATE provider_sessions SET profile = ? WHERE provider = ? AND profile = ?",
             params![to, provider.as_str(), from],
+        )?;
+        write.execute(
+            "UPDATE profile_cooldowns SET profile = ?, updated_at = ? WHERE provider = ? AND profile = ?",
+            params![to, now_iso(), provider.as_str(), from],
         )?;
         write.commit()?;
         Ok((pins, sessions))
@@ -6827,6 +6919,64 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_schema_23_store_gains_the_profile_cooldowns_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let store = BatonStore::open(&path).unwrap();
+            assert!(store.list_profile_cooldowns().unwrap().is_empty());
+        }
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch("DROP TABLE profile_cooldowns; PRAGMA user_version = 23;")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.list_profile_cooldowns().unwrap().is_empty());
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn profile_cooldowns_extend_move_and_clear() {
+        let store = BatonStore::memory().unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Codex, "work", "2026-12-14T12:00:00Z")
+            .unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Codex, "", "2026-12-14T10:00:00Z")
+            .unwrap();
+        store
+            .set_profile_cooldown(ProviderId::Codex, "work", "2026-12-14T11:00:00Z")
+            .unwrap();
+        let rows = store.list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].profile, "");
+        assert_eq!(rows[0].until, "2026-12-14T10:00:00Z");
+        assert_eq!(rows[1].profile, "work");
+        assert_eq!(
+            rows[1].until, "2026-12-14T12:00:00Z",
+            "an earlier cooldown must not shorten a later one"
+        );
+        store
+            .rename_profile_references(ProviderId::Codex, "work", "office")
+            .unwrap();
+        let rows = store.list_profile_cooldowns().unwrap();
+        assert_eq!(rows[1].profile, "office");
+        store
+            .clear_profile_references(ProviderId::Codex, "office")
+            .unwrap();
+        let rows = store.list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        store.clear_profile_cooldown(ProviderId::Codex, "").unwrap();
+        assert!(store.list_profile_cooldowns().unwrap().is_empty());
     }
 
     #[test]

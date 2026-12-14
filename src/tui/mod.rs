@@ -4871,6 +4871,7 @@ fn apply_engine_event(
                     if let Ok(guard) = state.store.lock() {
                         let _ = guard.save_rate_limits(provider, &info);
                     }
+                    record_profile_cooldown(state, provider, &info);
                     state.rate_limits.insert(provider, *info);
                     state.limits_error = None;
                     state.notice = None;
@@ -6749,6 +6750,7 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             }
             let info = *info;
             note_spend_warning(state, provider, &info);
+            record_profile_cooldown(state, provider, &info);
             state.rate_limits.insert(provider, info);
             state.limits_error = None;
             if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
@@ -19829,6 +19831,8 @@ fn begin_task(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>, seed: TaskSe
         state.notice = Some("wait for the current turn to finish before starting a task".into());
         return;
     }
+    let provider = state.thread.current_provider;
+    auto_advance_cooling_profile(state, provider);
     let worktree = match crate::tasks::create_branch_worktree(&state.home, &seed.root, &seed.branch)
     {
         Ok(worktree) => worktree,
@@ -21982,6 +21986,66 @@ fn limit_reset_after(info: Option<&crate::types::RateLimitInfo>, now: i64) -> Op
     resets.into_iter().min()
 }
 
+/// The latest future reset among windows that already report a reached
+/// limit. A profile stays cooling until every reached window resets.
+fn limit_cooldown_after(info: &crate::types::RateLimitInfo, now: i64) -> Option<i64> {
+    let mut resets = Vec::new();
+    let mut collect = |used_percent: i64, resets_at: Option<i64>| {
+        if used_percent >= 100 {
+            if let Some(stamp) = resets_at.filter(|stamp| *stamp > now) {
+                resets.push(stamp);
+            }
+        }
+    };
+    if let Some(window) = info.primary.as_ref() {
+        collect(window.used_percent, window.resets_at);
+    }
+    if let Some(window) = info.secondary.as_ref() {
+        collect(window.used_percent, window.resets_at);
+    }
+    for window in &info.windows {
+        collect(window.used_percent, window.resets_at);
+    }
+    if let Some(spend) = info.spend.as_ref() {
+        if spend.reached == Some(true) {
+            if let Some(stamp) = spend.resets_at.filter(|stamp| *stamp > now) {
+                resets.push(stamp);
+            }
+        }
+    }
+    resets.into_iter().max()
+}
+
+fn record_profile_cooldown(
+    state: &mut TuiState,
+    provider: ProviderId,
+    info: &crate::types::RateLimitInfo,
+) {
+    let now = chrono::Utc::now();
+    let Some(until) = limit_cooldown_after(info, now.timestamp()) else {
+        return;
+    };
+    let file = crate::config::load_config_file(&state.home).unwrap_or_default();
+    let profile = effective_profile_choice(state, &file, provider).unwrap_or_default();
+    let Some(until_at) = chrono::DateTime::from_timestamp(until, 0) else {
+        return;
+    };
+    let until_text = until_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    if let Ok(guard) = state.store.lock() {
+        let _ = guard.set_profile_cooldown(provider, &profile, &until_text);
+    }
+    let label = if profile.is_empty() {
+        "default".to_string()
+    } else {
+        profile
+    };
+    let reset = rate_limit_reset(Some(until), now);
+    state.notice = Some(format!(
+        "{provider} profile {label} cooling | {}",
+        reset.trim_start_matches(" | ")
+    ));
+}
+
 /// Queue one automatic retry for the failed turn when its provider reports a
 /// reached limit with a future reset. The durable auto-continuation claim is
 /// taken at fire time, so a crash or a repeated failure cannot loop.
@@ -22805,6 +22869,8 @@ fn start_draft_thread(
     title: String,
     cwd: String,
 ) {
+    let provider = state.thread.current_provider;
+    auto_advance_cooling_profile(state, provider);
     state.stash_composer();
     state.save_run_state();
     let inherited_goal = (cwd == state.thread.cwd)
@@ -32268,16 +32334,85 @@ fn profile_rows(state: &TuiState, provider: ProviderId) -> (Vec<String>, Option<
     (rows, active)
 }
 
+fn profile_key(name: &str) -> &str {
+    crate::profile_cooldown::key(name)
+}
+
+fn first_usable_profile(
+    rows: &[String],
+    cooling: &std::collections::HashMap<String, i64>,
+) -> Option<usize> {
+    crate::profile_cooldown::first_usable(rows, cooling)
+}
+
+fn profile_cooldowns(
+    state: &TuiState,
+    provider: ProviderId,
+) -> std::collections::HashMap<String, i64> {
+    let rows = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|guard| guard.list_profile_cooldowns().ok())
+        .unwrap_or_default();
+    crate::profile_cooldown::active(&rows, provider, chrono::Utc::now().timestamp())
+}
+
+fn profile_cooldown_until(state: &TuiState, provider: ProviderId, name: &str) -> Option<i64> {
+    profile_cooldowns(state, provider)
+        .get(profile_key(name))
+        .copied()
+}
+
 fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
     let (rows, active) = profile_rows(state, provider);
+    let cooling = profile_cooldowns(state, provider);
     let selected = active
         .as_ref()
         .and_then(|name| rows.iter().position(|row| row == name))
         .unwrap_or(0);
+    let selected = if cooling.contains_key(profile_key(
+        rows.get(selected).map_or("default", String::as_str),
+    )) {
+        first_usable_profile(&rows, &cooling).unwrap_or(selected)
+    } else {
+        selected
+    };
     state.overlay = Overlay::ProfilePicker { provider, selected };
 }
 
+fn auto_advance_cooling_profile(state: &mut TuiState, provider: ProviderId) {
+    let outcome = match state.store.lock() {
+        Ok(store) => crate::profile_cooldown::advance(&state.home, &store, provider),
+        Err(_) => return,
+    };
+    match outcome {
+        Ok(crate::profile_cooldown::Advance::NotCooling) => {}
+        Ok(crate::profile_cooldown::Advance::Moved { from, to }) => {
+            state.notice = Some(format!(
+                "{provider} profile {from} cooling; using {to} for new threads"
+            ));
+        }
+        Ok(crate::profile_cooldown::Advance::AllCooling { active }) => {
+            state.notice = Some(format!(
+                "every {provider} profile is cooling; keeping {active}"
+            ));
+        }
+        Err(error) => state.notice = Some(format!("cannot switch profile: {error}")),
+    }
+}
+
 fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool {
+    if let Some(until) = profile_cooldown_until(state, provider, name) {
+        let now = chrono::Utc::now();
+        let reset = rate_limit_reset(Some(until), now);
+        state.notice = Some(format!(
+            "{provider} profile {} is cooling | {}",
+            if name == "default" { "default" } else { name },
+            reset.trim_start_matches(" | ")
+        ));
+        return false;
+    }
     if state.running || state.orchestration_pending {
         state.notice = Some("wait for the current work to finish before switching profiles".into());
         return false;
@@ -33532,6 +33667,8 @@ fn draw_profile_picker(
 ) {
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
     let (rows, active) = profile_rows(state, provider);
+    let cooling = profile_cooldowns(state, provider);
+    let now = chrono::Utc::now();
     let count = rows.len().max(1);
     let selected = selected.min(count - 1);
     let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
@@ -33559,6 +33696,14 @@ fn draw_profile_picker(
         let detail = auth
             .map(describe_auth_entry)
             .unwrap_or_else(|| "not configured".to_string());
+        let detail = if let Some(until) = cooling.get(profile_key(row)) {
+            format!(
+                "{detail} | cooling {}",
+                rate_limit_reset(Some(*until), now).trim_start_matches(" | ")
+            )
+        } else {
+            detail
+        };
         let is_active = match (&active, row.as_str()) {
             (Some(name), row) => name == row,
             (None, row) => row == "default",
@@ -63982,6 +64127,139 @@ exit 1
             original,
             "opening the profile picker must not rewrite config.json"
         );
+    }
+
+    fn future_stamp(hours: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::hours(hours))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    #[test]
+    fn profile_picker_labels_and_skips_a_cooling_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api","apiKeyEnv":"PROFILE_KEY"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &future_stamp(2))
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+
+        open_profile_picker(&mut state, ProviderId::Codex);
+        assert!(matches!(
+            state.overlay,
+            Overlay::ProfilePicker {
+                provider: ProviderId::Codex,
+                selected: 1
+            }
+        ));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(
+            text.contains("work | mode api | key PROFILE_KEY | cooling"),
+            "{text}"
+        );
+        assert_eq!(text.matches('❯').count(), 1, "{text}");
+
+        assert!(!apply_profile(&mut state, ProviderId::Codex, "work"));
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("cooling"),
+            "{:?}",
+            state.notice
+        );
+        assert!(apply_profile(&mut state, ProviderId::Codex, "personal"));
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "personal");
+    }
+
+    #[test]
+    fn a_new_thread_advances_past_a_cooling_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"personal":{"mode":"subscription"},"work":{"mode":"api","apiKeyEnv":"PROFILE_KEY"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .set_profile_cooldown(ProviderId::Codex, "work", &future_stamp(2))
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let cwd = state.thread.cwd.clone();
+
+        start_draft_thread(&mut state, &store, "next".into(), cwd);
+
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "personal");
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("using personal for new threads"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn a_reached_rate_limit_cools_the_effective_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"work"}}"#,
+        )
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let info = crate::types::RateLimitInfo {
+            plan_type: None,
+            primary: Some(crate::types::RateLimitWindow {
+                used_percent: 100,
+                window_duration_mins: Some(300),
+                resets_at: Some(now + 900),
+            }),
+            secondary: Some(crate::types::RateLimitWindow {
+                used_percent: 100,
+                window_duration_mins: Some(10_080),
+                resets_at: Some(now + 3600),
+            }),
+            credits_balance: None,
+            credits_unlimited: false,
+            windows: Vec::new(),
+            spend: None,
+            local_usage: None,
+            reported_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Codex,
+                info: Box::new(info.clone()),
+            },
+        );
+
+        let rows = store.lock().unwrap().list_profile_cooldowns().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, ProviderId::Codex);
+        assert_eq!(rows[0].profile, "work");
+        assert!(state.notice.as_deref().unwrap_or("").contains("cooling"));
+        assert_eq!(limit_cooldown_after(&info, now), Some(now + 3600));
     }
 
     #[test]

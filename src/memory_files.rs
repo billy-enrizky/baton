@@ -466,6 +466,9 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         }
     }
     let nested_rows = nested_instruction_rows(&root, &fallbacks, &mut warnings);
+    let managed_settings = crate::harness_config::claude_managed_settings_path();
+    let settings_rows =
+        memory_settings_rows(&root, env, managed_settings.as_deref(), &mut warnings);
     let subagent_rows = subagent_memory_rows(&root, env, auto_memory.enabled, &mut warnings);
     let mut auto_rows = vec![MemoryRow {
         label: "Auto-memory".to_string(),
@@ -538,6 +541,12 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         title: "Auto memory",
         rows: auto_rows,
     });
+    if !settings_rows.is_empty() {
+        sections.push(MemorySection {
+            title: "Memory settings",
+            rows: settings_rows,
+        });
+    }
     if !subagent_rows.is_empty() {
         sections.push(MemorySection {
             title: "Subagent memory",
@@ -657,6 +666,83 @@ fn import_rows(
             depth + 1,
             warnings,
         ));
+    }
+    rows
+}
+
+/// One row for an existing settings file. A symlinked, non-regular, or
+/// oversized file is named in a warning and stays closed, matching the
+/// harness settings reader.
+fn settings_file_row(
+    label: &str,
+    path: &Path,
+    env: &MemoryEnvironment,
+    detail: &str,
+    warnings: &mut Vec<String>,
+) -> Option<MemoryRow> {
+    const MAX_SETTINGS_BYTES: u64 = 1_048_576;
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_SETTINGS_BYTES
+    {
+        warnings.push(format!(
+            "skipped memory settings file {} because it is not a regular file",
+            display_path(path, &env.home_dir)
+        ));
+        return None;
+    }
+    Some(memory_path_row(
+        label,
+        path.to_path_buf(),
+        &format!("{detail} {}", display_path(path, &env.home_dir)),
+    ))
+}
+
+/// Existing Claude settings files that decide memory behavior. Only files
+/// that already exist are listed, so Enter never creates an empty JSON file.
+fn memory_settings_rows(
+    root: &Path,
+    env: &MemoryEnvironment,
+    managed_path: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Vec<MemoryRow> {
+    let mut rows = Vec::new();
+    for (label, path, detail) in [
+        (
+            "User settings",
+            env.config_dir.join("settings.json"),
+            "Memory settings at",
+        ),
+        (
+            "Project settings",
+            root.join(".claude").join("settings.json"),
+            "Project memory settings at",
+        ),
+        (
+            "Local settings",
+            root.join(".claude").join("settings.local.json"),
+            "Local memory settings at",
+        ),
+    ] {
+        if let Some(row) = settings_file_row(label, &path, env, detail, warnings) {
+            rows.push(row);
+        }
+    }
+    if let Some(path) = managed_path {
+        if let Some(row) = settings_file_row(
+            "Managed settings",
+            path,
+            env,
+            "Administrator settings at",
+            warnings,
+        ) {
+            rows.push(row);
+        }
     }
     rows
 }
@@ -1872,6 +1958,92 @@ mod tests {
                 if path == &project.join(".claude/agent-memory-local/local-helper")
         ));
         assert!(local.detail.contains("local scope"), "{}", local.detail);
+    }
+
+    #[test]
+    fn memory_settings_rows_list_every_existing_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        let managed = root.join("managed-settings.json");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(env.config_dir.join("settings.json"), "{}").unwrap();
+        std::fs::write(project.join(".claude/settings.json"), "{}").unwrap();
+        std::fs::write(project.join(".claude/settings.local.json"), "{}").unwrap();
+        std::fs::write(&managed, "{}").unwrap();
+        let mut warnings = Vec::new();
+        let rows = memory_settings_rows(&project, &env, Some(&managed), &mut warnings);
+        let labels = rows
+            .iter()
+            .map(|row| row.label.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            labels,
+            vec![
+                "User settings",
+                "Project settings",
+                "Local settings",
+                "Managed settings"
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(matches!(
+            &rows[0].action,
+            MemoryAction::OpenFile { path } if path == &env.config_dir.join("settings.json")
+        ));
+        assert!(matches!(
+            &rows[3].action,
+            MemoryAction::OpenFile { path } if path == &managed
+        ));
+    }
+
+    #[test]
+    fn discovery_lists_memory_settings_in_their_own_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".claude")).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(env.config_dir.join("settings.json"), "{}").unwrap();
+        std::fs::write(project.join(".claude/settings.local.json"), "{}").unwrap();
+        let listing = discover(&project, &env);
+        let section = listing
+            .sections
+            .iter()
+            .find(|section| section.title == "Memory settings")
+            .expect("memory settings section");
+        assert_eq!(section.rows.len(), 2);
+        assert!(section.rows.iter().any(|row| row.label == "User settings"));
+        assert!(section.rows.iter().any(|row| row.label == "Local settings"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_not_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(root.join("outside-settings.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(
+            root.join("outside-settings.json"),
+            env.config_dir.join("settings.json"),
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let rows = memory_settings_rows(&project, &env, None, &mut warnings);
+        assert!(rows.iter().all(|row| row.label != "User settings"));
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("not a regular file")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -381,6 +381,11 @@ def main() -> int:
                 "left": b"\x1b[D",
                 "right": b"\x1b[C",
                 "f6": b"\x1b[17~",
+                "f7": b"\x1b[18~",
+                "home": b"\x1b[H",
+                "end": b"\x1b[F",
+                "pageup": b"\x1b[5~",
+                "pagedown": b"\x1b[6~",
             }.get(key, key.encode())
             os.write(master, sequence)
             pump(master, 0.3, transcript)

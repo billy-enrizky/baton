@@ -403,7 +403,7 @@ Ctrl+C interrupts a running turn or cancels an orchestration, including its work
 
 #### 6.5.3 Select and copy
 
-Drag in the transcript to select text across wrapped rows. `/copy` opens a list of assistant replies; choose one, or run `/copy 1` for the latest. Copy keys are shown in each overlay; the activity, review, and tool-call views use `y`.
+Drag in the transcript to select text across wrapped rows. Press F7 for keyboard selection: Up and Down move one line, PageUp and PageDown move ten, Home and End jump to the oldest and newest line, `y` copies the cursor line, `v` anchors a range, `Y` copies through the cursor, and Esc closes. `/copy` opens a list of assistant replies; choose one, or run `/copy 1` for the latest. Copy keys are shown in each overlay; the activity, review, and tool-call views use `y`.
 
 #### 6.5.4 Steering and queueing
 

@@ -94,15 +94,24 @@ pub fn gemini_global_home() -> PathBuf {
         .join(".gemini")
 }
 
-pub fn opencode_global_config_dir() -> PathBuf {
+/// The XDG config home, falling back to `~/.config` when the variable is
+/// unset or blank.
+pub fn xdg_config_home() -> PathBuf {
     if let Ok(config_home) = std::env::var("XDG_CONFIG_HOME") {
         let trimmed = config_home.trim().to_string();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("opencode");
+            return PathBuf::from(trimmed);
         }
     }
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".config")
-        .join("opencode")
+}
+
+pub fn opencode_global_config_dir() -> PathBuf {
+    xdg_config_home().join("opencode")
+}
+
+pub fn muse_global_config_dir() -> PathBuf {
+    xdg_config_home().join("muse")
 }

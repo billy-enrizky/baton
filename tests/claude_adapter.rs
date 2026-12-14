@@ -767,6 +767,174 @@ async fn claude_steer_writes_a_user_message_into_the_live_turn() {
     );
 }
 
+async fn fake_claude_steer_backgrounds_tool(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+    observed: std::sync::mpsc::Sender<Value>,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "assistant",
+            "session_id": "claude-steer-background",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "tool-1",
+                    "name": "Bash",
+                    "input": { "command": "sleep 30" }
+                }]
+            }
+        }),
+    )
+    .await;
+    line.clear();
+    if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+    }
+    let steer: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+    let _ = observed.send(steer);
+    for backgrounded in [false, true] {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+        let request_id = request
+            .get("request_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let _ = observed.send(request);
+        send(
+            &mut write,
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": { "backgrounded": backgrounded }
+                }
+            }),
+        )
+        .await;
+    }
+    send(
+        &mut write,
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "result": "steered with background tool",
+            "session_id": "claude-steer-background",
+            "usage": { "input_tokens": 10, "output_tokens": 5 }
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_steer_backgrounds_a_foreground_tool_after_delivery() {
+    let (observed_sender, observed_receiver) = std::sync::mpsc::channel::<Value>();
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_steer_backgrounds_tool(
+                server_read,
+                server_write,
+                observed_sender.clone(),
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let steer = adapter.steer_handle().expect("claude exposes steering");
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    let turn = tokio::spawn(async move {
+        adapter
+            .start_turn(
+                baton::adapters::TurnStartInput {
+                    turn: 1,
+                    thread_id: "baton-thread".into(),
+                    cwd: "/work".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    effort: None,
+                    prompt: "hello".into(),
+                    permission_mode: PermissionMode::Default,
+                    auth_env: vec![],
+                },
+                None,
+                event_sender,
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                event_receiver.try_recv(),
+                Ok(baton::adapters::TurnEvent::ToolStarted { .. })
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the foreground tool is running");
+
+    let request = baton::adapters::SteerRequest {
+        thread_id: "baton-thread".into(),
+        turn: 1,
+        text: "change direction".into(),
+    };
+    assert_eq!(
+        steer(request).await,
+        baton::adapters::SteerOutcome::Delivered
+    );
+
+    let mut observed = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while observed.len() < 3 {
+            if let Ok(value) = observed_receiver.try_recv() {
+                observed.push(value);
+            } else {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await
+    .expect("the steer and two background requests reach Claude");
+
+    assert_eq!(
+        observed[0]["message"]["content"][0]["text"],
+        "change direction"
+    );
+    for request in &observed[1..] {
+        assert_eq!(request["type"], "control_request");
+        assert_eq!(request["request"]["subtype"], "background_tasks");
+        assert_eq!(request["request"]["tool_use_id"], "tool-1");
+        assert!(
+            request["request_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+            "each background request needs its own id: {request}"
+        );
+    }
+    assert_ne!(observed[1]["request_id"], observed[2]["request_id"]);
+
+    let result = tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_ok());
+}
+
 async fn fake_claude_subagent(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();

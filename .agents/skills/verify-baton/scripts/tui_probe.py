@@ -327,6 +327,11 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=34)
     parser.add_argument("--ready", default="Ask anything")
     parser.add_argument("--after-escape", action="count", default=0)
+    parser.add_argument(
+        "--no-submit",
+        action="store_true",
+        help="Type the command without Enter, so keys land in the composer.",
+    )
     parser.add_argument("--home", default=None)
     parser.add_argument("--cwd", default=None)
     parser.add_argument("--warmup", type=float, default=3.0)
@@ -369,8 +374,13 @@ def main() -> int:
         # mode. Typing immediately loses all but the first byte at the tty
         # layer, which leaves a bare slash suggestion list.
         pump(master, args.warmup, transcript)
-        os.write(master, f"{args.command}\r".encode())
-        pump(master, 0.8, transcript)
+        if args.no_submit:
+            if args.command:
+                os.write(master, args.command.encode())
+            pump(master, 0.3, transcript)
+        else:
+            os.write(master, f"{args.command}\r".encode())
+            pump(master, 0.8, transcript)
         debug("command sent")
         for key in args.key:
             if key.startswith("wait:"):

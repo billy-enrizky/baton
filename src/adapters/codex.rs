@@ -448,6 +448,98 @@ fn question_response(questions: &[QuestionPrompt], answers: &[QuestionAnswer]) -
     json!({ "answers": map })
 }
 
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CodexUsageCounters {
+    input: i64,
+    cached_input: i64,
+    cache_creation: Option<i64>,
+    output: i64,
+}
+
+impl CodexUsageCounters {
+    fn read(usage: &Value) -> Self {
+        let read = |key: &str| usage.get(key).and_then(Value::as_i64).unwrap_or(0);
+        Self {
+            input: read("inputTokens"),
+            cached_input: read("cachedInputTokens"),
+            cache_creation: usage.get("cacheWriteInputTokens").and_then(Value::as_i64),
+            output: read("outputTokens"),
+        }
+    }
+
+    fn regressed(self, previous: Self) -> bool {
+        self.input < previous.input
+            || self.cached_input < previous.cached_input
+            || self.output < previous.output
+    }
+
+    fn delta(self, previous: Self) -> Self {
+        Self {
+            input: self.input - previous.input,
+            cached_input: self.cached_input - previous.cached_input,
+            cache_creation: match (self.cache_creation, previous.cache_creation) {
+                (Some(current), Some(previous)) if current >= previous => Some(current - previous),
+                _ => None,
+            },
+            output: self.output - previous.output,
+        }
+    }
+}
+
+/// Sums one turn's usage across every model response. Codex reports the
+/// thread total and the newest response; the first report contributes its
+/// newest response, later totals contribute their delta, and a regressed
+/// total falls back to the newest response.
+#[derive(Debug, Default)]
+struct CodexUsageAccumulator {
+    baseline: Option<CodexUsageCounters>,
+    input: i64,
+    cached_input: i64,
+    cache_creation: Option<i64>,
+    output: i64,
+    latest: Option<TurnUsage>,
+}
+
+impl CodexUsageAccumulator {
+    fn record(&mut self, token_usage: &Value) -> Option<TurnUsage> {
+        let total = CodexUsageCounters::read(token_usage.get("total").unwrap_or(token_usage));
+        let last = CodexUsageCounters::read(token_usage.get("last").unwrap_or(token_usage));
+        let delta = match self.baseline {
+            Some(previous) if !total.regressed(previous) => total.delta(previous),
+            _ => last,
+        };
+        self.baseline = Some(total);
+        self.input += delta.input;
+        self.cached_input += delta.cached_input;
+        self.cache_creation = match (self.cache_creation, delta.cache_creation) {
+            (Some(total), Some(delta)) => Some(total + delta),
+            (_, None) => None,
+            (None, Some(delta)) => Some(delta),
+        };
+        self.output += delta.output;
+        if self.input == 0
+            && self.cached_input == 0
+            && self.output == 0
+            && self.cache_creation.unwrap_or(0) == 0
+        {
+            return self.latest;
+        }
+        self.latest = Some(TurnUsage {
+            input_tokens: (self.input - self.cached_input).max(0),
+            output_tokens: self.output,
+            cache_read_tokens: self.cached_input,
+            cache_creation_tokens: self.cache_creation.unwrap_or(0),
+            cost_usd: None,
+        });
+        self.latest
+    }
+
+    fn finish(self) -> Option<TurnUsage> {
+        self.latest
+    }
+}
+
 impl CodexAdapter {
     pub fn new(spawner: HalvesSpawner) -> Self {
         CodexAdapter {
@@ -540,7 +632,8 @@ impl CodexAdapter {
         params: &Value,
         emit: &TurnEventSender,
         active_thread: &str,
-        turn_usage: &mut Option<TurnUsage>,
+        active_turn: Option<&str>,
+        turn_usage: &mut CodexUsageAccumulator,
         final_text: &mut String,
     ) {
         if method == "account/rateLimits/updated" {
@@ -554,28 +647,25 @@ impl CodexAdapter {
         }
         let thread_id = params.get("threadId").and_then(Value::as_str).unwrap_or("");
         if method == "thread/tokenUsage/updated" {
-            // v2 nests per-turn usage under `last` and cumulative thread usage
+            // v2 nests the newest response under `last` and the thread total
             // under `total`. Older servers sent the breakdown at the top level.
             let token_usage = params.get("tokenUsage").cloned().unwrap_or(Value::Null);
-            let breakdown = token_usage.get("last").unwrap_or(&token_usage);
-            let read = |key: &str| breakdown.get(key).and_then(Value::as_i64).unwrap_or(0);
-            if thread_id == active_thread {
-                let cached_input = read("cachedInputTokens");
-                let usage = TurnUsage {
-                    input_tokens: (read("inputTokens") - cached_input).max(0),
-                    output_tokens: read("outputTokens"),
-                    cache_read_tokens: cached_input,
-                    cache_creation_tokens: read("cacheWriteInputTokens"),
-                    cost_usd: None,
-                };
-                *turn_usage = Some(usage);
-                let _ = emit.send(TurnEvent::Usage { usage });
+            let notification_turn = params.get("turnId").and_then(Value::as_str);
+            let stale_turn = matches!(
+                (notification_turn, active_turn),
+                (Some(notification), Some(active)) if notification != active
+            );
+            if thread_id == active_thread && !stale_turn {
+                if let Some(usage) = turn_usage.record(&token_usage) {
+                    let _ = emit.send(TurnEvent::Usage { usage });
+                }
                 if let Some(tokens) = token_usage
                     .get("modelContextWindow")
                     .and_then(Value::as_i64)
                 {
                     let _ = emit.send(TurnEvent::ContextWindow { tokens });
                 }
+                let breakdown = token_usage.get("last").unwrap_or(&token_usage);
                 if let Some(tokens) = breakdown.get("totalTokens").and_then(Value::as_i64) {
                     let _ = emit.send(TurnEvent::ContextUsed { tokens });
                 }
@@ -1261,7 +1351,8 @@ impl BatonAdapter for CodexAdapter {
             Some(receiver) => receiver,
             None => anyhow::bail!("codex notification receiver missing"),
         };
-        let mut turn_usage: Option<TurnUsage> = None;
+        let mut turn_usage = CodexUsageAccumulator::default();
+        let mut current_turn_id = turn_id.clone();
         let mut final_text = String::new();
         let result: Result<()> = loop {
             let (method, params) = match receiver.recv().await {
@@ -1278,6 +1369,7 @@ impl BatonAdapter for CodexAdapter {
                             .and_then(Value::as_str)
                         {
                             let _ = emit.send(TurnEvent::ProviderTurnId { id: id.to_string() });
+                            current_turn_id = Some(id.to_string());
                             if let Some(active) = runtime.active_turn.lock().await.as_mut() {
                                 if active.native_thread_id == started_thread {
                                     active.native_turn_id = Some(id.to_string());
@@ -1323,7 +1415,7 @@ impl BatonAdapter for CodexAdapter {
                                 let text = final_message.unwrap_or_else(|| final_text.clone());
                                 let _ = emit.send(TurnEvent::TurnCompleted {
                                     final_text: text,
-                                    usage: turn_usage,
+                                    usage: turn_usage.finish(),
                                     native_session_id: Some(thread_id.clone()),
                                     rollout_path: rollout_path.clone(),
                                 });
@@ -1364,7 +1456,15 @@ impl BatonAdapter for CodexAdapter {
                     }
                 }
                 _ => {
-                    self.handle_notification(&method, &params, &emit, &thread_id, &mut turn_usage, &mut final_text);
+                    self.handle_notification(
+                        &method,
+                        &params,
+                        &emit,
+                        &thread_id,
+                        current_turn_id.as_deref(),
+                        &mut turn_usage,
+                        &mut final_text,
+                    );
                 }
             }
         };
@@ -1724,6 +1824,92 @@ mod rate_limit_tests {
 
 #[cfg(test)]
 mod tests {
+
+    fn usage_update(total: [i64; 4], last: [i64; 4]) -> Value {
+        json!({
+            "total": {
+                "inputTokens": total[0],
+                "cachedInputTokens": total[1],
+                "cacheWriteInputTokens": total[2],
+                "outputTokens": total[3],
+                "totalTokens": total[0] + total[3]
+            },
+            "last": {
+                "inputTokens": last[0],
+                "cachedInputTokens": last[1],
+                "cacheWriteInputTokens": last[2],
+                "outputTokens": last[3],
+                "totalTokens": last[0] + last[3]
+            },
+            "modelContextWindow": 4096
+        })
+    }
+
+    #[test]
+    fn codex_usage_accumulates_every_response_in_a_turn() {
+        let mut usage = CodexUsageAccumulator::default();
+        let first = usage
+            .record(&usage_update([1000, 400, 0, 100], [1000, 400, 0, 100]))
+            .expect("the first response reports usage");
+        assert_eq!(first.input_tokens, 600);
+        assert_eq!(first.cache_read_tokens, 400);
+        assert_eq!(first.output_tokens, 100);
+        let turn = usage
+            .record(&usage_update([1600, 700, 0, 250], [600, 300, 0, 150]))
+            .expect("the second response reports usage");
+        assert_eq!(turn.input_tokens, 900);
+        assert_eq!(turn.cache_read_tokens, 700);
+        assert_eq!(turn.output_tokens, 250);
+        assert_eq!(turn.cache_creation_tokens, 0);
+        assert_eq!(usage.finish().unwrap().output_tokens, 250);
+    }
+
+    #[test]
+    fn a_regressed_total_falls_back_to_the_newest_response() {
+        let mut usage = CodexUsageAccumulator::default();
+        usage.record(&usage_update([2000, 800, 0, 400], [200, 80, 0, 40]));
+        let turn = usage
+            .record(&usage_update([100, 50, 0, 20], [100, 50, 0, 20]))
+            .expect("the newest response reports usage");
+        assert_eq!(turn.input_tokens, 170);
+        assert_eq!(turn.cache_read_tokens, 130);
+        assert_eq!(turn.output_tokens, 60);
+    }
+
+    #[test]
+    fn cache_creation_accumulates_when_both_sides_report_it() {
+        let mut usage = CodexUsageAccumulator::default();
+        usage.record(&usage_update([100, 0, 10, 5], [100, 0, 10, 5]));
+        let turn = usage
+            .record(&usage_update([200, 50, 30, 15], [100, 50, 20, 10]))
+            .expect("the second response reports usage");
+        assert_eq!(turn.input_tokens, 150);
+        assert_eq!(turn.cache_read_tokens, 50);
+        assert_eq!(turn.cache_creation_tokens, 30);
+        assert_eq!(turn.output_tokens, 15);
+    }
+
+    #[test]
+    fn a_duplicate_snapshot_is_counted_once() {
+        let mut usage = CodexUsageAccumulator::default();
+        let first = usage_update([600, 500, 0, 70], [550, 500, 0, 20]);
+        usage.record(&first);
+        usage.record(&first);
+        let turn = usage
+            .record(&usage_update([1200, 1000, 0, 140], [600, 500, 0, 70]))
+            .expect("the second response reports usage");
+        assert_eq!(turn.input_tokens, 150);
+        assert_eq!(turn.cache_read_tokens, 1000);
+        assert_eq!(turn.output_tokens, 90);
+    }
+
+    #[test]
+    fn an_unobserved_turn_reports_no_usage() {
+        let mut usage = CodexUsageAccumulator::default();
+        usage.record(&usage_update([1000, 0, 0, 100], [0, 0, 0, 0]));
+        assert_eq!(usage.finish(), None);
+    }
+
     use super::*;
 
     #[tokio::test]

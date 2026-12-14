@@ -29942,6 +29942,18 @@ fn install_selected_skill(
 ) -> bool {
     use crate::skills::{SkillInstallMode, SkillInstallOutcome};
 
+    if !matches!(skill.source.as_str(), "claude" | "codex") {
+        let label = match skill.source.as_str() {
+            "opencode" => "OpenCode",
+            "muse" => "Muse",
+            other => other,
+        };
+        state.notice = Some(format!(
+            "{label} skills are read-only in Baton; install ${} with {label}",
+            skill.name
+        ));
+        return false;
+    }
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
     if mode == SkillInstallMode::Install && skill.project {
         state.notice = Some(format!("${} is already a project skill", skill.name));
@@ -50951,6 +50963,45 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("updated $demo in .codex/skills/demo"));
+    }
+
+    #[test]
+    fn skills_picker_refuses_to_install_a_read_only_source() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source = home.path().join("opencode/skills/demo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("SKILL.md"), "read-only skill\n").unwrap();
+        let choice = SkillChoice {
+            name: "demo".into(),
+            source: "opencode".into(),
+            description: None,
+            path: source,
+            project: false,
+            disabled: false,
+            global_root: None,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![choice],
+            filter: None,
+        };
+
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
+
+        assert!(matches!(state.overlay, Overlay::SkillsPicker { .. }));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("OpenCode skills are read-only in Baton"),
+            "{notice}"
+        );
     }
 
     #[test]

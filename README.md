@@ -683,7 +683,7 @@ Install and update copy the whole skill directory through a staging directory. S
 
 ### 10.3 Governed memories
 
-`$memories` in a prompt expands Baton's governed project and global notes. `baton memories` lists, adds, removes, or clears them for scripts.
+`$memories` in a prompt expands Baton's governed project and global notes. The same token in a planner role prompt expands before orchestration planning, and a worker turn expands it through `baton exec`. `baton memories` lists, adds, removes, or clears them for scripts.
 
 ## 11. MCP, host, and remote clients
 

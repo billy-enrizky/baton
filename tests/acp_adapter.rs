@@ -1866,11 +1866,29 @@ async fn fake_acp_agent_with_permission(
                     &mut write,
                     json!({
                         "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": "acp-perm-1",
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": "tc-9",
+                                "title": "bash rm -rf /tmp/x",
+                                "rawInput": { "command": "rm -rf /tmp/x" },
+                                "status": "pending"
+                            }
+                        }
+                    }),
+                )
+                .await;
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
                         "id": 41,
                         "method": "session/request_permission",
                         "params": {
                             "sessionId": "acp-perm-1",
-                            "toolCall": { "toolCallId": "tc-9", "title": "bash rm -rf /tmp/x" },
+                            "toolCall": { "toolCallId": "tc-9" },
                             "options": [
                                 { "optionId": "opt-allow", "name": "Allow", "kind": "allow_once" },
                                 { "optionId": "opt-always", "name": "Always allow", "kind": "allow_always" },
@@ -2150,7 +2168,16 @@ async fn acp_adapter_maps_permission_decisions_to_options() {
     })
     .await
     .expect("approval event");
-    assert!(approval.0.contains("rm -rf"));
+    assert!(
+        approval.0.contains("bash"),
+        "the card names the tool: {}",
+        approval.0
+    );
+    assert!(
+        approval.0.contains("rm -rf"),
+        "the card shows the arguments: {}",
+        approval.0
+    );
     assert_eq!(approval.1.len(), 3);
     assert_eq!(approval.1[0].label, "Allow");
     assert_eq!(approval.1[1].kind, "allow_always");

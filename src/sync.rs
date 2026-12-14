@@ -1273,14 +1273,32 @@ pub fn global_skill_root(harness: &str) -> Result<PathBuf> {
     match harness {
         "claude" => Ok(crate::paths::claude_global_settings_dir().join("skills")),
         "codex" => Ok(crate::paths::codex_global_home().join("skills")),
-        _ => bail!("skill harness must be claude or codex"),
+        "opencode" => Ok(crate::paths::opencode_global_config_dir().join("skills")),
+        "muse" => Ok(crate::paths::muse_global_config_dir().join("skills")),
+        _ => bail!("skill harness must be claude, codex, opencode, or muse"),
     }
 }
 
+/// Read-only global roots for harnesses whose skills Baton catalogs but does
+/// not install into.
+pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
+    vec![
+        (
+            crate::paths::opencode_global_config_dir().join("skills"),
+            "opencode",
+        ),
+        (
+            crate::paths::muse_global_config_dir().join("skills"),
+            "muse",
+        ),
+    ]
+}
+
 pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
-    scan_skill_roots_with_settings(
+    scan_skill_roots_with_extras(
         claude_root,
         codex_root,
+        &[],
         &crate::paths::claude_global_settings_dir(),
         None,
     )
@@ -1289,6 +1307,16 @@ pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<Discovered
 fn scan_skill_roots_with_settings(
     claude_root: &Path,
     codex_root: &Path,
+    settings_dir: &Path,
+    cwd: Option<&Path>,
+) -> Vec<DiscoveredSkill> {
+    scan_skill_roots_with_extras(claude_root, codex_root, &[], settings_dir, cwd)
+}
+
+fn scan_skill_roots_with_extras(
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &'static str)],
     settings_dir: &Path,
     cwd: Option<&Path>,
 ) -> Vec<DiscoveredSkill> {
@@ -1309,14 +1337,24 @@ fn scan_skill_roots_with_settings(
             skills.push(skill);
         }
     }
+    for (root, source) in extras {
+        for skill in scan_skill_root(root, source) {
+            if !skills.iter().any(|existing| existing.name == skill.name) {
+                skills.push(skill);
+            }
+        }
+    }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills
 }
 
 pub fn scan_skills() -> Vec<DiscoveredSkill> {
-    scan_skill_roots(
+    scan_skill_roots_with_extras(
         &crate::paths::claude_global_settings_dir().join("skills"),
         &crate::paths::codex_global_home().join("skills"),
+        &read_only_skill_roots(),
+        &crate::paths::claude_global_settings_dir(),
+        None,
     )
 }
 
@@ -1329,6 +1367,14 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
             "claude",
         ),
         "codex" => scan_skill_root(&crate::paths::codex_global_home().join("skills"), "codex"),
+        "opencode" => scan_skill_root(
+            &crate::paths::opencode_global_config_dir().join("skills"),
+            "opencode",
+        ),
+        "muse" => scan_skill_root(
+            &crate::paths::muse_global_config_dir().join("skills"),
+            "muse",
+        ),
         _ => Vec::new(),
     }
 }
@@ -1336,6 +1382,7 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
 pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
     path.starts_with(cwd.join(".claude").join("skills"))
         || path.starts_with(cwd.join(".codex").join("skills"))
+        || path.starts_with(cwd.join(".opencode").join("skills"))
 }
 
 /// Project skills shadow global skills with the same name. Both harness
@@ -1346,14 +1393,21 @@ pub fn scan_skills_in(cwd: &Path) -> Vec<DiscoveredSkill> {
         cwd,
         &crate::paths::claude_global_settings_dir().join("skills"),
         &crate::paths::codex_global_home().join("skills"),
+        &read_only_skill_roots(),
     )
 }
 
-fn scan_skills_with(cwd: &Path, claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
-    scan_skills_with_settings(
+fn scan_skills_with(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &'static str)],
+) -> Vec<DiscoveredSkill> {
+    scan_skills_with_extras(
         cwd,
         claude_root,
         codex_root,
+        extras,
         &crate::paths::claude_global_settings_dir(),
     )
 }
@@ -1364,13 +1418,30 @@ fn scan_skills_with_settings(
     codex_root: &Path,
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
+    scan_skills_with_extras(cwd, claude_root, codex_root, &[], settings_dir)
+}
+
+fn scan_skills_with_extras(
+    cwd: &Path,
+    claude_root: &Path,
+    codex_root: &Path,
+    extras: &[(PathBuf, &'static str)],
+    settings_dir: &Path,
+) -> Vec<DiscoveredSkill> {
     let mut skills = scan_skill_root(&cwd.join(".claude").join("skills"), "claude");
     for skill in scan_skill_root(&cwd.join(".codex").join("skills"), "codex") {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
     }
-    for skill in scan_skill_roots_with_settings(claude_root, codex_root, settings_dir, Some(cwd)) {
+    for skill in scan_skill_root(&cwd.join(".opencode").join("skills"), "opencode") {
+        if !skills.iter().any(|existing| existing.name == skill.name) {
+            skills.push(skill);
+        }
+    }
+    for skill in
+        scan_skill_roots_with_extras(claude_root, codex_root, extras, settings_dir, Some(cwd))
+    {
         if !skills.iter().any(|existing| existing.name == skill.name) {
             skills.push(skill);
         }
@@ -2211,6 +2282,67 @@ mod tests {
             .unwrap()
             .description
             .is_none());
+    }
+
+    #[test]
+    fn read_only_roots_join_the_scan_last() {
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        let opencode = tempfile::tempdir().unwrap();
+        let muse = tempfile::tempdir().unwrap();
+        let settings = tempfile::tempdir().unwrap();
+        skill(claude.path(), "shared", "SKILL.md");
+        skill(opencode.path(), "shared", "SKILL.md");
+        skill(opencode.path(), "oc-only", "SKILL.md");
+        skill(muse.path(), "muse-only", "SKILL.md");
+        let extras = vec![
+            (opencode.path().to_path_buf(), "opencode"),
+            (muse.path().to_path_buf(), "muse"),
+        ];
+
+        let skills = scan_skill_roots_with_extras(
+            claude.path(),
+            codex.path(),
+            &extras,
+            settings.path(),
+            None,
+        );
+
+        assert!(skills
+            .iter()
+            .any(|skill| skill.name == "oc-only" && skill.source == "opencode"));
+        assert!(skills
+            .iter()
+            .any(|skill| skill.name == "muse-only" && skill.source == "muse"));
+        assert_eq!(
+            skills
+                .iter()
+                .find(|skill| skill.name == "shared")
+                .map(|skill| skill.source.as_str()),
+            Some("claude"),
+            "a read-only root never shadows an existing source"
+        );
+    }
+
+    #[test]
+    fn a_project_opencode_skill_is_a_project_skill() {
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(
+            &cwd.path().join(".opencode").join("skills"),
+            "oc-project",
+            "SKILL.md",
+        );
+
+        let skills = scan_skills_with(cwd.path(), claude.path(), codex.path(), &[]);
+
+        let found = skills
+            .iter()
+            .find(|skill| skill.name == "oc-project")
+            .expect("the project OpenCode skill is discovered");
+        assert_eq!(found.source, "opencode");
+        assert!(is_project_skill(cwd.path(), &found.path));
     }
 
     #[test]

@@ -132,6 +132,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | MCP stdio handshake and read-only tools | `scripts/mcp_probe.py` | zero, seeds an empty thread with `baton new` |
 | Live host, remote TUI, and MCP guest | `scripts/remote_tui_probe.py`, `scripts/remote_submit_probe.py`, `scripts/remote_approval_probe.py`, `scripts/remote_question_probe.py`, `scripts/host_client_probe.py` | zero, fake hosts and temporary sockets |
 | Remote queue list and single-item delete | `scripts/remote_queue_delete_probe.py` | zero, real `baton serve`, real `baton attach`, isolated home and SQLite seed |
+| MCP login delegation | `scripts/mcp_login_probe.py` | zero, fake `codex` binary; `/mcp login remote` runs `codex mcp login remote` with the TUI suspended and shows the finished notice, while a stdio server is refused |
 | MCP live reply from a serve host | `scripts/mcp_live_text_probe.py` | zero, fake Claude and a real `baton serve` host; a standalone `baton mcp` messages read returns `LIVE_PARTIAL` during the turn and null after it |
 | Remote live reply text | `scripts/remote_live_text_probe.py` | zero, fake Claude and a real `baton serve` host; `attach --messages` reads `LIVE_PARTIAL` during the turn, then sees `live` null and the stored final reply after it settles |
 | MCP keychain token | `scripts/mcp_keychain_probe.py` | zero, fake `security` command; starts `baton mcp --http --token-keychain`, checks readiness, initialize with the stored token, 401 with a wrong token, and a clean exit |

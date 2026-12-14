@@ -2181,6 +2181,12 @@ enum PendingLogin {
     },
     /// Antigravity has no CLI logout, so Baton removes its isolated tokens.
     AntigravityLogout,
+    /// A harness-owned MCP OAuth login. The harness keeps the token and
+    /// refreshes it, so Baton never stores a short-lived bearer header.
+    McpCommand {
+        server: String,
+        command: Vec<String>,
+    },
 }
 
 struct ShellEvent {
@@ -3385,6 +3391,24 @@ pub fn run_tui(
                                     )
                                 ),
                                 Ok(status) => format!("{provider} logout exited with {status}"),
+                                Err(error) => {
+                                    format!("cannot run {}: {error}", command.join(" "))
+                                }
+                            })
+                            .into_owned()
+                        }
+                        PendingLogin::McpCommand { server, command } => {
+                            println!("running: {}", command.join(" "));
+                            let run_result = std::process::Command::new(&command[0])
+                                .args(&command[1..])
+                                .status();
+                            crate::sanitize::sanitize_terminal_text(&match run_result {
+                                Ok(status) if status.success() => {
+                                    format!("MCP login for {server} finished")
+                                }
+                                Ok(status) => format!(
+                                    "MCP login for {server} exited with {status}; if the server is missing, run /mcp sync first"
+                                ),
                                 Err(error) => {
                                     format!("cannot run {}: {error}", command.join(" "))
                                 }
@@ -8325,9 +8349,10 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/mcp", "add") => {
             Some("mcp add <name> <command> [args...] | --url <url> [--header Name=value]...")
         }
+        ("/mcp", "login") => Some("mcp login <name>"),
         ("/mcp", "remove") => Some("mcp remove <name>"),
         ("/mcp", "toggle") => Some("mcp toggle <name>"),
-        ("/mcp", _) => Some("mcp list|add|remove|toggle|sync"),
+        ("/mcp", _) => Some("mcp list|add|remove|toggle|login|sync"),
         ("/copy", _) => Some("copy [reply number, 1 = latest]"),
         ("/help", _) => Some("help [all]"),
         ("/status", _) => Some("status (no arguments)"),
@@ -8939,6 +8964,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 ("add", "add a server"),
                 ("remove", "remove a server"),
                 ("toggle", "enable or disable a server"),
+                ("login", "log in to an HTTP server"),
                 ("sync", "sync to all harnesses"),
             ] {
                 push_suggestion(&mut suggestions, command, action, description);
@@ -8962,7 +8988,7 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 }
             }
             if let Ok(registry) = crate::sync::load_mcp_registry(&state.home) {
-                for name in registry.servers.keys().take(10) {
+                for (name, server) in registry.servers.iter().take(10) {
                     push_suggestion(
                         &mut suggestions,
                         command,
@@ -8975,6 +9001,14 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                         &format!("toggle {name}"),
                         format!("enable or disable MCP server {name}"),
                     );
+                    if server.url.is_some() {
+                        push_suggestion(
+                            &mut suggestions,
+                            command,
+                            &format!("login {name}"),
+                            format!("log in to MCP server {name}"),
+                        );
+                    }
                 }
             }
         }
@@ -14250,6 +14284,13 @@ fn handle_key(
                     }
                 }
                 5 => {
+                    state.overlay = Overlay::None;
+                    state.set_input("/mcp login ".into());
+                    state.notice = Some(
+                        "type the name of an HTTP MCP server; Codex owns the login token".into(),
+                    );
+                }
+                6 => {
                     let registry = match sync::load_mcp_registry(&state.home) {
                         Ok(registry) => registry,
                         Err(error) => {
@@ -28277,6 +28318,52 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
                 Err(error) => state.notice = Some(format!("cannot save MCP registry: {error}")),
             }
         }
+        "login" => {
+            let Some(name) = args.first() else {
+                state.notice = Some("usage: /mcp login <name>".into());
+                return;
+            };
+            if args.len() > 1 {
+                state.notice = Some("usage: /mcp login <name>".into());
+                return;
+            }
+            let Some(server) = registry.servers.get(name) else {
+                state.notice = Some(format!("no MCP server named {name}"));
+                return;
+            };
+            if !server.enabled {
+                state.notice = Some(format!(
+                    "{name} is disabled; run /mcp toggle {name} before logging in"
+                ));
+                return;
+            }
+            if server
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .is_none()
+            {
+                state.notice = Some(format!(
+                    "/mcp login needs an HTTP server; {name} is a stdio server"
+                ));
+                return;
+            }
+            // The harness owns the OAuth token and its refresh. It reads the
+            // server from its own config, which /mcp sync writes.
+            state.pending_login = Some(PendingLogin::McpCommand {
+                server: name.clone(),
+                command: vec![
+                    "codex".to_string(),
+                    "mcp".to_string(),
+                    "login".to_string(),
+                    name.clone(),
+                ],
+            });
+            state.notice = Some(format!(
+                "waiting for Codex to log in to MCP server {name}; run /mcp sync first if Codex does not know it"
+            ));
+        }
         "sync" => match sync::sync_mcp_to_all(&registry) {
             Ok(report) => {
                 let mut lines: Vec<String> = report
@@ -28296,7 +28383,7 @@ fn handle_mcp_command(state: &mut TuiState, action: &str, args: &[String]) {
         },
         other => {
             state.notice = Some(format!(
-                "unknown /mcp action {other}. Use list, add, remove, or sync"
+                "unknown /mcp action {other}. Use list, add, remove, toggle, login, or sync"
             ))
         }
     }
@@ -29296,12 +29383,13 @@ const KEYMAP_ACTIONS: [(&str, &str); 7] = [
     ("new_thread", "start a new thread"),
 ];
 
-const MCP_PICKER_ACTIONS: [&str; 6] = [
+const MCP_PICKER_ACTIONS: [&str; 7] = [
     "list servers",
     "add server",
     "remove a server",
     "manage secrets",
     "toggle a server",
+    "log in to an HTTP server",
     "sync to all harnesses",
 ];
 
@@ -44966,6 +45054,65 @@ mod tests {
         let notice = state.notice.clone().unwrap_or_default();
         assert!(notice.contains("cannot read MCP registry"), "{notice}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn mcp_login_queues_the_harness_login_for_an_http_server() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            sync::mcp_registry_path(home.path()),
+            r#"{"remote":{"url":"https://example.com/mcp"},"local":{"command":"db","args":[]}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/mcp login remote",
+        );
+
+        match &state.pending_login {
+            Some(PendingLogin::McpCommand { server, command }) => {
+                assert_eq!(server, "remote");
+                assert_eq!(command, &["codex", "mcp", "login", "remote"]);
+            }
+            _ => panic!("expected an MCP login command"),
+        }
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("waiting for Codex"));
+
+        state.pending_login = None;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/mcp login local",
+        );
+        assert!(state.pending_login.is_none());
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("needs an HTTP server"));
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/mcp login ghost",
+        );
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("no MCP server named ghost"));
     }
 
     #[test]
@@ -66501,7 +66648,9 @@ exit 1
                 );
             }
             PendingLogin::Antigravity => panic!("expected the Claude login command"),
-            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+            PendingLogin::Logout { .. }
+            | PendingLogin::AntigravityLogout
+            | PendingLogin::McpCommand { .. } => {
                 panic!("expected a login")
             }
         }
@@ -66666,7 +66815,9 @@ exit 1
                 assert_eq!(*command, ["codex", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
-            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+            PendingLogin::Logout { .. }
+            | PendingLogin::AntigravityLogout
+            | PendingLogin::McpCommand { .. } => {
                 panic!("expected a login")
             }
         }
@@ -66692,7 +66843,9 @@ exit 1
                 assert_eq!(*command, ["cursor-agent", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
-            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+            PendingLogin::Logout { .. }
+            | PendingLogin::AntigravityLogout
+            | PendingLogin::McpCommand { .. } => {
                 panic!("expected a login")
             }
         }
@@ -66766,9 +66919,9 @@ exit 1
                 assert_eq!(*provider, ProviderId::Codex);
                 assert_eq!(*command, ["codex", "logout"]);
             }
-            PendingLogin::Command { .. } | PendingLogin::Antigravity => {
-                panic!("expected a CLI logout")
-            }
+            PendingLogin::Command { .. }
+            | PendingLogin::Antigravity
+            | PendingLogin::McpCommand { .. } => panic!("expected a CLI logout"),
             PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
         }
     }
@@ -66792,9 +66945,9 @@ exit 1
                 assert_eq!(*provider, ProviderId::Cursor);
                 assert_eq!(*command, ["cursor-agent", "logout"]);
             }
-            PendingLogin::Command { .. } | PendingLogin::Antigravity => {
-                panic!("expected a CLI logout")
-            }
+            PendingLogin::Command { .. }
+            | PendingLogin::Antigravity
+            | PendingLogin::McpCommand { .. } => panic!("expected a CLI logout"),
             PendingLogin::AntigravityLogout => panic!("expected a CLI logout"),
         }
     }
@@ -67085,7 +67238,9 @@ exit 1
                 assert_eq!(*command, ["codex", "login"]);
             }
             PendingLogin::Antigravity => panic!("expected a CLI login"),
-            PendingLogin::Logout { .. } | PendingLogin::AntigravityLogout => {
+            PendingLogin::Logout { .. }
+            | PendingLogin::AntigravityLogout
+            | PendingLogin::McpCommand { .. } => {
                 panic!("expected a login")
             }
         }

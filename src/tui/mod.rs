@@ -2705,6 +2705,7 @@ pub struct TuiState {
     remote_request: u64,
     remote_composing: bool,
     remote_draft: String,
+    remote_live: Option<crate::attach::RemoteLiveMessage>,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -3024,6 +3025,7 @@ pub fn run_tui(
         remote_request: 0,
         remote_composing: false,
         remote_draft: String::new(),
+        remote_live: None,
         pending_editor_open: None,
         pending_login: None,
         grep_picker_sender,
@@ -17036,6 +17038,7 @@ fn handle_key(
                     return;
                 };
                 let follow = thread.running_turns > 0;
+                state.remote_live = None;
                 state.overlay = Overlay::RemoteView {
                     thread_id: thread.id.clone(),
                     title: thread.title.clone(),
@@ -19441,8 +19444,14 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 return;
             }
             let (messages, error, running_turns) = match result {
-                Ok(page) => (page.messages, None, page.running_turns),
-                Err(error) => (old_messages, Some(error), 0),
+                Ok(page) => {
+                    state.remote_live = page.live;
+                    (page.messages, None, page.running_turns)
+                }
+                Err(error) => {
+                    state.remote_live = None;
+                    (old_messages, Some(error), 0)
+                }
             };
             state.overlay = remote_view_overlay(
                 thread_id.clone(),
@@ -27321,6 +27330,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 approvals_note.as_deref(),
                 questions,
                 questions_note.as_deref(),
+                state.remote_live.as_ref(),
                 state.remote_composing,
                 &state.remote_draft,
             ),
@@ -34159,6 +34169,7 @@ fn draw_remote_view(
     approvals_note: Option<&str>,
     questions: &[crate::attach::RemoteQuestion],
     questions_note: Option<&str>,
+    live: Option<&crate::attach::RemoteLiveMessage>,
     composing: bool,
     draft: &str,
 ) {
@@ -34282,7 +34293,7 @@ fn draw_remote_view(
             format!("remote read failed: {error}"),
             Style::default().fg(COLORS.warning),
         ));
-    } else if messages.is_empty() {
+    } else if messages.is_empty() && live.is_none() {
         lines.push(Line::styled(
             "this thread has no messages".to_string(),
             Style::default().fg(COLORS.muted),
@@ -34296,6 +34307,29 @@ fn draw_remote_view(
                 Style::default().fg(COLORS.text),
             ));
             lines.push(Line::from(""));
+        }
+    }
+    if let Some(live) = live {
+        let provider = live
+            .provider
+            .as_deref()
+            .map(crate::sanitize::sanitize_single_line)
+            .unwrap_or_else(|| "-".to_string());
+        let model = live
+            .model
+            .as_deref()
+            .map(crate::sanitize::sanitize_single_line)
+            .unwrap_or_else(|| "default".to_string());
+        lines.push(Line::styled(
+            format!("streaming turn {} ({provider}/{model})", live.turn),
+            Style::default().fg(COLORS.accent),
+        ));
+        let text = crate::sanitize::sanitize_terminal_text(&live.text);
+        for line in text.lines() {
+            lines.push(Line::styled(
+                line.to_string(),
+                Style::default().fg(COLORS.text),
+            ));
         }
     }
     let block = Block::default()
@@ -41737,6 +41771,7 @@ mod tests {
             remote_request: 0,
             remote_composing: false,
             remote_draft: String::new(),
+            remote_live: None,
             pending_editor_open: None,
             pending_login: None,
             grep_picker_sender,
@@ -51066,12 +51101,20 @@ mod tests {
                         text: "first remote prompt".into(),
                         created_at: "2026-12-01T10:00:00.000Z".into(),
                     }],
+                    live: Some(crate::attach::RemoteLiveMessage {
+                        turn: 1,
+                        provider: Some("codex".into()),
+                        model: Some("m".into()),
+                        text: "partial answer".into(),
+                    }),
                 }),
             },
         );
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("remote 11111111"), "{text}");
         assert!(text.contains("user | first remote prompt"), "{text}");
+        assert!(text.contains("streaming turn 1 (codex/m)"), "{text}");
+        assert!(text.contains("partial answer"), "{text}");
         assert!(text.contains("esc close"), "{text}");
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -51120,6 +51163,7 @@ mod tests {
                     cursor: 0,
                     running_turns: 0,
                     messages: Vec::new(),
+                    live: None,
                 }),
             },
         );
@@ -51442,6 +51486,7 @@ mod tests {
                     cursor: 0,
                     running_turns: 0,
                     messages: Vec::new(),
+                    live: None,
                 }),
             },
         );

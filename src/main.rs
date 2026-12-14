@@ -5265,6 +5265,7 @@ fn run_attach(
     }
     let mut cursor = after;
     let mut idle_pages = 0;
+    let mut live_seen: Option<String> = None;
     loop {
         let page = attach::query_messages(
             home,
@@ -5294,6 +5295,29 @@ fn run_attach(
             for line in text.lines() {
                 println!("  {line}");
             }
+        }
+        if let Some(live) = &page.live {
+            let changed = live_seen.as_deref() != Some(live.text.as_str());
+            if !follow || changed {
+                let provider = live
+                    .provider
+                    .as_deref()
+                    .map(sanitize::sanitize_single_line)
+                    .unwrap_or_else(|| "-".to_string());
+                let model = live
+                    .model
+                    .as_deref()
+                    .map(sanitize::sanitize_single_line)
+                    .unwrap_or_else(|| "default".to_string());
+                println!("streaming turn {} ({provider}/{model})", live.turn);
+                let text = sanitize::sanitize_terminal_text(&live.text);
+                for line in text.lines() {
+                    println!("  {line}");
+                }
+            }
+            live_seen = Some(live.text.clone());
+        } else {
+            live_seen = None;
         }
         cursor = page.cursor;
         if !follow {

@@ -2489,6 +2489,9 @@ pub struct TuiState {
     /// Largest help scroll offset from the last painted frame, so the key
     /// handler clamps against the wrapped rows the user actually sees.
     help_max_scroll: std::cell::Cell<usize>,
+    /// Whether the last drawn merge confirmation showed its full warning.
+    /// Enter is refused until a frame proves the whole warning fits.
+    merge_confirm_fits: std::cell::Cell<bool>,
     /// Whether the transcript area can show a secondary pane.
     secondary_pane_fits: std::cell::Cell<bool>,
     /// The last drawn edge between the primary and secondary panes.
@@ -2847,6 +2850,7 @@ pub fn run_tui(
         file_preview_scroll_max: std::cell::Cell::new(0),
         terminal_area: std::cell::Cell::new((0, 0)),
         help_max_scroll: std::cell::Cell::new(0),
+        merge_confirm_fits: std::cell::Cell::new(false),
         secondary_pane_fits: std::cell::Cell::new(false),
         secondary_divider: std::cell::Cell::new(None),
         nested_divider: std::cell::Cell::new(None),
@@ -15062,7 +15066,13 @@ fn handle_key(
         },
         Overlay::GitMergeConfirm { plan } => match key.code {
             KeyCode::Esc => open_git_picker(state, store),
-            KeyCode::Enter => create_git_merge(state, store, *plan),
+            KeyCode::Enter if state.merge_confirm_fits.get() => {
+                create_git_merge(state, store, *plan)
+            }
+            KeyCode::Enter => {
+                state.notice = Some("resize to review the full merge confirmation".into());
+                state.overlay = Overlay::GitMergeConfirm { plan };
+            }
             _ => {
                 state.overlay = Overlay::GitMergeConfirm { plan };
             }
@@ -26676,7 +26686,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::GitMergePicker { selected } => {
                 draw_git_merge_picker(frame, chunks[2], *selected)
             }
-            Overlay::GitMergeConfirm { plan } => draw_git_merge_confirm(frame, chunks[2], plan),
+            Overlay::GitMergeConfirm { plan } => {
+                draw_git_merge_confirm(frame, chunks[2], state, plan)
+            }
             Overlay::ModePicker { selected } => {
                 draw_mode_picker(frame, chunks[2], state, *selected)
             }
@@ -29952,11 +29964,54 @@ fn draw_git_merge_picker(frame: &mut ratatui::Frame, area: Rect, selected: usize
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn merge_confirmation_width(plan: &crate::git_workflow::PrMergePlan) -> usize {
+    let header = format!(
+        "{} #{} | {} | enter confirms | esc cancels",
+        plan.forge.request_title(),
+        plan.number,
+        plan.method.label_for(plan.forge)
+    );
+    header.chars().count().max(
+        "the merge runs on the forge; the local branch is not changed"
+            .chars()
+            .count(),
+    )
+}
+
+fn merge_confirmation_fits(area: Rect, plan: &crate::git_workflow::PrMergePlan) -> bool {
+    area.height >= 8 && area.width.saturating_sub(2) as usize >= merge_confirmation_width(plan)
+}
+
 fn draw_git_merge_confirm(
     frame: &mut ratatui::Frame,
     area: Rect,
+    state: &TuiState,
     plan: &crate::git_workflow::PrMergePlan,
 ) {
+    let fits = merge_confirmation_fits(area, plan);
+    state.merge_confirm_fits.set(fits);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(if fits { COLORS.border } else { COLORS.warning }));
+    if !fits {
+        let lines = vec![
+            Line::styled(
+                "Resize to review",
+                Style::default()
+                    .fg(COLORS.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(
+                format!(
+                    "need {} columns and 8 rows | esc cancels",
+                    merge_confirmation_width(plan) + 2
+                ),
+                Style::default().fg(COLORS.muted),
+            ),
+        ];
+        frame.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    }
     let width = area.width.saturating_sub(2) as usize;
     let lines = vec![
         Line::styled(
@@ -29998,9 +30053,6 @@ fn draw_git_merge_confirm(
             Style::default().fg(COLORS.warning),
         ),
     ];
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
@@ -41057,6 +41109,7 @@ mod tests {
             file_preview_scroll_max: std::cell::Cell::new(0),
             terminal_area: std::cell::Cell::new((0, 0)),
             help_max_scroll: std::cell::Cell::new(0),
+            merge_confirm_fits: std::cell::Cell::new(false),
             secondary_pane_fits: std::cell::Cell::new(true),
             secondary_divider: std::cell::Cell::new(None),
             nested_divider: std::cell::Cell::new(None),
@@ -67421,6 +67474,50 @@ exit 1
             "{screen}"
         );
         assert!(screen.contains("resolvable discussion"), "{screen}");
+    }
+
+    #[test]
+    fn merge_confirmation_refuses_enter_until_the_full_warning_fits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::GitMergeConfirm {
+            plan: Box::new(crate::git_workflow::PrMergePlan {
+                root: home.path().to_path_buf(),
+                number: 42,
+                url: "https://github.com/example/repo/pull/42".into(),
+                title: "Add merge".into(),
+                method: crate::git_workflow::PrMergeMethod::Squash,
+                branch: "feat/pr".into(),
+                head_oid: "0123456789abcdef".into(),
+                forge: crate::git_workflow::Forge::GitHub,
+            }),
+        };
+        let narrow = buffer_lines(&render_state(&state, 50, 20)).join("\n");
+        assert!(narrow.contains("Resize to review"), "{narrow}");
+        assert!(!state.merge_confirm_fits.get());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Enter),
+        );
+        assert!(matches!(state.overlay, Overlay::GitMergeConfirm { .. }));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("resize to review"),
+            "{:?}",
+            state.notice
+        );
+
+        let wide = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(state.merge_confirm_fits.get());
+        assert!(wide.contains("the merge runs on the forge"), "{wide}");
+        assert!(wide.contains("enter confirms"), "{wide}");
     }
 
     #[test]

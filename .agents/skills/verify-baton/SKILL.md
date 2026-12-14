@@ -142,6 +142,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex API turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |
 | Keyboard transcript selection | `scripts/transcript_select_probe.py` | zero, fake Claude; seeds three reply lines, then proves F7 selection, a one-line copy, and an anchored two-line copy in the real TUI |
 | Keyboard URL opener | `scripts/url_opener_probe.py` | zero, fake Claude and a fake opener; seeds a reply with a link, opens F7, presses `o`, proves the override received the exact trimmed URL, then proves `y` still copies the line |
+| Store page reclaim | `scripts/store_vacuum_probe.py` | zero, creates a fresh store, fills 20 rows of 32 KiB, runs `baton rewind`, and requires incremental auto-vacuum, a zero freelist, and a smaller database file |
 | Command palette | `scripts/palette_probe.py` | zero |
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |

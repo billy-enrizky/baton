@@ -3071,7 +3071,7 @@ impl BatonStore {
         if !matches!(decision, "approved" | "declined") {
             anyhow::bail!("memory import decision must be approved or declined");
         }
-        self.db.execute(
+        self.write_execute(
             "INSERT INTO memory_import_approvals (project_root, decision, decided_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(project_root) DO UPDATE SET

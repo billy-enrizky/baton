@@ -23,6 +23,7 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// cleanup, so a loop error cannot leave the store claimed by an exiting
 /// process.
 pub fn finish_host(store: &BatonStore, host_id: &str, loop_result: Result<()>) -> Result<()> {
+    let _ = store.clear_live_replies();
     match crate::process::terminate_host_children(store, host_id) {
         Ok(report) => {
             if !report.reaped.is_empty() {
@@ -397,7 +398,7 @@ impl RemoteApprovals {
     }
 }
 
-const MAX_LIVE_TEXT_BYTES: usize = 64 * 1024;
+const MAX_LIVE_TEXT_BYTES: usize = BatonStore::MAX_LIVE_TEXT_BYTES;
 
 #[derive(Default)]
 struct LiveReplies {
@@ -408,14 +409,14 @@ impl LiveReplies {
     fn append(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
         entry.push_str(text);
-        trim_live_text(entry);
+        crate::store::trim_live_text(entry);
     }
 
     fn set(&mut self, thread_id: &str, text: &str) {
         let entry = self.by_thread.entry(thread_id.to_string()).or_default();
         entry.clear();
         entry.push_str(text);
-        trim_live_text(entry);
+        crate::store::trim_live_text(entry);
     }
 
     fn clear(&mut self, thread_id: &str) {
@@ -428,17 +429,6 @@ impl LiveReplies {
             .filter(|text| !text.is_empty())
             .cloned()
     }
-}
-
-fn trim_live_text(text: &mut String) {
-    if text.len() <= MAX_LIVE_TEXT_BYTES {
-        return;
-    }
-    let mut start = text.len() - MAX_LIVE_TEXT_BYTES;
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text.drain(..start);
 }
 
 /// The handle a socket client uses to submit work to the host engine.
@@ -843,18 +833,44 @@ fn start_engine(
     let approval_sink = approvals.clone();
     let question_sink = questions.clone();
     let live_sink = live.clone();
+    let live_store = store.clone();
     std::thread::spawn(move || {
+        // One store write per thread per interval: deltas arrive far faster
+        // than a reader needs, and the turn hot path must stay cheap.
+        let mut live_written: std::collections::HashMap<String, std::time::Instant> =
+            std::collections::HashMap::new();
         for (thread_id, mut event) in turn_event_receiver {
             crate::runtime::redact_turn_event(&mut event, &event_secrets);
             match event {
                 crate::adapters::TurnEvent::TextDelta { text } => {
-                    if let Ok(mut live) = live_sink.lock() {
+                    let current = if let Ok(mut live) = live_sink.lock() {
                         live.append(thread_id.as_str(), &text);
+                        live.get(thread_id.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(current) = current {
+                        let now = std::time::Instant::now();
+                        let due = live_written
+                            .get(&thread_id)
+                            .map(|last| {
+                                now.duration_since(*last) >= std::time::Duration::from_millis(250)
+                            })
+                            .unwrap_or(true);
+                        if due {
+                            live_written.insert(thread_id.clone(), now);
+                            if let Ok(store) = live_store.lock() {
+                                let _ = store.set_live_reply(&thread_id, &current);
+                            }
+                        }
                     }
                 }
                 crate::adapters::TurnEvent::AssistantText { text } => {
                     if let Ok(mut live) = live_sink.lock() {
                         live.set(thread_id.as_str(), &text);
+                    }
+                    if let Ok(store) = live_store.lock() {
+                        let _ = store.set_live_reply(&thread_id, &text);
                     }
                 }
                 crate::adapters::TurnEvent::ApprovalRequest {
@@ -892,6 +908,10 @@ fn start_engine(
                     if let Ok(mut live) = live_sink.lock() {
                         live.clear(thread_id.as_str());
                     }
+                    if let Ok(store) = live_store.lock() {
+                        let _ = store.clear_live_reply(&thread_id);
+                    }
+                    live_written.remove(&thread_id);
                 }
                 _ => {}
             }
@@ -2066,6 +2086,7 @@ fn submit_request(
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
         return error_response(id, "internal", error.to_string());
     }
+    let _ = store.clear_live_reply(thread_id);
     if !engine.submit(thread_id, text, thread.permission_mode) {
         let _ = store.forget_idempotent_request(key, SUBMIT_OPERATION);
         return error_response(id, "internal", "the host engine is not running");
@@ -2264,6 +2285,7 @@ fn retry_request(
         let _ = store.forget_idempotent_request(key, RETRY_OPERATION);
         return error_response(id, "internal", error.to_string());
     }
+    let _ = store.clear_live_reply(thread_id);
     if !engine.submit_retry(
         thread_id,
         &prompt,
@@ -3257,6 +3279,7 @@ fn fire_due_resumes_at(
                 continue;
             }
         };
+        let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !link.submit(&thread.id, &row.prompt, thread.permission_mode) {
             eprintln!("baton: limit resume {short} was refused by the engine");
         }
@@ -3430,6 +3453,7 @@ fn fire_due_schedules_at(
             (Some(goal), false) => format!("[goal: {goal}]\n{}", row.prompt),
             _ => row.prompt.clone(),
         };
+        let _ = store.lock().unwrap().clear_live_reply(&thread.id);
         if !link.submit(&thread.id, &text, thread.permission_mode) {
             eprintln!(
                 "baton: schedule {short} could not start a turn for {}",
@@ -4384,6 +4408,44 @@ mod tests {
         link.live.lock().unwrap().clear(&thread.id);
         let page = handle_socket_line(&store, &request, Some(&pool));
         assert!(page["result"]["live"].is_null());
+    }
+
+    #[test]
+    fn a_submit_clears_the_published_live_reply() {
+        use crate::grants::{mint, GrantRequest, Scope};
+
+        let (_dir, store) = claimed_store();
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let thread = store
+            .create_thread(NewThread {
+                title: "live".into(),
+                cwd: work.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store.set_live_reply(&thread.id, "old partial").unwrap();
+        let (pool, link, mut receiver) = fake_pool_with_link(home.path(), work.path());
+        link.live.lock().unwrap().append(&thread.id, "old partial");
+        let grant = mint(
+            &store,
+            home.path(),
+            &GrantRequest::new(vec![Scope::Read, Scope::Operate]),
+        )
+        .unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":30,"command":"submit","grant_id":"{}","secret":"{}","args":{{"thread":"{}","text":"next","idempotency_key":"k-live"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+
+        let page = handle_socket_line(&store, &request, Some(&pool));
+
+        assert!(page["error"].is_null(), "{page}");
+        assert!(receiver.try_recv().is_ok(), "the submit reaches the engine");
+        assert_eq!(store.live_reply(&thread.id).unwrap(), None);
+        assert!(link.live_text(&thread.id).is_none());
     }
 
     #[cfg(unix)]

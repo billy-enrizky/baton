@@ -6414,3 +6414,19 @@ Archive SHA-256: `08394825` (arm mac), `1402b610` (intel mac), `b1c52560`
 (arm linux), `95dd2ec6` (intel linux), `def8ac82` (Windows). `brew test`
 passed, and the installed `mcp_login_probe.py` passed 4 of 4 at
 `mcp-login-1797274459` with provenance true.
+
+## 2026-12-14 Keep-awake release
+
+PR 1640 needed four Check reruns on the runner flake, then a close and
+reopen produced a fresh run with Check at 57 seconds. The release PR needed
+four reruns, all cancelled at the job timeout, and a close and reopen
+produced a fresh run with Check at 1 minute 15 seconds.
+
+Release v0.4.309 ran in 49382534224 and finished in 9 minutes 34 seconds.
+The tap is 8dbe6ba, and both install paths report
+`baton 0.4.309 (c10d7decfadbea1efc4fdf775f999743a465ea4d)` with binary
+SHA-256 `3a0e58b071c572badd1502795747adb6ef55ccf251d2b1de016bb6595eac0ee2`.
+Archive SHA-256: `e2977950` (arm mac), `09c37dc9` (intel mac), `f0d7074f`
+(arm linux), `90b0e55b` (intel linux), `73b24436` (Windows). `brew test`
+passed, and the installed `keep_awake_probe.py` passed 5 of 5 at
+`keep-awake-1797279962` with provenance true.

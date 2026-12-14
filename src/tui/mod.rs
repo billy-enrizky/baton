@@ -1592,6 +1592,11 @@ enum Overlay {
         selected: usize,
         listing: Box<crate::memory_files::MemoryListing>,
     },
+    MemoryImportConfirm {
+        selected: usize,
+        listing: Box<crate::memory_files::MemoryListing>,
+        path: std::path::PathBuf,
+    },
     GitPicker {
         selected: usize,
         status: Box<crate::git_workflow::GitStatus>,
@@ -10002,6 +10007,7 @@ fn open_memory_picker(state: &mut TuiState, selected: usize) {
 
 fn apply_memory_action(
     state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
     selected: usize,
     listing: crate::memory_files::MemoryListing,
 ) {
@@ -10073,6 +10079,36 @@ fn apply_memory_action(
             }
         }
         crate::memory_files::MemoryAction::OpenFile { path } => {
+            if row.external_import {
+                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let decision = store
+                    .lock()
+                    .unwrap()
+                    .memory_import_decision(&project_root)
+                    .unwrap_or(None);
+                match decision.as_deref() {
+                    Some("approved") => {}
+                    Some("declined") => {
+                        state.notice = Some(
+                            "external imports are declined for this project; the approval question will not repeat"
+                                .into(),
+                        );
+                        state.overlay = Overlay::MemoryPicker {
+                            selected,
+                            listing: Box::new(listing),
+                        };
+                        return;
+                    }
+                    _ => {
+                        state.overlay = Overlay::MemoryImportConfirm {
+                            selected,
+                            listing: Box::new(listing),
+                            path,
+                        };
+                        return;
+                    }
+                }
+            }
             let open = match prepare_absolute_editor_open(&path, None) {
                 Ok(open) => open,
                 Err(error) => {
@@ -14659,6 +14695,69 @@ fn handle_key(
                 };
             }
         },
+        Overlay::MemoryImportConfirm {
+            selected,
+            listing,
+            path,
+        } => match key.code {
+            KeyCode::Char('y') => {
+                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let decided_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let saved = store.lock().unwrap().set_memory_import_decision(
+                    &project_root,
+                    "approved",
+                    &decided_at,
+                );
+                match saved {
+                    Ok(()) => {
+                        state.notice = Some("external imports approved for this project".into());
+                        state.overlay = Overlay::MemoryPicker {
+                            selected,
+                            listing: listing.clone(),
+                        };
+                        apply_memory_action(state, store, selected, *listing);
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot save the import decision: {error}"));
+                        state.overlay = Overlay::MemoryPicker { selected, listing };
+                    }
+                }
+            }
+            KeyCode::Char('n') => {
+                let project_root = crate::memory::project_key(&state.thread.cwd);
+                let decided_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+                let saved = store.lock().unwrap().set_memory_import_decision(
+                    &project_root,
+                    "declined",
+                    &decided_at,
+                );
+                match saved {
+                    Ok(()) => {
+                        state.notice = Some(
+                            "external imports declined for this project; the question will not repeat"
+                                .into(),
+                        );
+                        state.overlay = Overlay::MemoryPicker { selected, listing };
+                    }
+                    Err(error) => {
+                        state.notice = Some(format!("cannot save the import decision: {error}"));
+                        state.overlay = Overlay::MemoryPicker { selected, listing };
+                    }
+                }
+            }
+            KeyCode::Esc => {
+                state.overlay = Overlay::MemoryPicker { selected, listing };
+            }
+            _ => {
+                state.overlay = Overlay::MemoryImportConfirm {
+                    selected,
+                    listing,
+                    path,
+                };
+            }
+        },
         Overlay::MemoryPicker {
             mut selected,
             listing,
@@ -14696,12 +14795,12 @@ fn handle_key(
                     })
                     .unwrap_or(false);
                 if toggle {
-                    apply_memory_action(state, selected, *listing);
+                    apply_memory_action(state, store, selected, *listing);
                 } else {
                     state.overlay = Overlay::MemoryPicker { selected, listing };
                 }
             }
-            KeyCode::Enter => apply_memory_action(state, selected, *listing),
+            KeyCode::Enter => apply_memory_action(state, store, selected, *listing),
             _ => {
                 state.overlay = Overlay::MemoryPicker { selected, listing };
             }
@@ -26168,6 +26267,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SkillRemoveConfirm { .. } => 5,
             Overlay::SnippetsPicker { .. } => state.custom_commands.len().min(8) + 5,
             Overlay::SnippetRemoveConfirm { .. } => 5,
+            Overlay::MemoryImportConfirm { .. } => 7,
             Overlay::MemoryPicker { listing, .. } => {
                 let warning_lines =
                     listing.warnings.len().min(3) + usize::from(listing.warnings.len() > 3);
@@ -26531,6 +26631,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SnippetRemoveConfirm { name, global, .. } => {
                 draw_snippet_remove_confirm(frame, chunks[2], name, *global)
+            }
+            Overlay::MemoryImportConfirm { path, .. } => {
+                draw_memory_import_confirm(frame, chunks[2], path, state)
             }
             Overlay::MemoryPicker { selected, listing } => {
                 draw_memory_picker(frame, chunks[2], listing, *selected)
@@ -29615,6 +29718,53 @@ fn draw_skills_picker(
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLORS.border));
     frame.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn draw_memory_import_confirm(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    path: &std::path::Path,
+    state: &TuiState,
+) {
+    let lines = vec![
+        Line::styled(
+            "External memory import",
+            Style::default()
+                .fg(COLORS.warning)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!(
+                "path: {}",
+                crate::sanitize::sanitize_single_line(&path.display().to_string())
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            format!(
+                "project: {}",
+                crate::sanitize::sanitize_single_line(&state.thread.cwd)
+            ),
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "A project memory file names this file, and it is outside the project.",
+            Style::default().fg(COLORS.muted),
+        ),
+        Line::styled(
+            "y approve for this project | n decline | esc cancel",
+            Style::default().fg(COLORS.warning),
+        ),
+    ];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.warning));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(block)
+            .wrap(Wrap { trim: false }),
+        area,
+    );
 }
 
 fn draw_memory_picker(
@@ -66656,6 +66806,134 @@ exit 1
         }
     }
 
+    fn external_memory_listing(path: std::path::PathBuf) -> crate::memory_files::MemoryListing {
+        crate::memory_files::MemoryListing {
+            sections: vec![crate::memory_files::MemorySection {
+                title: "Claude",
+                rows: vec![crate::memory_files::MemoryRow {
+                    label: "L outside.md".into(),
+                    detail: "@-imported by CLAUDE.md | external import".into(),
+                    action: crate::memory_files::MemoryAction::OpenFile { path },
+                    external_import: true,
+                }],
+            }],
+            auto_memory: crate::memory_files::AutoMemoryState {
+                enabled: false,
+                enabled_source: "default".into(),
+                user_enabled: None,
+                directory: std::env::temp_dir(),
+                directory_source: "default".into(),
+                can_toggle: false,
+                read_only_reason: None,
+            },
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_external_memory_import_asks_once_and_remembers_decline() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let outside = home.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        let listing = external_memory_listing(outside);
+        state.overlay = Overlay::MemoryPicker {
+            selected: 0,
+            listing: Box::new(listing.clone()),
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::MemoryImportConfirm { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('n')));
+        let project_root = crate::memory::project_key(&state.thread.cwd);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .memory_import_decision(&project_root)
+                .unwrap()
+                .as_deref(),
+            Some("declined")
+        );
+        assert!(matches!(state.overlay, Overlay::MemoryPicker { .. }));
+        assert!(state.notice.as_deref().unwrap_or("").contains("declined"));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::MemoryPicker { .. }));
+        assert!(state.notice.as_deref().unwrap_or("").contains("declined"));
+    }
+
+    #[test]
+    fn the_external_import_confirm_names_the_path_and_keys() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let outside = home.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        state.overlay = Overlay::MemoryImportConfirm {
+            selected: 0,
+            listing: Box::new(external_memory_listing(outside.clone())),
+            path: outside,
+        };
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("External memory import"), "{text}");
+        assert!(text.contains("outside.md"), "{text}");
+        assert!(text.contains("y approve for this project"), "{text}");
+    }
+
+    #[test]
+    fn approving_an_external_memory_import_opens_and_sticks() {
+        let _editor_env = tests::EDITOR_ENV_LOCK.lock().unwrap();
+        let visual = std::env::var_os("VISUAL");
+        let editor = std::env::var_os("EDITOR");
+        std::env::set_var("VISUAL", "true");
+        std::env::remove_var("EDITOR");
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let outside = home.path().join("outside.md");
+        std::fs::write(&outside, "outside").unwrap();
+        let listing = external_memory_listing(outside);
+        state.overlay = Overlay::MemoryPicker {
+            selected: 0,
+            listing: Box::new(listing.clone()),
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::MemoryImportConfirm { .. }));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('y')));
+        let project_root = crate::memory::project_key(&state.thread.cwd);
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .memory_import_decision(&project_root)
+                .unwrap()
+                .as_deref(),
+            Some("approved")
+        );
+        assert!(state.pending_editor_open.is_some());
+        assert!(matches!(state.overlay, Overlay::None));
+        state.pending_editor_open = None;
+        state.overlay = Overlay::MemoryPicker {
+            selected: 0,
+            listing: Box::new(listing),
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(!matches!(
+            state.overlay,
+            Overlay::MemoryImportConfirm { .. }
+        ));
+        match visual {
+            Some(value) => std::env::set_var("VISUAL", value),
+            None => std::env::remove_var("VISUAL"),
+        }
+        match editor {
+            Some(value) => std::env::set_var("EDITOR", value),
+            None => std::env::remove_var("EDITOR"),
+        }
+    }
+
     #[test]
     fn memory_picker_scrolls_to_the_selected_row_past_ten_entries() {
         let home = tempfile::tempdir().unwrap();
@@ -66791,7 +67069,7 @@ exit 1
             .position(|(_, row)| row.action == crate::memory_files::MemoryAction::ToggleAutoMemory)
             .unwrap();
         let listing = listing.clone();
-        apply_memory_action(&mut state, index, *listing);
+        apply_memory_action(&mut state, &store, index, *listing);
         assert!(state
             .notice
             .as_deref()

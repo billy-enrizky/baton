@@ -133,6 +133,9 @@ pub struct MemoryRow {
     pub label: String,
     pub detail: String,
     pub action: MemoryAction,
+    /// True for a project-level `@path` import that resolves outside the
+    /// project. The first open asks for a project-wide decision.
+    pub external_import: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +466,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         label: "Auto-memory".to_string(),
         detail: auto_memory_detail(&auto_memory),
         action: MemoryAction::ToggleAutoMemory,
+        external_import: false,
     }];
     auto_rows.push(memory_file_row(
         "Auto-memory index",
@@ -506,6 +510,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         action: MemoryAction::OpenFolder {
             path: auto_memory.directory.clone(),
         },
+        external_import: false,
     });
 
     let mut sections = vec![
@@ -624,10 +629,12 @@ fn import_rows(
         } else {
             display_path(&canonical, &env.home_dir)
         };
-        rows.push(memory_path_row(
+        let external = imported.strip_prefix(project_root).is_err();
+        rows.push(memory_import_row(
             &label,
             imported.clone(),
             &format!("@-imported by {importer}"),
+            external,
         ));
         rows.extend(import_rows(
             &imported,
@@ -674,6 +681,7 @@ fn memory_file_row(
         label: label.to_string(),
         detail,
         action: MemoryAction::OpenFile { path },
+        external_import: false,
     }
 }
 
@@ -682,6 +690,21 @@ fn memory_path_row(label: &str, path: PathBuf, detail: &str) -> MemoryRow {
         label: label.to_string(),
         detail: detail.to_string(),
         action: MemoryAction::OpenFile { path },
+        external_import: false,
+    }
+}
+
+fn memory_import_row(label: &str, path: PathBuf, detail: &str, external: bool) -> MemoryRow {
+    let detail = if external {
+        format!("{detail} | external import")
+    } else {
+        detail.to_string()
+    };
+    MemoryRow {
+        label: label.to_string(),
+        detail,
+        action: MemoryAction::OpenFile { path },
+        external_import: external,
     }
 }
 
@@ -1605,6 +1628,37 @@ mod tests {
             row.detail
         );
         assert!(matches!(row.action, MemoryAction::OpenFile { .. }));
+    }
+
+    #[test]
+    fn an_import_outside_the_project_is_marked_external() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(root.join("outside.md"), "outside\n").unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "@../outside.md\n@AGENTS.md\n").unwrap();
+        std::fs::write(project.join("AGENTS.md"), "inside\n").unwrap();
+        let env = environment(&root);
+        let listing = discover(&project, &env);
+        let rows = listing.rows();
+        let outside = rows
+            .iter()
+            .find(|(_, row)| row.label.ends_with("outside.md"))
+            .map(|(_, row)| *row)
+            .expect("external import row");
+        assert!(outside.external_import);
+        assert!(
+            outside.detail.contains("external import"),
+            "{}",
+            outside.detail
+        );
+        let inside = rows
+            .iter()
+            .find(|(_, row)| row.label == "L AGENTS.md")
+            .map(|(_, row)| *row)
+            .expect("inside import row");
+        assert!(!inside.external_import);
     }
 
     #[test]

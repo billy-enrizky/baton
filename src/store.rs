@@ -1575,11 +1575,18 @@ impl BatonStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let fresh = !path.exists()
+            || std::fs::metadata(path)
+                .map(|metadata| metadata.len() == 0)
+                .unwrap_or(false);
         let db = Connection::open(path)?;
         // Several baton processes can share the same store (for example two
         // project windows). Wait for another writer instead of failing the
         // command immediately with SQLITE_BUSY.
         db.busy_timeout(std::time::Duration::from_secs(5))?;
+        if fresh {
+            db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
         db.pragma_update(None, "journal_mode", "WAL")?;
         apply_schema(&db)?;
         Ok(BatonStore {
@@ -1691,6 +1698,18 @@ impl BatonStore {
             home: None,
             host_id: None,
         })
+    }
+
+    fn incremental_vacuum(&self) -> Result<()> {
+        let mode: i64 = self
+            .db
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if mode == 2 {
+            let mut statement = self.db.prepare("PRAGMA incremental_vacuum")?;
+            let mut rows = statement.query([])?;
+            while rows.next()?.is_some() {}
+        }
+        Ok(())
     }
 
     fn write(&self) -> Result<WriteGuard<'_>> {
@@ -5541,6 +5560,7 @@ impl BatonStore {
             params![now, thread_id],
         )?;
         tx.commit()?;
+        let _ = self.incremental_vacuum();
         Ok(next_turn)
     }
 
@@ -5594,6 +5614,7 @@ impl BatonStore {
             params![thread_id],
         )?;
         tx.commit()?;
+        let _ = self.incremental_vacuum();
         Ok(())
     }
 
@@ -7093,6 +7114,90 @@ mod tests {
             store.recent_slash_commands().unwrap(),
             vec!["/model".to_string()],
             "reopening a current-schema store recreates the missing table"
+        );
+    }
+
+    fn auto_vacuum_mode(store: &BatonStore) -> i64 {
+        store
+            .db
+            .query_row("PRAGMA auto_vacuum", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn freelist_count(store: &BatonStore) -> i64 {
+        store
+            .db
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_fresh_store_uses_incremental_auto_vacuum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(auto_vacuum_mode(&store), 2);
+    }
+
+    #[test]
+    fn an_existing_store_keeps_its_auto_vacuum_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch("CREATE TABLE legacy (id INTEGER);")
+                .unwrap();
+        }
+        let store = BatonStore::open(&path).unwrap();
+        assert_eq!(auto_vacuum_mode(&store), 0);
+    }
+
+    #[test]
+    fn compact_and_rewind_return_free_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        let big = "x".repeat(32 * 1024);
+        let compact = store
+            .create_thread(NewThread {
+                title: "compact".into(),
+                cwd: "/tmp/compact".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for turn in 1..=20 {
+            store
+                .add_message(&compact.id, turn, "assistant", None, None, &big)
+                .unwrap();
+        }
+        store.compact_thread(&compact.id, "summary").unwrap();
+        assert_eq!(
+            freelist_count(&store),
+            0,
+            "compaction must return every freed page"
+        );
+
+        let rewind = store
+            .create_thread(NewThread {
+                title: "rewind".into(),
+                cwd: "/tmp/rewind".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        for turn in 1..=20 {
+            store
+                .add_message(&rewind.id, turn, "assistant", None, None, &big)
+                .unwrap();
+        }
+        store.rewind_thread(&rewind.id, 2).unwrap();
+        assert_eq!(
+            freelist_count(&store),
+            0,
+            "rewind must return every freed page"
         );
     }
 

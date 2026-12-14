@@ -140,6 +140,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Model picker provider actions | `scripts/model_picker_probe.py` | zero, fake Codex; proves `/model` lists the harness, the Add a provider and Browse the agent registry rows, and that the add row opens the agent form |
 | Single-turn first feedback | `scripts/real_turn_display_probe.py` | one small provider turn; `--provider`, `--model`, `--permission`, `--mode`, `--settle-ms`, and `--home-seed` scope the run; records the row, `Thinking`, first-text, and final-reply times |
 | Real Codex event-to-screen sync | `scripts/real_codex_sync_probe.py` | one small Codex API turn; routes `codex` through a timestamping shim and requires `Thinking` within 500 ms plus the tool row and reply within 1,000 ms of app-server stdout emit |
+| Keyboard transcript selection | `scripts/transcript_select_probe.py` | zero, fake Claude; seeds three reply lines, then proves F7 selection, a one-line copy, and an anchored two-line copy in the real TUI |
 | Command palette | `scripts/palette_probe.py` | zero |
 | Snippets picker and insertion | `scripts/snippets_picker_probe.py` | zero, drives `/snippets` with a project command |
 | GitLab merge request creation | `scripts/gitlab_pr_probe.py` | zero, fake `glab` and the real `/git` picker |

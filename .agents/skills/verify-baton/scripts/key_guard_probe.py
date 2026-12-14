@@ -124,7 +124,7 @@ def main() -> int:
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
-    evidence = Path(args.evidence_dir) / f"key-guard-{int(time.time())}"
+    evidence = Path(args.evidence_dir) / f"key-guard-{int(time.time())}-{os.getpid()}"
     evidence.mkdir(parents=True, exist_ok=True)
     summary = {
         "checks": checks,

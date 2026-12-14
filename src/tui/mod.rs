@@ -11585,6 +11585,14 @@ fn dispatch_terminal_event(
 ) {
     match event {
         Event::Key(key) => {
+            if key.kind == KeyEventKind::Release {
+                // A release ends the guard promptly on a terminal that reports
+                // it; the window covers press-only terminals.
+                if let Some(guard) = state.view_transition_guard.as_mut() {
+                    guard.suppresses(key, key.kind, std::time::Instant::now());
+                }
+                return;
+            }
             if key.kind == KeyEventKind::Press {
                 let now = std::time::Instant::now();
                 let guarded = !crate::key_guard::is_interrupt(key)
@@ -11615,7 +11623,10 @@ fn dispatch_terminal_event(
                 if !crate::key_guard::is_interrupt(key)
                     && std::mem::discriminant(&state.overlay) != view_before
                 {
-                    state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(key, now));
+                    state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(
+                        key,
+                        std::time::Instant::now(),
+                    ));
                 }
             }
         }
@@ -64587,6 +64598,49 @@ exit 1
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn a_key_release_ends_the_transition_guard() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"default"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/profile codex".to_string();
+
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(key(KeyCode::Enter)),
+        );
+        assert!(matches!(state.overlay, Overlay::ProfilePicker { .. }));
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::empty(),
+                KeyEventKind::Release,
+            )),
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(key(KeyCode::Enter)),
+        );
+
+        assert!(matches!(state.overlay, Overlay::None));
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("profile set to default"), "{notice}");
     }
 
     #[test]

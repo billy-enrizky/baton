@@ -9,6 +9,7 @@ Uses a throwaway BATON_HOME and never touches the real store.
 import argparse
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -21,13 +22,16 @@ class Rpc:
         self.process = process
         self.next_id = 0
 
-    def call(self, method: str, params=None) -> dict:
+    def call(self, method: str, params=None, timeout: float = 10.0) -> dict:
         self.next_id += 1
         frame = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
         if params is not None:
             frame["params"] = params
         self.process.stdin.write(json.dumps(frame) + "\n")
         self.process.stdin.flush()
+        ready, _, _ = select.select([self.process.stdout], [], [], timeout)
+        if not ready:
+            raise RuntimeError(f"baton mcp did not answer {method} within {timeout}s")
         line = self.process.stdout.readline()
         if not line:
             raise RuntimeError(f"baton mcp closed before answering {method}")
@@ -36,8 +40,10 @@ class Rpc:
             raise RuntimeError(f"response id mismatch for {method}: {response}")
         return response
 
-    def tool(self, name: str, arguments=None) -> tuple[bool, dict]:
-        response = self.call("tools/call", {"name": name, "arguments": arguments or {}})
+    def tool(self, name: str, arguments=None, timeout: float = 10.0) -> tuple[bool, dict]:
+        response = self.call(
+            "tools/call", {"name": name, "arguments": arguments or {}}, timeout
+        )
         if "error" in response:
             raise RuntimeError(f"tool {name} returned a protocol error: {response['error']}")
         result = response["result"]

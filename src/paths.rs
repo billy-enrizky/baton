@@ -1,5 +1,9 @@
 use std::path::PathBuf;
 
+pub fn user_home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
 pub fn baton_home() -> PathBuf {
     if let Ok(override_dir) = std::env::var("BATON_HOME") {
         let trimmed = override_dir.trim().to_string();

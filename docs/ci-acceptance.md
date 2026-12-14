@@ -4,6 +4,33 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.288 exempts user-scope imports from project approval
+
+Release `v0.4.288`, tag `ed3fc2df04a08dbe1e1aba7c71348e7e04218c58`, run
+[49194535476](https://github.com/billy-enrizky/baton/actions/runs/49194535476)
+completed in 9 minutes 12 seconds and is immutable. It carries PR 1578.
+`discover` passes `approval_exempt` for any importing file under the Claude
+config directory, and the exemption propagates through nested imports, so a
+user `~/.claude/CLAUDE.md` or user rule import never triggers the project
+external-import approval. Project imports keep the one-time per-project
+decision from 0.4.287.
+
+Archive SHA-256 values: aarch64 macOS
+`db9f3cad235ddac881e4c87d34529c2291e2e5f2b899640f71dd1049330e7dd8`, x86_64
+macOS `2c46660cc0aa7c7811b4fda1d976e0305693d3aa5fb55c35df84307d44a2d6e7`,
+aarch64 Linux `477dcbfeaf0d08be8887f527dd0ce00f92f5f56edbe9a82b3ebb336395f30404`,
+x86_64 Linux `b487c02d5793d552356fb10ea2bcb67e0e104933bb4fc204dcd62ae14bd31791`,
+x86_64 Windows
+`1194abc5e3f55756b61265676a17559134d688ec4a3f645291095587311aa882`.
+Installed binary SHA-256 is
+`f5db3d7583851fdeeb1586cb2c6ea51d729d71110b7b46c3dcf3ec2c436d0ba9`. Curl and
+Homebrew both report 0.4.288 at `ed3fc2df` with the same digest, `brew test
+baton` passed, and the tap is at `12b0c1f`. The installed binary passed
+`memory_import_approval_probe.py` 10/10 at
+`memory-import-approval-1797213751`, including the new user-scope leg that
+selects a `@rules/style.md` import and opens it with no approval screen while
+the project external row still asks once and remembers the decline.
+
 ## 2026-12-13 v0.4.287 asks once before opening an external project import
 
 Release `v0.4.287`, tag `99bf331cf5f9385588f4a84c2aeefac0942e7801`, run

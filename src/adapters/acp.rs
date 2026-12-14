@@ -37,6 +37,9 @@ struct AcpRuntime {
     /// A session opened before the first turn. The next turn for this cwd
     /// consumes it instead of paying `session/new` on the critical path.
     warm_session: AsyncMutex<Option<WarmSession>>,
+    /// The latest announced tool call per id, so an id-only permission card
+    /// can name the tool and show its arguments.
+    tool_calls: Mutex<HashMap<String, Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,9 +142,13 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
                     handle_server_request(&runtime, id, &method, frame.get("params").cloned().unwrap_or(Value::Null)).await;
                 }
                 (Some(method), None) => {
-                    let _ = runtime
-                        .notifications
-                        .send((method, frame.get("params").cloned().unwrap_or(Value::Null)));
+                    let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                    if method == "session/update" {
+                        if let Some(update) = params.get("update") {
+                            remember_tool_call(&mut runtime.tool_calls.lock().unwrap(), update);
+                        }
+                    }
+                    let _ = runtime.notifications.send((method, params));
                 }
                 _ => {
                     if let Some(id) = response_id.and_then(|id| id.as_i64()) {
@@ -246,6 +253,124 @@ fn approval_summary(tool_call: Option<&Value>) -> String {
     }
 }
 
+fn meaningful_tool_field(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
+    }
+}
+
+/// Fills a permission request's missing tool fields from the call the agent
+/// announced earlier, so an id-only request still names the tool and its
+/// arguments.
+fn merged_tool_call(request: Option<&Value>, remembered: Option<&Value>) -> Option<Value> {
+    let mut merged = serde_json::Map::new();
+    for key in ["toolCallId", "title", "rawInput", "locations"] {
+        let value = request
+            .and_then(|call| call.get(key))
+            .filter(|value| meaningful_tool_field(value))
+            .or_else(|| {
+                remembered
+                    .and_then(|call| call.get(key))
+                    .filter(|value| meaningful_tool_field(value))
+            });
+        if let Some(value) = value {
+            merged.insert(key.to_string(), value.clone());
+        }
+    }
+    (!merged.is_empty()).then(|| Value::Object(merged))
+}
+
+/// Remembers the fields a permission card can show, capped so a tool-heavy
+/// turn cannot grow the map or a value without bound.
+fn remember_tool_call(calls: &mut HashMap<String, Value>, update: &Value) {
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matches!(variant, "tool_call" | "tool_call_update") {
+        return;
+    }
+    let Some(id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let entry = calls
+        .entry(id.to_string())
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    let Some(entry) = entry.as_object_mut() else {
+        return;
+    };
+    entry.insert("toolCallId".into(), json!(id));
+    if let Some(title) = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        entry.insert(
+            "title".into(),
+            json!(title.chars().take(400).collect::<String>()),
+        );
+    }
+    if let Some(raw) = update.get("rawInput").and_then(Value::as_object) {
+        let mut kept = serde_json::Map::new();
+        for key in [
+            "command",
+            "CommandLine",
+            "cmd",
+            "path",
+            "filePath",
+            "file_path",
+            "relativePath",
+        ] {
+            if let Some(value) = raw
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                kept.insert(
+                    key.to_string(),
+                    json!(value.chars().take(400).collect::<String>()),
+                );
+            }
+        }
+        if !kept.is_empty() {
+            entry.insert("rawInput".into(), Value::Object(kept));
+        }
+    }
+    if let Some(locations) = update.get("locations").and_then(Value::as_array) {
+        let kept: Vec<Value> = locations
+            .iter()
+            .filter_map(|location| {
+                let path = location
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())?;
+                Some(json!({ "path": path.chars().take(400).collect::<String>() }))
+            })
+            .collect();
+        if !kept.is_empty() {
+            entry.insert("locations".into(), Value::Array(kept));
+        }
+    }
+    while calls.len() > 256 {
+        let Some(oldest) = calls.keys().next().cloned() else {
+            break;
+        };
+        calls.remove(&oldest);
+    }
+}
+
 fn register_pending(
     runtime: &AcpRuntime,
     id: u32,
@@ -307,7 +432,15 @@ async fn handle_server_request(runtime: &Arc<AcpRuntime>, id: Value, method: &st
         }
         return;
     }
-    let summary = approval_summary(params.get("toolCall"));
+    let request_tool_call = params.get("toolCall");
+    let tool_call_id = request_tool_call
+        .and_then(|tool_call| tool_call.get("toolCallId"))
+        .and_then(Value::as_str)
+        .or_else(|| params.get("toolCallId").and_then(Value::as_str));
+    let remembered =
+        tool_call_id.and_then(|id| runtime.tool_calls.lock().unwrap().get(id).cloned());
+    let summary =
+        approval_summary(merged_tool_call(request_tool_call, remembered.as_ref()).as_ref());
     let options = params
         .get("options")
         .and_then(Value::as_array)
@@ -1959,6 +2092,7 @@ impl AcpAdapter {
                 session_cwd: AsyncMutex::new(None),
                 initialized: AtomicBool::new(false),
                 warm_session: AsyncMutex::new(None),
+                tool_calls: Mutex::new(HashMap::new()),
             });
             spawn_reader(runtime.clone());
             *slot = Some(runtime.clone());
@@ -2352,6 +2486,7 @@ impl BatonAdapter for AcpAdapter {
             );
         }
         let runtime = self.ensure_runtime(&input.auth_env).await?;
+        runtime.tool_calls.lock().unwrap().clear();
         *runtime.session_cwd.lock().await = Some(PathBuf::from(&input.cwd));
         self.ensure_initialized(&runtime, &input.auth_env).await?;
         self.lifecycle.turn_running(&input.thread_id);
@@ -2749,9 +2884,9 @@ mod tests {
         acp_background_roster, acp_reply_limit_notice, acp_usage_limit_reset,
         antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
         antigravity_question_response, antigravity_session_loss_notice,
-        approval_decision_or_cancel, approval_summary, handle_session_update, permission_choices,
-        pick_permission_option, prompt_content, question_answers_or_cancel,
-        read_acp_client_text_file, retained_prompt_cwd, update_acp_background,
+        approval_decision_or_cancel, approval_summary, handle_session_update, merged_tool_call,
+        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
+        read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, update_acp_background,
         xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
         OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
@@ -4106,6 +4241,48 @@ mod tests {
         assert_eq!(
             approval_summary(Some(&json!({ "title": "Generic" }))),
             "Generic"
+        );
+    }
+
+    #[test]
+    fn an_id_only_permission_card_uses_the_remembered_tool_call() {
+        let mut calls = std::collections::HashMap::new();
+        remember_tool_call(
+            &mut calls,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "title": "Run command",
+                "rawInput": { "command": "touch approval.txt" }
+            }),
+        );
+        remember_tool_call(
+            &mut calls,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "in_progress"
+            }),
+        );
+        let request = json!({ "toolCallId": "tc-1" });
+        let merged = merged_tool_call(Some(&request), calls.get("tc-1"));
+        assert_eq!(
+            approval_summary(merged.as_ref()),
+            "Run command\ntouch approval.txt"
+        );
+
+        let blank = json!({ "toolCallId": "tc-1", "title": "   " });
+        let merged = merged_tool_call(Some(&blank), calls.get("tc-1"));
+        assert_eq!(
+            approval_summary(merged.as_ref()),
+            "Run command\ntouch approval.txt",
+            "a blank request title falls back to the announced one"
+        );
+
+        assert!(merged_tool_call(Some(&json!({})), None).is_none());
+        assert_eq!(
+            approval_summary(merged_tool_call(None, None).as_ref()),
+            "agent requests permission"
         );
     }
 

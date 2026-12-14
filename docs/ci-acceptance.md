@@ -6274,3 +6274,23 @@ The live store was held by a running TUI, so the migration was proved on a
 consistent `.backup` snapshot of the real database. The snapshot started at
 user_version 23, `baton threads --json` exited 0 with 34 threads, the copy
 reported user_version 24, and the `profile_cooldowns` table existed afterward.
+
+## 2026-12-14 Key guard release
+
+PR 1616 merged with every gate green. The Check job was terminated by its
+runner three times (exit 143 with no gate output) and was cancelled once after
+a hang; closing and reopening the pull request produced a fresh run with Check
+at 58 seconds, and the follow-up push ran it in 1 minute 24 seconds.
+
+Release v0.4.301 ran in 49267179499 and finished in 8 minutes 38 seconds.
+The tap is f50a858, and both install paths report
+`baton 0.4.301 (8314168a17a5cd5ef00eb6ad4b8d88c9586847a1)` with binary
+SHA-256 `a9525fbdc3d7a9be8e471135e10c2214ab4310d74fa8c0393f4f86e076c23e68`.
+Archive SHA-256: `795b33d1` (arm mac), `a62293ab` (intel mac), `09107ce9`
+(arm linux), `c23ae2f0` (intel linux), `8caf5813` (Windows). `brew test`
+passed, and the installed `key_guard_probe.py` passed 2 of 2 at
+`key-guard-1797245348` with provenance true.
+
+The live store was still on user_version 23 behind a running TUI, so the
+migration was proved again on a consistent snapshot: `baton threads --json`
+exited 0 with 34 threads and the copy reported user_version 24.

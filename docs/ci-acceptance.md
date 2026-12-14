@@ -6345,3 +6345,19 @@ Archive SHA-256: `721a2fec` (arm mac), `5d58297f` (intel mac), `4249b581`
 (arm linux), `19aaa3c9` (intel linux), `b650fa2f` (Windows). `brew test`
 passed, and the installed `altgr_overlay_probe.py` passed 2 of 2 at
 `altgr-overlay-1797253167` with provenance true.
+
+## 2026-12-14 Read-only skill sources release
+
+PR 1628 passed every job except the Check runner hang: the gate step
+finished and the completion step stalled until the 10-minute job timeout.
+A rerun completed Check in 1 minute 5 seconds with `format debt: 487 <= 487`
+and `clippy debt: 56 <= 59`.
+
+Release v0.4.305 ran in 49298280567 and finished in 9 minutes 5 seconds. The
+tap is 052fa2a, and both install paths report
+`baton 0.4.305 (518af3b9bc37419f1ce515b670afd7b66f298dd7)` with binary
+SHA-256 `a50516d5bb84f836dcfe2b21e0306f6e9c8e54c11c105f1c96141c6dae5eebc7`.
+Archive SHA-256: `222ecb52` (arm mac), `98e5bac9` (intel mac), `4b25dcbb`
+(arm linux), `00ce8a77` (intel linux), `0f8a5137` (Windows). `brew test`
+passed, and the installed `skills_sources_probe.py` passed 2 of 2 at
+`skills-sources-1797255811` with provenance true.

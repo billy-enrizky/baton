@@ -173,7 +173,7 @@ const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/effort",
-        "set reasoning effort on codex or claude: /effort opens a picker or takes low|medium|high|xhigh|max|default",
+        "set reasoning effort on codex or claude: /effort opens a picker or takes default|low|medium|high|xhigh|max, plus persistent on codex",
     ),
     (
         "/mode",
@@ -348,6 +348,24 @@ fn help_lines() -> &'static [String] {
 }
 
 const EFFORT_VALUES: [&str; 6] = ["default", "low", "medium", "high", "xhigh", "max"];
+const CODEX_EFFORT_VALUES: [&str; 7] = [
+    "default",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+];
+
+fn effort_values(provider: &crate::types::ProviderKey) -> &'static [&'static str] {
+    if provider.builtin() == Some(ProviderId::Codex) {
+        &CODEX_EFFORT_VALUES
+    } else {
+        &EFFORT_VALUES
+    }
+}
+
 const PERMISSION_MODE_VALUES: [&str; 4] = ["default", "acceptEdits", "bypassPermissions", "plan"];
 const USAGE_CHOICES: [(&str, &str); 8] = [
     ("This thread", "token, cache, and cost totals"),
@@ -7806,7 +7824,7 @@ fn command_usage(input: &str) -> Option<&'static str> {
         ("/image", _) => Some("image <path> | paste | clear"),
         ("/file", _) => Some("file <path> | clear"),
         ("/term", _) => Some("term [command...]"),
-        ("/effort", _) => Some("effort default|low|medium|high|xhigh|max"),
+        ("/effort", _) => Some("effort default|low|medium|high|xhigh|max|persistent (codex)"),
         ("/mode", _) => Some("mode default|acceptEdits|bypassPermissions|plan"),
         ("/auth", _) => Some("auth [<provider> [subscription|api]]"),
         ("/profile", _) => Some("profile [<provider> [<name>|default]]"),
@@ -8108,13 +8126,15 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
         }
         "/effort" => {
             if state.thread.provider_key.supports_effort() {
-                for effort in EFFORT_VALUES {
+                for effort in effort_values(&state.thread.provider_key) {
                     push_suggestion(
                         &mut suggestions,
                         command,
                         effort,
-                        if effort == "default" {
+                        if *effort == "default" {
                             "clear thread effort".to_string()
+                        } else if *effort == "persistent" {
+                            "long-running reasoning effort".to_string()
                         } else {
                             format!("reasoning effort {effort}")
                         },
@@ -23793,7 +23813,7 @@ fn handle_command(
                     ));
                     return;
                 }
-                let levels = ["default", "low", "medium", "high", "xhigh", "max"];
+                let levels = effort_values(&state.thread.provider_key);
                 let selected = state
                     .thread
                     .reasoning_effort
@@ -23817,7 +23837,10 @@ fn handle_command(
                     Err(error) => state.notice = Some(format!("cannot clear effort: {error}")),
                 }
             }
-            Some(value) if !EFFORT_VALUES.contains(&value.to_ascii_lowercase().as_str()) => {
+            Some(value)
+                if !effort_values(&state.thread.provider_key)
+                    .contains(&value.to_ascii_lowercase().as_str()) =>
+            {
                 if !state.thread.provider_key.supports_effort() {
                     state.notice = Some(format!(
                         "{} has no reasoning effort; switch to codex or claude",
@@ -23825,15 +23848,17 @@ fn handle_command(
                     ));
                     return;
                 }
+                let levels = effort_values(&state.thread.provider_key);
                 let selected = state
                     .thread
                     .reasoning_effort
                     .as_deref()
-                    .and_then(|effort| EFFORT_VALUES.iter().position(|level| *level == effort))
+                    .and_then(|effort| levels.iter().position(|level| *level == effort))
                     .unwrap_or(0);
                 state.overlay = Overlay::EffortPicker { selected };
                 state.notice = Some(format!(
-                    "unknown effort {value}; choose default, low, medium, high, xhigh, or max"
+                    "unknown effort {value}; choose {}",
+                    levels.join(", ")
                 ));
             }
             Some(value) => match normalize_reasoning_effort(value) {
@@ -23859,7 +23884,7 @@ fn handle_command(
                     ));
                 }
                 None => {
-                    state.notice = Some("usage: /effort low|medium|high|xhigh|max|default".into());
+                    state.notice = Some("usage: /effort default|low|medium|high|xhigh|max|persistent".into());
                 }
             },
         },
@@ -30846,7 +30871,7 @@ fn transcript_view_message(state: &TuiState) -> Option<i64> {
 }
 
 fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, selected: usize) {
-    let levels = ["default", "low", "medium", "high", "xhigh", "max"];
+    let levels = effort_values(&state.thread.provider_key);
     let current = state
         .thread
         .reasoning_effort
@@ -30866,7 +30891,12 @@ fn draw_effort_picker(frame: &mut ratatui::Frame, area: Rect, state: &TuiState, 
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
-        lines.push(Line::styled(format!("{cursor} {marker} {level}"), style));
+        let label = if *level == "persistent" {
+            "persistent (long-running)"
+        } else {
+            level
+        };
+        lines.push(Line::styled(format!("{cursor} {marker} {label}"), style));
     }
     if !state.thread.provider_key.supports_effort() {
         lines.push(Line::styled(
@@ -41554,7 +41584,10 @@ mod tests {
                 "/switch" | "/login" | "/logout" | "/multi" => {
                     PROVIDERS.iter().map(|p| p.as_str().to_string()).collect()
                 }
-                "/effort" => EFFORT_VALUES.iter().map(|v| v.to_string()).collect(),
+                "/effort" => effort_values(&state.thread.provider_key)
+                    .iter()
+                    .map(|v| v.to_string())
+                    .collect(),
                 "/mode" => PERMISSION_MODE_VALUES
                     .iter()
                     .map(|v| v.to_string())
@@ -46840,6 +46873,60 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(persisted.reasoning_effort, None);
+    }
+
+    #[test]
+    fn persistent_effort_is_codex_only() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/effort persistent",
+        );
+        assert_eq!(state.thread.reasoning_effort.as_deref(), Some("persistent"));
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("effort persistent"), "{text}");
+
+        state.thread.current_provider = ProviderId::Claude;
+        state.thread.provider_key = ProviderId::Claude.into();
+        state.thread.reasoning_effort = None;
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/effort persistent",
+        );
+        assert_eq!(state.thread.reasoning_effort, None);
+        assert!(matches!(state.overlay, Overlay::EffortPicker { .. }));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("unknown effort persistent"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn codex_effort_picker_lists_persistent_at_the_end() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.provider_key = ProviderId::Codex.into();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(&mut state, &store, &engine_command_sender, "/effort");
+        let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
+        assert!(text.contains("persistent (long-running)"), "{text}");
     }
 
     #[test]

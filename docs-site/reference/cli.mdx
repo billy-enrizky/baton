@@ -216,7 +216,7 @@ Follow-up and TUI `/worktree` run completion, abandonment, `baton default` and `
 
 `baton attach --url <url> [--json]` sends one read-only `status` request over the socket. It prints the host scope, thread count, and running turn count. `--threads` lists the host's threads with their provider, working directory, and running turn count, filtered by the grant's project allowlist. `--retry <turn>` resends the stored prompt of one failed or unverified turn through the host engine with the operate scope, pinned to the thread's current harness, and refuses while the thread has open work, queued messages, or a native session that covers a later turn.
 
-`--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. The cursor is the last message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle, so a client can watch a turn without the TUI.
+`--thread <id>` reads that thread's status. `--messages` returns one page of its stored messages from a resume cursor. While a turn runs, the page also carries one optional `live` object with `streaming: true`, the provider, the model, the turn number, and the assistant text so far. The live text is not stored and disappears when the turn settles. The cursor is the last stored message id, so `--after <id>` resumes after a reconnect without repeating or skipping rows. `--follow` polls until the thread is idle and prints the live text when it changes, so a client can watch a turn without the TUI.
 
 #### Submit a turn
 

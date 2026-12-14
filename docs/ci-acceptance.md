@@ -4,6 +4,52 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 keyboard transcript selection
+
+PR 1598 merged green. F7 starts a line cursor on the transcript. Up and Down
+move one line, PageUp and PageDown move ten, Home and End jump to the oldest
+and newest line, `y` copies the cursor line, `v` anchors a range, and `Y` copies
+from the anchor through the cursor. Esc closes selection, and the composer hint
+names the current line and anchor. The mode waits for idle work, ignores mouse
+selection while active, and closes rather than keeping a stale range when the
+transcript changes.
+
+Proven by 2451 library tests, including
+`transcript_select_copies_a_line_and_an_anchored_range`,
+`transcript_select_refuses_a_range_without_an_anchor`, and
+`transcript_select_scrolls_to_an_older_line`. The real TUI
+`transcript_select_probe.py` passed 5/5 at `transcript-select-1797230458`. The
+transcript presentation gate still passes. The new
+`transcript-select-state-machine` gate passes with `LineCopyExact`,
+`RangeCopyExact`, and `NormalClearsSelection` mutants. Format debt is 487,
+clippy debt is 57, and the parity checker reports 0 missing and 0 broken rows.
+The config missing-key test now uses `BATON_TEST_ABSENT_CLAUDE_KEY`, so an
+exported `ANTHROPIC_API_KEY` cannot fail the suite.
+
+## 2026-12-13 v0.4.295 offers persistent Codex effort
+
+Release `v0.4.295`, tag `de1e8472705b34e81313cbc1441009a0db440cba`, run
+[49209642034](https://github.com/billy-enrizky/baton/actions/runs/49209642034)
+completed in 8 minutes 46 seconds and is immutable. It carries PR 1595. A Codex
+thread accepts `/effort persistent`, offers it after `max`, and shows
+`persistent (long-running)` in the picker. Claude rejects the value, and a new
+thread does not inherit it.
+
+Archive SHA-256 values: aarch64 macOS
+`bc374ee25d4bc8bdb132802d074d2c06d89f368cb303dbbd6dc8d2df0474d980`, x86_64
+macOS `4e07ad2be3b673a894fe83f0f756499a290872c6d075504a13b2c85de74599f2`,
+aarch64 Linux `65acfdf9273761018d9df1cad42c30a6d059bd067f4db6e73c1d8427fb5a1d5d`,
+x86_64 Linux `380885aefb0cd2cbdd2e1e301b800da73553ba88983c3aff1a64390a7f940760`,
+x86_64 Windows
+`d6e44e6f17596f22c72da877331d0ace484d906c3dfea483d0221167fffd5db8`.
+Installed binary SHA-256 is
+`870230cde7932d559ab6e757bc8b228f58aaa268f8c377951bbe2676c1e34e56`. Curl and
+Homebrew both report 0.4.295 at `de1e8472` with the same digest, `brew test
+baton` passed, and the tap is at `12cd6d4`. The installed `/effort` picker
+showed persistent at `verify-baton-1797230063-93947`, and the installed
+`/effort persistent` command showed `effort persistent` at
+`verify-baton-1797230065-94010`.
+
 ## 2026-12-13 v0.4.294 backgrounds Claude tools after a steer
 
 Release `v0.4.294`, tag `e02539ab0d87b41f3420b70f50cee7457fea1128`, run

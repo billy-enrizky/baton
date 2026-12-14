@@ -29943,11 +29943,7 @@ fn install_selected_skill(
     use crate::skills::{SkillInstallMode, SkillInstallOutcome};
 
     if !matches!(skill.source.as_str(), "claude" | "codex") {
-        let label = match skill.source.as_str() {
-            "opencode" => "OpenCode",
-            "muse" => "Muse",
-            other => other,
-        };
+        let label = skill_source_label(&skill.source);
         state.notice = Some(format!(
             "{label} skills are read-only in Baton; install ${} with {label}",
             skill.name
@@ -30199,6 +30195,8 @@ fn skill_source_label(source: &str) -> String {
     match source {
         "claude" => "Claude".into(),
         "codex" => "Codex".into(),
+        "opencode" => "OpenCode".into(),
+        "antigravity" => "Antigravity".into(),
         other => {
             let mut characters = other.chars();
             match characters.next() {

@@ -29,8 +29,9 @@ def main() -> int:
     claude = home / "claude"
     for path in (home, project, claude):
         path.mkdir(parents=True, exist_ok=True)
-    (project / "CLAUDE.md").write_text("@AGENTS.md\n")
+    (project / "CLAUDE.md").write_text("@AGENTS.md\n@../outside.md\n")
     (project / "AGENTS.md").write_text("# Agents\n\nimported fixture\n")
+    (root / "outside.md").write_text("# Outside\n\nexternal fixture\n")
 
     env = os.environ.copy()
     env["CLAUDE_CONFIG_DIR"] = str(claude)
@@ -50,6 +51,10 @@ def main() -> int:
         "L AGENTS.md",
         "--expect",
         "@-imported by CLAUDE.md",
+        "--expect",
+        "outside.md",
+        "--expect",
+        "external import",
         "--width",
         str(args.width),
         "--height",

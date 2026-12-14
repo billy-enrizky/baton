@@ -45,7 +45,7 @@ Copy an image or a screenshot in any application, then press Ctrl+V in the compo
 /memory
 ```
 
-The memory picker lists user instructions, project instructions, rule files, and the auto-memory folder. A Claude `@path` import appears under its importing file as an `L` row, and the detail names the file that imported it. Enter opens the selected file in your editor. The page shows where each file lives, so you can see whether an instruction is global or checked in with the project. When a project keeps instruction files in subdirectories, a Nested instructions section lists them with their path so you can open them without leaving the terminal.
+The memory picker lists user instructions, project instructions, rule files, and the auto-memory folder. A Claude `@path` import appears under its importing file as an `L` row, and the detail names the file that imported it. Enter opens the selected file in your editor. A project import outside the project gets an `external` prefix and asks once per project before it opens; the answer is saved, and a declined project does not ask again. The page shows where each file lives, so you can see whether an instruction is global or checked in with the project. When a project keeps instruction files in subdirectories, a Nested instructions section lists them with their path so you can open them without leaving the terminal.
 
 `/init` creates a project memory file with a summary of the repository.
 

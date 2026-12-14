@@ -748,11 +748,20 @@ pub struct RemoteMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteLiveMessage {
+    pub turn: i64,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachMessages {
     pub thread_id: String,
     pub cursor: i64,
     pub running_turns: u64,
     pub messages: Vec<RemoteMessage>,
+    pub live: Option<RemoteLiveMessage>,
 }
 
 impl AttachMessages {
@@ -819,11 +828,25 @@ impl AttachMessages {
         if messages.iter().any(|message| message.id > cursor) {
             anyhow::bail!("host response cursor is behind its messages");
         }
+        let live = result
+            .get("live")
+            .filter(|live| live.get("streaming").and_then(Value::as_bool) == Some(true))
+            .and_then(Value::as_object)
+            .map(|live| {
+                let field = |name: &str| live.get(name).and_then(Value::as_str).map(str::to_string);
+                RemoteLiveMessage {
+                    turn: live.get("turn").and_then(Value::as_i64).unwrap_or(0),
+                    provider: field("provider"),
+                    model: field("model"),
+                    text: field("text").unwrap_or_default(),
+                }
+            });
         Ok(AttachMessages {
             thread_id,
             cursor,
             running_turns,
             messages,
+            live,
         })
     }
 
@@ -842,6 +865,13 @@ impl AttachMessages {
                 "text": message.text,
                 "created_at": message.created_at,
             })).collect::<Vec<_>>(),
+            "live": self.live.as_ref().map(|live| json!({
+                "turn": live.turn,
+                "provider": live.provider,
+                "model": live.model,
+                "text": live.text,
+                "streaming": true,
+            })),
         })
     }
 }
@@ -1877,7 +1907,15 @@ mod tests {
                 "messages": [
                     {"id": 6, "turn": 1, "role": "user", "provider": "codex", "model": null, "text": "hello", "created_at": "now"},
                     {"id": 7, "turn": 1, "role": "assistant", "provider": "codex", "model": "m", "text": "hi", "created_at": "now"}
-                ]
+                ],
+                "live": {
+                    "thread_id": "thread",
+                    "turn": 1,
+                    "provider": "codex",
+                    "model": "m",
+                    "text": "partial answer",
+                    "streaming": true
+                }
             }
         });
         validate_response(&response, MESSAGES_REQUEST_ID).unwrap();
@@ -1887,7 +1925,12 @@ mod tests {
         assert_eq!(page.running_turns, 1);
         assert_eq!(page.messages.len(), 2);
         assert_eq!(page.messages[1].text, "hi");
+        assert_eq!(
+            page.live.as_ref().map(|live| live.text.as_str()),
+            Some("partial answer")
+        );
         assert_eq!(page.json()["cursor"], 7);
+        assert_eq!(page.json()["live"]["streaming"], true);
 
         let mut behind = response.clone();
         behind["result"]["cursor"] = json!(5);

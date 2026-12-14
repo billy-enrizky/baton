@@ -397,6 +397,50 @@ impl RemoteApprovals {
     }
 }
 
+const MAX_LIVE_TEXT_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct LiveReplies {
+    by_thread: std::collections::HashMap<String, String>,
+}
+
+impl LiveReplies {
+    fn append(&mut self, thread_id: &str, text: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        entry.push_str(text);
+        trim_live_text(entry);
+    }
+
+    fn set(&mut self, thread_id: &str, text: &str) {
+        let entry = self.by_thread.entry(thread_id.to_string()).or_default();
+        entry.clear();
+        entry.push_str(text);
+        trim_live_text(entry);
+    }
+
+    fn clear(&mut self, thread_id: &str) {
+        self.by_thread.remove(thread_id);
+    }
+
+    fn get(&self, thread_id: &str) -> Option<String> {
+        self.by_thread
+            .get(thread_id)
+            .filter(|text| !text.is_empty())
+            .cloned()
+    }
+}
+
+fn trim_live_text(text: &mut String) {
+    if text.len() <= MAX_LIVE_TEXT_BYTES {
+        return;
+    }
+    let mut start = text.len() - MAX_LIVE_TEXT_BYTES;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text.drain(..start);
+}
+
 /// The handle a socket client uses to submit work to the host engine.
 #[derive(Clone)]
 pub struct EngineLink {
@@ -405,9 +449,11 @@ pub struct EngineLink {
     root: std::path::PathBuf,
     approvals: Arc<Mutex<RemoteApprovals>>,
     questions: Arc<Mutex<RemoteQuestions>>,
+    live: Arc<Mutex<LiveReplies>>,
 }
 
 impl EngineLink {
+    #[cfg(test)]
     fn new(
         sender: tokio::sync::mpsc::UnboundedSender<crate::runtime::EngineCommand>,
         home: std::path::PathBuf,
@@ -415,12 +461,41 @@ impl EngineLink {
         approvals: Arc<Mutex<RemoteApprovals>>,
         questions: Arc<Mutex<RemoteQuestions>>,
     ) -> EngineLink {
+        Self::with_live(
+            sender,
+            home,
+            root,
+            approvals,
+            questions,
+            Arc::new(Mutex::new(LiveReplies::default())),
+        )
+    }
+
+    fn with_live(
+        sender: tokio::sync::mpsc::UnboundedSender<crate::runtime::EngineCommand>,
+        home: std::path::PathBuf,
+        root: std::path::PathBuf,
+        approvals: Arc<Mutex<RemoteApprovals>>,
+        questions: Arc<Mutex<RemoteQuestions>>,
+        live: Arc<Mutex<LiveReplies>>,
+    ) -> EngineLink {
         EngineLink {
             sender,
             home,
             root,
             approvals,
             questions,
+            live,
+        }
+    }
+
+    pub fn live_text(&self, thread: &str) -> Option<String> {
+        self.live.lock().ok().and_then(|live| live.get(thread))
+    }
+
+    fn clear_live(&self, thread: &str) {
+        if let Ok(mut live) = self.live.lock() {
+            live.clear(thread);
         }
     }
 
@@ -474,6 +549,7 @@ impl EngineLink {
         text: &str,
         permission_mode: crate::types::PermissionMode,
     ) -> bool {
+        self.clear_live(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 thread_id: thread_id.to_string(),
@@ -496,6 +572,7 @@ impl EngineLink {
         permission_mode: crate::types::PermissionMode,
         expected_provider: crate::types::ProviderKey,
     ) -> bool {
+        self.clear_live(thread_id);
         self.sender
             .send(crate::runtime::EngineCommand::Submit {
                 thread_id: thread_id.to_string(),
@@ -586,6 +663,25 @@ impl EnginePool {
             .map(|state| state.home.clone())
             .unwrap_or_default();
         crate::claim::installation_id(&home).unwrap_or_else(|| "unclaimed".into())
+    }
+
+    fn live_text(
+        &self,
+        grant: Option<&crate::store::GrantSummary>,
+        thread: &str,
+    ) -> Option<String> {
+        let state = self.inner.lock().ok()?;
+        for (root, engine) in &state.engines {
+            if grant
+                .is_some_and(|grant| !crate::grants::allows_project(&grant.project_allowlist, root))
+            {
+                continue;
+            }
+            if let Some(text) = engine.link.live_text(thread) {
+                return Some(text);
+            }
+        }
+        None
     }
 
     fn engine_for(&self, project: &Path) -> Result<EngineLink> {
@@ -735,19 +831,32 @@ fn start_engine(
     let adapters = crate::runtime::build_adapters(&store, home, root);
     let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
     let (engine_event_sender, engine_event_receiver) = std::sync::mpsc::channel();
-    let (turn_event_sender, turn_event_receiver) = std::sync::mpsc::channel();
+    let (turn_event_sender, turn_event_receiver) =
+        std::sync::mpsc::channel::<(String, crate::adapters::TurnEvent)>();
     let approvals = Arc::new(Mutex::new(RemoteApprovals::default()));
     let questions = Arc::new(Mutex::new(RemoteQuestions::default()));
+    let live = Arc::new(Mutex::new(LiveReplies::default()));
     let event_secrets = event_secrets(home, root);
     // The host has no UI to consume engine events. Turn events are read to
     // keep remote interactions alive and to drop them when their turn ends.
     std::thread::spawn(move || for _ in engine_event_receiver {});
     let approval_sink = approvals.clone();
     let question_sink = questions.clone();
+    let live_sink = live.clone();
     std::thread::spawn(move || {
         for (thread_id, mut event) in turn_event_receiver {
             crate::runtime::redact_turn_event(&mut event, &event_secrets);
             match event {
+                crate::adapters::TurnEvent::TextDelta { text } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.append(thread_id.as_str(), &text);
+                    }
+                }
+                crate::adapters::TurnEvent::AssistantText { text } => {
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.set(thread_id.as_str(), &text);
+                    }
+                }
                 crate::adapters::TurnEvent::ApprovalRequest {
                     id,
                     kind,
@@ -779,6 +888,9 @@ fn start_engine(
                     }
                     if let Ok(mut questions) = question_sink.lock() {
                         questions.clear_thread(&thread_id);
+                    }
+                    if let Ok(mut live) = live_sink.lock() {
+                        live.clear(thread_id.as_str());
                     }
                 }
                 _ => {}
@@ -820,12 +932,13 @@ fn start_engine(
         }
     });
     (
-        EngineLink::new(
+        EngineLink::with_live(
             command_sender,
             home.to_path_buf(),
             root.to_path_buf(),
             approvals,
             questions,
+            live,
         ),
         thread,
     )
@@ -1604,7 +1717,7 @@ fn handle_socket_line(store: &BatonStore, line: &str, engine: Option<&EnginePool
         let result = if command == "status" {
             status(store, value.get("args"), Some(grant))
         } else {
-            messages(store, value.get("args"), Some(grant))
+            messages(store, value.get("args"), Some(grant), engine)
         };
         return match result {
             Ok(mut response) => {
@@ -2829,6 +2942,7 @@ fn messages(
     store: &BatonStore,
     args: Option<&Value>,
     grant: Option<&crate::store::GrantSummary>,
+    engine: Option<&EnginePool>,
 ) -> Result<Value> {
     let args = match args {
         None | Some(Value::Null) => anyhow::bail!("messages args must name a thread"),
@@ -2874,6 +2988,22 @@ fn messages(
     }
     let rows = store.list_messages_after(thread, after, limit)?;
     let cursor = rows.last().map(|message| message.id).unwrap_or(after);
+    let live = engine
+        .and_then(|pool| pool.live_text(grant, thread))
+        .map(|text| {
+            let model = rows
+                .last()
+                .and_then(|message| message.model.clone())
+                .or_else(|| row.current_model.clone());
+            json!({
+                "thread_id": thread,
+                "turn": rows.last().map(|message| message.turn).unwrap_or(0),
+                "provider": row.current_provider.to_string(),
+                "model": model,
+                "text": text,
+                "streaming": true,
+            })
+        });
     Ok(response(
         Value::Null,
         json!({
@@ -2881,6 +3011,7 @@ fn messages(
             "cursor": cursor,
             "running_turns": store.count_open_turns(Some(thread))?,
             "messages": rows.iter().map(message_json).collect::<Vec<_>>(),
+            "live": live,
         }),
     ))
 }
@@ -2967,7 +3098,7 @@ pub fn handle_line(store: &BatonStore, line: &str) -> Option<Value> {
             }
             Err(error) => Some(error_response(id.clone(), "internal", error.to_string())),
         },
-        "messages" => match messages(store, object.get("args"), None) {
+        "messages" => match messages(store, object.get("args"), None, None) {
             Ok(mut value) => {
                 value["id"] = id.clone();
                 Some(value)
@@ -3319,6 +3450,7 @@ fn fire_due_schedules_at(
 mod tests {
     use super::*;
     use crate::claim::{acquire, ClaimOutcome, SystemProbe};
+    use crate::grants::{mint, GrantRequest, Scope};
     use crate::store::NewThread;
     use crate::types::ProviderId;
 
@@ -3339,11 +3471,12 @@ mod tests {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     }
 
-    fn fake_pool(
+    fn fake_pool_with_link(
         home: &std::path::Path,
         work: &std::path::Path,
     ) -> (
         EnginePool,
+        EngineLink,
         tokio::sync::mpsc::UnboundedReceiver<crate::runtime::EngineCommand>,
     ) {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -3354,7 +3487,18 @@ mod tests {
             Arc::new(Mutex::new(RemoteApprovals::default())),
             Arc::new(Mutex::new(RemoteQuestions::default())),
         );
-        (EnginePool::from_link(link), receiver)
+        (EnginePool::from_link(link.clone()), link, receiver)
+    }
+
+    fn fake_pool(
+        home: &std::path::Path,
+        work: &std::path::Path,
+    ) -> (
+        EnginePool,
+        tokio::sync::mpsc::UnboundedReceiver<crate::runtime::EngineCommand>,
+    ) {
+        let (pool, _link, receiver) = fake_pool_with_link(home, work);
+        (pool, receiver)
     }
 
     #[test]
@@ -4195,6 +4339,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(malformed["error"]["code"], "internal");
+    }
+
+    #[test]
+    fn live_replies_keep_the_latest_sixty_four_kib() {
+        let mut live = LiveReplies::default();
+        live.append("thread", "first");
+        live.append("thread", " second");
+        assert_eq!(live.get("thread").as_deref(), Some("first second"));
+        live.append("thread", &"x".repeat(MAX_LIVE_TEXT_BYTES + 32));
+        let text = live.get("thread").expect("live text");
+        assert_eq!(text.len(), MAX_LIVE_TEXT_BYTES);
+        assert!(text.bytes().all(|byte| byte == b'x'));
+        live.set("thread", "final");
+        assert_eq!(live.get("thread").as_deref(), Some("final"));
+        live.clear("thread");
+        assert!(live.get("thread").is_none());
+    }
+
+    #[test]
+    fn messages_include_live_text_for_a_running_turn() {
+        let home = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let store = BatonStore::memory().unwrap();
+        let thread = scheduled_thread(&store, work.path());
+        store
+            .add_message(&thread.id, 1, "user", Some("codex"), None, "question")
+            .unwrap();
+        let (pool, link, _receiver) = fake_pool_with_link(home.path(), work.path());
+        link.live
+            .lock()
+            .unwrap()
+            .append(&thread.id, "partial answer");
+        let grant = mint(&store, home.path(), &GrantRequest::new(vec![Scope::Read])).unwrap();
+        let request = format!(
+            r#"{{"v":1,"kind":"request","id":20,"command":"messages","grant_id":"{}","secret":"{}","args":{{"thread":"{}"}}}}"#,
+            grant.summary.grant_id, grant.secret, thread.id
+        );
+        let page = handle_socket_line(&store, &request, Some(&pool));
+        assert_eq!(page["result"]["live"]["text"], "partial answer");
+        assert_eq!(page["result"]["live"]["streaming"], true);
+        assert_eq!(page["result"]["live"]["provider"], "codex");
+        assert_eq!(page["result"]["live"]["turn"], 1);
+        link.live.lock().unwrap().clear(&thread.id);
+        let page = handle_socket_line(&store, &request, Some(&pool));
+        assert!(page["result"]["live"].is_null());
     }
 
     #[cfg(unix)]

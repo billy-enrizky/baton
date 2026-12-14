@@ -4,6 +4,47 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 new stores reclaim deleted history pages
+
+PR 1605 merged green. A fresh file store enables SQLite incremental
+auto-vacuum before schema creation. An existing store keeps its recorded mode.
+A compact or rewind commit runs `PRAGMA incremental_vacuum` through a prepared
+query and drained rows after the delete.
+
+Proven by 2460 library tests. `a_fresh_store_uses_incremental_auto_vacuum`
+checks mode 2 on a new file. `an_existing_store_keeps_its_auto_vacuum_setting`
+proves the store keeps mode 0. `compact_and_rewind_return_free_pages` fills the
+message table with 32 KiB rows, runs both delete paths, and requires
+`PRAGMA freelist_count = 0`. The Windows target check passes through the
+pinned rustup toolchain. Format debt is 487, clippy debt is 57, and the parity
+checker reports 0 missing and 0 broken rows.
+
+The first implementation used `execute_batch`, which returned success without
+freeing the freelist. The test checks the freelist, not only the return value.
+
+## 2026-12-14 v0.4.297 keyboard URL opening
+
+Release `v0.4.297`, tag `91579253b0db2011e1d2a9a4feb4c55482772942`, run
+[49237032262](https://github.com/billy-enrizky/baton/actions/runs/49237032262)
+completed in 9 minutes 55 seconds and is immutable. It carries PR 1601. F7
+selection opens the first http or https URL on the cursor line with `o`, and
+the selection stays active for `y` and `Y`.
+
+Archive SHA-256 values: aarch64 macOS
+`32b65857af64d8d2d42878b37436fa25b15fdd491676bdd6b08279d6ce290394`, x86_64
+macOS `ce804ad5d15caef896dcc21234989a1797fb562209be78d319aad6701472cb88`,
+aarch64 Linux `d8d7735b1184432ea26b6712f17e4e55b0134939a48c2e62cdbf134b536213e0`,
+x86_64 Linux `bd789c53ebf7b9cf18fbdde47e6dee047e84499e85f35817fa3bab9bcb921fef`,
+x86_64 Windows
+`93c8e8500caa343b0e98623b9cf0c71f0671860f5b49a5e7ef8dd793b1728758`.
+Installed binary SHA-256 is
+`ce1215ef93b13623fa200543f2f9e38a385aa6e83d5fa75e512c206547451745`. Curl and
+Homebrew both report 0.4.297 at `91579253` with the same digest, `brew test
+baton` passed, and the tap is at `a81b890`. The installed `url_opener_probe.py`
+passed 8/8 at `url-opener-1797234608-19737`. The probe ran after the
+auto-vacuum merge, so repository provenance is false while the installed
+version and commit match the tag.
+
 ## 2026-12-14 URL opening from transcript selection
 
 PR 1601 merged green. With F7 transcript selection active, `o` opens the first

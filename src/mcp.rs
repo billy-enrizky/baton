@@ -3394,6 +3394,9 @@ mod tests {
         let database = dir.path().join("baton.sqlite");
         let store = BatonStore::open(&database).unwrap();
         let id = "1f7c2f5e-1d2a-4c3b-8e9f-0123456789ab";
+        // A real host can own a small PID such as 4242. This value exceeds
+        // every supported PID maximum, so the owner is always dead.
+        const DEAD_PID: u32 = u32::MAX - 1;
         let event = crate::audit::event(
             crate::audit::MCP_STDIO_ACTOR,
             "test",
@@ -3412,7 +3415,7 @@ mod tests {
                 None,
                 "{}",
                 false,
-                Some(4242),
+                Some(DEAD_PID),
                 None,
                 &event,
             )
@@ -3444,7 +3447,7 @@ mod tests {
         record_failed_async_run(
             dir.path(),
             id,
-            4242,
+            DEAD_PID,
             "own run",
             ProviderId::Codex,
             "model-1",

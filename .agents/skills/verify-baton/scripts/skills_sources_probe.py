@@ -42,13 +42,23 @@ def main() -> int:
         path.mkdir(parents=True, exist_ok=True)
     write_skill(xdg / "opencode" / "skills", "oc-demo")
     write_skill(xdg / "muse" / "skills", "muse-demo")
+    write_skill(home / ".cursor" / "skills", "cursor-demo")
+    write_skill(home / ".grok" / "skills", "grok-demo")
+    write_skill(home / ".gemini" / "config" / "skills", "antigravity-demo")
     env = os.environ.copy()
     env["XDG_CONFIG_HOME"] = str(xdg)
+    env["HOME"] = str(home)
     checks: dict[str, bool] = {}
     summary: dict = {}
     evidence_paths: list[str] = []
     try:
-        for skill, label in (("oc-demo", "opencode"), ("muse-demo", "muse")):
+        for skill, label in (
+            ("oc-demo", "opencode"),
+            ("muse-demo", "muse"),
+            ("cursor-demo", "cursor"),
+            ("grok-demo", "grok"),
+            ("antigravity-demo", "antigravity"),
+        ):
             output = subprocess.run(
                 [
                     sys.executable,
@@ -93,7 +103,7 @@ def main() -> int:
             "checks": checks,
             "tui_evidence": evidence_paths,
             "binary": binary_identity(binary),
-            "passed": len(checks) == 2 and all(checks.values()),
+            "passed": len(checks) == 5 and all(checks.values()),
             "evidence": str(Path(args.evidence_dir) / f"skills-sources-{int(time.time())}-{os.getpid()}"),
         }
     )

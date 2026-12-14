@@ -4,6 +4,45 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.294 backgrounds Claude tools after a steer
+
+Release `v0.4.294`, tag `e02539ab0d87b41f3420b70f50cee7457fea1128`, run
+[49207365504](https://github.com/billy-enrizky/baton/actions/runs/49207365504)
+completed in 9 minutes 42 seconds and is immutable. It carries PR 1593. After
+Baton delivers a Claude steer, it sends a `background_tasks` control request
+for each running foreground Bash, PowerShell, Task, or Agent call. A false or
+missing reply retries for up to 15 seconds. Baton matches control responses by
+request id. A failed response is not treated as moved. Repeated steers share
+one move per tool.
+
+Archive SHA-256 values: aarch64 macOS
+`49b512c96458d5cfdac373373fb81a98374e56e37f5ca89e100c98005877b1c8`, x86_64
+macOS `93b8a3589ef7dac2b76b2ee6142cd2bcbf801854caa7b614d55c13a5c9acee8f`,
+aarch64 Linux `15ca0c06fed8a4d32d1c0b91758cc7651839355d41cd0a0e2d6536daba4af343`,
+x86_64 Linux `b31f383b9be34c8f95340ff68152e6fb9db28680fb6b0ae6b32dbeeb7e6f7a14`,
+x86_64 Windows
+`dea46d48592e562d9a248df4b1af96e5187f7adf775e3e72edfed3f3bdf75eac`.
+Installed binary SHA-256 is
+`802b4d09da177bbd3db6d546e5ed949ef0cf6a3a6fe28f6336cc9c6e914de13d`. Curl and
+Homebrew both report 0.4.294 at `e02539ab` with the same digest, `brew test
+baton` passed, and the tap is at `478fc53`. The installed binary passed
+`claude_steer_background_probe.py` 5/5 at `claude-steer-background-1797220626`.
+The probe ran while the working tree was at PR 1595, so its repository
+provenance check is false by construction. The installed binary version and
+commit match the release tag.
+
+## 2026-12-13 Codex accepts persistent reasoning effort
+
+PR 1595 merged green. A Codex thread now accepts `/effort persistent`, offers
+it after `max` in the completion list, and shows `persistent (long-running)`
+in the picker. Claude rejects the value, and a new thread does not inherit it.
+Proven by 12 effort tests, including `persistent_effort_is_codex_only` and
+`codex_effort_picker_lists_persistent_at_the_end`, real TUI picker evidence at
+`verify-baton-1797220188-50219`, the command evidence at
+`verify-baton-1797220205-50563`, format debt 487, clippy debt 57, and a parity
+check with 0 missing and 0 broken rows. The completion count now derives from
+`effort_values`, so a provider-specific addition cannot leave a stale literal.
+
 ## 2026-12-13 v0.4.293 shows readable Codex hook warnings
 
 Release `v0.4.293`, tag `8a6d911cd19b5e492a7bf723efcd97c991a53edb`, run

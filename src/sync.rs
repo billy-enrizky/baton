@@ -473,6 +473,40 @@ pub fn save_mcp_registry(home: &Path, registry: &BatonMcpRegistry) -> Result<()>
     result
 }
 
+fn write_text_atomic(path: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    let temp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut handle = options
+            .open(&temp)
+            .with_context(|| format!("cannot write {}", temp.display()))?;
+        handle.write_all(contents.as_bytes())?;
+        handle.sync_all()?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("cannot replace {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// The key Claude uses for a trusted folder: an absolute normalized path,
 /// with forward slashes on Windows.
 fn claude_trust_key(cwd: &Path) -> String {
@@ -552,6 +586,10 @@ fn write_json_mode_0600(path: &Path, value: &Value) -> Result<()> {
         handle.sync_all()?;
         std::fs::rename(&temp, path)
             .with_context(|| format!("cannot replace {}", path.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     })();
     if result.is_err() {
@@ -626,13 +664,7 @@ pub fn sync_mcp_to_claude(
     if let Value::Object(map) = &mut state {
         map.insert("mcpServers".to_string(), serde_json::to_value(mcp_json)?);
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        &path,
-        format!("{}\n", serde_json::to_string_pretty(&state)?),
-    )?;
+    write_json_mode_0600(&path, &state)?;
     Ok(registry.servers.keys().cloned().collect())
 }
 
@@ -746,8 +778,7 @@ fn sync_mcp_to_codex_at(
             }
         }
     }
-    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(path, document.to_string())?;
+    write_text_atomic(path, &document.to_string())?;
     Ok(server_names)
 }
 
@@ -838,13 +869,7 @@ fn sync_mcp_to_opencode_at(
     if let Value::Object(map) = &mut config {
         map.insert("mcp".to_string(), Value::Object(next));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        path,
-        format!("{}\n", serde_json::to_string_pretty(&config)?),
-    )?;
+    write_json_mode_0600(path, &config)?;
     Ok(registry.servers.keys().cloned().collect())
 }
 
@@ -1761,6 +1786,50 @@ mod tests {
             text.contains("url = \"https://example.com/inline\""),
             "{text}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_atomic_text_write_preserves_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "keep = true\n").unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_text_atomic(&path, "replaced = true\n");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep = true\n");
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_atomic_json_write_preserves_the_config() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"keep\":true}\n").unwrap();
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let result = write_json_mode_0600(&path, &serde_json::json!({"replaced": true}));
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"keep\":true}\n");
+        assert!(std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".tmp")));
     }
 
     #[test]

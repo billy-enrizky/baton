@@ -6311,3 +6311,21 @@ Archive SHA-256: `aeba8b1c` (arm mac), `125c5a82` (intel mac), `2ba3d687`
 (arm linux), `bda3333b` (intel linux), `01c55150` (Windows). `brew test`
 passed, and the installed `altgr_probe.py` passed 2 of 2 at
 `altgr-1797247040` with provenance true.
+
+## 2026-12-14 Codex usage release
+
+PR 1622 first failed the Check gate honestly: the CI clippy ratchet counted
+60 diagnostics against the 59 baseline while a warm local run counted 58.
+Removing the unused `InputRow` scroll field and replacing five deprecated
+`Buffer::get` reads with indexing dropped the CI count to 54. The Check job
+then hit the runner SIGTERM failure (exit 143 at 22 seconds) three times; a
+retry completed Check in 1 minute 3 seconds with `clippy debt: 54 <= 59`.
+
+Release v0.4.303 ran in 49284807933 and finished in 9 minutes 42 seconds.
+The tap is 4baa3e6, and both install paths report
+`baton 0.4.303 (a53dad0ceb62883f23e5f53b9e16d996d9979ea8)` with binary
+SHA-256 `e3f81bf438a3183d889ae5f04142fc454cb426e3c941081319e27734c584578d`.
+Archive SHA-256: `bea1eaef` (arm mac), `4636cde9` (intel mac), `3add8e1b`
+(arm linux), `ab3e9737` (intel linux), `03b367bc` (Windows). `brew test`
+passed, and the installed `codex_usage_probe.py` passed 4 of 4 at
+`codex-usage-1797251455`.

@@ -49318,7 +49318,7 @@ mod tests {
         );
 
         let ok_line: Vec<(u16, u16)> = (0..buffer.area.width)
-            .filter(|&x| buffer.get(x, ok_row as u16).symbol() == "✓")
+            .filter(|&x| buffer[(x, ok_row as u16)].symbol() == "✓")
             .map(|x| (x, ok_row as u16))
             .collect();
         assert!(!ok_line.is_empty());

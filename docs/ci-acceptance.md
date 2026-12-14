@@ -4,6 +4,130 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.293 shows readable Codex hook warnings
+
+Release `v0.4.293`, tag `8a6d911cd19b5e492a7bf723efcd97c991a53edb`, run
+[49203843469](https://github.com/billy-enrizky/baton/actions/runs/49203843469)
+completed in 7 minutes 59 seconds and is immutable. It carries PR 1590. Codex
+`hook/completed` warning and stopped-hook entries become one-line notices with
+the event and source. Complete CSI, OSC, and related terminal sequences are
+removed before the control sanitizer, so the UI never shows a replacement glyph
+followed by ANSI parameters.
+
+Archive SHA-256 values: aarch64 macOS
+`b3c2b702885c581d588042421fda23af686c82ffa2566954820cb68edba1384b`, x86_64
+macOS `8df12301b96f79f70fce1281c39d0dac2bc6422d726f947c06059c90976f9b28`,
+aarch64 Linux `2ae7be612f2916c094359f27161302687cedff46d37ad17a21924557b9fc4b5b`,
+x86_64 Linux `2ad704d75d2161d0d0a1a84b05461e15b26447c127675f66af9e2e57d6c3d4bd`,
+x86_64 Windows
+`36be9c1398ce8871807173057980b3bac2b39cef7b2cb601b4dd81ba12a0bac9`.
+Installed binary SHA-256 is
+`1c53e643cac2320be1c8590459a7608667ca854ebd9a246401d47f04ed8e0798`. Curl and
+Homebrew both report 0.4.293 at `8a6d911c` with the same digest, `brew test
+baton` passed, and the tap is at `b78e7ba`. The installed binary passed
+`codex_hook_warning_probe.py` 4/4 at `codex-hook-warning-1797218584` through
+the real TUI with a fake Codex app server.
+
+## 2026-12-13 v0.4.292 writes harness configs atomically
+
+Release `v0.4.292`, tag `6c1b82eb27042a2c91ef9461383c8c8acf0e2d51`, run
+[49202080771](https://github.com/billy-enrizky/baton/actions/runs/49202080771)
+completed in 11 minutes 50 seconds and is immutable. It carries PR 1587 and PR
+1588. Claude, Codex, and OpenCode MCP sync writes now use a same-directory temp
+file, fsync, rename, and parent fsync on Unix. A failed temp write leaves the
+original JSON or TOML in place and removes the temp file. The fifth parity
+refresh is in PR 1588.
+
+Archive SHA-256 values: aarch64 macOS
+`3da0b6ea6aec89f5ef347442ac308ab39367545fbb5470495d0a0011a5aa5fb5`, x86_64
+macOS `8dad45a3269c10e365cfb2fafddd79ae0e0b2d7cb045d3c359c9d58f7a465e54`,
+aarch64 Linux `6c71ccdd11837c4f9af0bcdb3113c5391c1d8fe76cb08f45347a4b9faf51b14e`,
+x86_64 Linux `39e2626410f37e3ac9cb1c537e818972f3ea5a55d09dfb337416bc2f11bb8dee`,
+x86_64 Windows
+`e2177536a0bd742b807a40470e16d835ef70aa92c27b19cf3fd63d0141225dac`.
+Installed binary SHA-256 is
+`f89bcd07272c1383c8632a18f34fe6b65c70d5034542e39912c61833b538a36b`. Curl and
+Homebrew both report 0.4.292 at `6c1b82eb` with the same digest, `brew test
+baton` passed, and the tap is at `7d07572`. The installed binary passed
+`mcp_secret_probe.py` 16/16 at `mcp-secret-1797217890` through the real TUI
+sync path for Claude, Codex, and OpenCode.
+
+## 2026-12-13 v0.4.291 requires the full merge confirmation to fit
+
+Release `v0.4.291`, tag `7b79daf21e45b015ba9366e929df1f94561ffc02`, run
+[49201013227](https://github.com/billy-enrizky/baton/actions/runs/49201013227)
+completed in 6 minutes 57 seconds and is immutable. It carries PR 1585. A
+merge confirmation now refuses Enter until its full header and forge warning
+fit in the terminal. A narrow or short terminal paints `Resize to review` and
+keeps Esc as the cancel path.
+
+Archive SHA-256 values: aarch64 macOS
+`af09a97fa9603f2833cdf45a9ca5141fd9361321103a28124d9a6f8b0bb5e911`, x86_64
+macOS `ad49e3e9c65081a763785ac90976beed62b54c9e641aebd9fd781c060ad35cfd`,
+aarch64 Linux `3a1442a9c05426f7cd8e784ab4a4d952ef7be40dac62d6675c4e7bb1d119c7ea`,
+x86_64 Linux `8cfbc7205b9eb6493765b0e95a6e3a33e59bb835ff543816a09eafd52d90c2dc`,
+x86_64 Windows
+`f5461ebe1401edb75ede8a71d6c3e131d4e269613ea36d4cc1305bdce9619179`.
+Installed binary SHA-256 is
+`1dafabc114acd4105cf895998390d43b626efc4c3bcedaa0023d3ce9c68dec9c`. Curl and
+Homebrew both report 0.4.291 at `7b79daf2` with the same digest, `brew test
+baton` passed, and the tap is at `d7f8728`. The installed binary passed
+`merge_confirm_fit_probe.py` 6/6 at `merge-confirm-fit-1797217040`: Enter was
+refused at 50x20 with no merge call, and the merge ran after the terminal
+returned to 120x40.
+
+## 2026-12-13 v0.4.290 opens existing Claude settings files
+
+Release `v0.4.290`, tag `8191046d864cb7d538f4d1507a58e3a87c44dc30`, run
+[49198735511](https://github.com/billy-enrizky/baton/actions/runs/49198735511)
+completed in 9 minutes 13 seconds and is immutable. It carries PR 1583. The
+`/memory` picker now has a Memory settings section for existing user, project,
+local, and platform managed Claude settings files. Enter opens the exact file
+in the editor. A symlinked, non-regular, or oversized settings file is skipped
+with a warning, and a missing settings file is not listed, so the picker never
+creates an invalid empty JSON file.
+
+Archive SHA-256 values: aarch64 macOS
+`b375ce37254a3be57e17a6e51f859df20d3ece4051f9bff64e6bdd07dc0713c1`, x86_64
+macOS `48701127fcecdb658c88be8568a0d38252e4c912d97e996f3c359af677575da7`,
+aarch64 Linux `ec1ed3f71d901b3d657cd6fb0b1fce7920e7a8970ac6947b9839e62ee000d071`,
+x86_64 Linux `8390394ed1da347e85f96bf1b934714b3fd0894bc1067aa214be5af25abbd33c`,
+x86_64 Windows
+`02f6bd6075f017c4bad5096246f8510f9187d2b62f80c3063247f3b1138b0166`.
+Installed binary SHA-256 is
+`2d0337a9f2cd0224931147ee4225e7c62fcc468f3d02de01610037a1053782c4`. Curl and
+Homebrew both report 0.4.290 at `8191046d` with the same digest, `brew test
+baton` passed, and the tap is at `d0a271a`. The installed binary passed
+`memory_settings_probe.py` 4/4 at `memory-settings-1797216097`: it required the
+Memory settings section and User settings row, selected the row, and captured
+the exact settings path in the fake editor.
+
+## 2026-12-13 v0.4.289 lists subagent memory folders
+
+Release `v0.4.289`, tag `42f6170cd45b3d012a885fb08b45c412a918cd49`, run
+[49197161347](https://github.com/billy-enrizky/baton/actions/runs/49197161347)
+completed in 8 minutes 40 seconds and is immutable. It carries PR 1581. A
+Claude agent definition with `memory: user`, `memory: project`, or `memory:
+local` adds a Subagent memory row for the documented agent-memory folder.
+Enter creates and opens the folder, an unsafe agent name is refused, and
+auto-memory off makes the row inactive with a warning.
+
+Archive SHA-256 values: aarch64 macOS
+`76994f90599374bf789b27c079c2dd4c7edb1fa043fab4421a430eb9464beafc`, x86_64
+macOS `7b07b596f2a1666c63aad1601cec5d064653e950b233b375b59e1e7bb0789314`,
+aarch64 Linux `35e2c1ebfc40cbcbcef21ec5435ffd3739536a573a49b4b8818303b782e5391d`,
+x86_64 Linux `e70a88ecc239f9c313b5cd9c9474376a9b0670d2e687d97244aef0df835a73f1`,
+x86_64 Windows
+`c15dc2a597c27f4efcedbb72f806c30cc95ef86137623bf846a21f6608485cf2`.
+Installed binary SHA-256 is
+`482452c80dcdaf7c5c9930ec977fabd5f6688755688bafcc62f710eb8cd35202`. Curl and
+Homebrew both report 0.4.289 at `42f6170c` with the same digest, `brew test
+baton` passed, and the tap is at `08b19d9`. The installed binary passed
+`subagent_memory_probe.py` 3/3 at `subagent-memory-1797215105` and the fresh
+slash sweep 67/67 across four shards. The sweep's provenance field is false
+only because `main` advanced to the merged memory-settings change after the
+tag; the binary identity is `baton 0.4.289 (42f6170c)`.
+
 ## 2026-12-13 v0.4.288 exempts user-scope imports from project approval
 
 Release `v0.4.288`, tag `ed3fc2df04a08dbe1e1aba7c71348e7e04218c58`, run

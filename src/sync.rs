@@ -1273,25 +1273,47 @@ pub fn global_skill_root(harness: &str) -> Result<PathBuf> {
     match harness {
         "claude" => Ok(crate::paths::claude_global_settings_dir().join("skills")),
         "codex" => Ok(crate::paths::codex_global_home().join("skills")),
-        "opencode" => Ok(crate::paths::opencode_global_config_dir().join("skills")),
-        "muse" => Ok(crate::paths::muse_global_config_dir().join("skills")),
-        _ => bail!("skill harness must be claude, codex, opencode, or muse"),
+        _ => read_only_skill_root(harness)
+            .ok_or_else(|| anyhow::anyhow!("unknown skill harness {harness}")),
     }
 }
 
-/// Read-only global roots for harnesses whose skills Baton catalogs but does
-/// not install into.
+/// Global roots for harnesses whose skills Baton catalogs but does not install
+/// into. OpenCode and Muse follow XDG config; the rest use the harness home.
+pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {
+    let home = crate::paths::user_home();
+    Some(match source {
+        "opencode" => crate::paths::opencode_global_config_dir().join("skills"),
+        "muse" => crate::paths::muse_global_config_dir().join("skills"),
+        "cursor" => home.join(".cursor").join("skills"),
+        "grok" => home.join(".grok").join("skills"),
+        "kiro" => home.join(".kiro").join("skills"),
+        "antigravity" => home.join(".gemini").join("config").join("skills"),
+        "gemini" => home.join(".gemini").join("skills"),
+        "droid" => home.join(".factory").join("skills"),
+        "pi" => home.join(".pi").join("agent").join("skills"),
+        "copilot" => home.join(".copilot").join("skills"),
+        _ => return None,
+    })
+}
+
 pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
-    vec![
-        (
-            crate::paths::opencode_global_config_dir().join("skills"),
-            "opencode",
-        ),
-        (
-            crate::paths::muse_global_config_dir().join("skills"),
-            "muse",
-        ),
-    ]
+    const SOURCES: [&str; 10] = [
+        "opencode",
+        "muse",
+        "cursor",
+        "grok",
+        "kiro",
+        "antigravity",
+        "gemini",
+        "droid",
+        "pi",
+        "copilot",
+    ];
+    SOURCES
+        .into_iter()
+        .filter_map(|source| read_only_skill_root(source).map(|root| (root, source)))
+        .collect()
 }
 
 pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<DiscoveredSkill> {
@@ -1367,22 +1389,29 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
             "claude",
         ),
         "codex" => scan_skill_root(&crate::paths::codex_global_home().join("skills"), "codex"),
-        "opencode" => scan_skill_root(
-            &crate::paths::opencode_global_config_dir().join("skills"),
-            "opencode",
-        ),
-        "muse" => scan_skill_root(
-            &crate::paths::muse_global_config_dir().join("skills"),
-            "muse",
-        ),
-        _ => Vec::new(),
+        other => match read_only_skill_root(other) {
+            Some(root) => scan_skill_root(&root, other),
+            None => Vec::new(),
+        },
     }
 }
 
 pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
-    path.starts_with(cwd.join(".claude").join("skills"))
-        || path.starts_with(cwd.join(".codex").join("skills"))
-        || path.starts_with(cwd.join(".opencode").join("skills"))
+    for folder in [
+        ".claude",
+        ".codex",
+        ".opencode",
+        ".cursor",
+        ".grok",
+        ".kiro",
+        ".factory",
+        ".github",
+    ] {
+        if path.starts_with(cwd.join(folder).join("skills")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Project skills shadow global skills with the same name. Both harness
@@ -1434,9 +1463,18 @@ fn scan_skills_with_extras(
             skills.push(skill);
         }
     }
-    for skill in scan_skill_root(&cwd.join(".opencode").join("skills"), "opencode") {
-        if !skills.iter().any(|existing| existing.name == skill.name) {
-            skills.push(skill);
+    for (folder, source) in [
+        (".opencode", "opencode"),
+        (".cursor", "cursor"),
+        (".grok", "grok"),
+        (".kiro", "kiro"),
+        (".factory", "droid"),
+        (".github", "copilot"),
+    ] {
+        for skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
+            if !skills.iter().any(|existing| existing.name == skill.name) {
+                skills.push(skill);
+            }
         }
     }
     for skill in
@@ -2343,6 +2381,52 @@ mod tests {
             .expect("the project OpenCode skill is discovered");
         assert_eq!(found.source, "opencode");
         assert!(is_project_skill(cwd.path(), &found.path));
+    }
+
+    #[test]
+    fn read_only_skill_root_maps_the_harness_homes() {
+        for (source, suffix) in [
+            ("cursor", ".cursor/skills"),
+            ("grok", ".grok/skills"),
+            ("kiro", ".kiro/skills"),
+            ("antigravity", ".gemini/config/skills"),
+            ("gemini", ".gemini/skills"),
+            ("droid", ".factory/skills"),
+            ("pi", ".pi/agent/skills"),
+            ("copilot", ".copilot/skills"),
+        ] {
+            let root = read_only_skill_root(source).expect("known source");
+            assert!(root.ends_with(suffix), "{source}: {}", root.display());
+        }
+        assert!(read_only_skill_root("unknown-agent").is_none());
+    }
+
+    #[test]
+    fn project_harness_skill_folders_are_project_skills() {
+        let cwd = tempfile::tempdir().unwrap();
+        let claude = tempfile::tempdir().unwrap();
+        let codex = tempfile::tempdir().unwrap();
+        skill(
+            &cwd.path().join(".cursor").join("skills"),
+            "cursor-project",
+            "SKILL.md",
+        );
+        skill(
+            &cwd.path().join(".github").join("skills"),
+            "copilot-project",
+            "SKILL.md",
+        );
+
+        let skills = scan_skills_with(cwd.path(), claude.path(), codex.path(), &[]);
+
+        for (name, source) in [("cursor-project", "cursor"), ("copilot-project", "copilot")] {
+            let found = skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .unwrap_or_else(|| panic!("{name} is discovered"));
+            assert_eq!(found.source, source);
+            assert!(is_project_skill(cwd.path(), &found.path));
+        }
     }
 
     #[test]

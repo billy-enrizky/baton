@@ -4,6 +4,38 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 v0.4.312 Antigravity global rules
+
+Release `v0.4.312`, tag `a983364939171bec90e14ff11562a849e13246f7`, commit
+`2050c19ab408f3a51ef58ba14d279e220a757edd`, run
+[49419655627](https://github.com/billy-enrizky/baton/actions/runs/49419655627)
+completed in 7 minutes 19 seconds and is immutable. It carries PR 1650.
+
+The isolated Antigravity profile now links the user's
+`~/.gemini/config/rules` directory alongside `mcp_config.json`. A nonempty
+profile-owned folder is kept, an empty harness placeholder is replaced, a
+stale link is removed when the user folder disappears, and Windows copies the
+tree because it has no reliable directory symlink.
+
+Archive SHA-256 values: aarch64 macOS
+`cea1a4bf466c47e7b27bba01c91c31cd27fdce774021597279343b2df29484cf`, x86_64
+macOS `7c5c12728d7af82ef7ad8a5f2f65a3580227742240281724b137f141641f725c`,
+aarch64 Linux `fc6fe00b60c5486ed647565df30d5b4a2c2fe5d825508360399cd0307ff2cdb6`,
+x86_64 Linux `bc55ff4d3ab420cf742efd140456b83018ef65b3686801e91d35424a00ec9515`,
+x86_64 Windows
+`97a99b7d3af73d4916acabeb890ef73377291b857ae7d2d428024c46cf11c281`.
+Installed binary SHA-256 is
+`120e49f9cb77e3f3adfb44c1cbd863f5b61c5643e17e365befe6cc4513cb99e8`. Curl and
+Homebrew both report 0.4.312 at `2050c19a`, and `brew test baton` passed. The
+tap is at `0ffd793`.
+
+Proof is the 2512 library tests including six new rules tests, 19
+`antigravity_profile` tests, format debt 487, clippy debt 57, the Windows
+target check, and the parity checker at 0 missing and 0 broken rows. This
+slice has no installed PTY probe: the profile prepare path is proven against
+the real filesystem with symlink and copy cases, and no live turn changes the
+link behavior.
+
 ## 2026-12-14 v0.4.311 id-only permission cards
 
 Release `v0.4.311`, tag `0fc8abccb3da6413ee8d494449eb7df3368684a0`, commit `f782428b0daf07dffa0f962d66047a8b6912e525`,

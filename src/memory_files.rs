@@ -340,9 +340,13 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
             };
             rows.push(row);
             if let Some(path) = path {
+                // User-scope files are written by the user, so their imports
+                // never ask for the project external-import approval.
+                let approval_exempt = path.starts_with(&env.config_dir);
                 rows.extend(import_rows(
                     &path,
                     &root,
+                    approval_exempt,
                     env,
                     &mut claude_seen,
                     0,
@@ -547,6 +551,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
 fn import_rows(
     path: &Path,
     project_root: &Path,
+    approval_exempt: bool,
     env: &MemoryEnvironment,
     seen: &mut HashSet<PathBuf>,
     depth: usize,
@@ -629,7 +634,7 @@ fn import_rows(
         } else {
             display_path(&canonical, &env.home_dir)
         };
-        let external = imported.strip_prefix(project_root).is_err();
+        let external = !approval_exempt && imported.strip_prefix(project_root).is_err();
         rows.push(memory_import_row(
             &label,
             imported.clone(),
@@ -639,6 +644,7 @@ fn import_rows(
         rows.extend(import_rows(
             &imported,
             project_root,
+            approval_exempt,
             env,
             seen,
             depth + 1,
@@ -1662,6 +1668,28 @@ mod tests {
             .map(|(_, row)| *row)
             .expect("inside import row");
         assert!(!inside.external_import);
+    }
+
+    #[test]
+    fn a_user_scope_import_does_not_require_project_approval() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(&env.config_dir).unwrap();
+        std::fs::write(env.config_dir.join("CLAUDE.md"), "@rules/style.md\n").unwrap();
+        std::fs::create_dir_all(env.config_dir.join("rules")).unwrap();
+        std::fs::write(env.config_dir.join("rules/style.md"), "style\n").unwrap();
+        let listing = discover(&project, &env);
+        let row = listing
+            .rows()
+            .into_iter()
+            .find(|(_, row)| row.label.ends_with("style.md"))
+            .map(|(_, row)| row)
+            .expect("user import row");
+        assert!(!row.external_import);
+        assert!(!row.detail.contains("external import"), "{}", row.detail);
     }
 
     #[test]

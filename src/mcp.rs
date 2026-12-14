@@ -1083,12 +1083,26 @@ impl McpServer {
                     .unwrap_or(20)
                     .clamp(1, 200) as usize;
                 let messages = self.store.list_recent_messages(&thread.id, limit)?;
+                // A host publishes the partial reply for a running turn. One
+                // store read returns the text and its metadata, so a turn that
+                // starts between queries cannot mix the rows.
+                let live = self.store.live_reply_record(&thread.id)?.map(|record| {
+                    json!({
+                        "thread_id": thread.id.clone(),
+                        "turn": record.turn,
+                        "provider": record.provider,
+                        "model": record.model,
+                        "text": record.text,
+                        "streaming": true,
+                    })
+                });
                 Ok(json!({
                     "schema_version": status::SCHEMA_VERSION,
                     "thread_id": thread.id,
                     "title": thread.title,
                     "count": messages.len(),
                     "messages": messages.iter().map(message_json).collect::<Vec<_>>(),
+                    "live": live,
                 }))
             }
             "baton_search" => {
@@ -5477,6 +5491,30 @@ mod tests {
         assert_eq!(audit[0].actor, "mcp_stdio");
         assert_eq!(audit[0].confirmation, "stdio_spawner");
         assert_eq!(audit[0].thread_id.as_deref(), Some(thread_id.as_str()));
+    }
+
+    #[test]
+    fn messages_include_a_published_live_reply() {
+        let server = server();
+        let status = tool_json(&server, "baton_status", json!({}));
+        let thread_id = status["thread_id"].as_str().unwrap().to_string();
+        let before = tool_json(&server, "baton_messages", json!({}));
+        assert!(before["live"].is_null());
+
+        server
+            .store
+            .set_live_reply(&thread_id, "partial answer")
+            .unwrap();
+        let during = tool_json(&server, "baton_messages", json!({}));
+        assert_eq!(during["live"]["text"], "partial answer");
+        assert_eq!(during["live"]["streaming"], true);
+        assert_eq!(during["live"]["provider"], "codex");
+        assert_eq!(during["live"]["turn"], 1);
+        assert_eq!(during["live"]["model"], "model-1");
+
+        server.store.clear_live_reply(&thread_id).unwrap();
+        let after = tool_json(&server, "baton_messages", json!({}));
+        assert!(after["live"].is_null());
     }
 
     #[test]

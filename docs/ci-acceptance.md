@@ -4,6 +4,55 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 URL opening from transcript selection
+
+PR 1601 merged green. With F7 transcript selection active, `o` opens the first
+http or https URL on the cursor line. The parser trims sentence punctuation and
+an unmatched closing bracket, skips an unsupported scheme when a later
+openable URL exists, and refuses a line with no URL or only an unsupported
+scheme. The selection stays active, so `y` and `Y` still copy. The opener uses
+`open` on macOS, `xdg-open` on Linux, and
+`rundll32.exe url.dll,FileProtocolHandler` on Windows. `BATON_OPEN_COMMAND`
+supplies a single executable override. The process starts without a shell and
+does not block the TUI.
+
+Proven by 2457 library tests, including five URL extraction and spawn tests.
+The real TUI `url_opener_probe.py` passed 8/8 at
+`url-opener-1797232322-15785`. `cargo check --target x86_64-pc-windows-gnu`
+passed through the pinned rustup toolchain. Format debt is 487, clippy debt is
+57, the transcript select gate still passes, and the parity checker reports 0
+missing and 0 broken rows.
+
+The first draft came from Baton exec thread
+`24889941-85e6-41f5-8b9b-e3fbf61afbe7` with Codex at
+`sample/deepseek-ai/DeepSeek-V4.1-Flash-1017`. Parent review fixed one Clippy
+loop, replaced the Windows `cmd` opener with `rundll32` to avoid command
+parsing, added the mixed-scheme case, and reran every check. The child final
+text was diverted by existing Impeccable site stop-hook findings and did not
+summarize the slice.
+
+## 2026-12-14 v0.4.296 keyboard transcript selection
+
+Release `v0.4.296`, tag `a6dfe1d6a31c9bc85ce7884fed8a796b8b9cc775`, run
+[49229803623](https://github.com/billy-enrizky/baton/actions/runs/49229803623)
+completed in 7 minutes 13 seconds and is immutable. It carries PR 1598. F7
+starts a transcript line cursor, `y` copies the cursor line, `v` anchors a
+range, and `Y` copies through the cursor, with Up, Down, PageUp, PageDown,
+Home, and End navigation.
+
+Archive SHA-256 values: aarch64 macOS
+`17ff9b66e9226894e78e6a1806603acced92ef815e71d803d7ea690ff297b08f`, x86_64
+macOS `ba94258cb62a18340f7bd66be5981bb24fe3339442db59dff7fd48e00896cf69`,
+aarch64 Linux `8a4fe3e6d73e9611dbc5c80c985374545570cec50d1d28f4f8ad2f7f342128d3`,
+x86_64 Linux `471e17bac92338d33375919923e9bfb9bab13680294735e6d380fa209c5b09c6`,
+x86_64 Windows
+`121ad0175ca9ced507f0ca0c528538be244a52ad98922971a368eb44da3687f1`.
+Installed binary SHA-256 is
+`b55ad670867a6548eaff18adcb70a0f7c757af1cd5ededb42c88b14cce686413`. Curl and
+Homebrew both report 0.4.296 at `a6dfe1d6` with the same digest, `brew test
+baton` passed, and the tap is at `df1ce39`. The installed
+`transcript_select_probe.py` passed 5/5 at `transcript-select-1797231334`.
+
 ## 2026-12-14 keyboard transcript selection
 
 PR 1598 merged green. F7 starts a line cursor on the transcript. Up and Down

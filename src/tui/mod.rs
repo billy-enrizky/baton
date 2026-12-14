@@ -11993,6 +11993,28 @@ fn finish_worktree_fork(
     }
 }
 
+/// On Windows and many Linux terminals AltGr arrives as Ctrl+Alt with the
+/// composed character. No shortcut uses Ctrl+Alt, so this chord is text.
+fn altgr_text(key: KeyEvent) -> Option<char> {
+    let KeyCode::Char(character) = key.code else {
+        return None;
+    };
+    if !key
+        .modifiers
+        .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        || character.is_control()
+    {
+        return None;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::SUPER | KeyModifiers::META | KeyModifiers::HYPER)
+    {
+        return None;
+    }
+    Some(character)
+}
+
 fn handle_key(
     state: &mut TuiState,
     store: &Arc<Mutex<BatonStore>>,
@@ -12047,7 +12069,10 @@ fn handle_key(
         handle_keymap_capture(state, store, selected, key);
         return;
     }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if key.code == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+    {
         if state.running {
             state.interrupted_threads.insert(state.thread.id.clone());
             let _ = engine_command_sender.send(EngineCommand::Interrupt {
@@ -12092,7 +12117,7 @@ fn handle_key(
         return;
     }
 
-    if key.modifiers.contains(KeyModifiers::ALT) {
+    if key.modifiers.contains(KeyModifiers::ALT) && !key.modifiers.contains(KeyModifiers::CONTROL) {
         if let KeyCode::Char(character) = key.code {
             if character == 'w' {
                 if let Some(notice) = pane_switch_blocked_notice(state) {
@@ -12131,6 +12156,7 @@ fn handle_key(
 
     if key.code == KeyCode::Char('v')
         && key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
         && matches!(state.overlay, Overlay::None)
         && state.approvals.is_empty()
         && state.questions.is_empty()
@@ -21408,7 +21434,9 @@ fn handle_composer_key_inner(
         && key
             .modifiers
             .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT))
-        || (key.code == KeyCode::Char('j') && key.modifiers.contains(KeyModifiers::CONTROL));
+        || (key.code == KeyCode::Char('j')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT));
     if force_newline {
         state.insert_input_char('\n');
         state.suggestion_index = 0;
@@ -21623,9 +21651,10 @@ fn handle_composer_key_inner(
             cycle_open_tab(state, store, if backwards { -1 } else { 1 });
         }
         KeyCode::Char(character) => {
-            if !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            if altgr_text(key).is_some()
+                || !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             {
                 state.insert_input_char(character);
                 state.suggestion_index = 0;
@@ -64598,6 +64627,66 @@ exit 1
             "{:?}",
             state.notice
         );
+    }
+
+    #[test]
+    fn altgr_characters_reach_the_composer_as_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        for character in ['@', '{', '[', 'c', 'j', 'v'] {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                modified_key(
+                    KeyCode::Char(character),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ),
+            );
+        }
+
+        assert_eq!(state.input, "@{[cjv");
+        assert!(
+            state.exit_armed.is_none(),
+            "ctrl+alt+c must not arm the exit"
+        );
+    }
+
+    #[test]
+    fn altgr_is_text_but_a_single_alt_is_not() {
+        assert_eq!(
+            altgr_text(modified_key(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
+            Some('@')
+        );
+        assert_eq!(
+            altgr_text(modified_key(
+                KeyCode::Char('x'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER
+            )),
+            None
+        );
+        assert_eq!(
+            altgr_text(modified_key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            None
+        );
+
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Char('x'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.input, "", "a lone alt chord is not text");
     }
 
     #[test]

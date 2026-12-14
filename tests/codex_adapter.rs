@@ -20,6 +20,7 @@ async fn fake_server_full_turn(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
     params_sender: tokio::sync::mpsc::UnboundedSender<Value>,
+    usage_updates: usize,
 ) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
@@ -74,7 +75,7 @@ async fn fake_server_full_turn(
                             "turnId": "turn-1",
                             "tokenUsage": {
                                 "last": { "inputTokens": 550, "cachedInputTokens": 500, "cacheWriteInputTokens": 0, "outputTokens": 20, "totalTokens": 570 },
-                                "total": { "inputTokens": 999, "cachedInputTokens": 999, "cacheWriteInputTokens": 0, "outputTokens": 999, "totalTokens": 1998 },
+                                "total": { "inputTokens": 600, "cachedInputTokens": 500, "cacheWriteInputTokens": 0, "outputTokens": 70, "totalTokens": 670 },
                                 "modelContextWindow": 128000
                             }
                         }
@@ -244,6 +245,25 @@ async fn fake_server_full_turn(
                     }),
                 )
                 .await;
+                if usage_updates >= 2 {
+                    send(
+                        &mut write,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "method": "thread/tokenUsage/updated",
+                            "params": {
+                                "threadId": "native-t1",
+                                "turnId": "turn-1",
+                                "tokenUsage": {
+                                    "last": { "inputTokens": 600, "cachedInputTokens": 500, "cacheWriteInputTokens": 0, "outputTokens": 70, "totalTokens": 670 },
+                                    "total": { "inputTokens": 1200, "cachedInputTokens": 1000, "cacheWriteInputTokens": 0, "outputTokens": 140, "totalTokens": 1340 },
+                                    "modelContextWindow": 128000
+                                }
+                            }
+                        }),
+                    )
+                    .await;
+                }
                 send(
                     &mut write,
                     json!({
@@ -925,6 +945,7 @@ async fn codex_adapter_runs_a_full_turn() {
             server_read,
             server_write,
             params_sender.clone(),
+            1,
         ));
         Ok(halves)
     });
@@ -1054,6 +1075,66 @@ async fn codex_adapter_runs_a_full_turn() {
             if tool == "compact" && *exit_code == Some(0)
     )));
     adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_adapter_accumulates_usage_across_two_responses() {
+    let (params_sender, mut params_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_server_full_turn(
+                server_read,
+                server_write,
+                params_sender.clone(),
+                2,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = CodexAdapter::new(spawner);
+
+    let (event_sender, event_receiver) = std::sync::mpsc::channel();
+    adapter
+        .start_turn(
+            baton::adapters::TurnStartInput {
+                turn: 1,
+                thread_id: "baton-thread".into(),
+                cwd: "/work".into(),
+                model: "gpt-6.1-sol".into(),
+                effort: Some("high".into()),
+                prompt: "hello".into(),
+                permission_mode: PermissionMode::Default,
+                auth_env: vec![],
+            },
+            None,
+            event_sender,
+        )
+        .await
+        .expect("turn should complete");
+    let _ = tokio::time::timeout(Duration::from_secs(2), params_receiver.recv())
+        .await
+        .expect("turn/start params arrive")
+        .expect("turn/start params channel");
+    let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
+    let usage = events
+        .iter()
+        .find_map(|event| match event {
+            baton::adapters::TurnEvent::TurnCompleted { usage, .. } => usage.clone(),
+            _ => None,
+        })
+        .expect("turn completed event with usage");
+    assert_eq!(usage.input_tokens, 150);
+    assert_eq!(usage.cache_read_tokens, 1000);
+    assert_eq!(usage.output_tokens, 90);
+    let context_used = events
+        .iter()
+        .filter_map(|event| match event {
+            baton::adapters::TurnEvent::ContextUsed { tokens } => Some(*tokens),
+            _ => None,
+        })
+        .last();
+    assert_eq!(context_used, Some(670));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -466,6 +466,7 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         }
     }
     let nested_rows = nested_instruction_rows(&root, &fallbacks, &mut warnings);
+    let subagent_rows = subagent_memory_rows(&root, env, auto_memory.enabled, &mut warnings);
     let mut auto_rows = vec![MemoryRow {
         label: "Auto-memory".to_string(),
         detail: auto_memory_detail(&auto_memory),
@@ -537,6 +538,12 @@ pub fn discover(cwd: &Path, env: &MemoryEnvironment) -> MemoryListing {
         title: "Auto memory",
         rows: auto_rows,
     });
+    if !subagent_rows.is_empty() {
+        sections.push(MemorySection {
+            title: "Subagent memory",
+            rows: subagent_rows,
+        });
+    }
     MemoryListing {
         sections,
         auto_memory,
@@ -650,6 +657,119 @@ fn import_rows(
             depth + 1,
             warnings,
         ));
+    }
+    rows
+}
+
+/// Directory component from an agent's `name` frontmatter or file stem. A
+/// path separator or a dot segment would escape the memory root, so it is
+/// refused instead of silently normalized.
+fn safe_agent_component(name: &str) -> Option<&str> {
+    let name = name.trim();
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(name)
+}
+
+/// Reads `name` and `memory` from a Claude agent definition. A missing
+/// frontmatter block, a missing memory field, or an unknown scope has no
+/// subagent memory directory.
+fn agent_memory_scope(path: &Path) -> Option<(String, String)> {
+    const MAX_AGENT_BYTES: u64 = 1_048_576;
+    if std::fs::metadata(path).ok()?.len() > MAX_AGENT_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut front = Vec::new();
+    for line in lines {
+        if line.trim() == "---" {
+            break;
+        }
+        front.push(line);
+    }
+    let scope = crate::frontmatter::value_from_lines(&front, "memory")?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(scope.as_str(), "user" | "project" | "local") {
+        return None;
+    }
+    let name = crate::frontmatter::value_from_lines(&front, "name").or_else(|| {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::to_string)
+    })?;
+    Some((name, scope))
+}
+
+fn collect_agent_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("md"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// One folder row per agent definition that declares a persistent memory
+/// scope. Claude creates the folder on the agent's first turn; opening the
+/// row creates it early, like the auto-memory folder row.
+fn subagent_memory_rows(
+    root: &Path,
+    env: &MemoryEnvironment,
+    auto_memory_enabled: bool,
+    warnings: &mut Vec<String>,
+) -> Vec<MemoryRow> {
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for dir in [
+        env.config_dir.join("agents"),
+        root.join(".claude").join("agents"),
+    ] {
+        for path in collect_agent_files(&dir) {
+            let Some((name, scope)) = agent_memory_scope(&path) else {
+                continue;
+            };
+            let Some(component) = safe_agent_component(&name) else {
+                warnings.push(format!(
+                    "skipped agent memory with an unsafe name {name:?} in {}",
+                    path.display()
+                ));
+                continue;
+            };
+            let memory_dir = match scope.as_str() {
+                "user" => env.config_dir.join("agent-memory").join(component),
+                "project" => root.join(".claude").join("agent-memory").join(component),
+                _ => root
+                    .join(".claude")
+                    .join("agent-memory-local")
+                    .join(component),
+            };
+            if !seen.insert((component.to_string(), scope.clone())) {
+                continue;
+            }
+            rows.push(MemoryRow {
+                label: format!("subagent {component}"),
+                detail: format!(
+                    "{scope} scope | from {}",
+                    display_path(&path, &env.home_dir)
+                ),
+                action: MemoryAction::OpenFolder { path: memory_dir },
+                external_import: false,
+            });
+        }
+    }
+    if !auto_memory_enabled && !rows.is_empty() {
+        warnings.push("subagent memory is inactive because auto-memory is off".into());
     }
     rows
 }
@@ -1690,6 +1810,122 @@ mod tests {
             .expect("user import row");
         assert!(!row.external_import);
         assert!(!row.detail.contains("external import"), "{}", row.detail);
+    }
+
+    #[test]
+    fn subagent_memory_directories_follow_the_declared_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join(".claude/agents")).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(env.config_dir.join("agents")).unwrap();
+        std::fs::write(
+            env.config_dir.join("agents/reviewer.md"),
+            "---\nname: code-reviewer\nmemory: user\n---\nReview.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".claude/agents/planner.md"),
+            "---\nname: planner\nmemory: project\n---\nPlan.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".claude/agents/local-helper.md"),
+            "---\nmemory: local\n---\nHelp.\n",
+        )
+        .unwrap();
+        let listing = discover(&project, &env);
+        let rows = listing.rows();
+        let row = |label: &str| {
+            rows.iter()
+                .find(|(_, row)| row.label == label)
+                .map(|(_, row)| *row)
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let reviewer = row("subagent code-reviewer");
+        assert!(matches!(
+            &reviewer.action,
+            MemoryAction::OpenFolder { path }
+                if path == &env.config_dir.join("agent-memory/code-reviewer")
+        ));
+        assert!(
+            reviewer.detail.contains("user scope"),
+            "{}",
+            reviewer.detail
+        );
+        let planner = row("subagent planner");
+        assert!(matches!(
+            &planner.action,
+            MemoryAction::OpenFolder { path }
+                if path == &project.join(".claude/agent-memory/planner")
+        ));
+        assert!(
+            planner.detail.contains("project scope"),
+            "{}",
+            planner.detail
+        );
+        let local = row("subagent local-helper");
+        assert!(matches!(
+            &local.action,
+            MemoryAction::OpenFolder { path }
+                if path == &project.join(".claude/agent-memory-local/local-helper")
+        ));
+        assert!(local.detail.contains("local scope"), "{}", local.detail);
+    }
+
+    #[test]
+    fn subagent_memory_warns_when_auto_memory_is_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut env = environment(&root);
+        env.disable_auto_memory = Some(true);
+        std::fs::create_dir_all(env.config_dir.join("agents")).unwrap();
+        std::fs::write(
+            env.config_dir.join("agents/reviewer.md"),
+            "---\nname: reviewer\nmemory: user\n---\n",
+        )
+        .unwrap();
+        let listing = discover(&project, &env);
+        assert!(!listing.auto_memory.enabled);
+        assert!(
+            listing
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("subagent memory is inactive")),
+            "{:?}",
+            listing.warnings
+        );
+    }
+
+    #[test]
+    fn an_unsafe_agent_memory_name_is_skipped() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let env = environment(&root);
+        std::fs::create_dir_all(env.config_dir.join("agents")).unwrap();
+        std::fs::write(
+            env.config_dir.join("agents/evil.md"),
+            "---\nname: ../escape\nmemory: user\n---\n",
+        )
+        .unwrap();
+        let listing = discover(&project, &env);
+        assert!(!listing
+            .rows()
+            .iter()
+            .any(|(_, row)| row.label.contains("escape")));
+        assert!(
+            listing
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("unsafe name")),
+            "{:?}",
+            listing.warnings
+        );
     }
 
     #[test]

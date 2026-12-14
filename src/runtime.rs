@@ -278,6 +278,9 @@ pub enum EngineEvent {
     RateLimitsLoaded {
         provider: ProviderId,
         request_id: u64,
+        /// The profile the read used, captured before the async query so a
+        /// later selection change cannot misattribute the result.
+        profile: Option<String>,
         info: Option<Box<RateLimitInfo>>,
         error: Option<String>,
     },
@@ -1176,12 +1179,19 @@ pub async fn run_engine(
                 provider,
                 request_id,
             } => {
-                let profile = store
-                    .lock()
-                    .unwrap()
-                    .get_thread_profile(&thread_id, provider)
-                    .ok()
-                    .flatten();
+                let profile = {
+                    let store = store.lock().unwrap();
+                    match store
+                        .get_thread_profile(&thread_id, provider)
+                        .ok()
+                        .flatten()
+                    {
+                        Some(pin) if pin.is_empty() => None,
+                        Some(pin) => Some(pin),
+                        None => crate::config::load_config_file(&home)
+                            .and_then(|file| crate::config::active_profile_name(&file, provider)),
+                    }
+                };
                 let home = home.clone();
                 let adapters = adapters.clone();
                 let adapter_indices = adapter_indices.clone();
@@ -1203,6 +1213,7 @@ pub async fn run_engine(
                     let _ = sender.send(EngineEvent::RateLimitsLoaded {
                         provider,
                         request_id,
+                        profile,
                         info: info.map(Box::new),
                         error,
                     });
@@ -5896,11 +5907,13 @@ mod tests {
             EngineEvent::RateLimitsLoaded {
                 provider,
                 request_id,
+                profile,
                 info,
                 error,
             } => {
                 assert_eq!(provider, ProviderId::Codex);
                 assert_eq!(request_id, 9);
+                assert_eq!(profile, None);
                 assert!(error.is_none());
                 let info = info.expect("adapter returned a snapshot");
                 assert_eq!(info.plan_type.as_deref(), Some("plus"));

@@ -1816,12 +1816,22 @@ fn main_result(started: Instant) -> Result<()> {
         }
         cli::Commands::New { title } => {
             let store = open_store(None)?;
-            let resolved = resolve_config(&home, &cwd);
             let provider = cli
                 .provider
                 .as_deref()
                 .and_then(ProviderId::parse)
                 .unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
+            match baton::profile_cooldown::advance(&home, &store, provider) {
+                Ok(baton::profile_cooldown::Advance::NotCooling) => {}
+                Ok(baton::profile_cooldown::Advance::Moved { from, to }) => {
+                    println!("{provider} profile {from} cooling; using {to} for new threads")
+                }
+                Ok(baton::profile_cooldown::Advance::AllCooling { active }) => {
+                    println!("every {provider} profile is cooling; keeping {active}")
+                }
+                Err(error) => eprintln!("cannot switch profile: {error}"),
+            }
+            let resolved = resolve_config(&home, &cwd);
             let model = cli
                 .model
                 .clone()

@@ -17,7 +17,7 @@ use crate::adapters::{
 use crate::config::auth_signature;
 use crate::types::{
     ApprovalChoice, ApprovalDecision, NativeSessionRef, PermissionMode, ProviderId, QuestionAnswer,
-    QuestionOption, QuestionPrompt, TurnUsage,
+    QuestionOption, QuestionPrompt, RateLimitInfo, RateLimitWindow, TurnUsage,
 };
 
 struct AcpRuntime {
@@ -1065,6 +1065,256 @@ fn plan_entries(value: Option<&Value>) -> Vec<crate::types::PlanEntry> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// A billing or entitlement refusal never resets on a timer, so it must not
+/// schedule a resume even when its words also mention a quota.
+const ACP_BILLING_REFUSAL_WORDS: [&str; 11] = [
+    "insufficient-credit",
+    "insufficient_credit",
+    "insufficient credit",
+    "insufficient balance",
+    "insufficient_quota",
+    "insufficient quota",
+    "credit limit exceeded",
+    "payment required",
+    "billing_error",
+    "billing_not_configured",
+    "deactivated_workspace",
+];
+
+/// A reset beyond this horizon is not a wait a person schedules.
+const ACP_MAX_RESET_WAIT_SECS: i64 = 31 * 24 * 60 * 60;
+
+/// A provider rate-limit error becomes a reached window with a reset, so the
+/// existing limit resume can schedule the retry instead of leaving a raw
+/// failure. Only a parseable reset inside the horizon qualifies.
+fn acp_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    if ACP_BILLING_REFUSAL_WORDS
+        .iter()
+        .any(|words| lower.contains(words))
+    {
+        return None;
+    }
+    let signal = [
+        "429",
+        "usage limit",
+        "usage_limit_reached",
+        "rate limit",
+        "rate_limit_exceeded",
+        "quota",
+        "too many requests",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    if !signal {
+        return None;
+    }
+    if let Some(ms) = number_after(&lower, "retry-after-ms=") {
+        return acp_reset_after(now, (ms / 1000.0).ceil() as i64);
+    }
+    for marker in ["resets at ", "reset at "] {
+        if let Some(index) = lower.find(marker) {
+            let token: String = text[index + marker.len()..]
+                .chars()
+                .take_while(|character| {
+                    !character.is_whitespace() && !matches!(*character, ')' | '(' | ';')
+                })
+                .collect();
+            let token = token.trim_end_matches([',', '.', ')', ';']);
+            if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(token) {
+                return acp_reset_at(instant.timestamp(), now);
+            }
+        }
+    }
+    for marker in ["retry after ", "retry-after: ", "retry after: "] {
+        if let Some(seconds) = duration_after(&lower, marker, true) {
+            return acp_reset_after(now, seconds);
+        }
+    }
+    for marker in [
+        "resets in ",
+        "reset in ",
+        "resets after ",
+        "retry in ",
+        "try again in ",
+    ] {
+        if let Some(seconds) = duration_after(&lower, marker, false) {
+            return acp_reset_after(now, seconds);
+        }
+    }
+    None
+}
+
+fn acp_reset_after(now: i64, seconds: i64) -> Option<i64> {
+    if seconds <= 0 || seconds > ACP_MAX_RESET_WAIT_SECS {
+        return None;
+    }
+    now.checked_add(seconds)
+}
+
+fn acp_reset_at(at: i64, now: i64) -> Option<i64> {
+    let reset = at.max(now.saturating_add(1));
+    (reset - now <= ACP_MAX_RESET_WAIT_SECS).then_some(reset)
+}
+
+fn number_after(text: &str, marker: &str) -> Option<f64> {
+    let rest = &text[text.find(marker)? + marker.len()..];
+    let digits: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect();
+    digits.parse().ok()
+}
+
+fn duration_after(text: &str, marker: &str, default_seconds: bool) -> Option<i64> {
+    let mut rest = text[text.find(marker)? + marker.len()..].trim_start();
+    rest = rest.trim_start_matches('~').trim_start();
+    let mut total = 0.0;
+    let mut parts = 0;
+    while parts < 6 {
+        let digits: String = rest
+            .chars()
+            .take_while(|character| character.is_ascii_digit() || *character == '.')
+            .collect();
+        if digits.is_empty() {
+            break;
+        }
+        let Ok(value) = digits.parse::<f64>() else {
+            break;
+        };
+        let after = rest[digits.len()..].trim_start();
+        match unit_seconds(after) {
+            Some((seconds, used)) => {
+                total += value * seconds;
+                rest = after[used..]
+                    .trim_start_matches([' ', ',', ';'])
+                    .trim_start();
+                if let Some(tail) = rest.strip_prefix("and ") {
+                    rest = tail.trim_start();
+                }
+                parts += 1;
+            }
+            None => {
+                if parts == 0
+                    && default_seconds
+                    && after
+                        .chars()
+                        .next()
+                        .is_none_or(|character| !character.is_ascii_alphabetic())
+                {
+                    total += value;
+                    parts += 1;
+                }
+                break;
+            }
+        }
+    }
+    if parts == 0 || !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    Some(total.ceil() as i64)
+}
+
+fn unit_seconds(text: &str) -> Option<(f64, usize)> {
+    let lower = text.to_ascii_lowercase();
+    for (name, seconds) in [
+        ("milliseconds", 0.001),
+        ("millisecond", 0.001),
+        ("millis", 0.001),
+        ("milli", 0.001),
+        ("ms", 0.001),
+        ("days", 86_400.0),
+        ("day", 86_400.0),
+        ("d", 86_400.0),
+        ("hours", 3_600.0),
+        ("hour", 3_600.0),
+        ("hrs", 3_600.0),
+        ("hr", 3_600.0),
+        ("h", 3_600.0),
+        ("minutes", 60.0),
+        ("minute", 60.0),
+        ("mins", 60.0),
+        ("min", 60.0),
+        ("m", 60.0),
+        ("seconds", 1.0),
+        ("second", 1.0),
+        ("secs", 1.0),
+        ("sec", 1.0),
+        ("s", 1.0),
+    ] {
+        if lower.starts_with(name)
+            && lower[name.len()..]
+                .chars()
+                .next()
+                .is_none_or(|character| !character.is_ascii_alphabetic())
+        {
+            return Some((seconds, name.len()));
+        }
+    }
+    None
+}
+
+fn emit_usage_limit_snapshot(emit: &TurnEventSender, provider: Option<ProviderId>, text: &str) {
+    let Some(provider) = provider else {
+        return;
+    };
+    let now = chrono::Utc::now();
+    let Some(reset) = acp_usage_limit_reset(text, now.timestamp()) else {
+        return;
+    };
+    let weekly = text.to_ascii_lowercase().contains("weekly");
+    let info = RateLimitInfo {
+        plan_type: None,
+        primary: Some(RateLimitWindow {
+            used_percent: 100,
+            window_duration_mins: weekly.then_some(10_080),
+            resets_at: Some(reset),
+        }),
+        secondary: None,
+        credits_balance: None,
+        credits_unlimited: false,
+        windows: Vec::new(),
+        spend: None,
+        local_usage: None,
+        reported_at: now.to_rfc3339(),
+    };
+    let _ = emit.send(TurnEvent::RateLimits {
+        provider,
+        info: Box::new(info),
+    });
+}
+
+/// A whole reply that is one short provider diagnostic which leads with a
+/// limit and names a reset is a failed turn, not an answer. Longer or
+/// multi-line replies never qualify, so an actual answer about rate limits is
+/// left alone.
+fn acp_reply_limit_notice(text: &str) -> Option<&str> {
+    let notice = text.trim();
+    if notice.is_empty() || notice.len() > 2_048 || notice.contains('\n') {
+        return None;
+    }
+    let lower = notice.to_ascii_lowercase();
+    let leads = [
+        "429",
+        "quota exceeded",
+        "quota reached",
+        "quota has been exhausted",
+        "usage limit reached",
+        "usage limit exceeded",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "resource_exhausted",
+        "too many requests",
+        "you have hit your",
+    ];
+    if !leads.iter().any(|lead| lower.starts_with(lead)) {
+        return None;
+    }
+    acp_usage_limit_reset(notice, chrono::Utc::now().timestamp())?;
+    Some(notice)
 }
 
 /// agy reports a provider failure as the only assistant text and still ends
@@ -2426,11 +2676,20 @@ impl BatonAdapter for AcpAdapter {
                             .await;
                         }
                         let error = anyhow::anyhow!(notice.to_string());
+                        emit_usage_limit_snapshot(&emit, Some(ProviderId::Antigravity), notice);
                         let _ = emit.send(TurnEvent::TurnFailed {
                             error: error.to_string(),
                         });
                         return Err(error);
                     }
+                }
+                if let Some(notice) = acp_reply_limit_notice(&final_text) {
+                    emit_usage_limit_snapshot(&emit, self.builtin, notice);
+                    let error = anyhow::anyhow!(notice.to_string());
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: error.to_string(),
+                    });
+                    return Err(error);
                 }
                 let _ = emit.send(TurnEvent::TurnCompleted {
                     final_text,
@@ -2441,7 +2700,9 @@ impl BatonAdapter for AcpAdapter {
                 Ok(())
             }
             Err(error) => {
-                let _ = emit.send(TurnEvent::TurnFailed { error: error.to_string() });
+                let text = error.to_string();
+                emit_usage_limit_snapshot(&emit, self.builtin, &text);
+                let _ = emit.send(TurnEvent::TurnFailed { error: text });
                 Err(error)
             }
         }
@@ -2485,13 +2746,14 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        acp_background_roster, antigravity_failure_notice, antigravity_model_family,
-        antigravity_question_prompts, antigravity_question_response,
-        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
-        handle_session_update, permission_choices, pick_permission_option, prompt_content,
-        question_answers_or_cancel, read_acp_client_text_file, retained_prompt_cwd,
-        update_acp_background, xai_question_prompts, xai_question_response, AcpAdapter,
-        BackgroundTask, HalvesSpawner, OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
+        acp_background_roster, acp_reply_limit_notice, acp_usage_limit_reset,
+        antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
+        antigravity_question_response, antigravity_session_loss_notice,
+        approval_decision_or_cancel, approval_summary, handle_session_update, permission_choices,
+        pick_permission_option, prompt_content, question_answers_or_cancel,
+        read_acp_client_text_file, retained_prompt_cwd, update_acp_background,
+        xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
+        OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
     };
     use crate::adapters::BatonAdapter;
     use crate::types::{
@@ -3656,6 +3918,114 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.1.contains("under 8 MiB"), "{error:?}");
+    }
+
+    #[test]
+    fn acp_usage_limit_errors_name_a_reset() {
+        let now = 1_800_000_000;
+        assert_eq!(
+            acp_usage_limit_reset(
+                "request failed (code 429): quota exceeded; retry after 30",
+                now
+            ),
+            Some(now + 30)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("rate limit exceeded; resets in 5m", now),
+            Some(now + 300)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("RESOURCE_EXHAUSTED retry-after-ms=1500", now),
+            Some(now + 2)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("usage limit reached; try again in 2h", now),
+            Some(now + 7200)
+        );
+        let at = chrono::DateTime::parse_from_rfc3339("2027-01-20T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            acp_usage_limit_reset("quota exceeded; resets at 2027-01-20T00:00:00Z", now),
+            Some(at)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("rate limit exceeded; resets in 1h 30m", now),
+            Some(now + 5_400)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("429 please retry in 3 hours, and 5 minutes", now),
+            Some(now + 11_100)
+        );
+        assert_eq!(
+            acp_usage_limit_reset("usage limit reached; try again in 30m0s", now),
+            Some(now + 1_800)
+        );
+        assert_eq!(acp_usage_limit_reset("network error", now), None);
+        assert_eq!(
+            acp_usage_limit_reset("429 too many requests", now),
+            None,
+            "a limit without a reset cannot schedule a retry"
+        );
+        assert_eq!(
+            acp_usage_limit_reset("insufficient_quota; quota exceeded; retry after 30", now),
+            None,
+            "a billing refusal never resets on a timer"
+        );
+        assert_eq!(
+            acp_usage_limit_reset("rate limit exceeded; resets in 60d", now),
+            None,
+            "a reset beyond the horizon does not schedule a wake"
+        );
+        assert_eq!(
+            acp_usage_limit_reset("429 retry after 999999999999999999999 seconds", now),
+            None,
+            "an oversized wait must not overflow"
+        );
+        assert_eq!(
+            acp_usage_limit_reset("429 retry after 1 month", now),
+            None,
+            "an unknown unit is not bare seconds"
+        );
+        let fractional = chrono::DateTime::parse_from_rfc3339("2027-01-20T00:00:00.123Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            acp_usage_limit_reset("quota exceeded; resets at 2027-01-20T00:00:00.123Z", now),
+            Some(fractional),
+            "fractional seconds keep their timezone"
+        );
+    }
+
+    #[test]
+    fn a_whole_reply_limit_notice_fails_only_when_short_and_resetting() {
+        assert_eq!(
+            acp_reply_limit_notice("429 rate limit exceeded; retry after 2"),
+            Some("429 rate limit exceeded; retry after 2")
+        );
+        assert_eq!(acp_reply_limit_notice("429 rate limit exceeded"), None);
+        assert_eq!(
+            acp_reply_limit_notice("429 rate limit exceeded; retry after 2\nsecond line"),
+            None
+        );
+        assert_eq!(
+            acp_reply_limit_notice("A 429 is one status. Retry after 2 if it names one."),
+            None
+        );
+        assert_eq!(
+            acp_reply_limit_notice(
+                "Rate limits return HTTP 429; retry after 2 seconds when instructed."
+            ),
+            None,
+            "an explanatory answer is not a failure notice"
+        );
+        assert_eq!(
+            acp_reply_limit_notice(&format!(
+                "429 quota exceeded; retry after 2 {}",
+                "x".repeat(2_048)
+            )),
+            None
+        );
     }
 
     #[test]

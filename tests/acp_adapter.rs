@@ -3527,6 +3527,243 @@ async fn an_antigravity_network_notice_fails_the_turn() {
     );
 }
 
+const QUOTA_NOTICE: &str =
+    "\n\u{26a0} request failed (code 429): quota exceeded; retry after 30s\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_antigravity_quota_notice_reports_a_rate_limit_before_the_failure() {
+    let mut adapter = AcpAdapter::new(ProviderId::Antigravity, notice_spawner(QUOTA_NOTICE));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the quota notice ends the turn");
+    assert!(result.is_err(), "the quota notice fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    let limit_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::RateLimits { .. }))
+        .expect("the quota notice reports a rate limit");
+    let fail_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::TurnFailed { .. }))
+        .expect("the quota notice still fails the turn");
+    assert!(limit_index < fail_index, "the limit arrives before the failure");
+    let (provider, window) = events
+        .iter()
+        .find_map(|event| match event {
+            TurnEvent::RateLimits { provider, info } => {
+                info.primary.as_ref().map(|window| (*provider, window))
+            }
+            _ => None,
+        })
+        .expect("a primary window");
+    assert_eq!(provider, ProviderId::Antigravity);
+    assert_eq!(window.used_percent, 100);
+    let reset = window.resets_at.expect("a reset");
+    assert!(
+        reset > chrono::Utc::now().timestamp(),
+        "the reset is in the future: {reset}"
+    );
+}
+
+/// A harness that answers the handshake and rejects the prompt with a
+/// JSON-RPC error, the shape a transport-level quota failure takes.
+async fn fake_acp_agent_rejects_prompt(
+    read: tokio::io::DuplexStream,
+    mut write: tokio::io::DuplexStream,
+) {
+    let mut lines = BufReader::new(read);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if lines.read_line(&mut line).await.unwrap_or(0) == 0 {
+            break;
+        }
+        let frame: Value = match serde_json::from_str(line.trim()) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let method = frame
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = frame.get("id").cloned();
+        match method.as_str() {
+            "initialize" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "protocolVersion": 2,
+                            "authMethods": [ { "id": "cached_token", "name": "Cached token", "type": "oauth" } ]
+                        }
+                    }),
+                )
+                .await;
+            }
+            "session/new" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": { "sessionId": "acp-limit" } }),
+                )
+                .await;
+            }
+            "session/resume"
+            | "session/load"
+            | "session/set_mode"
+            | "session/set_config_option"
+            | "session/set_model" => {
+                send(
+                    &mut write,
+                    json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                )
+                .await;
+            }
+            "session/prompt" => {
+                send(
+                    &mut write,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "429 rate limit exceeded; retry after 2" }
+                    }),
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rejecting_prompt_spawner() -> baton::adapters::acp::HalvesSpawner {
+    Arc::new(
+        move |_auth_env: &[(String, String)]| -> anyhow::Result<TransportHalves> {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_acp_agent_rejects_prompt(server_read, server_write));
+            Ok(halves)
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_rate_limit_error_reports_the_provider_before_the_failure() {
+    let mut adapter = AcpAdapter::new(ProviderId::Grok, rejecting_prompt_spawner());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the prompt error ends the turn");
+    assert!(result.is_err(), "the prompt error fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    let limit_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::RateLimits { .. }))
+        .expect("the prompt error reports a rate limit");
+    let fail_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::TurnFailed { .. }))
+        .expect("the prompt error still fails the turn");
+    assert!(
+        limit_index < fail_index,
+        "the limit arrives before the failure"
+    );
+    let (provider, window) = events
+        .iter()
+        .find_map(|event| match event {
+            TurnEvent::RateLimits { provider, info } => {
+                info.primary.as_ref().map(|window| (*provider, window))
+            }
+            _ => None,
+        })
+        .expect("a primary window");
+    assert_eq!(provider, ProviderId::Grok);
+    assert_eq!(window.used_percent, 100);
+    let reset = window.resets_at.expect("a reset");
+    let now = chrono::Utc::now().timestamp();
+    assert!(
+        reset > now && reset <= now + 5,
+        "the reset follows the retry-after: {reset} vs {now}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_reply_limit_notice_fails_a_non_antigravity_harness() {
+    let mut adapter = AcpAdapter::new(
+        ProviderId::Grok,
+        notice_spawner("429 rate limit exceeded; retry after 2"),
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the notice ends the turn");
+    assert!(result.is_err(), "the limit notice fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    let limit_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::RateLimits { .. }))
+        .expect("the notice reports a rate limit");
+    let fail_index = events
+        .iter()
+        .position(|event| matches!(event, TurnEvent::TurnFailed { .. }))
+        .expect("the notice still fails the turn");
+    assert!(
+        limit_index < fail_index,
+        "the limit arrives before the failure"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnCompleted { .. })),
+        "the notice is not reported as a completed answer: {events:?}"
+    );
+    let provider = events.iter().find_map(|event| match event {
+        TurnEvent::RateLimits { provider, .. } => Some(*provider),
+        _ => None,
+    });
+    assert_eq!(provider, Some(ProviderId::Grok));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_agent_limit_does_not_cool_a_builtin_profile() {
+    let key = baton::types::ProviderKey::parse("my-agent").expect("a valid agent key");
+    let mut adapter = AcpAdapter::configured(
+        key,
+        notice_spawner("429 rate limit exceeded; retry after 2"),
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the notice ends the turn");
+    assert!(result.is_err(), "the limit notice fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnFailed { .. })),
+        "the notice fails the turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::RateLimits { .. })),
+        "a configured agent must not cool a built-in profile: {events:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_network_notice_is_not_a_failure_for_another_acp_harness() {
     let mut adapter = AcpAdapter::new(ProviderId::Grok, notice_spawner(NETWORK_NOTICE));

@@ -10158,7 +10158,7 @@ fn apply_memory_action(
             if let Err(error) = crate::memory_files::ensure_memory_dir(&path) {
                 state.notice = Some(
                     crate::sanitize::sanitize_terminal_text(&format!(
-                        "cannot create auto-memory folder: {error}"
+                        "cannot create memory folder: {error}"
                     ))
                     .into_owned(),
                 );

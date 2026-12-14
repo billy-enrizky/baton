@@ -11489,9 +11489,7 @@ fn terminal_key(
                     state.notice = Some(format!("no match for \"{input}\""));
                 }
             }
-            KeyCode::Char(character)
-                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-            {
+            KeyCode::Char(character) if is_text_input_key(key) => {
                 pane.search_push(character);
             }
             _ => {}
@@ -12012,6 +12010,15 @@ fn altgr_text(key: KeyEvent) -> Option<char> {
         return None;
     }
     Some(character)
+}
+
+/// Printable text for a field: plain input or an AltGr chord. Lone Ctrl and
+/// Alt keep acting as shortcuts.
+fn is_text_input_key(key: KeyEvent) -> bool {
+    altgr_text(key).is_some()
+        || !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 fn handle_key(
@@ -12651,8 +12658,7 @@ fn handle_key(
                     state.overlay = stay(value, None);
                 }
                 KeyCode::Char(character)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && value.chars().count() < 120 =>
+                    if is_text_input_key(key) && value.chars().count() < 120 =>
                 {
                     value.push(character);
                     state.overlay = stay(value, None);
@@ -13312,7 +13318,7 @@ fn handle_key(
                         error,
                     };
                 }
-                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     active.push(character);
                     error = None;
                     state.overlay = Overlay::ScheduleAdd {
@@ -13524,7 +13530,7 @@ fn handle_key(
                     error: None,
                 };
             }
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(character) if is_text_input_key(key) => {
                 query.push(character);
                 filtered = crate::acp_registry::search_indices(
                     &agents,
@@ -13782,7 +13788,7 @@ fn handle_key(
                     }
                     next_error = None;
                 }
-                KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     let limit = match step {
                         AgentAddStep::Name => 64,
                         AgentAddStep::Command => 512,
@@ -13939,11 +13945,7 @@ fn handle_key(
                     filter.pop();
                     selected = 0;
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     filter.push(character);
                     selected = 0;
                 }
@@ -14495,11 +14497,7 @@ fn handle_key(
                 value.pop();
                 state.overlay = Overlay::McpSecretInput { name, value };
             }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT)
-                    && value.chars().count() < 4096 =>
-            {
+            KeyCode::Char(character) if is_text_input_key(key) && value.chars().count() < 4096 => {
                 value.push(character);
                 state.overlay = Overlay::McpSecretInput { name, value };
             }
@@ -15975,9 +15973,7 @@ fn handle_key(
                     error: None,
                 };
             }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL) && name.chars().count() < 32 =>
-            {
+            KeyCode::Char(character) if is_text_input_key(key) && name.chars().count() < 32 => {
                 name.push(character);
                 state.overlay = Overlay::ProfileName {
                     provider,
@@ -16069,9 +16065,7 @@ fn handle_key(
                     selected,
                 };
             }
-            KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL) && name.chars().count() < 32 =>
-            {
+            KeyCode::Char(character) if is_text_input_key(key) && name.chars().count() < 32 => {
                 name.push(character);
                 state.overlay = Overlay::ProfileRename {
                     provider,
@@ -16315,8 +16309,7 @@ fn handle_key(
                 };
             }
             KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && value.chars().count() < field.input_limit() =>
+                if is_text_input_key(key) && value.chars().count() < field.input_limit() =>
             {
                 value.push(character);
                 state.overlay = Overlay::ProfileEditValue {
@@ -16540,8 +16533,7 @@ fn handle_key(
                 };
             }
             KeyCode::Char(character)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && value.chars().count() < field.input_limit() =>
+                if is_text_input_key(key) && value.chars().count() < field.input_limit() =>
             {
                 value.push(character);
                 state.overlay = Overlay::AuthValue {
@@ -16969,8 +16961,7 @@ fn handle_key(
                     };
                 }
                 KeyCode::Char(character)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && value.chars().count() < 80 =>
+                    if is_text_input_key(key) && value.chars().count() < 80 =>
                 {
                     value.push(character);
                     state.overlay = Overlay::ThreadRename {
@@ -17194,11 +17185,7 @@ fn handle_key(
                     KeyCode::Backspace => {
                         state.remote_draft.pop();
                     }
-                    KeyCode::Char(character)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                    {
+                    KeyCode::Char(character) if is_text_input_key(key) => {
                         state.remote_draft.push(character);
                     }
                     _ => {}
@@ -17587,11 +17574,7 @@ fn handle_key(
                         items,
                     };
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
                     state.overlay = Overlay::CommandPalette {
                         selected: 0,
@@ -18015,11 +17998,7 @@ fn handle_key(
                     selected = 0;
                     filtered = grep_filter_indices(&matches, &query);
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
                     selected = 0;
                     filtered = grep_filter_indices(&matches, &query);
@@ -18218,11 +18197,7 @@ fn handle_key(
                         state.notice = Some("files: no matches".into());
                     }
                 }
-                KeyCode::Char(character)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
+                KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
                     selected = 0;
                     let (filter, typed_line) = split_line_target(&query);
@@ -20860,11 +20835,7 @@ fn handle_review_key(
             KeyCode::Backspace => {
                 input.pop();
             }
-            KeyCode::Char(character)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(character) if is_text_input_key(key) => {
                 input.push(character);
             }
             _ => {}
@@ -38614,7 +38585,7 @@ fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
                 question.custom = Some(custom);
                 return QuestionKey::None;
             }
-            KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(character) if is_text_input_key(key) => {
                 custom.push(character);
                 question.custom = Some(custom);
                 return QuestionKey::None;
@@ -67744,6 +67715,52 @@ exit 1
             panic!("paste must not submit the form");
         };
         assert_eq!(value, "line one line two");
+    }
+
+    #[test]
+    fn altgr_text_reaches_an_auth_value() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::AuthValue {
+            provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
+            source: crate::config::ApiSource::Direct,
+            field: AuthField::Key,
+            collected: Vec::new(),
+            value: String::new(),
+            error: None,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        for character in ['@', '['] {
+            handle_key(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                modified_key(
+                    KeyCode::Char(character),
+                    KeyModifiers::CONTROL | KeyModifiers::ALT,
+                ),
+            );
+        }
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            key(KeyCode::Char('x')),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            modified_key(KeyCode::Char('y'), KeyModifiers::ALT),
+        );
+
+        let Overlay::AuthValue { value, .. } = &state.overlay else {
+            panic!("the auth value form stays open");
+        };
+        assert_eq!(value, "@[x", "altgr text arrives and a lone alt does not");
     }
 
     #[test]

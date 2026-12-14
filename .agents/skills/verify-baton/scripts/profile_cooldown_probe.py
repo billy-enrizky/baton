@@ -186,6 +186,21 @@ def main() -> int:
             advanced["passed"]
             and advanced_config.get("activeProfiles", {}).get("codex") == "personal"
         )
+
+        write_config(home)
+        cli = subprocess.run(
+            [str(binary), "new", "-p", "codex", "-C", str(project), "cli advance"],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        cli_config = json.loads(config_path.read_text())
+        checks["cli new used the next profile"] = (
+            "cooling; using personal for new threads" in cli.stdout
+            and cli_config.get("activeProfiles", {}).get("codex") == "personal"
+        )
     except Exception as failure:
         error = str(failure)
     finally:
@@ -198,7 +213,7 @@ def main() -> int:
         "error": error,
         "tui_evidence": evidence_paths,
         "binary": binary_identity(binary),
-        "passed": error is None and len(checks) == 3 and all(checks.values()),
+        "passed": error is None and len(checks) == 4 and all(checks.values()),
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

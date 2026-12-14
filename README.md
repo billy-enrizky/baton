@@ -407,7 +407,7 @@ Drag in the transcript to select text across wrapped rows. `/copy` opens a list 
 
 #### 6.5.4 Steering and queueing
 
-While a turn is running, a new composer message is sent as a steer on Codex, Claude, and OpenCode 2 or newer. Other harnesses queue it durably. A steer rejected after you stop the turn is queued instead of starting a turn you did not ask for, so Stop always stops. A bare `/queue` opens the queue: Enter sends, `e` edits, `d` deletes, `c` twice clears, and Ctrl+Up/Ctrl+Down reorders.
+While a turn is running, a new composer message is sent as a steer on Codex, Claude, and OpenCode 2 or newer. Other harnesses queue it durably. A steer rejected after you stop the turn is queued instead of starting a turn you did not ask for, so Stop always stops. A bare `/queue` opens the queue: Enter sends, `e` edits, `d` deletes, `c` twice clears, and Ctrl+Up/Ctrl+Down reorders. On Claude, after the steer is written, a running foreground Bash, PowerShell, or Task call is asked to move to the background so Claude can read the steer without waiting for the tool to finish.
 
 #### 6.5.5 Palette
 

@@ -6361,3 +6361,20 @@ Archive SHA-256: `222ecb52` (arm mac), `98e5bac9` (intel mac), `4b25dcbb`
 (arm linux), `00ce8a77` (intel linux), `0f8a5137` (Windows). `brew test`
 passed, and the installed `skills_sources_probe.py` passed 2 of 2 at
 `skills-sources-1797255811` with provenance true.
+
+## 2026-12-14 Multi-harness skill roots release
+
+PR 1631 passed every job except the Check runner flake: the gate step was
+terminated at 22 seconds with exit 143 on the first run. A rerun passed
+Check in 1 minute 28 seconds. The release PR hit the same flake on its first
+run, then hung through three reruns (each cancelled at the job timeout); the
+fourth rerun completed Check in 1 minute 2 seconds.
+
+Release v0.4.306 ran in 49331322071 and finished in 9 minutes 54 seconds.
+The tap is 4c89bb6, and both install paths report
+`baton 0.4.306 (a7304cb2faecffd51f6bd8017f8656c9931db160)` with binary
+SHA-256 `5157cb8cb5c525f124cb9159f839bff2f16a007736a2c6dd3d42024d8c3304c7`.
+Archive SHA-256: `de5437e1` (arm mac), `1644c381` (intel mac), `1f04ded0`
+(arm linux), `cfbaac0d` (intel linux), `dd9d9889` (Windows). `brew test`
+passed, and the installed `skills_sources_probe.py` passed 5 of 5 at
+`skills-sources-1797265333` with provenance true.

@@ -2,6 +2,7 @@
 
 ## Sub-features
 - A message sent while a turn is running is steered on a harness that supports it and queued durably otherwise.
+- After a Claude steer is written, a running foreground Bash, PowerShell, Task, or Agent call is asked to move to the background so the steer is not held behind the tool. The control request retries a false or missing reply for up to 15 seconds, and one move is shared across repeated steers.
 - `/queue` opens a picker over the current thread's queued messages.
 - Enter sends the selected item now, `e` hands an `/queue edit <n> ` command to the composer, `d` deletes the selected item, and `c` twice clears the queue.
 - Ctrl+Up and Ctrl+Down reorder the selected item and persist the new order.
@@ -48,3 +49,6 @@ A second action picker per item would add a level for four actions that fit in t
 - `tests/serve.rs::serve_stdin_pair_and_attach_use_the_socket`
 - `remote-queue-delete-state-machine` with five mutants
 - `remote_queue_delete_probe.py` against the installed binary
+- `claude_adapter::tests::claude_steer_backgrounds_a_foreground_tool_after_delivery`
+- `claude_steer_background_probe.py` against the installed binary
+- `steering-state-machine` before and after the change

@@ -1013,7 +1013,7 @@ Machine output stays on stdout and progress stays on stderr, so a pipeline can p
 
 ### 13.1 Files
 
-- `~/.baton/baton.sqlite`: threads, provider sessions, message mirror, turns, queued follow-ups, review notes, checkpoints, usage, rate-limit snapshots, subagents, and verified process records.
+- `~/.baton/baton.sqlite`: threads, provider sessions, message mirror, turns, queued follow-ups, review notes, checkpoints, usage, rate-limit snapshots, subagents, and verified process records. A store created by Baton uses incremental auto-vacuum, so a transcript compact or rewind returns deleted pages. A store created by an older version keeps its existing setting.
 - `~/.baton/config.json`: explicit overrides for providers, default mode, schedules, and settings. Written with owner-only permissions on Unix. Every config write transaction takes a per-home `config.lock` lease on Unix and Windows, so two Baton processes cannot drop each other's change; a lease that stays busy for five seconds reports `config_lock_busy`. Reads stay unlocked.
 - `~/.baton/roles.json` and `~/.baton/roles/<role>.md`: role models and prompts.
 - `~/.baton/worktrees/`: managed orchestration and thread worktrees.

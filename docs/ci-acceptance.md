@@ -4,6 +4,42 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 v0.4.310 ACP usage-limit retry
+
+Release `v0.4.310`, tag `29f5eec78ca4f05253142de449130d1ef2ec4fc0`, commit
+`7d175d68a2ead106dcf4f789d1083015956c5e75`, run
+[49394056961](https://github.com/billy-enrizky/baton/actions/runs/49394056961)
+completed in 7 minutes 37 seconds and is immutable. It carries PR 1643.
+
+An ACP provider error, an Antigravity notice, or a whole assistant reply that
+is one short limit notice now emits a reached primary window with its parsed
+reset before `TurnFailed`, so the existing limit resume retries at that reset.
+Billing refusals, a reset past 31 days, an unknown duration unit, an oversized
+wait, and a limit with no reset stay raw failures. A configured agent fails the
+turn without recording a window, because the event names a built-in provider.
+
+Archive SHA-256 values: aarch64 macOS
+`e2b0d849061a596aeefc4bd8819be5ff2077b8c3f3dbca9b58050ffccfd8c29f`, x86_64
+macOS `1a7f79f86df6a1ff5972ddbe17e15a7b4d7cdf32e14e6d7fd3e25f3a3b86df18`,
+aarch64 Linux `c57759e7e81d64315dfd35f880a57d62a41cce8828f263f9aed180f3b1394ee6`,
+x86_64 Linux `7010c865f2a792dce41bdce3a9ff10af87cc408a45625cefe37e51fb45d39f30`,
+x86_64 Windows
+`98e2922a58afd3fcbbbae07a3a2c9998a38187607a62ef715af3d78b87413ea0`.
+Installed binary SHA-256 is
+`ab31f88aeac8692248296b4345a0ce24535cb32babf4236275ba9ad1ca8fe072`. Curl and
+Homebrew both report 0.4.310 at `7d175d68`, and `brew test baton` passed. The
+tap is at `d4a3a53`.
+
+Proof is the 2505 library tests including `acp_usage_limit_errors_name_a_reset`
+and `a_whole_reply_limit_notice_fails_only_when_short_and_resetting`, 47 ACP
+adapter tests including the Antigravity notice, a JSON-RPC prompt error, a
+whole-reply notice for Grok, and a configured agent that records no window,
+and the limit-resume state-machine gate with its four mutants. Format debt is
+487, clippy debt is 56, the Windows target check passes, and the parity checker
+reports 0 missing and 0 broken rows. This slice has no installed PTY probe: the
+adapter event order is proven by the integration tests and the retry schedule
+by the existing TUI resume tests and the state-machine gate.
+
 ## 2026-12-14 attach reads live reply text from a serve host
 
 PR 1610 merged green. The serve engine keeps one ephemeral live reply per

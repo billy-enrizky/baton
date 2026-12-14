@@ -2066,6 +2066,20 @@ pub fn is_conversational_greeting(text: &str) -> bool {
     )
 }
 
+/// Governed memories for the planner turn. The coordinator runs the harness
+/// directly, unlike a worker that goes through `baton exec`, so the planner
+/// prompt expands `$memories` here.
+fn planner_memories(home: &Path, cwd: &Path) -> Vec<crate::store::MemoryRow> {
+    let Some(cwd) = cwd.to_str() else {
+        return Vec::new();
+    };
+    let key = crate::memory::project_key(cwd);
+    BatonStore::open_read_only(&home.join("baton.sqlite"))
+        .ok()
+        .and_then(|store| store.list_memories(&key).ok())
+        .unwrap_or_default()
+}
+
 pub fn coordinator_role_for(goal: &str, plan_path: Option<&Path>) -> RoleId {
     if plan_path.is_none() && is_conversational_greeting(goal) {
         RoleId::Orchestrator
@@ -2108,6 +2122,7 @@ fn run_planner(
         default_worker,
         conversation_context,
     );
+    let base_prompt = crate::memory::expand_memories(&planner_memories(home, cwd), &base_prompt);
     let fallback = planner_failure_plan(goal, available, roles, home);
     let mut last_error: Option<anyhow::Error> = None;
     for attempt in 0..2 {
@@ -7284,6 +7299,58 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             prompts[1]
         );
         assert!(prompts[1].contains("first answer"), "{}", prompts[1]);
+    }
+
+    #[test]
+    fn the_planner_prompt_expands_governed_memories() {
+        struct ClearOnDrop;
+        impl Drop for ClearOnDrop {
+            fn drop(&mut self) {
+                clear_planner_override();
+            }
+        }
+        let _clear = ClearOnDrop;
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = prompts.clone();
+        set_planner_override(std::sync::Arc::new(move |prompt: &str| {
+            captured.lock().unwrap().push(prompt.to_string());
+            Ok(r#"{"reply":"ok"}"#.to_string())
+        }));
+        let home = tempfile::tempdir().unwrap();
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let store = BatonStore::open(&home.path().join("baton.sqlite")).unwrap();
+        store
+            .add_memory(
+                "project",
+                &crate::memory::project_key(&repo.to_string_lossy()),
+                "prefer small PRs",
+            )
+            .unwrap();
+        drop(store);
+        std::fs::create_dir_all(home.path().join("roles")).unwrap();
+        std::fs::write(
+            home.path().join("roles").join("planner.md"),
+            "planner $memories GOAL CWD MAX PROVIDERS IMPLEMENTOR_PROVIDER",
+        )
+        .unwrap();
+        let plan = plan_with_context(
+            "do it",
+            &repo,
+            home.path(),
+            ProviderId::Codex,
+            "model",
+            4,
+            None,
+            PermissionMode::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.reply.as_deref(), Some("ok"));
+        let prompts = prompts.lock().unwrap();
+        assert!(prompts[0].contains("prefer small PRs"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("$memories"), "{}", prompts[0]);
     }
 
     #[test]

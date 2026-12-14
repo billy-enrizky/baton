@@ -6294,3 +6294,20 @@ passed, and the installed `key_guard_probe.py` passed 2 of 2 at
 The live store was still on user_version 23 behind a running TUI, so the
 migration was proved again on a consistent snapshot: `baton threads --json`
 exited 0 with 34 threads and the copy reported user_version 24.
+
+## 2026-12-14 AltGr input release
+
+PR 1619 merged with every gate green on its first run: Check 1 minute 12
+seconds, lib shards 14 to 70 seconds, integration 22 to 43 seconds. The
+release PR then hit the known Check runner termination (exit 143 with no gate
+output) once; closing and reopening produced a run with Check at 1 minute 7
+seconds.
+
+Release v0.4.302 ran in 49272137020 and finished in 8 minutes 43 seconds.
+The tap is 20eca6e, and both install paths report
+`baton 0.4.302 (89c639d8eb1b24acee6413fb843f4439c3f37d3f)` with binary
+SHA-256 `3ce425cc3da65fb29a3efaeccb1eb5e3d7b74a08db3b21ddd69f0c6d12731c46`.
+Archive SHA-256: `aeba8b1c` (arm mac), `125c5a82` (intel mac), `2ba3d687`
+(arm linux), `bda3333b` (intel linux), `01c55150` (Windows). `brew test`
+passed, and the installed `altgr_probe.py` passed 2 of 2 at
+`altgr-1797247040` with provenance true.

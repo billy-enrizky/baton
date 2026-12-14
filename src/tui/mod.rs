@@ -1232,7 +1232,6 @@ struct InputRow {
     screen_x_start: u16,
     char_start: usize,
     line_len: usize,
-    scroll: usize,
 }
 
 /// The transcript's current rendered window, used to map mouse rows back to
@@ -39957,7 +39956,6 @@ fn draw_composer(
             screen_x_start: area.x + 1,
             char_start: row.char_start,
             line_len: row.len,
-            scroll: 0,
         });
     }
     if let Some(first) = layout.first() {
@@ -41726,7 +41724,7 @@ mod tests {
         (0..buffer.area.height)
             .map(|y| {
                 (0..buffer.area.width)
-                    .map(|x| buffer.get(x, y).symbol().to_string())
+                    .map(|x| buffer[(x, y)].symbol().to_string())
                     .collect::<String>()
             })
             .collect()
@@ -45272,7 +45270,7 @@ mod tests {
             .position(|line| line.split_whitespace().any(|token| token == selected))
             .expect("selected row rendered");
         let styled = (0..buffer.area.width).any(|x| {
-            let cell = buffer.get(x, row as u16);
+            let cell = &buffer[(x, row as u16)];
             cell.fg == COLORS.accent && cell.modifier.contains(Modifier::BOLD)
         });
         assert!(styled, "selected row must be highlighted");
@@ -47291,7 +47289,7 @@ mod tests {
         );
 
         let buffer = render_state(&state, 100, 30);
-        let highlighted = (0..100).any(|x| buffer.get(x, area.y).bg == COLORS.selection_bg);
+        let highlighted = (0..100).any(|x| buffer[(x, area.y)].bg == COLORS.selection_bg);
         assert!(
             highlighted,
             "selected transcript row must carry the selection background"
@@ -48074,14 +48072,14 @@ mod tests {
         let (origin_x, origin_y) = state.input_origin.get();
         assert!(origin_y > 0, "input origin must be recorded during draw");
         let selected_cells_orange = (origin_x..origin_x + 5)
-            .filter(|&x| buffer.get(x, origin_y).bg == COLORS.accent)
+            .filter(|&x| buffer[(x, origin_y)].bg == COLORS.accent)
             .count();
         assert_eq!(
             selected_cells_orange, 5,
             "selected 'hello' must carry the orange background"
         );
         assert_ne!(
-            buffer.get(origin_x + 6, origin_y).bg,
+            buffer[(origin_x + 6, origin_y)].bg,
             COLORS.accent,
             "unselected text must not be highlighted"
         );

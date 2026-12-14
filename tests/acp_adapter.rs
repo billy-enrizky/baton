@@ -3735,6 +3735,36 @@ async fn a_whole_reply_limit_notice_fails_a_non_antigravity_harness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_configured_agent_limit_does_not_cool_a_builtin_profile() {
+    let key = baton::types::ProviderKey::parse("my-agent").expect("a valid agent key");
+    let mut adapter = AcpAdapter::configured(
+        key,
+        notice_spawner("429 rate limit exceeded; retry after 2"),
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        adapter.start_turn(notice_turn_input(), None, sender),
+    )
+    .await
+    .expect("the notice ends the turn");
+    assert!(result.is_err(), "the limit notice fails the turn");
+    let events: Vec<TurnEvent> = receiver.try_iter().collect();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::TurnFailed { .. })),
+        "the notice fails the turn: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, TurnEvent::RateLimits { .. })),
+        "a configured agent must not cool a built-in profile: {events:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_network_notice_is_not_a_failure_for_another_acp_harness() {
     let mut adapter = AcpAdapter::new(ProviderId::Grok, notice_spawner(NETWORK_NOTICE));
     let (sender, receiver) = std::sync::mpsc::channel();

@@ -1113,25 +1113,25 @@ fn acp_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
         return None;
     }
     if let Some(ms) = number_after(&lower, "retry-after-ms=") {
-        return acp_cap_reset(now + ((ms / 1000.0).ceil() as i64).max(1), now);
+        return acp_reset_after(now, (ms / 1000.0).ceil() as i64);
     }
     for marker in ["resets at ", "reset at "] {
         if let Some(index) = lower.find(marker) {
             let token: String = text[index + marker.len()..]
                 .chars()
                 .take_while(|character| {
-                    !character.is_whitespace() && !matches!(*character, ')' | '(' | ';' | '.')
+                    !character.is_whitespace() && !matches!(*character, ')' | '(' | ';')
                 })
                 .collect();
-            let token = token.trim_end_matches(',');
+            let token = token.trim_end_matches([',', '.', ')', ';']);
             if let Ok(instant) = chrono::DateTime::parse_from_rfc3339(token) {
-                return acp_cap_reset(instant.timestamp().max(now + 1), now);
+                return acp_reset_at(instant.timestamp(), now);
             }
         }
     }
     for marker in ["retry after ", "retry-after: ", "retry after: "] {
         if let Some(seconds) = duration_after(&lower, marker, true) {
-            return acp_cap_reset(now + seconds.max(1), now);
+            return acp_reset_after(now, seconds);
         }
     }
     for marker in [
@@ -1142,13 +1142,21 @@ fn acp_usage_limit_reset(text: &str, now: i64) -> Option<i64> {
         "try again in ",
     ] {
         if let Some(seconds) = duration_after(&lower, marker, false) {
-            return acp_cap_reset(now + seconds.max(1), now);
+            return acp_reset_after(now, seconds);
         }
     }
     None
 }
 
-fn acp_cap_reset(reset: i64, now: i64) -> Option<i64> {
+fn acp_reset_after(now: i64, seconds: i64) -> Option<i64> {
+    if seconds <= 0 || seconds > ACP_MAX_RESET_WAIT_SECS {
+        return None;
+    }
+    now.checked_add(seconds)
+}
+
+fn acp_reset_at(at: i64, now: i64) -> Option<i64> {
+    let reset = at.max(now.saturating_add(1));
     (reset - now <= ACP_MAX_RESET_WAIT_SECS).then_some(reset)
 }
 
@@ -1190,7 +1198,13 @@ fn duration_after(text: &str, marker: &str, default_seconds: bool) -> Option<i64
                 parts += 1;
             }
             None => {
-                if parts == 0 && default_seconds {
+                if parts == 0
+                    && default_seconds
+                    && after
+                        .chars()
+                        .next()
+                        .is_none_or(|character| !character.is_ascii_alphabetic())
+                {
                     total += value;
                     parts += 1;
                 }
@@ -1243,7 +1257,10 @@ fn unit_seconds(text: &str) -> Option<(f64, usize)> {
     None
 }
 
-fn emit_usage_limit_snapshot(emit: &TurnEventSender, provider: ProviderId, text: &str) {
+fn emit_usage_limit_snapshot(emit: &TurnEventSender, provider: Option<ProviderId>, text: &str) {
+    let Some(provider) = provider else {
+        return;
+    };
     let now = chrono::Utc::now();
     let Some(reset) = acp_usage_limit_reset(text, now.timestamp()) else {
         return;
@@ -1282,11 +1299,16 @@ fn acp_reply_limit_notice(text: &str) -> Option<&str> {
     let lower = notice.to_ascii_lowercase();
     let leads = [
         "429",
-        "quota",
-        "usage limit",
-        "rate limit",
+        "quota exceeded",
+        "quota reached",
+        "quota has been exhausted",
+        "usage limit reached",
+        "usage limit exceeded",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
         "resource_exhausted",
         "too many requests",
+        "you have hit your",
     ];
     if !leads.iter().any(|lead| lower.starts_with(lead)) {
         return None;
@@ -2654,7 +2676,7 @@ impl BatonAdapter for AcpAdapter {
                             .await;
                         }
                         let error = anyhow::anyhow!(notice.to_string());
-                        emit_usage_limit_snapshot(&emit, ProviderId::Antigravity, notice);
+                        emit_usage_limit_snapshot(&emit, Some(ProviderId::Antigravity), notice);
                         let _ = emit.send(TurnEvent::TurnFailed {
                             error: error.to_string(),
                         });
@@ -2662,8 +2684,7 @@ impl BatonAdapter for AcpAdapter {
                     }
                 }
                 if let Some(notice) = acp_reply_limit_notice(&final_text) {
-                    let provider = self.builtin.unwrap_or(ProviderId::Claude);
-                    emit_usage_limit_snapshot(&emit, provider, notice);
+                    emit_usage_limit_snapshot(&emit, self.builtin, notice);
                     let error = anyhow::anyhow!(notice.to_string());
                     let _ = emit.send(TurnEvent::TurnFailed {
                         error: error.to_string(),
@@ -2680,7 +2701,7 @@ impl BatonAdapter for AcpAdapter {
             }
             Err(error) => {
                 let text = error.to_string();
-                emit_usage_limit_snapshot(&emit, self.builtin.unwrap_or(ProviderId::Claude), &text);
+                emit_usage_limit_snapshot(&emit, self.builtin, &text);
                 let _ = emit.send(TurnEvent::TurnFailed { error: text });
                 Err(error)
             }
@@ -3956,6 +3977,24 @@ mod tests {
             None,
             "a reset beyond the horizon does not schedule a wake"
         );
+        assert_eq!(
+            acp_usage_limit_reset("429 retry after 999999999999999999999 seconds", now),
+            None,
+            "an oversized wait must not overflow"
+        );
+        assert_eq!(
+            acp_usage_limit_reset("429 retry after 1 month", now),
+            None,
+            "an unknown unit is not bare seconds"
+        );
+        let fractional = chrono::DateTime::parse_from_rfc3339("2027-01-20T00:00:00.123Z")
+            .unwrap()
+            .timestamp();
+        assert_eq!(
+            acp_usage_limit_reset("quota exceeded; resets at 2027-01-20T00:00:00.123Z", now),
+            Some(fractional),
+            "fractional seconds keep their timezone"
+        );
     }
 
     #[test]
@@ -3972,6 +4011,13 @@ mod tests {
         assert_eq!(
             acp_reply_limit_notice("A 429 is one status. Retry after 2 if it names one."),
             None
+        );
+        assert_eq!(
+            acp_reply_limit_notice(
+                "Rate limits return HTTP 429; retry after 2 seconds when instructed."
+            ),
+            None,
+            "an explanatory answer is not a failure notice"
         );
         assert_eq!(
             acp_reply_limit_notice(&format!(

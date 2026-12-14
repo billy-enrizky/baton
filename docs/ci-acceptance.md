@@ -6329,3 +6329,19 @@ Archive SHA-256: `bea1eaef` (arm mac), `4636cde9` (intel mac), `3add8e1b`
 (arm linux), `ab3e9737` (intel linux), `03b367bc` (Windows). `brew test`
 passed, and the installed `codex_usage_probe.py` passed 4 of 4 at
 `codex-usage-1797251455`.
+
+## 2026-12-14 AltGr text field release
+
+PR 1625 merged with every gate green on its first run: Check pass, lib and
+integration shards pass. Formatting the twelve replaced character arms added
+temporary debt; rustfmt's preferred split forms brought the count back to 487,
+and clippy stayed at 52.
+
+Release v0.4.304 ran in 49290223363 and finished in 7 minutes 50 seconds.
+The tap is 70efb7b, and both install paths report
+`baton 0.4.304 (dbc9cb85ba1732ed3318d9f510c14a92024bf810)` with binary
+SHA-256 `4beb8ea1eaf194ad259575d6c3a3fb9f683fd8c95ed0f542a0a62a73b1070b10`.
+Archive SHA-256: `721a2fec` (arm mac), `5d58297f` (intel mac), `4249b581`
+(arm linux), `19aaa3c9` (intel linux), `b650fa2f` (Windows). `brew test`
+passed, and the installed `altgr_overlay_probe.py` passed 2 of 2 at
+`altgr-overlay-1797253167` with provenance true.

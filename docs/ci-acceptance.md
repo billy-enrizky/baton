@@ -6253,3 +6253,24 @@ seconds: x86_64 macOS 7 minutes 27 seconds, Windows 7 minutes 38 seconds, and
 macOS arm64 7 minutes 26 seconds. The cross job now behaves like the other
 macOS and Windows jobs under runner variance. The temporary experiment branch
 is deleted; `macos-15-intel` remains the rollback.
+
+## 2026-12-14 Profile cooldown release
+
+PR 1613 added per-profile cooldowns after a reached usage window and merged
+with every gate green. The first Check job died three times to a runner
+termination (exit 143 with no gate output), and the other jobs stayed green;
+a fresh pull-request run completed Check in 1 minute 21 seconds.
+
+Release v0.4.300 ran in 49258613368 and finished in 7 minutes 59 seconds.
+The tap is 5262691, and both the curl install and Homebrew report
+`baton 0.4.300 (c6c02ed0f4a84247f57c2a23c8d49c604064e418)` with binary SHA-256
+`e15221a8a7f5df3e9c77fde67cf25d931908731fa893017568e181cc4f526324`.
+Archive SHA-256: `b2b6cdba` (arm mac), `4bd26f26` (intel mac), `9d9f9dce`
+(arm linux), `69527976` (intel linux), `8c9e0134` (Windows). `brew test`
+passed, and the installed `profile_cooldown_probe.py` passed 4 of 4 at
+`profile-cooldown-1797242449` with provenance true.
+
+The live store was held by a running TUI, so the migration was proved on a
+consistent `.backup` snapshot of the real database. The snapshot started at
+user_version 23, `baton threads --json` exited 0 with 34 threads, the copy
+reported user_version 24, and the `profile_cooldowns` table existed afterward.

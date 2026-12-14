@@ -69878,7 +69878,10 @@ exit 1
         state.thread.current_provider = ProviderId::Codex;
         state.thread.provider_key = ProviderId::Codex.into();
         state.input = "/effort ".to_string();
-        assert_eq!(suggestions_for(&state).len(), 6);
+        assert_eq!(
+            suggestions_for(&state).len(),
+            effort_values(&state.thread.provider_key).len()
+        );
         assert!(composer_hint(&state).unwrap().contains("tab completes"));
     }
 

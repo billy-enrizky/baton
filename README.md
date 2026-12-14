@@ -378,7 +378,7 @@ Pressing Enter shows the sent row and `Thinking` immediately, before the harness
 
 ### 6.3 Pickers and previews
 
-An approval request shows the provider's own choices. Up and Down select a row, Enter sends it, and y, a, and n keep the standard allow once, allow for session, and deny shortcuts. A request from a child thread names that thread in the header.
+An approval request shows the provider's own choices. Up and Down select a row, Enter sends it, and y, a, and n keep the standard allow once, allow for session, and deny shortcuts. A request from a child thread names that thread in the header. When an ACP request carries only a tool call id, the card names the tool and shows its command or path from the call the agent announced earlier, so it never reads as a bare permission prompt.
 
 Some providers also ask a question before continuing. The same overlay lists the choices, walks multiple questions in order, and allows a custom answer when the provider permits one. A secret answer is masked on screen.
 

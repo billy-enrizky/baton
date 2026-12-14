@@ -14,13 +14,54 @@ pub struct HarnessProviderConfig {
     pub model_provider: Option<String>,
 }
 
-fn read_json_if_exists(path: &Path) -> Option<Value> {
-    if !path.is_file() {
-        return None;
+const SETTINGS_MAX_BYTES: u64 = 1024 * 1024;
+
+enum JsonLayer {
+    Missing,
+    Unsafe,
+    Invalid,
+    Value(Value),
+}
+
+#[cfg(unix)]
+fn settings_owner_allowed(uid: u32, effective_uid: u32, allow_root: bool) -> bool {
+    uid == effective_uid || (allow_root && uid == 0)
+}
+
+fn read_json_layer(path: &Path, allow_root: bool) -> JsonLayer {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return JsonLayer::Missing;
+    };
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > SETTINGS_MAX_BYTES
+    {
+        return JsonLayer::Unsafe;
     }
-    crate::text_input::read(path)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let effective_uid = unsafe { libc::geteuid() };
+        if !settings_owner_allowed(metadata.uid(), effective_uid, allow_root) {
+            return JsonLayer::Unsafe;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = allow_root;
+    match crate::text_input::read(path)
         .ok()
         .and_then(|contents| serde_json::from_str(&contents).ok())
+    {
+        Some(value) => JsonLayer::Value(value),
+        None => JsonLayer::Invalid,
+    }
+}
+
+fn read_json_if_exists(path: &Path) -> Option<Value> {
+    match read_json_layer(path, false) {
+        JsonLayer::Value(value) => Some(value),
+        JsonLayer::Missing | JsonLayer::Unsafe | JsonLayer::Invalid => None,
+    }
 }
 
 fn read_toml_if_exists(path: &Path) -> Option<toml::Value> {
@@ -163,8 +204,12 @@ fn claude_bypass_disabled_with(
 ) -> bool {
     let mut layers = claude_settings_layers(global_dir, project_root);
     if let Some(path) = managed_path {
-        if let Some(value) = read_json_if_exists(path) {
-            layers.push(value);
+        match read_json_layer(path, true) {
+            JsonLayer::Value(value) => layers.push(value),
+            JsonLayer::Missing => {}
+            // An administrator policy that cannot be read safely must not
+            // quietly allow a mode the file could have disabled.
+            JsonLayer::Unsafe | JsonLayer::Invalid => return true,
         }
     }
     layers.iter().any(|layer| {
@@ -663,6 +708,66 @@ mod tests {
             None,
             Some(&managed.path().join("missing.json"))
         ));
+    }
+
+    #[test]
+    fn a_malformed_managed_settings_file_disables_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let path = managed.path().join("managed-settings.json");
+        std::fs::write(&path, "{not json").unwrap();
+
+        assert!(claude_bypass_disabled_with(
+            global.path(),
+            None,
+            Some(&path)
+        ));
+    }
+
+    #[test]
+    fn an_oversized_managed_settings_file_disables_bypass() {
+        let global = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let path = managed.path().join("managed-settings.json");
+        std::fs::write(&path, vec![b' '; SETTINGS_MAX_BYTES as usize + 1]).unwrap();
+
+        assert!(claude_bypass_disabled_with(
+            global.path(),
+            None,
+            Some(&path)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_managed_settings_file_disables_bypass() {
+        use std::os::unix::fs::symlink;
+
+        let global = tempfile::tempdir().unwrap();
+        let managed = tempfile::tempdir().unwrap();
+        let real = managed.path().join("real.json");
+        std::fs::write(
+            &real,
+            r#"{"permissions":{"disableBypassPermissionsMode":"allow"}}"#,
+        )
+        .unwrap();
+        let path = managed.path().join("managed-settings.json");
+        symlink(&real, &path).unwrap();
+
+        assert!(claude_bypass_disabled_with(
+            global.path(),
+            None,
+            Some(&path)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn settings_owner_allowed_accepts_the_user_and_root_for_managed_files() {
+        assert!(settings_owner_allowed(502, 502, false));
+        assert!(!settings_owner_allowed(0, 502, false));
+        assert!(settings_owner_allowed(0, 502, true));
+        assert!(!settings_owner_allowed(501, 502, true));
     }
 
     #[test]

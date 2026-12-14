@@ -25,6 +25,7 @@ Docs: https://baton.openbrowser.me/docs
 - Review each worker's commit before it can be merged.
 - Rewind a turn, restore a checkpoint, retry failed work, and inspect usage.
 - See live background commands and an `Input` marker when a harness waits for you.
+- Keep the machine awake while a turn runs, so a long turn is not suspended by idle sleep.
 - Commit, push, open, review, and merge pull requests from the terminal.
 - Read project files, search contents, and attach file mentions with `@`.
 - Use Claude and Codex memory and skill files, sync MCP servers across harnesses, and run role hooks.

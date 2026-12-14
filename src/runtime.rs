@@ -1765,6 +1765,9 @@ async fn execute_turn(
     engine_event_sender: &std::sync::mpsc::Sender<EngineEvent>,
     turn_event_sender: &ThreadTurnEventSender,
 ) -> Result<()> {
+    // A machine that sleeps mid-turn kills the work; hold the platform
+    // inhibitor for the whole attempt, including setup and cleanup.
+    let _keep_awake = crate::keep_awake::KeepAwake::acquire();
     let (key, cwd, thread_title, thread_model, reasoning_effort, project_root, thread_role) = {
         let store = store.lock().unwrap();
         let thread = store

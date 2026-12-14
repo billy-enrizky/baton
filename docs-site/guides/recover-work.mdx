@@ -89,6 +89,12 @@ The queue lists messages that were sent during a turn on a harness that cannot s
 | `/commands` | Every command this thread ran |
 | `/agents` | Subagent calls and their status |
 
+## Keep a long turn awake
+
+While a turn runs, Baton holds an OS idle-sleep inhibitor: `caffeinate -i` on macOS, and `systemd-inhibit --what=idle` on Linux when it is available. The guard starts with the turn and stops when the turn completes, fails, or is cancelled, so a laptop does not sleep through a long response and no inhibitor is left behind.
+
+`BATON_KEEP_AWAKE_COMMAND` names a different executable for the guard; an empty value disables it. Background work that outlives its turn is not covered yet, and Windows has no backend.
+
 ## Next
 
 <CardGroup cols={2}>

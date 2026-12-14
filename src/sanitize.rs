@@ -35,6 +35,76 @@ pub fn sanitize_terminal_text(input: &str) -> Cow<'_, str> {
     )
 }
 
+/// Removes complete CSI and OSC sequences before the control sanitizer runs.
+/// This keeps a provider warning readable instead of turning its escape
+/// introducer into a replacement character and leaving the parameters behind.
+pub fn strip_terminal_sequences(input: &str) -> Cow<'_, str> {
+    if !input.contains('\u{1b}') && !input.contains('\u{9b}') && !input.contains('\u{9d}') {
+        return Cow::Borrowed(input);
+    }
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\u{1b}' => match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\u{1b}' {
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            },
+            '\u{9b}' => {
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            '\u{9d}' => {
+                for next in chars.by_ref() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                }
+            }
+            _ => output.push(ch),
+        }
+    }
+    Cow::Owned(output)
+}
+
 /// Replaces terminal controls and line breaks so text stays in one table
 /// cell or one notice line.
 pub fn sanitize_single_line(input: &str) -> String {
@@ -76,6 +146,22 @@ mod tests {
         assert_eq!(
             sanitize_terminal_text("\u{1b}Pq#0\u{1b}\\"),
             "\u{fffd}Pq#0\u{fffd}\\"
+        );
+    }
+
+    #[test]
+    fn complete_terminal_sequences_are_removed() {
+        assert_eq!(
+            strip_terminal_sequences("\u{1b}[31m[catellect]\u{1b}[0m warning"),
+            "[catellect] warning"
+        );
+        assert_eq!(
+            strip_terminal_sequences("before\u{1b}]0;title\u{7}after"),
+            "beforeafter"
+        );
+        assert_eq!(
+            strip_terminal_sequences("before\u{9b}1mred\u{9b}0m"),
+            "beforered"
         );
     }
 

@@ -4,6 +4,31 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.285 loads file completions on the opening key
+
+Release `v0.4.285`, tag `3c72d023bf871bad3b0357ae4aaa5054566148a6`, run
+[49183547149](https://github.com/billy-enrizky/baton/actions/runs/49183547149)
+completed in 8 minutes 58 seconds and is immutable. It carries PR 1566.
+`handle_composer_key` now applies the key and then checks the new input for a
+file mention or path command, so `/file `, `/image `, and `/preview ` start the
+project index on the trailing space. A bare `@` is a valid mention with an
+empty query, so the ranked project file list opens immediately; `a@b` and a
+trailing `@` after a word stay literal.
+
+Archive SHA-256 values: aarch64 macOS
+`25456a79435699c1bd003d3213771a0f022ca212e05e6651b6e0041b00e2a76e`, x86_64
+macOS `79ac363bba989f364017c168525b699bfc80b1c090a4ed58b6c6d46a6880bad3`,
+aarch64 Linux `72eed9e90127fae3880a44de7b5c9ba3e195b04c31fc7ea99fb8cb62986590ce`,
+x86_64 Linux `48cc52f6046aac37a11a641f20cbb19f7e3459299f49124e906689a1a558832e`,
+x86_64 Windows
+`6caf76d2437613b1e9c03bfb7529cba8c36351332668e63e26f273ffbd04c4c1`.
+Installed binary SHA-256 is
+`1f7148ee8e1b5a4416a5b5153be023d91259b070a0d3e62d01349e8ecffd3024`. Curl and
+Homebrew both report 0.4.285 at `3c72d023` with the same digest, `brew test
+baton` passed, and the tap is at `7cec098`. The installed TUI showed
+`/file assets/logo.png` and `/file src/main.rs` after the trailing space, and a
+bare `@` showed the ranked `src/main.rs` row before any query character.
+
 ## 2026-12-13 v0.4.284 completes project paths for file commands
 
 Release `v0.4.284`, tag `7fa7c7b14697eacfee29e882a88104f68e4e098a`, run

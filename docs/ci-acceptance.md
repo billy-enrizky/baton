@@ -4,6 +4,35 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-13 v0.4.287 asks once before opening an external project import
+
+Release `v0.4.287`, tag `99bf331cf5f9385588f4a84c2aeefac0942e7801`, run
+[49192210485](https://github.com/billy-enrizky/baton/actions/runs/49192210485)
+completed in 7 minutes 49 seconds and is immutable. It carries PR 1575. A
+project `@path` import that resolves outside the project gets an `external`
+label prefix. Schema 23 adds `memory_import_approvals`, and the first Enter on
+the row opens an approval screen with `y` approve, `n` decline, or Esc cancel.
+An approved import opens; a declined project answers later Enters with a notice
+and does not ask again. The installed binary migrated the real store from
+schema 22 to 23, created the table, and `baton threads --json` exited 0 after a
+backup was made and then removed.
+
+Archive SHA-256 values: aarch64 macOS
+`f92b1290f81864b78ed9519e1be10eb8e4d340d5c144a74159156a16c62610f7`, x86_64
+macOS `7ec06a20b4a20bece8ea6dc601054aa0d628ace46b9f9b9ffd359fab59bb1d28`,
+aarch64 Linux `6ea22a5bf9b569acfa59430924dbb8983b7f67854010106bfc05ced775e4204b`,
+x86_64 Linux `43d0b20b268c72100f08f8b2be1b97468098b823c9bf86426c1f5f0a1c11c6c3`,
+x86_64 Windows
+`570f19da53bca87c9d745aa681301ad7a92afcbb7199f5d9474e2f560d3964c4`.
+Installed binary SHA-256 is
+`0173ba621e2414704e7fa9328cee505f91eaf3c3bc5ab1ca2ede235dcb08e9d7`. Curl and
+Homebrew both report 0.4.287 at `99bf331c` with the same digest, `brew test
+baton` passed, and the tap is at `71b5594`. The installed binary passed
+`memory_import_probe.py` at `verify-baton-1797212424-36354` and
+`memory_import_approval_probe.py` 8/8 at
+`memory-import-approval-1797212451`, which drives the real TUI through the
+external row, approval screen, decline, reopen, and no second question.
+
 ## 2026-12-13 v0.4.286 fails closed on an unsafe managed settings file
 
 Release `v0.4.286`, tag `bfd5bf2a16f8604e3f3b3d88e864fdec80e5c4f7`, run

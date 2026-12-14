@@ -24,16 +24,22 @@ def screen_lines(transcript: bytearray, width: int, height: int) -> list[str]:
     return [line.rstrip() for line in parsed.lines()]
 
 
-def select_external(master: int, transcript: bytearray, width: int, height: int) -> bool:
-    for _ in range(25):
+def select_row(
+    master: int, transcript: bytearray, width: int, height: int, needle: str
+) -> bool:
+    for _ in range(30):
         if any(
-            "outside.md" in line and "❯" in line
+            needle in line and "❯" in line
             for line in screen_lines(transcript, width, height)
         ):
             return True
         os.write(master, b"\x1b[B")
         pump(master, 0.25, transcript)
     return False
+
+
+def select_external(master: int, transcript: bytearray, width: int, height: int) -> bool:
+    return select_row(master, transcript, width, height, "outside.md")
 
 
 def main() -> int:
@@ -53,6 +59,9 @@ def main() -> int:
         path.mkdir(parents=True, exist_ok=True)
     (project / "CLAUDE.md").write_text("@../outside.md\n")
     (root / "outside.md").write_text("# Outside\n\nexternal fixture\n")
+    (claude / "CLAUDE.md").write_text("@rules/style.md\n")
+    (claude / "rules").mkdir()
+    (claude / "rules" / "style.md").write_text("# Style\n\nuser fixture\n")
     env = os.environ.copy()
     env.update(
         BATON_HOME=str(home),
@@ -60,7 +69,9 @@ def main() -> int:
         CODEX_HOME=str(codex),
         TERM="xterm-256color",
         NO_COLOR="1",
+        VISUAL="true",
     )
+    env.pop("EDITOR", None)
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(project)
@@ -101,6 +112,19 @@ def main() -> int:
         lines = screen_lines(transcript, args.width, args.height)
         checks["no second question"] = not any("External memory import" in line for line in lines)
         checks["declined remembered"] = any("declined" in line for line in lines)
+        os.write(master, b"\x1b")
+        pump(master, 0.5, transcript)
+        os.write(master, b"/memory\r")
+        pump(master, 2.0, transcript)
+        checks["user import selected"] = select_row(
+            master, transcript, args.width, args.height, "style.md"
+        )
+        os.write(master, b"\r")
+        pump(master, 1.0, transcript)
+        checks["user import no question"] = not any(
+            "External memory import" in line
+            for line in screen_lines(transcript, args.width, args.height)
+        )
     finally:
         try:
             os.write(master, b"\x03")

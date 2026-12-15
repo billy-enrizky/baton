@@ -97,6 +97,7 @@ def run(binary: str, timeout: float, max_ms: int, evidence: Path) -> dict:
         os.write(master, b"next\r")
         thinking_at = None
         handoff_at = None
+        feedback_kind = None
         deadline = sent + 7.0
         final = ""
         while time.monotonic() < deadline:
@@ -107,11 +108,30 @@ def run(binary: str, timeout: float, max_ms: int, evidence: Path) -> dict:
             now = time.monotonic()
             if thinking_at is None and "Thinking" in final:
                 thinking_at = now
+                feedback_kind = "thinking"
             if handoff_at is None and "handoff preview" in final:
                 handoff_at = now
+                feedback_kind = "handoff"
             if thinking_at is not None or handoff_at is not None:
                 break
             time.sleep(0.03)
+        payload_at = None
+        if handoff_at is not None:
+            # The preview frame paints first; the exact payload replaces the
+            # placeholder when the off-thread build finishes.
+            payload_deadline = sent + 15.0
+            while time.monotonic() < payload_deadline:
+                data = probe.read_available(master)
+                if data:
+                    transcript.extend(data)
+                final = rendered(transcript, 120, 34)
+                if (
+                    "preparing the handoff payload" not in final
+                    and "baton context handoff" in final
+                ):
+                    payload_at = time.monotonic()
+                    break
+                time.sleep(0.03)
         probe.pump(master, 0.2, transcript)
         final = rendered(transcript, 120, 34)
         (evidence / "screen.txt").write_text(final + "\n")
@@ -124,17 +144,23 @@ def run(binary: str, timeout: float, max_ms: int, evidence: Path) -> dict:
         exit_code = probe.reap(pid, 3)
         pid = None
 
+        feedback_at = thinking_at or handoff_at
         result = {
             "thread": thread,
             "exit_code": exit_code,
             "thinking_ms": round((thinking_at - sent) * 1000) if thinking_at else None,
             "handoff_ms": round((handoff_at - sent) * 1000) if handoff_at else None,
+            "payload_ms": round((payload_at - sent) * 1000) if payload_at else None,
+            "feedback_kind": feedback_kind,
             "budget_ms": max_ms,
             # The fake harness sleeps for 30 s, so a forced cleanup is
-            # expected. The measured transition is the assertion.
+            # expected. The measured transition is the assertion: the first
+            # frame must arrive inside the budget, whether it is a thinking
+            # state or the handoff preview.
             "passed": (
-                thinking_at is not None
-                and (thinking_at - sent) * 1000 <= max_ms
+                feedback_at is not None
+                and (feedback_at - sent) * 1000 <= max_ms
+                and (handoff_at is None or payload_at is not None)
             ),
         }
         if not result["passed"]:

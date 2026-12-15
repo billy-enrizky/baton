@@ -191,7 +191,16 @@ def main() -> int:
         final = Screen(args.width, args.height)
         final.feed(bytes(transcript).decode("utf-8", "replace"))
         screen_text = "\n".join(final.lines())
-        checks["pre not persisted yet"] = screen_text.count(PRE) == 0
+        final_pre = screen_text.find(PRE)
+        final_tool = screen_text.find(TOOL)
+        final_post = screen_text.find(POST)
+        checks["pre persisted above tool"] = (
+            final_pre >= 0 and final_tool >= 0 and final_pre < final_tool
+        )
+        checks["tool persisted above post"] = (
+            final_tool >= 0 and final_post >= 0 and final_tool < final_post
+        )
+        checks["pre persisted once"] = screen_text.count(PRE) == 1
         checks["post persisted once"] = screen_text.count(POST) == 1
     finally:
         try:

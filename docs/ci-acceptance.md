@@ -4,6 +4,45 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.315 configured-agent limit resume
+
+Release `v0.4.315`, tag `10579993f01c8e38986ffca71f19fff0faf1f102`, commit
+`25c582148d45de21173595fd35b9e26879401a72`, run
+[49482051702](https://github.com/billy-enrizky/baton/actions/runs/49482051702)
+completed in 8 minutes 46 seconds and is immutable.
+
+A rate-limit event now carries the stored provider key alongside its display
+provider. The TUI keeps a live window map keyed by that name. A configured ACP
+agent queues its own automatic retry and hydrates its pending resume after a
+restart, while only a built-in harness records a profile cooldown and persists
+to the built-in rate-limit table.
+
+The release pull request's cold all-targets Clippy build passed in 46 seconds
+with `-j 1`, after `-j 2` was still killed with exit 143. The full lint set,
+the `-D warnings` setting, and the debt ratchet are unchanged.
+
+Archive SHA-256 values: aarch64 macOS
+`3dd700b43fea860f0e200eef41454aa6eedbd467c71689b47b18c79918dbbce6`, x86_64
+macOS `c55204ec654efb9ba8d9510010815d69ecd744ce24261c0661daefc1524c0762`,
+aarch64 Linux `46a4682c144e9402c0cdc18bb80b81d5b94d68abb6f6cbf8e26514dea353e7bb`,
+x86_64 Linux `b46c9dc3c5f8c45b2a69c3a018680afc9d6ea4cba4537fbabae5c30d8a0af72b`,
+x86_64 Windows
+`b984764cb59ba220a7d658d9c0643078deaf512f987506d9eb34d815cf52600f`.
+Installed binary SHA-256 is
+`fe864222b175d05fef193a48f3fabecc56614381ebecc2e995240403d5e773de`. Curl and
+Homebrew both report 0.4.315 at `25c58214`, and `brew test baton` passed. The
+tap is at `5ce2433`.
+
+Proof is 2523 library tests, 47 ACP adapter tests, the configured-agent limit
+tests (`a_configured_agent_limit_names_its_own_key`,
+`a_configured_agent_limit_queues_its_own_resume`,
+`a_configured_agent_limit_stays_out_of_the_builtin_maps`,
+`a_restarted_tui_hydrates_a_configured_agent_resume`), the limit-resume
+state-machine gate with its four mutants, format debt 486, clippy debt 41, a
+warning-free `cargo check --all-targets`, the Windows target check, and the
+parity checker at 0 missing and 0 broken rows with the Orca limit row moved to
+Equivalent.
+
 ## 2026-12-15 v0.4.314 warning-free cleanup and guard notice
 
 Release `v0.4.314`, tag `0d5b6f9f1ed2d076b38b6a3f6e21c6822c9afdcb`, commit

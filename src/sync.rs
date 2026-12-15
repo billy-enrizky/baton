@@ -1424,7 +1424,7 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
 
 /// Project harness folders in priority order. A skill in an earlier folder
 /// wins a duplicate name, so Claude and Codex keep their established priority.
-const PROJECT_SKILL_FOLDERS: [(&str, &str); 18] = [
+const PROJECT_SKILL_FOLDERS: [(&str, &str); 19] = [
     (".claude", "claude"),
     (".codex", "codex"),
     (".opencode", "opencode"),
@@ -1443,6 +1443,7 @@ const PROJECT_SKILL_FOLDERS: [(&str, &str); 18] = [
     (".prime/agent", "prime"),
     (".dsh", "dsh"),
     (".qwen", "qwen"),
+    (".agents", "agents"),
 ];
 
 /// The project skill root for a harness that has one.

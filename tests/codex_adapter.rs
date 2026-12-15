@@ -1358,7 +1358,7 @@ async fn codex_adapter_resumes_sessions_and_maps_approvals() {
         tokio::spawn(fake_server_resume_with_approval(server_read, server_write));
         Ok(halves)
     });
-    let mut adapter = CodexAdapter::new(spawner);
+    let adapter = CodexAdapter::new(spawner);
     let (event_sender, event_receiver) = std::sync::mpsc::channel();
     let mut adapter_for_interrupt = adapter;
     let turn = tokio::spawn(async move {

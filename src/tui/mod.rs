@@ -3652,6 +3652,7 @@ fn resume_tui<W: std::io::Write>(
 /// anchor, a drag extends the range, and releasing over the transcript copies
 /// the selected lines. The transcript uses absolute rendered-line indices so
 /// scrolling does not shift an existing selection.
+#[cfg(test)]
 fn handle_mouse(state: &mut TuiState, mouse: crossterm::event::MouseEvent) {
     handle_mouse_with_store(state, None, mouse);
 }
@@ -48242,7 +48243,7 @@ mod tests {
         state.selection = Some((6, 11));
         let buffer = render_state(&state, 100, 30);
         let world_orange = (origin_x + 6..origin_x + 11)
-            .filter(|&x| buffer.get(x, origin_y).bg == COLORS.accent)
+            .filter(|&x| buffer[(x, origin_y)].bg == COLORS.accent)
             .count();
         assert_eq!(world_orange, 5, "a later range highlights only that range");
     }
@@ -48520,7 +48521,7 @@ mod tests {
 
         let buffer = render_state(&state, 100, 30);
         let orange = (origin_x..origin_x + 5)
-            .filter(|&x| buffer.get(x, origin_y).bg == COLORS.accent)
+            .filter(|&x| buffer[(x, origin_y)].bg == COLORS.accent)
             .count();
         assert_eq!(
             orange, 5,
@@ -48835,7 +48836,7 @@ mod tests {
             .position(|line| line.contains("let x = 1;"))
             .expect("code row");
         assert!(
-            (0..buffer.area.width).any(|x| buffer.get(x, code_row as u16).bg == COLORS.code_bg),
+            (0..buffer.area.width).any(|x| buffer[(x, code_row as u16)].bg == COLORS.code_bg),
             "code row carries a tinted background"
         );
     }
@@ -49497,15 +49498,15 @@ mod tests {
             .collect();
         assert!(!ok_line.is_empty());
         assert_eq!(
-            buffer.get(ok_line[0].0, ok_line[0].1).fg,
+            buffer[(ok_line[0].0, ok_line[0].1)].fg,
             COLORS.success,
             "succeeded tool renders green"
         );
         let fail_cell = (0..buffer.area.width)
-            .find(|&x| buffer.get(x, fail_row as u16).symbol() == "✗")
+            .find(|&x| buffer[(x, fail_row as u16)].symbol() == "✗")
             .expect("marker");
         assert_eq!(
-            buffer.get(fail_cell, fail_row as u16).fg,
+            buffer[(fail_cell, fail_row as u16)].fg,
             COLORS.error,
             "failed tool renders red"
         );
@@ -49559,28 +49560,28 @@ mod tests {
             "the diff block renders after the reply, in conversation order"
         );
         let added_cell = (0..buffer.area.width)
-            .find(|&x| buffer.get(x, added_row as u16).symbol() == "+")
+            .find(|&x| buffer[(x, added_row as u16)].symbol() == "+")
             .unwrap();
         let removed_cell = (0..buffer.area.width)
-            .find(|&x| buffer.get(x, removed_row as u16).symbol() == "-")
+            .find(|&x| buffer[(x, removed_row as u16)].symbol() == "-")
             .unwrap();
         assert_eq!(
-            buffer.get(added_cell, added_row as u16).fg,
+            buffer[(added_cell, added_row as u16)].fg,
             COLORS.success,
             "added lines render green"
         );
         assert_eq!(
-            buffer.get(removed_cell, removed_row as u16).fg,
+            buffer[(removed_cell, removed_row as u16)].fg,
             COLORS.error,
             "removed lines render red"
         );
         assert_eq!(
-            buffer.get(0, added_row as u16).bg,
+            buffer[(0, added_row as u16)].bg,
             COLORS.diff_add_bg,
             "added rows carry the tinted background"
         );
         assert_eq!(
-            buffer.get(0, removed_row as u16).bg,
+            buffer[(0, removed_row as u16)].bg,
             COLORS.diff_del_bg,
             "removed rows carry the tinted background"
         );

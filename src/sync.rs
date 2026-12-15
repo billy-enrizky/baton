@@ -1305,12 +1305,13 @@ pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {
         "prime" => home.join(".prime").join("agent").join("skills"),
         "hermes" => crate::paths::hermes_home().join("skills"),
         "dsh" => crate::paths::dsh_home().join("skills"),
+        "qwen" => crate::paths::qwen_code_skills_dir(),
         _ => return None,
     })
 }
 
 pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
-    const SOURCES: [&str; 21] = [
+    const SOURCES: [&str; 22] = [
         "opencode",
         "muse",
         "cursor",
@@ -1332,6 +1333,7 @@ pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
         "prime",
         "hermes",
         "dsh",
+        "qwen",
     ];
     SOURCES
         .into_iter()
@@ -1422,7 +1424,7 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
 
 /// Project harness folders in priority order. A skill in an earlier folder
 /// wins a duplicate name, so Claude and Codex keep their established priority.
-const PROJECT_SKILL_FOLDERS: [(&str, &str); 17] = [
+const PROJECT_SKILL_FOLDERS: [(&str, &str); 18] = [
     (".claude", "claude"),
     (".codex", "codex"),
     (".opencode", "opencode"),
@@ -1440,6 +1442,7 @@ const PROJECT_SKILL_FOLDERS: [(&str, &str); 17] = [
     (".omp", "omp"),
     (".prime/agent", "prime"),
     (".dsh", "dsh"),
+    (".qwen", "qwen"),
 ];
 
 pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
@@ -2480,6 +2483,11 @@ mod tests {
             read_only_skill_root("dsh"),
             Some(crate::paths::dsh_home().join("skills"))
         );
+        assert_eq!(
+            read_only_skill_root("qwen"),
+            Some(crate::paths::qwen_code_skills_dir()),
+            "the Qwen root follows its own overrides"
+        );
         let sources: Vec<&str> = read_only_skill_roots()
             .into_iter()
             .map(|(_, source)| source)
@@ -2496,6 +2504,7 @@ mod tests {
             "prime",
             "hermes",
             "dsh",
+            "qwen",
         ] {
             assert!(sources.contains(&source), "{source} missing from the scan");
         }

@@ -4,6 +4,35 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.318 Antigravity profile skills
+
+Release `v0.4.318`, tag `4c45d771f544fcb4634d589c5877edfc3583588b`, commit
+`12290cc15ac450c9ec4de5baa292d8a6280ef651`, run
+[49495131813](https://github.com/billy-enrizky/baton/actions/runs/49495131813)
+completed in 9 minutes 37 seconds and is immutable.
+
+`/skills` now scans the active Antigravity profile's `config/skills` and
+`antigravity-cli/skills` folders as read-only `antigravity-profile` sources.
+The TUI passes its own Baton home, so a custom `BATON_HOME` is honored, and
+install and update stay refused because the profile has no install destination.
+
+Archive SHA-256 values: aarch64 macOS
+`be608b6f915e8abb26f75f23de1f08a607942af76c85e78db7cbb9f994e256fd`, x86_64
+macOS `8a46ebffa323c0273509e101eccf19b6b5168b74ed5fdaa76427050a0fae9b19`,
+aarch64 Linux `2b9483b7260b6ab58f17f9bbdb0685453f3f12f149cf1934307cfccae8cac3aa`,
+x86_64 Linux `695ad2ee4aa1ebb96aeae5b51bbb64834b4911c13e98881d35bd11ad604cddf1`,
+x86_64 Windows
+`10040954c6cca535425a254502fc8702558ae2e397d3ddcb6eef7396e276d378`.
+Installed binary SHA-256 is
+`80d8f538e7146567b11145e341b29286a4d4912e609bb15860cc1b03554da9eb`. Curl and
+Homebrew both report 0.4.318 at `12290cc1`, and `brew test baton` passed. The
+tap is at `1658d10`.
+
+Proof is 2526 library tests, including
+`the_antigravity_profile_skills_join_the_scan`, format debt 487, clippy debt
+41, the Windows target check, and the parity checker at 0 missing and 0 broken
+rows. The Antigravity profile skills row is Equivalent.
+
 ## 2026-12-15 v0.4.317 inherited Claude task result
 
 Release `v0.4.317`, tag `064be4274567c645ad12834c2ea6abc82c5021a1`, commit

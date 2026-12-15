@@ -4,6 +4,47 @@ Status of record: 2026-12-15. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.328 release
+
+v0.4.328 is released at `867ae133`, tag `v0.4.328`, release run
+[49610671987](https://github.com/billy-enrizky/baton/actions/runs/49610671987)
+in 7m28, immutable, every target green. The tap is `21f85f1`; curl and brew both
+report `baton 0.4.328 (867ae133)` with binary SHA-256
+`c74bd3bc76020244c1b6b355c6ea9b18dcf914312fb9243a802dd5f422d2486c`, and
+`brew test` passed. Asset SHA-256: `050c84af` (arm mac), `11d41c2c` (intel
+mac), `42d11326` (arm linux), `92d86a6b` (intel linux), `0e32e0a0` (Windows).
+
+The release carries the skills destination work and the Windows keep-awake
+backend:
+
+- Qwen Code skill discovery through `~/.qwen/skills`, project `.qwen/skills`,
+  and the three Qwen overrides with unsafe ancestors refused.
+- `i` and `u` in `/skills` open a destination picker covering every harness
+  project folder plus the shared `.agents/skills` root.
+- A registry skill uses the same destination picker for install and update,
+  and the registry installer accepts every mapped harness.
+- The Windows keep-awake guard sets
+  `ES_CONTINUOUS | ES_SYSTEM_REQUIRED` on a dedicated thread and clears it on
+  stop.
+- The shell process-group timeout fixture gets a two-second setup window.
+
+Proof at the release: 2554 library tests, 17 skills picker tests,
+`cargo check --all-targets`, format debt 487, clippy debt 41, the Windows
+cross-target check with no keep-awake warnings, the parity checker at 0 missing
+and 0 broken rows, and the Codex connection and warm runtime state-machine
+gates. The installed 0.4.328 binary passed
+`skills_install_probe.py` 6/6 at
+`skills-install-installed-0.4.328-1797358540-90203`,
+`skills_sources_probe.py` 12/12 at
+`skills-sources-1797358590-90230`, and `keep_awake_probe.py` 5/5 at
+`keep-awake-1797358531-90264`.
+
+CI measurement for the release: the release PR run 49610156179 passed with
+Changes 7 seconds, Selection guard 18, Check 31, Build 52, library shards 63,
+54, 74, and 75, integration 66 and 82, and Verify 6. The one-minute Test median
+remains at the documented setup-plus-compile floor; the focused-shard change
+from PR 1710 is unchanged by this release.
+
 ## 2026-12-15 v0.4.327 release
 
 v0.4.327 is released at `cd510d52`, tag `v0.4.327`, release run

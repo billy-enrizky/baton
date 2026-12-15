@@ -13,42 +13,70 @@ pub fn prepare(profile_dir: &Path) -> Result<()> {
     prepare_at(profile_dir, &user_home, cfg!(unix))
 }
 
+/// Links the user's global instruction and configuration files into Baton's
+/// isolated profile when the profile does not own one. A nonempty
+/// profile-owned file is never replaced. Copy is used on platforms without
+/// file symlinks or when a symlink cannot be created.
 fn prepare_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) -> Result<()> {
-    prepare_mcp_at(profile_dir, user_home, prefer_symlink)?;
-    prepare_rules_at(profile_dir, user_home, prefer_symlink)
+    prepare_files_at(profile_dir, user_home, prefer_symlink)?;
+    prepare_dirs_at(profile_dir, user_home, prefer_symlink)
 }
 
-fn prepare_mcp_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) -> Result<()> {
-    let user = user_home.join(".gemini").join("config").join("mcp_config.json");
-    let profile = profile_dir.join("config").join("mcp_config.json");
+fn prepare_files_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) -> Result<()> {
+    for (relative, label) in [
+        (&["AGENTS.md"][..], "AGENTS instructions"),
+        (&["GEMINI.md"][..], "GEMINI instructions"),
+        (&["config", "skills.json"][..], "skills config"),
+        (&["config", "mcp_config.json"][..], "MCP config"),
+    ] {
+        prepare_file_at(profile_dir, user_home, relative, label, prefer_symlink)?;
+    }
+    Ok(())
+}
+
+fn prepare_file_at(
+    profile_dir: &Path,
+    user_home: &Path,
+    relative: &[&str],
+    label: &str,
+    prefer_symlink: bool,
+) -> Result<()> {
+    let user = relative
+        .iter()
+        .fold(user_home.join(".gemini"), |path, part| path.join(part));
+    let profile = relative
+        .iter()
+        .fold(profile_dir.to_path_buf(), |path, part| path.join(part));
     let user_meta = match fs::metadata(&user) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             remove_stale_link(&profile, &user)?;
             return Ok(());
         }
-        Err(error) => return Err(error).context("read Antigravity MCP configuration"),
+        Err(error) => return Err(error).context(format!("read Antigravity {label}")),
     };
     if !user_meta.is_file() {
         return Ok(());
     }
-
-    let config_dir = profile_dir.join("config");
-    fs::create_dir_all(&config_dir).context("create Antigravity profile config directory")?;
+    let parent = profile
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Antigravity {label} has no parent"))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create Antigravity {label} parent directory"))?;
     let profile_meta = match fs::symlink_metadata(&profile) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return install(&user, &profile, prefer_symlink)
+            return install(&user, &profile, prefer_symlink, label)
         }
-        Err(error) => return Err(error).context("read Antigravity profile MCP configuration"),
+        Err(error) => return Err(error).context(format!("read Antigravity profile {label}")),
     };
-
     if profile_meta.file_type().is_symlink() {
         if points_to(&profile, &user) {
             return Ok(());
         }
-        fs::remove_file(&profile).context("replace Antigravity profile MCP symlink")?;
-        return install(&user, &profile, prefer_symlink);
+        fs::remove_file(&profile)
+            .with_context(|| format!("replace Antigravity {label} symlink"))?;
+        return install(&user, &profile, prefer_symlink, label);
     }
     if !profile_meta.is_file() {
         return Ok(());
@@ -56,42 +84,69 @@ fn prepare_mcp_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) ->
     if profile_meta.len() > 0 {
         return Ok(());
     }
-    fs::remove_file(&profile).context("remove empty Antigravity MCP placeholder")?;
-    install(&user, &profile, prefer_symlink)
+    fs::remove_file(&profile)
+        .with_context(|| format!("remove empty Antigravity {label} placeholder"))?;
+    install(&user, &profile, prefer_symlink, label)
 }
 
-/// Links the user's global rules directory into the profile. The harness
-/// creates an empty folder of its own, so an empty placeholder is replaced; a
-/// nonempty profile-owned folder is never changed.
-fn prepare_rules_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) -> Result<()> {
-    let user = user_home.join(".gemini").join("config").join("rules");
-    let profile = profile_dir.join("config").join("rules");
+/// Links the user's global rules and skills directories into the profile.
+/// The harness creates empty folders of its own, so an empty placeholder is
+/// replaced; a nonempty profile-owned folder is never changed.
+fn prepare_dirs_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) -> Result<()> {
+    for (relative, label) in [
+        (["config", "rules"], "rules"),
+        (["config", "skills"], "skills"),
+        (["antigravity-cli", "skills"], "CLI skills"),
+    ] {
+        prepare_dir_at(profile_dir, user_home, relative, label, prefer_symlink)?;
+    }
+    Ok(())
+}
+
+fn prepare_dir_at(
+    profile_dir: &Path,
+    user_home: &Path,
+    relative: [&str; 2],
+    label: &str,
+    prefer_symlink: bool,
+) -> Result<()> {
+    let user = relative
+        .iter()
+        .fold(user_home.join(".gemini"), |path, part| path.join(part));
+    let profile = relative
+        .iter()
+        .fold(profile_dir.to_path_buf(), |path, part| path.join(part));
     let user_meta = match fs::metadata(&user) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             remove_stale_dir_link(&profile, &user)?;
             return Ok(());
         }
-        Err(error) => return Err(error).context("read Antigravity rules directory"),
+        Err(error) => return Err(error).context(format!("read Antigravity {label} directory")),
     };
     if !user_meta.is_dir() {
         return Ok(());
     }
-    let config_dir = profile_dir.join("config");
-    fs::create_dir_all(&config_dir).context("create Antigravity profile config directory")?;
+    let parent = profile
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Antigravity {label} directory has no parent"))?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create Antigravity {label} parent directory"))?;
     let profile_meta = match fs::symlink_metadata(&profile) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return install_dir(&user, &profile, prefer_symlink)
+            return install_dir(&user, &profile, prefer_symlink, label)
         }
-        Err(error) => return Err(error).context("read Antigravity profile rules directory"),
+        Err(error) => {
+            return Err(error).context(format!("read Antigravity profile {label} directory"))
+        }
     };
     if profile_meta.file_type().is_symlink() {
         if points_to(&profile, &user) {
             return Ok(());
         }
         remove_dir_link(&profile)?;
-        return install_dir(&user, &profile, prefer_symlink);
+        return install_dir(&user, &profile, prefer_symlink, label);
     }
     if !profile_meta.is_dir() {
         return Ok(());
@@ -102,8 +157,9 @@ fn prepare_rules_at(profile_dir: &Path, user_home: &Path, prefer_symlink: bool) 
     if populated {
         return Ok(());
     }
-    fs::remove_dir(&profile).context("remove empty Antigravity rules placeholder")?;
-    install_dir(&user, &profile, prefer_symlink)
+    fs::remove_dir(&profile)
+        .with_context(|| format!("remove empty Antigravity {label} placeholder"))?;
+    install_dir(&user, &profile, prefer_symlink, label)
 }
 
 fn remove_stale_dir_link(link: &Path, target: &Path) -> Result<()> {
@@ -118,22 +174,22 @@ fn remove_stale_dir_link(link: &Path, target: &Path) -> Result<()> {
 
 fn remove_dir_link(link: &Path) -> Result<()> {
     #[cfg(unix)]
-    fs::remove_file(link).context("replace Antigravity rules symlink")?;
+    fs::remove_file(link).context("replace Antigravity directory symlink")?;
     #[cfg(not(unix))]
-    fs::remove_dir(link).context("replace Antigravity rules link")?;
+    fs::remove_dir(link).context("replace Antigravity directory link")?;
     Ok(())
 }
 
-fn install_dir(user: &Path, profile: &Path, prefer_symlink: bool) -> Result<()> {
+fn install_dir(user: &Path, profile: &Path, prefer_symlink: bool, label: &str) -> Result<()> {
     if prefer_symlink && create_dir_symlink(user, profile).is_ok() {
         return Ok(());
     }
-    copy_directory(user, profile, 0)
+    copy_directory(user, profile, 0, label)
 }
 
 #[cfg(unix)]
 fn create_dir_symlink(target: &Path, link: &Path) -> Result<()> {
-    std::os::unix::fs::symlink(target, link).context("link Antigravity rules directory")
+    std::os::unix::fs::symlink(target, link).context("link Antigravity directory")
 }
 
 #[cfg(not(unix))]
@@ -141,22 +197,24 @@ fn create_dir_symlink(_target: &Path, _link: &Path) -> Result<()> {
     anyhow::bail!("directory symlinks are not available")
 }
 
-fn copy_directory(source: &Path, target: &Path, depth: usize) -> Result<()> {
+fn copy_directory(source: &Path, target: &Path, depth: usize, label: &str) -> Result<()> {
     if depth > 8 {
         return Ok(());
     }
-    fs::create_dir_all(target).context("create Antigravity rules directory")?;
-    for entry in fs::read_dir(source).context("read Antigravity rules directory")? {
-        let entry = entry.context("read Antigravity rules entry")?;
+    fs::create_dir_all(target).with_context(|| format!("create Antigravity {label} directory"))?;
+    for entry in
+        fs::read_dir(source).with_context(|| format!("read Antigravity {label} directory"))?
+    {
+        let entry = entry.with_context(|| format!("read Antigravity {label} entry"))?;
         let from = entry.path();
         let to = target.join(entry.file_name());
         let Ok(meta) = fs::metadata(&from) else {
             continue;
         };
         if meta.is_dir() {
-            copy_directory(&from, &to, depth + 1)?;
+            copy_directory(&from, &to, depth + 1, label)?;
         } else if meta.is_file() {
-            fs::copy(&from, &to).context("copy Antigravity rules file")?;
+            fs::copy(&from, &to).with_context(|| format!("copy Antigravity {label} file"))?;
         }
     }
     Ok(())
@@ -197,11 +255,11 @@ fn points_to(link: &Path, target: &Path) -> bool {
     existing == wanted
 }
 
-fn install(user: &Path, profile: &Path, prefer_symlink: bool) -> Result<()> {
+fn install(user: &Path, profile: &Path, prefer_symlink: bool, label: &str) -> Result<()> {
     if prefer_symlink && create_symlink(user, profile).is_ok() {
         return Ok(());
     }
-    copy_file(user, profile)
+    copy_file(user, profile, label)
 }
 
 #[cfg(unix)]
@@ -214,19 +272,19 @@ fn create_symlink(_target: &Path, _link: &Path) -> Result<()> {
     anyhow::bail!("file symlinks are not available")
 }
 
-fn copy_file(user: &Path, profile: &Path) -> Result<()> {
+fn copy_file(user: &Path, profile: &Path, label: &str) -> Result<()> {
     let parent = profile
         .parent()
-        .ok_or_else(|| anyhow::anyhow!("Antigravity MCP configuration has no parent"))?;
+        .ok_or_else(|| anyhow::anyhow!("Antigravity {label} has no parent"))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0);
-    let temp = parent.join(format!(".mcp_config.{}.{stamp}.tmp", std::process::id()));
-    fs::copy(user, &temp).context("copy Antigravity MCP configuration")?;
+    let temp = parent.join(format!(".antigravity.{}.{stamp}.tmp", std::process::id()));
+    fs::copy(user, &temp).with_context(|| format!("copy Antigravity {label}"))?;
     if let Err(error) = fs::rename(&temp, profile) {
         let _ = fs::remove_file(&temp);
-        return Err(error).context("install Antigravity MCP configuration");
+        return Err(error).context(format!("install Antigravity {label}"));
     }
     Ok(())
 }
@@ -509,6 +567,76 @@ mod tests {
         );
     }
 
+    fn global_files() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+        let user_home = tempdir().unwrap();
+        let baton_home = tempdir().unwrap();
+        let profile = baton_home.path().to_path_buf();
+        fs::create_dir_all(user_home.path().join(".gemini/config")).unwrap();
+        fs::write(user_home.path().join(".gemini/AGENTS.md"), "agents").unwrap();
+        fs::write(user_home.path().join(".gemini/GEMINI.md"), "gemini").unwrap();
+        fs::write(
+            user_home.path().join(".gemini/config/skills.json"),
+            r#"{"skills":[]}"#,
+        )
+        .unwrap();
+        (user_home, baton_home, profile)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_the_global_instruction_and_skills_config_files() {
+        let (user_home, _baton_home, profile) = global_files();
+
+        prepare_at(&profile, user_home.path(), true).unwrap();
+
+        for name in ["AGENTS.md", "GEMINI.md", "config/skills.json"] {
+            let link = profile.join(name);
+            let target = user_home.path().join(".gemini").join(name);
+            assert_eq!(
+                fs::canonicalize(&link).unwrap(),
+                fs::canonicalize(&target).unwrap(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn copies_the_global_instruction_files_when_symlinks_are_disabled() {
+        let (user_home, _baton_home, profile) = global_files();
+
+        prepare_at(&profile, user_home.path(), false).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(profile.join("AGENTS.md")).unwrap(),
+            "agents"
+        );
+        assert_eq!(
+            fs::read_to_string(profile.join("GEMINI.md")).unwrap(),
+            "gemini"
+        );
+        assert_eq!(
+            fs::read_to_string(profile.join("config/skills.json")).unwrap(),
+            r#"{"skills":[]}"#
+        );
+    }
+
+    #[test]
+    fn keeps_a_profile_owned_instruction_file() {
+        let (user_home, _baton_home, profile) = global_files();
+        fs::write(profile.join("GEMINI.md"), "profile gemini").unwrap();
+
+        prepare_at(&profile, user_home.path(), false).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(profile.join("GEMINI.md")).unwrap(),
+            "profile gemini"
+        );
+        assert_eq!(
+            fs::read_to_string(profile.join("AGENTS.md")).unwrap(),
+            "agents"
+        );
+    }
+
     fn rules_paths() -> (tempfile::TempDir, tempfile::TempDir, PathBuf, PathBuf) {
         let user_home = tempdir().unwrap();
         let baton_home = tempdir().unwrap();
@@ -589,6 +717,56 @@ mod tests {
         prepare_at(&profile, user_home.path(), true).unwrap();
 
         assert!(fs::symlink_metadata(&target).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_user_skills_and_cli_skills() {
+        let user_home = tempdir().unwrap();
+        let baton_home = tempdir().unwrap();
+        let profile = baton_home.path().to_path_buf();
+        let config_skills = user_home.path().join(".gemini/config/skills");
+        let cli_skills = user_home.path().join(".gemini/antigravity-cli/skills");
+        fs::create_dir_all(&config_skills).unwrap();
+        fs::create_dir_all(&cli_skills).unwrap();
+        fs::write(config_skills.join("one.md"), "one").unwrap();
+        fs::write(cli_skills.join("two.md"), "two").unwrap();
+
+        prepare_at(&profile, user_home.path(), true).unwrap();
+
+        assert_eq!(
+            fs::canonicalize(profile.join("config/skills")).unwrap(),
+            fs::canonicalize(&config_skills).unwrap()
+        );
+        assert_eq!(
+            fs::canonicalize(profile.join("antigravity-cli/skills")).unwrap(),
+            fs::canonicalize(&cli_skills).unwrap()
+        );
+    }
+
+    #[test]
+    fn keeps_a_profile_owned_skills_directory_and_copies_the_cli_skills() {
+        let user_home = tempdir().unwrap();
+        let baton_home = tempdir().unwrap();
+        let profile = baton_home.path().to_path_buf();
+        let config_skills = user_home.path().join(".gemini/config/skills");
+        let cli_skills = user_home.path().join(".gemini/antigravity-cli/skills");
+        fs::create_dir_all(&config_skills).unwrap();
+        fs::create_dir_all(&cli_skills).unwrap();
+        fs::write(config_skills.join("global.md"), "global").unwrap();
+        fs::write(cli_skills.join("cli.md"), "cli").unwrap();
+        let owned = profile.join("config/skills");
+        fs::create_dir_all(&owned).unwrap();
+        fs::write(owned.join("owned.md"), "owned").unwrap();
+
+        prepare_at(&profile, user_home.path(), false).unwrap();
+
+        assert_eq!(fs::read_to_string(owned.join("owned.md")).unwrap(), "owned");
+        assert!(!owned.join("global.md").exists());
+        assert_eq!(
+            fs::read_to_string(profile.join("antigravity-cli/skills/cli.md")).unwrap(),
+            "cli"
+        );
     }
 
     #[test]

@@ -413,6 +413,10 @@ async fn handle_server_request(runtime: &Arc<AcpRuntime>, id: Value, method: &st
         handle_xai_question(runtime, id, &params).await;
         return;
     }
+    if method == "elicitation/create" {
+        handle_elicitation_form(runtime, id, &params).await;
+        return;
+    }
     if method == "session/request_permission" {
         let questions = antigravity_question_prompts(&params);
         if !questions.is_empty() {
@@ -816,6 +820,201 @@ fn antigravity_question_choices(params: &Value) -> Vec<(String, String)> {
         *label = candidate;
     }
     choices
+}
+
+/// One Antigravity `ask_question` elicitation form. Each `qN` field is a
+/// choice whose field title is the question, and `qN_other` is the Other text.
+struct ElicitationForm {
+    questions: Vec<QuestionPrompt>,
+    shapes: Vec<ElicitationShape>,
+}
+
+struct ElicitationShape {
+    id: String,
+    values: Vec<String>,
+    multi: bool,
+    other: bool,
+}
+
+fn antigravity_elicitation_form(params: &Value) -> Option<ElicitationForm> {
+    if params.get("mode").and_then(Value::as_str) != Some("form") {
+        return None;
+    }
+    let properties = params
+        .get("requestedSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(Value::as_object)?;
+    let mut ids: Vec<(u64, String)> = properties
+        .keys()
+        .filter_map(|key| {
+            let digits = key.strip_prefix('q')?;
+            if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+                return None;
+            }
+            Some((digits.parse().ok()?, key.clone()))
+        })
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    ids.sort_by_key(|(number, _)| *number);
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .unwrap_or("Choose an option.");
+    let mut questions = Vec::new();
+    let mut shapes = Vec::new();
+    for (position, (_, id)) in ids.iter().enumerate() {
+        let field = properties.get(id)?;
+        let (entries, multi) = match field.get("type").and_then(Value::as_str)? {
+            "string" => (field.get("oneOf").and_then(Value::as_array)?, false),
+            "array" => (
+                field
+                    .get("items")
+                    .and_then(|items| items.get("anyOf"))
+                    .and_then(Value::as_array)?,
+                true,
+            ),
+            _ => return None,
+        };
+        let entries = entries
+            .iter()
+            .map(|entry| {
+                let value = entry.get("const").and_then(Value::as_str)?.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                let label = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or(value);
+                let description = entry
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                    .unwrap_or(label);
+                Some((
+                    value.to_string(),
+                    label.to_string(),
+                    description.to_string(),
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if entries.is_empty() {
+            return None;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, label, _) in &entries {
+            *counts.entry(label.clone()).or_default() += 1;
+        }
+        let mut used = HashSet::new();
+        let mut labels = Vec::with_capacity(entries.len());
+        for (index, (_, label, _)) in entries.iter().enumerate() {
+            let mut candidate = label.clone();
+            if counts.get(label).copied().unwrap_or(0) > 1 {
+                let mut suffix = index + 1;
+                candidate = format!("{label} ({suffix})");
+                while used.contains(&candidate) {
+                    suffix += 1;
+                    candidate = format!("{label} ({suffix})");
+                }
+            }
+            used.insert(candidate.clone());
+            labels.push(candidate);
+        }
+        let other = properties.get(&format!("{id}_other")).is_some_and(|field| {
+            field.get("type").and_then(Value::as_str) == Some("string")
+                && field.get("title").and_then(Value::as_str) == Some("Other")
+        });
+        let question_text = field
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .unwrap_or(message);
+        questions.push(QuestionPrompt {
+            id: id.clone(),
+            header: format!("Question {}", position + 1),
+            question: question_text.to_string(),
+            options: entries
+                .iter()
+                .zip(labels)
+                .map(|((value, _, description), label)| QuestionOption {
+                    id: value.clone(),
+                    label,
+                    description: description.clone(),
+                })
+                .collect(),
+            allow_custom: other,
+            multi_select: multi,
+            secret: false,
+        });
+        shapes.push(ElicitationShape {
+            id: id.clone(),
+            values: entries.iter().map(|(value, _, _)| value.clone()).collect(),
+            multi,
+            other,
+        });
+    }
+    Some(ElicitationForm { questions, shapes })
+}
+
+/// Maps a TUI answer back to the form content: a selected option sends its
+/// const under `qN`, a typed answer sends `qN_other`, and multi-select sends
+/// an array of consts.
+fn elicitation_form_response(shapes: &[ElicitationShape], answers: &[QuestionAnswer]) -> Value {
+    let mut content = serde_json::Map::new();
+    for shape in shapes {
+        let Some(answer) = answers.iter().find(|answer| answer.id == shape.id) else {
+            continue;
+        };
+        let mut known = Vec::new();
+        let mut custom = Vec::new();
+        for value in &answer.answers {
+            if shape.values.iter().any(|option| option == value) {
+                known.push(value.clone());
+            } else {
+                custom.push(value.clone());
+            }
+        }
+        if shape.multi {
+            if !known.is_empty() {
+                content.insert(shape.id.clone(), json!(known));
+            }
+        } else if let Some(value) = known.first() {
+            content.insert(shape.id.clone(), json!(value));
+        }
+        if shape.other && !custom.is_empty() {
+            content.insert(format!("{}_other", shape.id), json!(custom.join("\n")));
+        }
+    }
+    if content.is_empty() {
+        json!({ "action": "cancel" })
+    } else {
+        json!({ "action": "accept", "content": Value::Object(content) })
+    }
+}
+
+async fn handle_elicitation_form(runtime: &Arc<AcpRuntime>, id: Value, params: &Value) {
+    let Some(form) = antigravity_elicitation_form(params) else {
+        send_acp_result(runtime, id, json!({ "action": "decline" })).await;
+        return;
+    };
+    let request_id = format!("elicitation:{id}");
+    let shapes = form.shapes;
+    handle_question_request(
+        runtime,
+        id,
+        request_id,
+        form.questions,
+        move |_, answers| elicitation_form_response(&shapes, answers),
+    )
+    .await;
 }
 
 fn antigravity_question_prompts(params: &Value) -> Vec<QuestionPrompt> {
@@ -2211,7 +2410,8 @@ impl AcpAdapter {
             "protocolVersion": 2,
             "clientCapabilities": {
                 "fs": { "readTextFile": true, "writeTextFile": false },
-                "terminal": false
+                "terminal": false,
+                "elicitation": { "form": {} }
             },
             "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
         });
@@ -2947,10 +3147,11 @@ fn prompt_content(prompt: &str) -> anyhow::Result<Vec<Value>> {
 mod tests {
     use super::{
         acp_background_roster, acp_reply_limit_notice, acp_usage_limit_reset,
-        antigravity_failure_notice, antigravity_model_family, antigravity_question_prompts,
-        antigravity_question_response, antigravity_session_loss_notice,
-        approval_decision_or_cancel, approval_summary, handle_session_update, merged_tool_call,
-        permission_choices, pick_permission_option, prompt_content, question_answers_or_cancel,
+        antigravity_elicitation_form, antigravity_failure_notice, antigravity_model_family,
+        antigravity_question_prompts, antigravity_question_response,
+        antigravity_session_loss_notice, approval_decision_or_cancel, approval_summary,
+        elicitation_form_response, handle_session_update, merged_tool_call, permission_choices,
+        pick_permission_option, prompt_content, question_answers_or_cancel,
         read_acp_client_text_file, remember_tool_call, retained_prompt_cwd, update_acp_background,
         xai_question_prompts, xai_question_response, AcpAdapter, BackgroundTask, HalvesSpawner,
         OpenPrompt, TurnEvent, ACP_CLIENT_FILE_MAX_BYTES,
@@ -2959,7 +3160,7 @@ mod tests {
     use crate::types::{
         ApprovalDecision, PermissionMode, QuestionAnswer, QuestionOption, QuestionPrompt,
     };
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
@@ -4675,6 +4876,141 @@ mod tests {
             antigravity_question_response(&params, &questions, &answers)["outcome"]["outcome"],
             "cancelled"
         );
+    }
+
+    fn elicitation_params() -> Value {
+        json!({
+            "mode": "form",
+            "message": "2 questions",
+            "requestedSchema": {
+                "properties": {
+                    "q1": {
+                        "type": "string",
+                        "title": "Which approach?",
+                        "oneOf": [
+                            { "const": "1", "title": "Simple", "description": "fewer parts" },
+                            { "const": "2", "title": "Safe" }
+                        ]
+                    },
+                    "q1_other": { "type": "string", "title": "Other" },
+                    "q2": {
+                        "type": "array",
+                        "title": "Pick files",
+                        "items": {
+                            "anyOf": [
+                                { "const": "a", "title": "A" },
+                                { "const": "b", "title": "B" }
+                            ]
+                        }
+                    },
+                    "q2_other": { "type": "string", "title": "Other" }
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn antigravity_elicitation_form_maps_titles_to_values() {
+        let form = antigravity_elicitation_form(&elicitation_params()).expect("form");
+        assert_eq!(form.questions.len(), 2);
+        let first = &form.questions[0];
+        assert_eq!(first.id, "q1");
+        assert_eq!(first.header, "Question 1");
+        assert_eq!(first.question, "Which approach?");
+        assert_eq!(first.options[0].id, "1");
+        assert_eq!(first.options[0].label, "Simple");
+        assert_eq!(first.options[0].description, "fewer parts");
+        assert_eq!(first.options[1].id, "2");
+        assert!(first.allow_custom);
+        assert!(!first.multi_select);
+        let second = &form.questions[1];
+        assert_eq!(second.header, "Question 2");
+        assert_eq!(second.question, "Pick files");
+        assert!(second.multi_select);
+        assert!(second.allow_custom);
+    }
+
+    #[test]
+    fn elicitation_form_response_maps_consts_and_other() {
+        let form = antigravity_elicitation_form(&elicitation_params()).expect("form");
+        let answers = vec![
+            QuestionAnswer {
+                id: "q1".into(),
+                answers: vec!["2".into()],
+            },
+            QuestionAnswer {
+                id: "q2".into(),
+                answers: vec!["a".into(), "b".into(), "custom".into()],
+            },
+        ];
+        let response = elicitation_form_response(&form.shapes, &answers);
+        assert_eq!(response["action"], "accept");
+        assert_eq!(response["content"]["q1"], "2");
+        assert_eq!(response["content"]["q2"], json!(["a", "b"]));
+        assert_eq!(response["content"]["q2_other"], "custom");
+
+        let custom_only = vec![QuestionAnswer {
+            id: "q1".into(),
+            answers: vec!["my own answer".into()],
+        }];
+        let response = elicitation_form_response(&form.shapes, &custom_only);
+        assert_eq!(response["action"], "accept");
+        assert_eq!(response["content"]["q1_other"], "my own answer");
+        assert!(response["content"].get("q1").is_none());
+    }
+
+    #[test]
+    fn elicitation_form_response_cancels_without_answers() {
+        let form = antigravity_elicitation_form(&elicitation_params()).expect("form");
+        assert_eq!(
+            elicitation_form_response(&form.shapes, &[])["action"],
+            "cancel"
+        );
+    }
+
+    #[test]
+    fn antigravity_elicitation_form_declines_other_shapes() {
+        assert!(antigravity_elicitation_form(&json!({ "mode": "url" })).is_none());
+        assert!(antigravity_elicitation_form(&json!({
+            "mode": "form",
+            "requestedSchema": { "properties": {} }
+        }))
+        .is_none());
+        assert!(antigravity_elicitation_form(&json!({
+            "mode": "form",
+            "requestedSchema": { "properties": { "q1": { "type": "string" } } }
+        }))
+        .is_none());
+        assert!(antigravity_elicitation_form(&json!({
+            "mode": "form",
+            "requestedSchema": { "properties": { "q1": { "type": "string", "oneOf": [] } } }
+        }))
+        .is_none());
+    }
+
+    #[test]
+    fn elicitation_form_disambiguates_duplicate_labels() {
+        let params = json!({
+            "mode": "form",
+            "requestedSchema": { "properties": {
+                "q1": {
+                    "type": "string",
+                    "title": "Pick",
+                    "oneOf": [
+                        { "const": "1", "title": "Same" },
+                        { "const": "2", "title": "Same" }
+                    ]
+                }
+            }}
+        });
+        let form = antigravity_elicitation_form(&params).expect("form");
+        let labels: Vec<&str> = form.questions[0]
+            .options
+            .iter()
+            .map(|option| option.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["Same (1)", "Same (2)"]);
+        assert_eq!(form.questions[0].options[0].id, "1");
     }
 
     #[test]

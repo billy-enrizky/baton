@@ -2137,8 +2137,8 @@ struct PendingResume {
     reset_stamp: i64,
 }
 
-/// Rows saved before a restart are restored once; a configured agent has no
-/// limit source, so only built-in providers hydrate.
+/// Rows saved before a restart are restored once. A configured agent keeps its
+/// own pending row and is checked against the thread's provider at fire time.
 fn hydrated_pending_resumes(store: &Arc<Mutex<BatonStore>>) -> Vec<PendingResume> {
     store
         .lock()
@@ -2147,7 +2147,6 @@ fn hydrated_pending_resumes(store: &Arc<Mutex<BatonStore>>) -> Vec<PendingResume
         .unwrap_or_default()
         .into_iter()
         .filter_map(|row| {
-            row.provider.builtin()?;
             Some(PendingResume {
                 thread_id: row.thread_id,
                 provider: row.provider,
@@ -2593,6 +2592,8 @@ pub struct TuiState {
     >,
     plan_scroll_max: std::cell::Cell<usize>,
     rate_limits: std::collections::HashMap<ProviderId, crate::types::RateLimitInfo>,
+    live_rate_limits:
+        std::collections::HashMap<crate::types::ProviderKey, crate::types::RateLimitInfo>,
     /// Highest spend warning level already shown per provider, limit, and period.
     spend_warnings: std::collections::HashMap<String, i64>,
     /// Automatic retries waiting for a provider limit reset.
@@ -2845,6 +2846,11 @@ pub fn run_tui(
         worker_slot: None,
         scroll: 0,
     }];
+    let rate_limits = store.lock().unwrap().load_rate_limits().unwrap_or_default();
+    let live_rate_limits = rate_limits
+        .iter()
+        .map(|(provider, info)| (crate::types::ProviderKey::from(*provider), info.clone()))
+        .collect();
     let mut state = TuiState {
         bell_enabled,
         monochrome: capability::color_mode_requested() == capability::ColorMode::Monochrome,
@@ -2931,7 +2937,8 @@ pub fn run_tui(
         review: None,
         plans: std::collections::HashMap::new(),
         plan_scroll_max: std::cell::Cell::new(0),
-        rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+        rate_limits,
+        live_rate_limits,
         spend_warnings: std::collections::HashMap::new(),
         pending_resumes,
         fired_resumes: Vec::new(),
@@ -4901,6 +4908,9 @@ fn apply_engine_event(
                     }
                     state.notice = None;
                     record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
+                    state
+                        .live_rate_limits
+                        .insert(crate::types::ProviderKey::from(provider), (*info).clone());
                     state.rate_limits.insert(provider, *info);
                     state.limits_error = None;
                 }
@@ -6772,20 +6782,28 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             status,
             detail,
         } => track_subagent_finished(&mut state.live_subagents, id, name, status, detail),
-        TurnEvent::RateLimits { provider, info } => {
-            if let Ok(guard) = state.store.lock() {
-                let _ = guard.save_rate_limits(provider, &info);
-            }
+        TurnEvent::RateLimits {
+            provider,
+            key,
+            info,
+        } => {
             let info = *info;
-            note_spend_warning(state, provider, &info);
-            let profile = profile_cooldown_target(state, &state.thread.id, provider);
-            record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
-            state.rate_limits.insert(provider, info);
-            state.limits_error = None;
-            if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits") {
-                let lines = rate_limit_lines(state);
-                if let Overlay::UsageReport { lines: current, .. } = &mut state.overlay {
-                    *current = lines;
+            state.live_rate_limits.insert(key.clone(), info.clone());
+            if key.builtin() == Some(provider) {
+                if let Ok(guard) = state.store.lock() {
+                    let _ = guard.save_rate_limits(provider, &info);
+                }
+                note_spend_warning(state, provider, &info);
+                let profile = profile_cooldown_target(state, &state.thread.id, provider);
+                record_profile_cooldown(state, provider, profile.as_deref(), &info, true);
+                state.rate_limits.insert(provider, info);
+                state.limits_error = None;
+                if matches!(&state.overlay, Overlay::UsageReport { title, .. } if title == "limits")
+                {
+                    let lines = rate_limit_lines(state);
+                    if let Overlay::UsageReport { lines: current, .. } = &mut state.overlay {
+                        *current = lines;
+                    }
                 }
             }
         }
@@ -7130,9 +7148,16 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
         }
         event if thread_id == state.thread.id => apply_turn_event(state, event),
         event => {
-            if let TurnEvent::RateLimits { provider, info } = &event {
-                let profile = profile_cooldown_target(state, &thread_id, *provider);
-                record_profile_cooldown(state, *provider, profile.as_deref(), info, false);
+            if let TurnEvent::RateLimits {
+                provider,
+                key,
+                info,
+            } = &event
+            {
+                if key.builtin() == Some(*provider) {
+                    let profile = profile_cooldown_target(state, &thread_id, *provider);
+                    record_profile_cooldown(state, *provider, profile.as_deref(), info, false);
+                }
             }
             apply_background_turn_event(state, &thread_id, event);
         }
@@ -22202,10 +22227,9 @@ fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         return;
     }
     let thread_id = state.thread.id.clone();
-    let provider = state.thread.current_provider;
     let provider_key = state.thread.provider_key.clone();
     let now = chrono::Utc::now().timestamp();
-    let Some(reset) = limit_reset_after(state.rate_limits.get(&provider), now) else {
+    let Some(reset) = limit_reset_after(state.live_rate_limits.get(&provider_key), now) else {
         return;
     };
     if state
@@ -22230,7 +22254,7 @@ fn queue_limit_resume(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
         let Some(latest) = turns.first() else {
             return;
         };
-        if latest.phase != TurnPhase::Failed || latest.provider.builtin() != Some(provider) {
+        if latest.phase != TurnPhase::Failed || latest.provider != provider_key {
             return;
         }
         if guard.thread_open_work(&thread_id).ok().flatten().is_some() {
@@ -41941,6 +41965,11 @@ mod tests {
             worker_slot: None,
             scroll: 0,
         }];
+        let rate_limits = store.lock().unwrap().load_rate_limits().unwrap_or_default();
+        let live_rate_limits = rate_limits
+            .iter()
+            .map(|(provider, info)| (crate::types::ProviderKey::from(*provider), info.clone()))
+            .collect();
         TuiState {
             bell_enabled: crate::config::notifications(home).bell_enabled(),
             monochrome: false,
@@ -42031,7 +42060,8 @@ mod tests {
             review: None,
             plans: std::collections::HashMap::new(),
             plan_scroll_max: std::cell::Cell::new(0),
-            rate_limits: store.lock().unwrap().load_rate_limits().unwrap_or_default(),
+            rate_limits,
+            live_rate_limits,
             spend_warnings: std::collections::HashMap::new(),
             pending_resumes,
             fired_resumes: Vec::new(),
@@ -55162,8 +55192,8 @@ JSON
         let mut state = test_state(home.path(), &store, Vec::new());
         seed_interrupted_turn(&state, &store, TurnPhase::Failed, "usage limit reached");
         let reset = chrono::Utc::now().timestamp() + 120;
-        state.rate_limits.insert(
-            state.thread.current_provider,
+        state.live_rate_limits.insert(
+            state.thread.provider_key.clone(),
             limit_snapshot(100, Some(reset)),
         );
         queue_limit_resume(&mut state, &store);
@@ -55184,6 +55214,99 @@ JSON
         let saved = store.lock().unwrap().list_pending_resumes().unwrap();
         assert_eq!(saved.len(), 1, "the resume is durable");
         assert_eq!(saved[0].prompt, "continue me");
+    }
+
+    fn seed_failed_turn_with_provider(
+        state: &TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        provider: crate::types::ProviderKey,
+    ) {
+        let guard = store.lock().unwrap();
+        guard
+            .add_message(
+                &state.thread.id,
+                1,
+                "user",
+                Some(provider.as_str()),
+                None,
+                "continue me",
+            )
+            .unwrap();
+        guard
+            .start_turn_record(&state.thread.id, 1, provider, Some("m"))
+            .unwrap();
+        guard
+            .finish_turn_record(
+                &state.thread.id,
+                1,
+                TurnPhase::Failed,
+                Some("usage limit reached"),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_configured_agent_limit_queues_its_own_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        state.thread.provider_key = agent.clone();
+        state.thread.current_provider = ProviderId::Claude;
+        seed_failed_turn_with_provider(&state, &store, agent.clone());
+        let reset = chrono::Utc::now().timestamp() + 90;
+        state
+            .live_rate_limits
+            .insert(agent.clone(), limit_snapshot(100, Some(reset)));
+        queue_limit_resume(&mut state, &store);
+        assert_eq!(state.pending_resumes.len(), 1);
+        assert_eq!(state.pending_resumes[0].provider, agent);
+        assert_eq!(state.pending_resumes[0].due_at, reset);
+    }
+
+    #[test]
+    fn a_configured_agent_limit_stays_out_of_the_builtin_maps() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        apply_turn_event(
+            &mut state,
+            TurnEvent::RateLimits {
+                provider: ProviderId::Claude,
+                key: agent.clone(),
+                info: Box::new(limit_snapshot(
+                    100,
+                    Some(chrono::Utc::now().timestamp() + 60),
+                )),
+            },
+        );
+        assert!(state.live_rate_limits.contains_key(&agent));
+        assert!(!state.rate_limits.contains_key(&ProviderId::Claude));
+    }
+
+    #[test]
+    fn a_restarted_tui_hydrates_a_configured_agent_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let state = test_state(home.path(), &store, Vec::new());
+        let agent = crate::types::ProviderKey::parse("my-agent").unwrap();
+        store
+            .lock()
+            .unwrap()
+            .save_pending_resume(&crate::store::PendingResumeRow {
+                thread_id: state.thread.id.clone(),
+                turn: 1,
+                provider: agent.clone(),
+                prompt: "continue me".to_string(),
+                due_at: chrono::Utc::now().timestamp() + 60,
+                reset_stamp: 42,
+                created_at: crate::store::now_iso(),
+            })
+            .unwrap();
+        let restarted = test_state(home.path(), &store, Vec::new());
+        assert_eq!(restarted.pending_resumes.len(), 1);
+        assert_eq!(restarted.pending_resumes[0].provider, agent);
     }
 
     #[test]
@@ -60444,6 +60567,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
                 info: Box::new(codex_rate_limits()),
             },
         );
@@ -60474,6 +60598,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
                 info: Box::new(codex_rate_limits()),
             },
         );
@@ -64587,6 +64712,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
                 info: Box::new(info.clone()),
             },
         );
@@ -64623,6 +64749,7 @@ exit 1
             &mut state,
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
                 info: Box::new(reached_rate_limits(now + 900)),
             },
         );
@@ -64702,6 +64829,7 @@ exit 1
             other.id.clone(),
             TurnEvent::RateLimits {
                 provider: ProviderId::Codex,
+                key: ProviderId::Codex.into(),
                 info: Box::new(reached_rate_limits(now + 900)),
             },
         );
@@ -79487,6 +79615,7 @@ exit 1
                 state,
                 TurnEvent::RateLimits {
                     provider: ProviderId::Codex,
+                    key: ProviderId::Codex.into(),
                     info: Box::new(info(remaining, reset, limit)),
                 },
             );

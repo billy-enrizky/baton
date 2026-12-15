@@ -384,6 +384,9 @@ pub enum TurnEvent {
     /// one leave the harness in an explicit unknown state.
     RateLimits {
         provider: crate::types::ProviderId,
+        /// The stored harness name this snapshot belongs to. A configured
+        /// agent keeps its own key instead of cooling the nearest built-in.
+        key: crate::types::ProviderKey,
         info: Box<crate::types::RateLimitInfo>,
     },
     /// A child agent started. The id is the provider's tool call or child

@@ -4015,10 +4015,89 @@ fn handle_paste(state: &mut TuiState, text: &str) {
     if !matches!(state.overlay, Overlay::None) {
         return;
     }
+    if let Some(paths) = pasted_image_paths(&normalized) {
+        if stage_pasted_images(state, &paths) {
+            return;
+        }
+    }
     state.insert_input_str(&normalized);
     state.suggestion_index = 0;
     state.esc_primed = false;
     state.prompt_history_index = None;
+}
+
+/// A file manager copies files as one path per line, sometimes quoted. Only a
+/// paste where every non-empty line is an existing image file is treated as
+/// image attachments; anything mixed stays a normal text paste.
+fn pasted_image_paths(text: &str) -> Option<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_matches(['"', '\''].as_ref());
+        if line.is_empty() {
+            continue;
+        }
+        let raw = line.strip_prefix("file://").unwrap_or(line);
+        let path = std::path::PathBuf::from(raw);
+        if !path.is_file() || !is_image_path(&path) {
+            return None;
+        }
+        paths.push(path);
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+fn is_image_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Stages pasted image paths. A harness without image support keeps the old
+/// behavior: the paths fall through as text so the harness can read them.
+fn stage_pasted_images(state: &mut TuiState, paths: &[std::path::PathBuf]) -> bool {
+    if !image_attachments_allowed(state) {
+        return false;
+    }
+    let mut added = 0;
+    let mut duplicates = 0;
+    let mut overflow = false;
+    for path in paths {
+        if state.pending_images.len() >= 4 {
+            overflow = true;
+            break;
+        }
+        if state.pending_images.iter().any(|staged| staged == path) {
+            duplicates += 1;
+            continue;
+        }
+        state.pending_images.push(path.clone());
+        added += 1;
+    }
+    if added == 0 {
+        state.notice = Some(if state.pending_images.len() >= 4 {
+            "at most four images per prompt".into()
+        } else {
+            "images already staged".into()
+        });
+        return true;
+    }
+    let mut notice = format!(
+        "{added} image(s) staged ({} total) | /image clear",
+        state.pending_images.len()
+    );
+    if overflow {
+        notice.push_str(" | some paths did not fit");
+    } else if duplicates > 0 {
+        notice.push_str(" | duplicates skipped");
+    }
+    state.notice = Some(notice);
+    true
 }
 
 fn clear_transcript_selection(state: &mut TuiState) {
@@ -53942,6 +54021,84 @@ JSON
             .as_deref()
             .unwrap_or("")
             .contains("no image on the clipboard"));
+    }
+
+    #[test]
+    fn pasting_copied_image_files_stages_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let first = home.path().join("one.png");
+        let second = home.path().join("two.jpg");
+        std::fs::write(&first, "png").unwrap();
+        std::fs::write(&second, "jpg").unwrap();
+        let pasted = format!("{}\n{}", first.display(), second.display());
+        handle_paste(&mut state, &pasted);
+        assert_eq!(state.pending_images, vec![first, second]);
+        assert!(
+            state.input.is_empty(),
+            "image paths are not inserted as text"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("2 image(s) staged"), "{notice}");
+    }
+
+    #[test]
+    fn pasting_a_mixed_list_keeps_the_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("one.png");
+        std::fs::write(&image, "png").unwrap();
+        let pasted = format!("{}\nhello", image.display());
+        handle_paste(&mut state, &pasted);
+        assert!(state.pending_images.is_empty());
+        assert!(state.input.contains("hello"), "{:?}", state.input);
+        assert!(state.input.contains("one.png"), "{:?}", state.input);
+    }
+
+    #[test]
+    fn pasting_more_than_four_image_files_caps_at_four() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let mut lines = Vec::new();
+        for index in 0..5 {
+            let path = home.path().join(format!("image-{index}.png"));
+            std::fs::write(&path, "png").unwrap();
+            lines.push(path.display().to_string());
+        }
+        handle_paste(&mut state, &lines.join("\n"));
+        assert_eq!(state.pending_images.len(), 4);
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("some paths did not fit"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn pasting_an_image_path_in_orchestrate_mode_keeps_the_text() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Orchestrate;
+        let image = home.path().join("one.png");
+        std::fs::write(&image, "png").unwrap();
+        handle_paste(&mut state, &image.display().to_string());
+        assert!(state.pending_images.is_empty());
+        assert!(state.input.contains("one.png"), "{:?}", state.input);
     }
 
     #[test]

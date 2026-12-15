@@ -4,6 +4,38 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.316 remote page cache and queued send
+
+Release `v0.4.316`, tag `b673e204616a6cf74efa1041b46b2eeb648c946e`, commit
+`0f1ccf096bf2b6af951738a8677c55ed5934e6a9`, run
+[49487853503](https://github.com/billy-enrizky/baton/actions/runs/49487853503)
+completed in 8 minutes 33 seconds and is immutable.
+
+The `/remote` view keeps the last successful page per pairing and thread and
+paints it while the refresh runs. A prompt typed before the page arrives is
+queued by pairing and thread and sent once a successful page arrives; an error
+keeps both the cached page and the queued prompt. The remote-compose row is now
+Equivalent.
+
+Archive SHA-256 values: aarch64 macOS
+`00a541dd53bde337c5607c4dbe97e656ec90479a6f13341ea8eb297c8f0d82bc`, x86_64
+macOS `968e9ad1f132da9fa30a29d2321aee177a0a62ad33a662846168de080ba726d2`,
+aarch64 Linux `a21f2123e1ab41cc81e26581d41effddf750a6282d940147bbc2a1b8be15acdd`,
+x86_64 Linux `ae52dd6ff17c8595a5ecd9f2b3332b1e11caeff2a1bb1a3b235061cfd6f3a784`,
+x86_64 Windows
+`9243c22e3d4844a0a3a64504999b449bbf16c0347ae7e6edb6b10b0a302c5061`.
+Installed binary SHA-256 is
+`4d0b21d9ba60b5e04da960ad18106e0e83e28f9eb625f44c069e24f202647d28`. Curl and
+Homebrew both report 0.4.316 at `0f1ccf09`, and `brew test baton` passed. The
+tap is at `7761c53`.
+
+Proof is 2525 library tests, including `a_cached_remote_page_opens_before_the_refresh`,
+`a_remote_send_waits_for_the_page`, and the cache assertion in
+`remote_messages_event_fills_the_view_and_renders_it`; format debt 487, clippy
+debt 41, the Windows target check, and the parity checker at 0 missing and 0
+broken rows. The release pull request's Check passed in 30 seconds with the
+one-job cold clippy build.
+
 ## 2026-12-15 v0.4.315 configured-agent limit resume
 
 Release `v0.4.315`, tag `10579993f01c8e38986ffca71f19fff0faf1f102`, commit

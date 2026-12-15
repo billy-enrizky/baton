@@ -870,6 +870,9 @@ struct QuestionState {
     source: Option<String>,
     questions: Vec<QuestionPrompt>,
     index: usize,
+    /// The question-text page. A long prompt pages five wrapped rows at a
+    /// time so its tail stays readable in a short terminal.
+    page: usize,
     selected: usize,
     toggled: Vec<usize>,
     custom: Option<String>,
@@ -7230,6 +7233,7 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                     source,
                     questions,
                     index: 0,
+                    page: 0,
                     selected: 0,
                     toggled: Vec::new(),
                     custom: None,
@@ -38905,6 +38909,21 @@ enum QuestionKey {
 }
 
 fn question_key(question: &mut QuestionState, key: KeyEvent) -> QuestionKey {
+    // Read a long prompt without giving up the option cursor or the answer
+    // being typed. A plain PageUp or PageDown still pages the options.
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        match key.code {
+            KeyCode::PageUp => {
+                question.page = question.page.saturating_sub(1);
+                return QuestionKey::None;
+            }
+            KeyCode::PageDown => {
+                question.page += 1;
+                return QuestionKey::None;
+            }
+            _ => {}
+        }
+    }
     if let Some(mut custom) = question.custom.take() {
         match key.code {
             KeyCode::Esc => return QuestionKey::None,
@@ -39043,6 +39062,7 @@ fn finish_question_answers(
     });
     if question.index + 1 < question.questions.len() {
         question.index += 1;
+        question.page = 0;
         question.selected = 0;
         question.toggled.clear();
         question.custom = None;
@@ -39097,9 +39117,19 @@ fn approval_summary_rows(approval: &ApprovalState, state: &TuiState, width: usiz
     )
 }
 
+/// The wrapped question rows one page shows. Five keeps the prompt, options,
+/// and answer controls visible together in a short terminal.
+const QUESTION_PAGE_ROWS: usize = 5;
+
 fn question_rows(question: &QuestionState, width: u16) -> usize {
     let prompt = &question.questions[question.index];
-    let text_rows = question_text_rows(&prompt.question, width.saturating_sub(2) as usize).len();
+    let text_rows = question_text_page(
+        &prompt.question,
+        width.saturating_sub(2) as usize,
+        question.page,
+    )
+    .rows
+    .len();
     let visible_options = prompt.options.len().min(6);
     let custom_row = usize::from(prompt.allow_custom);
     let custom_input = usize::from(question.custom.is_some());
@@ -39113,14 +39143,39 @@ fn question_rows(question: &QuestionState, width: u16) -> usize {
     2 + 1 + text_rows + visible_options + custom_row + custom_input + description_rows + 1
 }
 
-fn question_text_rows(text: &str, width: usize) -> Vec<String> {
-    let rows = wrap_text_rows(text, width);
-    if rows.len() <= 6 {
-        return rows;
+struct QuestionTextPage {
+    rows: Vec<String>,
+    page: usize,
+    pages: usize,
+}
+
+/// Wrap a question while keeping the author's hard line breaks. A newline
+/// inside a wrapped row would otherwise be dropped and glue two words together.
+fn wrap_question_rows(text: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() {
+            rows.push(String::new());
+        } else {
+            rows.extend(wrap_text_rows(line, width));
+        }
     }
-    let mut visible: Vec<String> = rows.into_iter().take(5).collect();
-    visible.push("…".into());
-    visible
+    rows
+}
+
+/// One page of the wrapped question text. A page that runs past the end clamps
+/// to the last page, so a resize or a stale page number never blanks the text.
+fn question_text_page(text: &str, width: usize, page: usize) -> QuestionTextPage {
+    let rows = wrap_question_rows(text, width.max(1));
+    let pages = rows.len().div_ceil(QUESTION_PAGE_ROWS).max(1);
+    let page = page.min(pages - 1);
+    let start = page * QUESTION_PAGE_ROWS;
+    let end = (start + QUESTION_PAGE_ROWS).min(rows.len());
+    QuestionTextPage {
+        rows: rows[start..end].to_vec(),
+        page,
+        pages,
+    }
 }
 
 fn draw_question(
@@ -39159,8 +39214,9 @@ fn draw_question(
         truncate_chars(&header, width),
         Style::default().fg(COLORS.secondary),
     )];
-    for row in question_text_rows(&prompt.question, width) {
-        lines.push(Line::styled(row, Style::default().fg(COLORS.text)));
+    let text = question_text_page(&prompt.question, width, question.page);
+    for row in &text.rows {
+        lines.push(Line::styled(row.clone(), Style::default().fg(COLORS.text)));
     }
     let visible = 6usize;
     let start = if prompt.options.len() <= visible {
@@ -39254,7 +39310,21 @@ fn draw_question(
     } else {
         ("up/down select | enter answer", "up/down | enter")
     };
-    let footer = fit_picker_header(&[footer, compact], width);
+    let footer = if text.pages > 1 {
+        format!(
+            "page {}/{} alt+pgup/pgdn | {footer}",
+            text.page + 1,
+            text.pages
+        )
+    } else {
+        footer.to_string()
+    };
+    let compact = if text.pages > 1 {
+        format!("page {}/{} | {compact}", text.page + 1, text.pages)
+    } else {
+        compact.to_string()
+    };
+    let footer = fit_picker_header(&[&footer, &compact], width);
     lines.push(Line::styled(footer, Style::default().fg(COLORS.muted)));
     frame.render_widget(Paragraph::new(lines).block(block), area);
 }
@@ -45875,6 +45945,7 @@ mod tests {
             source: None,
             questions: vec![prompt()],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,
@@ -45887,6 +45958,7 @@ mod tests {
             source: None,
             questions: vec![prompt()],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,
@@ -45943,6 +46015,7 @@ mod tests {
                 secret: false,
             }],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,
@@ -46262,6 +46335,158 @@ mod tests {
     }
 
     #[test]
+    fn question_text_pages_cover_a_long_prompt() {
+        let mut text = String::new();
+        for line in 1..=24 {
+            text.push_str(&format!(
+                "first {line:02} the quick brown fox jumps over the lazy dog\n"
+            ));
+        }
+        text.push_str("last-marker");
+        assert_eq!(
+            wrap_question_rows("one\ntwo", 40),
+            vec!["one", "two"],
+            "a hard break keeps its own row"
+        );
+        assert_eq!(
+            wrap_question_rows("one\n\ntwo", 40),
+            vec!["one", "", "two"],
+            "a blank line stays visible"
+        );
+        let first = question_text_page(&text, 40, 0);
+        assert!(first.pages > 1, "a 24-row prompt pages");
+        assert_eq!(first.page, 0);
+        assert!(first.rows.iter().any(|row| row.contains("first 01")));
+        assert!(
+            !first.rows.iter().any(|row| row.contains("last-marker")),
+            "the tail waits on a later page: {:?}",
+            first.rows
+        );
+        let last = question_text_page(&text, 40, first.pages - 1);
+        assert!(last.rows.iter().any(|row| row.contains("last-marker")));
+        let past = question_text_page(&text, 40, first.pages + 3);
+        assert_eq!(past.page, first.pages - 1, "a stale page clamps");
+        let short = question_text_page("one line", 40, 0);
+        assert_eq!(short.pages, 1);
+        assert_eq!(short.rows, vec!["one line"]);
+    }
+
+    #[test]
+    fn alt_page_keys_read_the_prompt_without_moving_the_choice() {
+        let options = (0..8)
+            .map(|index| QuestionOption {
+                id: String::new(),
+                label: format!("Option {index}"),
+                description: String::new(),
+            })
+            .collect();
+        let mut question = QuestionState {
+            thread_id: "thread".into(),
+            id: "question".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Question".into(),
+                question: "Pick one".into(),
+                options,
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        };
+        let alt_page = |code| KeyEvent {
+            code,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        assert!(matches!(
+            question_key(&mut question, alt_page(KeyCode::PageDown)),
+            QuestionKey::None
+        ));
+        assert_eq!(question.page, 1, "alt+pgdn pages the prompt text");
+        assert_eq!(question.selected, 0, "the choice cursor stays");
+        question_key(&mut question, alt_page(KeyCode::PageUp));
+        assert_eq!(question.page, 0);
+        assert_eq!(question.selected, 0);
+        question_key(&mut question, key(KeyCode::PageDown));
+        assert_eq!(
+            question.selected, 5,
+            "a plain PageDown still jumps the choice list"
+        );
+        assert_eq!(question.page, 0);
+    }
+
+    #[test]
+    fn a_long_question_pages_in_a_short_terminal() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut text = String::new();
+        for line in 1..=24 {
+            text.push_str(&format!(
+                "prompt row {line:02} the quick brown fox jumps over the lazy dog\n"
+            ));
+        }
+        text.push_str("tail-marker");
+        state.questions.push(QuestionState {
+            thread_id: state.thread.id.clone(),
+            id: "question".into(),
+            source: None,
+            questions: vec![QuestionPrompt {
+                id: "pick".into(),
+                header: "Question".into(),
+                question: text,
+                options: vec![QuestionOption {
+                    id: String::new(),
+                    label: "One".into(),
+                    description: String::new(),
+                }],
+                allow_custom: false,
+                multi_select: false,
+                secret: false,
+            }],
+            index: 0,
+            page: 0,
+            selected: 0,
+            toggled: Vec::new(),
+            custom: None,
+            answers: Vec::new(),
+            respond: tokio::sync::oneshot::channel().0,
+        });
+        let first = buffer_lines(&render_state(&state, 80, 24)).join("\n");
+        assert!(first.contains("page 1/"), "{first}");
+        assert!(first.contains("prompt row 01"), "{first}");
+        assert!(!first.contains("tail-marker"), "{first}");
+        let alt_page_down = KeyEvent {
+            code: KeyCode::PageDown,
+            modifiers: KeyModifiers::ALT,
+            kind: KeyEventKind::Press,
+            state: crossterm::event::KeyEventState::empty(),
+        };
+        for _ in 0..6 {
+            handle_key(&mut state, &store, &sender, alt_page_down);
+        }
+        let question = &state.questions[0];
+        let page = question_text_page(&question.questions[0].question, 78, question.page);
+        let last = buffer_lines(&render_state(&state, 80, 24)).join("\n");
+        assert!(last.contains("tail-marker"), "{last}");
+        assert!(
+            last.contains(&format!("page {}/{}", page.page + 1, page.pages)),
+            "{last}"
+        );
+        assert!(!last.contains("prompt row 01"), "{last}");
+    }
+
+    #[test]
     fn question_picker_answers_each_question_in_order() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -46401,6 +46626,7 @@ mod tests {
                 secret: false,
             }],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,
@@ -46459,6 +46685,7 @@ mod tests {
                 secret: false,
             }],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,
@@ -46493,6 +46720,7 @@ mod tests {
                 secret: true,
             }],
             index: 0,
+            page: 0,
             selected: 0,
             toggled: Vec::new(),
             custom: None,

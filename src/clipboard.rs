@@ -155,6 +155,62 @@ fn read_windows_image(target: &Path) -> Result<Option<PathBuf>> {
     finish_image(target.to_path_buf(), status.success())
 }
 
+/// WSL reaches the Windows clipboard through `powershell.exe`. The PNG comes
+/// back as base64 on stdout because a Windows process cannot write a Linux
+/// path directly, and a Windows clipboard image has no Wayland or X11 owner.
+const WSL_IMAGE_SCRIPT: &str = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Windows.Forms.Clipboard]::GetImage(); if ($img -eq $null) { exit 3 }; $ms=New-Object System.IO.MemoryStream; $img.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray())";
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn is_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some()
+        || std::env::var_os("WSL_INTEROP").is_some()
+        || std::fs::read_to_string("/proc/version")
+            .map(|version| {
+                let version = version.to_ascii_lowercase();
+                version.contains("microsoft") || version.contains("wsl")
+            })
+            .unwrap_or(false)
+}
+
+#[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
+fn read_wsl_image(target: &Path) -> Result<Option<PathBuf>> {
+    read_wsl_image_with(target, "powershell.exe")
+}
+
+fn read_wsl_image_with(target: &Path, powershell: &str) -> Result<Option<PathBuf>> {
+    let output = match Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            WSL_IMAGE_SCRIPT,
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot run {powershell}")),
+    };
+    if !output.status.success() {
+        // Exit 3 is the script's "no image" answer; any other failure is also
+        // reported as no image so another reader can still answer.
+        return Ok(None);
+    }
+    let encoded: String = String::from_utf8_lossy(&output.stdout)
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    if encoded.is_empty() {
+        return Ok(None);
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_bytes())
+        .with_context(|| format!("{powershell} returned data that is not base64"))?;
+    std::fs::write(target, bytes).with_context(|| format!("cannot write {}", target.display()))?;
+    finish_image(target.to_path_buf(), true)
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn read_linux_image(target: &Path) -> Result<Option<PathBuf>> {
     let candidates: &[(&str, &[&str])] = &[
@@ -184,6 +240,13 @@ fn read_linux_image(target: &Path) -> Result<Option<PathBuf>> {
         std::fs::write(target, &output.stdout)
             .with_context(|| format!("cannot write {}", target.display()))?;
         return finish_image(target.to_path_buf(), true);
+    }
+    if is_wsl() {
+        match read_wsl_image(target) {
+            Ok(Some(path)) => return Ok(Some(path)),
+            Ok(None) => errors.push("powershell.exe: no image".to_string()),
+            Err(error) => errors.push(format!("powershell.exe: {error}")),
+        }
     }
     if errors.iter().all(|error| error.ends_with("no image")) {
         return Ok(None);
@@ -303,6 +366,48 @@ mod tests {
         assert!(fresh.exists(), "a recent paste stays");
         assert!(keep.exists(), "a file outside the paste pattern stays");
         assert!(other.exists(), "a non-image file stays");
+    }
+
+    #[test]
+    fn a_wsl_powershell_image_is_decoded_from_base64() {
+        use base64::Engine;
+        let home = tempfile::tempdir().unwrap();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(PNG);
+        let script = image_script(home.path(), &format!("printf '%s\\n' '{encoded}'"));
+        let target = home.path().join("wsl.png");
+        let path = read_wsl_image_with(&target, script.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), PNG);
+    }
+
+    #[test]
+    fn a_wsl_powershell_without_an_image_reads_as_none() {
+        let home = tempfile::tempdir().unwrap();
+        let script = image_script(home.path(), "exit 3");
+        let target = home.path().join("wsl.png");
+        assert!(read_wsl_image_with(&target, script.to_str().unwrap())
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn wsl_detection_follows_the_environment() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("WSL_DISTRO_NAME");
+        std::env::set_var("WSL_DISTRO_NAME", "Ubuntu");
+        assert!(is_wsl());
+        std::env::remove_var("WSL_DISTRO_NAME");
+        if previous.is_none() {
+            assert!(
+                !is_wsl()
+                    || std::fs::read_to_string("/proc/version")
+                        .map(|version| version.to_ascii_lowercase().contains("microsoft"))
+                        .unwrap_or(false)
+            );
+        } else {
+            std::env::set_var("WSL_DISTRO_NAME", previous.unwrap());
+        }
     }
 
     #[test]

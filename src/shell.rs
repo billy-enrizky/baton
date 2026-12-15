@@ -218,11 +218,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("pid");
         let command = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        // The subject is the process-group kill, not the threshold. A loaded
+        // full-suite run can miss a 300 ms window before the shell writes the
+        // pidfile, so give setup time while keeping the command short.
         let error = run_with_shell(
             Path::new("/bin/sh"),
             dir.path(),
             &command,
-            Duration::from_millis(300),
+            Duration::from_secs(2),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");

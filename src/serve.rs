@@ -399,6 +399,7 @@ impl RemoteApprovals {
     }
 }
 
+#[cfg(test)]
 const MAX_LIVE_TEXT_BYTES: usize = BatonStore::MAX_LIVE_TEXT_BYTES;
 
 #[derive(Default)]

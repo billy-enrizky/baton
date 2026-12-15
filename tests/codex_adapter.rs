@@ -1962,6 +1962,7 @@ async fn fake_server_subagents(read: tokio::io::DuplexStream, mut write: tokio::
                                 "tool": "spawnAgent",
                                 "status": "inProgress",
                                 "model": "gpt-6.2-sol",
+                                "reasoningEffort": "high",
                                 "prompt": "Audit the parser",
                                 "senderThreadId": "native-t1",
                                 "receiverThreadIds": ["child-1"],
@@ -1984,6 +1985,7 @@ async fn fake_server_subagents(read: tokio::io::DuplexStream, mut write: tokio::
                                 "tool": "spawnAgent",
                                 "status": "completed",
                                 "model": "gpt-6.2-sol",
+                                "reasoningEffort": "xhigh",
                                 "prompt": "Audit the parser",
                                 "senderThreadId": "native-t1",
                                 "receiverThreadIds": ["child-1"],
@@ -2005,6 +2007,8 @@ async fn fake_server_subagents(read: tokio::io::DuplexStream, mut write: tokio::
                                 "id": "act-1",
                                 "agentPath": "review",
                                 "agentThreadId": "child-2",
+                                "model": "gpt-6.2-astra",
+                                "reasoningEffort": "medium",
                                 "kind": "started"
                             }
                         }
@@ -2023,6 +2027,8 @@ async fn fake_server_subagents(read: tokio::io::DuplexStream, mut write: tokio::
                                 "id": "act-1",
                                 "agentPath": "review",
                                 "agentThreadId": "child-2",
+                                "model": "gpt-6.2-astra",
+                                "reasoningEffort": "medium",
                                 "kind": "completed"
                             }
                         }
@@ -2084,48 +2090,63 @@ async fn codex_adapter_reports_collab_and_subagent_activity() {
     .unwrap();
 
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
-    let started: Vec<(Option<String>, String, Option<String>)> = events
+    let started: Vec<(Option<String>, String, Option<String>, Option<String>)> = events
         .iter()
         .filter_map(|event| match event {
-            baton::adapters::TurnEvent::SubagentStarted { id, name, detail } => {
-                Some((id.clone(), name.clone(), detail.clone()))
-            }
+            baton::adapters::TurnEvent::SubagentStarted {
+                id,
+                name,
+                detail,
+                effort,
+            } => Some((id.clone(), name.clone(), detail.clone(), effort.clone())),
             _ => None,
         })
         .collect();
     assert!(
-        started.iter().any(|(id, name, detail)| {
+        started.iter().any(|(id, name, detail, effort)| {
             id.as_deref() == Some("collab-1")
                 && name == "gpt-6.2-sol"
                 && detail.as_deref() == Some("Audit the parser")
+                && effort.as_deref() == Some("high")
         }),
-        "spawnAgent start: {started:?}"
+        "spawnAgent start carries the requested effort: {started:?}"
     );
     assert!(
-        started
-            .iter()
-            .any(|(id, name, _)| id.as_deref() == Some("child-2") && name == "review"),
-        "subAgentActivity start: {started:?}"
+        started.iter().any(|(id, name, detail, effort)| {
+            id.as_deref() == Some("child-2")
+                && name == "review"
+                && detail.as_deref() == Some("gpt-6.2-astra@medium")
+                && effort.as_deref() == Some("medium")
+        }),
+        "subAgentActivity start carries the resolved model and effort: {started:?}"
     );
-    let finished: Vec<(Option<String>, String, String)> = events
+    let finished: Vec<(Option<String>, String, String, Option<String>)> = events
         .iter()
         .filter_map(|event| match event {
             baton::adapters::TurnEvent::SubagentFinished {
-                id, name, status, ..
-            } => Some((id.clone(), name.clone(), status.clone())),
+                id,
+                name,
+                status,
+                effort,
+                ..
+            } => Some((id.clone(), name.clone(), status.clone(), effort.clone())),
             _ => None,
         })
         .collect();
     assert!(
-        finished
-            .iter()
-            .any(|(id, _, status)| id.as_deref() == Some("collab-1") && status == "done"),
-        "spawnAgent finish: {finished:?}"
+        finished.iter().any(|(id, _, status, effort)| {
+            id.as_deref() == Some("collab-1")
+                && status == "done"
+                && effort.as_deref() == Some("xhigh")
+        }),
+        "spawnAgent finish carries the effective effort: {finished:?}"
     );
     assert!(
         finished
             .iter()
-            .any(|(id, _, status)| id.as_deref() == Some("child-2") && status == "done"),
+            .any(|(id, _, status, effort)| id.as_deref() == Some("child-2")
+                && status == "done"
+                && effort.as_deref() == Some("medium")),
         "subAgentActivity finish: {finished:?}"
     );
 }

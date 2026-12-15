@@ -542,6 +542,7 @@ pub struct SubagentRow {
     pub call_id: Option<String>,
     pub name: String,
     pub detail: Option<String>,
+    pub effort: Option<String>,
     pub status: String,
     pub started_at: String,
     pub finished_at: Option<String>,
@@ -684,7 +685,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 26;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -1148,7 +1149,8 @@ SELECT
     profile_cooldowns.updated_at,
     live_replies.thread_id,
     live_replies.text,
-    live_replies.updated_at
+    live_replies.updated_at,
+    subagents.effort
 FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, live_replies
 WHERE 0";
 
@@ -1211,6 +1213,7 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("live_replies", "thread_id"),
     ("live_replies", "text"),
     ("live_replies", "updated_at"),
+    ("subagents", "effort"),
 ];
 
 /// Names every required column that is absent. Only called when the fast probe
@@ -1276,6 +1279,7 @@ fn apply_schema(db: &Connection) -> Result<()> {
     ensure_column(db, "provider_processes", "owner_start", "TEXT")?;
     ensure_column(db, "provider_processes", "host_id", "TEXT")?;
     ensure_column(db, "audit_events", "target", "TEXT")?;
+    ensure_column(db, "subagents", "effort", "TEXT")?;
     if !schema_is_complete(db) {
         let gaps = schema_gaps(db);
         let named = if gaps.is_empty() {
@@ -5367,20 +5371,21 @@ impl BatonStore {
         call_id: Option<&str>,
         name: &str,
         detail: Option<&str>,
+        effort: Option<&str>,
         status: &str,
         started_at: &str,
         finished_at: Option<&str>,
     ) -> Result<()> {
         self.write_execute(
-            "INSERT INTO subagents (thread_id, turn, provider, call_id, name, detail, status, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![thread_id, turn, provider, call_id, name, detail, status, started_at, finished_at],
+            "INSERT INTO subagents (thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at],
         )?;
         Ok(())
     }
 
     pub fn list_subagents(&self, thread_id: &str) -> Result<Vec<SubagentRow>> {
         let mut statement = self.db.prepare(
-            "SELECT id, thread_id, turn, provider, call_id, name, detail, status, started_at, finished_at FROM subagents WHERE thread_id = ? ORDER BY id",
+            "SELECT id, thread_id, turn, provider, call_id, name, detail, effort, status, started_at, finished_at FROM subagents WHERE thread_id = ? ORDER BY id",
         )?;
         let rows = statement
             .query_map(params![thread_id], |row| {
@@ -5392,9 +5397,10 @@ impl BatonStore {
                     call_id: row.get(4)?,
                     name: row.get(5)?,
                     detail: row.get(6)?,
-                    status: row.get(7)?,
-                    started_at: row.get(8)?,
-                    finished_at: row.get(9)?,
+                    effort: row.get(7)?,
+                    status: row.get(8)?,
+                    started_at: row.get(9)?,
+                    finished_at: row.get(10)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -7662,6 +7668,7 @@ mod tests {
                 Some("call-1"),
                 "explore",
                 None,
+                None,
                 "completed",
                 "now",
                 Some("now"),
@@ -8183,6 +8190,31 @@ mod tests {
         assert_eq!(
             columns, 1,
             "the completeness probe adds the missing profile"
+        );
+    }
+
+    #[test]
+    fn a_current_version_store_repairs_a_missing_subagent_effort() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE subagents DROP COLUMN effort;")
+            .unwrap();
+        drop(db);
+        let store = BatonStore::open(&path).unwrap();
+        let columns: i64 = store
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('subagents') WHERE name = 'effort'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            columns, 1,
+            "the completeness probe adds the missing subagent effort"
         );
     }
 
@@ -11198,6 +11230,7 @@ CREATE TABLE audit_events (
                 Some("toolu_1"),
                 "Explore",
                 Some("Find the parser"),
+                None,
                 "done",
                 "2026-01-01T00:00:00Z",
                 Some("2026-01-01T00:01:00Z"),
@@ -11211,6 +11244,7 @@ CREATE TABLE audit_events (
                 None,
                 "review",
                 None,
+                Some("xhigh"),
                 "unknown",
                 "2026-01-01T00:02:00Z",
                 None,
@@ -11222,7 +11256,9 @@ CREATE TABLE audit_events (
         assert_eq!(rows[0].call_id.as_deref(), Some("toolu_1"));
         assert_eq!(rows[0].status, "done");
         assert_eq!(rows[0].detail.as_deref(), Some("Find the parser"));
+        assert!(rows[0].effort.is_none(), "a row without effort stays unset");
         assert_eq!(rows[1].provider, "codex");
+        assert_eq!(rows[1].effort.as_deref(), Some("xhigh"));
         assert_eq!(rows[1].status, "unknown");
         assert!(rows[1].finished_at.is_none());
     }

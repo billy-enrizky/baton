@@ -4,6 +4,36 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-14 v0.4.313 current model in the /model suggestion
+
+Release `v0.4.313`, tag `7e38e52c3188a55632b85a24e503ec1e65a9d370`, commit
+`b6680782f14b9c29a1e11223fd30cbf7576ef4bb`, run
+[49423748766](https://github.com/billy-enrizky/baton/actions/runs/49423748766)
+completed in 6 minutes 58 seconds and is immutable. It carries PR 1653.
+
+Typing `/mod` now shows `current: <harness>/<model>` in the `/model`
+suggestion row, or `current: <harness>/default` when the thread has no pinned
+model. The picker behavior is unchanged.
+
+Archive SHA-256 values: aarch64 macOS
+`1fbe7c0789368abcda2ebdd0373f07e2edb918ebe809c4f6ec6aaa1c679eb8ba`, x86_64
+macOS `7a2b87fdbe46f4fab85bddec9a3581f00f17c9034a3d693c99d6362d1a4eb693`,
+aarch64 Linux `cd77f44a0548eba2f2e57ef38739e673e685456e5a0d40d9054791c5cdae9939`,
+x86_64 Linux `b8b94fb2324f7accf009c0d44923ffa801f36da602474d15c744e30073f4766e`,
+x86_64 Windows
+`1a466ac9c1d663b8173160e796989ccecd4679552ebd598709690ef603416289`.
+Installed binary SHA-256 is
+`91bb0daecc0f5b4148c77f62bf57e54c380378228e0b4c9edc09bf818026a045`. Curl and
+Homebrew both report 0.4.313 at `b6680782`, and `brew test baton` passed. The
+tap is at `8420272`.
+
+Proof is the 2513 library tests including
+`the_model_suggestion_names_the_current_harness_and_model`, format debt 487,
+clippy debt 57, the Windows target check, and the parity checker at 0 missing
+and 0 broken rows. This slice has no installed PTY probe: the rendered
+suggestion list is covered by the unit test that reads the same suggestion
+rows, and no key handling changed.
+
 ## 2026-12-14 v0.4.312 Antigravity global rules
 
 Release `v0.4.312`, tag `a983364939171bec90e14ff11562a849e13246f7`, commit

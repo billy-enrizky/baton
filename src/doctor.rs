@@ -111,6 +111,7 @@ pub fn build(home: &Path, cwd: &Path, store: &BatonStore) -> Result<DoctorReport
     )
 }
 
+#[cfg(test)]
 fn build_with_lookup(
     home: &Path,
     cwd: &Path,

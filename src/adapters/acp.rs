@@ -1841,15 +1841,34 @@ fn update_acp_background(
     }
 }
 
+/// ACP chunks that share a message id belong to one assistant message. A new
+/// id closes the previous message, so the turn's final text is the last one
+/// and a pre-tool reply is not concatenated into the final answer.
+fn begin_agent_message(update: &Value, message_id: &mut Option<String>, final_text: &mut String) {
+    let Some(id) = update
+        .get("messageId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if message_id.as_deref() != Some(id) {
+        final_text.clear();
+        *message_id = Some(id.to_string());
+    }
+}
+
 fn handle_session_update(
     update: &Value,
     provider: &crate::types::ProviderKey,
     emit: &TurnEventSender,
     final_text: &mut String,
+    message_id: &mut Option<String>,
 ) {
     let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
     match variant {
         "agent_message_chunk" => {
+            begin_agent_message(update, message_id, final_text);
             let text = update
                 .get("content")
                 .and_then(|content| content.get("text"))
@@ -1861,6 +1880,7 @@ fn handle_session_update(
             }
         }
         "agent_message" => {
+            begin_agent_message(update, message_id, final_text);
             if let Some(blocks) = update.get("content").and_then(Value::as_array) {
                 let text: String = blocks
                     .iter()
@@ -2614,6 +2634,7 @@ impl BatonAdapter for AcpAdapter {
             None => anyhow::bail!("acp notification receiver missing"),
         };
         let mut final_text = String::new();
+        let mut message_id: Option<String> = None;
         let mut usage: Option<TurnUsage> = None;
         // The ACP prompt reply and the idle state update both carry the stop
         // reason. A `cancelled` reason is an interrupted turn, not a completed
@@ -2689,7 +2710,13 @@ impl BatonAdapter for AcpAdapter {
                             settle_deadline = None;
                         }
                         _ => {
-                            handle_session_update(&update, &self.key, &emit, &mut final_text)
+                            handle_session_update(
+                                &update,
+                                &self.key,
+                                &emit,
+                                &mut final_text,
+                                &mut message_id,
+                            )
                         }
                     }
                 }
@@ -2769,6 +2796,7 @@ impl BatonAdapter for AcpAdapter {
                                         &self.key,
                                         &emit,
                                         &mut final_text,
+                                        &mut message_id,
                                     );
                                 }
                             }
@@ -3886,11 +3914,13 @@ mod tests {
     fn acp_usage_updates_report_used_and_context_size() {
         let (sender, receiver) = std::sync::mpsc::channel();
         let mut text = String::new();
+        let mut message_id = None;
         handle_session_update(
             &json!({ "sessionUpdate": "usage_update", "used": 42000, "size": 1000000  }),
             &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
             &mut text,
+            &mut message_id,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -3911,6 +3941,7 @@ mod tests {
             &crate::types::ProviderKey::from(crate::types::ProviderId::Antigravity),
             &sender,
             &mut text,
+            &mut message_id,
         );
         let events: Vec<TurnEvent> = receiver.try_iter().collect();
         assert!(
@@ -3919,6 +3950,61 @@ mod tests {
                 .any(|event| matches!(event, TurnEvent::ContextWindow { .. })),
             "a zero size is unknown: {events:?}"
         );
+    }
+
+    #[test]
+    fn a_new_acp_message_replaces_the_final_text() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut text = String::new();
+        let mut message_id = None;
+        let provider = crate::types::ProviderKey::from(crate::types::ProviderId::Grok);
+
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "text": "pre-tool " }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+        );
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m1",
+                "content": { "text": "reply" }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+        );
+        assert_eq!(text, "pre-tool reply");
+        handle_session_update(
+            &json!({
+                "sessionUpdate": "agent_message_chunk",
+                "messageId": "m2",
+                "content": { "text": "final answer" }
+            }),
+            &provider,
+            &sender,
+            &mut text,
+            &mut message_id,
+        );
+        assert_eq!(
+            text, "final answer",
+            "a new message id starts a new final block"
+        );
+        let deltas: Vec<String> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec!["pre-tool ", "reply", "final answer"]);
     }
 
     #[tokio::test]

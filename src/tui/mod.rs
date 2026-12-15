@@ -30397,7 +30397,7 @@ fn insert_skill(state: &mut TuiState, name: &str, source: &str) -> bool {
         state.notice = Some("skill name cannot be inserted".into());
         return false;
     }
-    if !matches!(source, "claude" | "codex") {
+    if !matches!(source, "claude" | "codex" | "agents") {
         state.notice = Some("skill source cannot be inserted".into());
         return false;
     }
@@ -30414,7 +30414,9 @@ fn insert_skill(state: &mut TuiState, name: &str, source: &str) -> bool {
     state.insert_input_str(&invocation);
     state.overlay = Overlay::None;
     let mut notice = format!("inserted ${name} ({source})");
-    if source != state.thread.current_provider.as_str() {
+    if source == "agents" {
+        notice = format!("{notice} | shared skill; the active harness must read .agents/skills");
+    } else if source != state.thread.current_provider.as_str() {
         notice = format!("{notice} | switch to {source} before sending");
     }
     if state.thread.session_mode == SessionMode::Orchestrate {
@@ -51709,6 +51711,21 @@ mod tests {
         assert!(
             text.find("Codex (1)").unwrap() < text.find("run (codex | global)").unwrap(),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn inserting_a_shared_skill_notes_the_canonical_root() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        assert!(insert_skill(&mut state, "probe", "agents"));
+        assert_eq!(state.input, "$probe ");
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("inserted $probe (agents)"), "{notice}");
+        assert!(
+            notice.contains("shared skill; the active harness must read .agents/skills"),
+            "{notice}"
         );
     }
 

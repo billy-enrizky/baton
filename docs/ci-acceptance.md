@@ -4,6 +4,35 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.317 inherited Claude task result
+
+Release `v0.4.317`, tag `064be4274567c645ad12834c2ea6abc82c5021a1`, commit
+`8e79aa2196bc4311f07d58f19c37af9823e17cea`, run
+[49491237629](https://github.com/billy-enrizky/baton/actions/runs/49491237629)
+completed in 8 minutes 38 seconds and is immutable.
+
+A resumed Claude session can deliver an inherited background task's root
+result before the compact boundary. The native compact loop now ignores a
+result that names a background task and waits for the boundary and the result
+that follows it, instead of failing the compaction.
+
+Archive SHA-256 values: aarch64 macOS
+`d7c5ec34bc2ba8315b142238bc5190b43430c5188747be10578170c2e92eb49f`, x86_64
+macOS `65dd6227d679f62a98c20e1cbbe7853731417e553a8547e835973820c754ccf6`,
+aarch64 Linux `30185cb988055d688faab55d0efdf56f317d7789d996df620ac7bb830015b6ac`,
+x86_64 Linux `369b0e7059ca84e14acb66162b26254013b249c10a179f25884b8575788161f5`,
+x86_64 Windows
+`4afb50d2d25e42b3879de07edc13f789c0fa763cf217edd77c0fdacfc77b645b`.
+Installed binary SHA-256 is
+`eaa531536761a62688566060da6fba8836e8062a98fd3c1f1f38353d3fa26e66`. Curl and
+Homebrew both report 0.4.317 at `8e79aa21`, and `brew test baton` passed. The
+tap is at `e8a21fc`.
+
+Proof is 2525 library tests, 19 Claude adapter tests including
+`claude_compaction_ignores_an_inherited_task_result`, format debt 487, clippy
+debt 41, the Windows target check, and the parity checker at 0 missing and 0
+broken rows. The Claude compaction row is Equivalent in form.
+
 ## 2026-12-15 v0.4.316 remote page cache and queued send
 
 Release `v0.4.316`, tag `b673e204616a6cf74efa1041b46b2eeb648c946e`, commit

@@ -909,6 +909,7 @@ pub fn sync_mcp_to_all(registry: &BatonMcpRegistry) -> Result<McpSyncReport> {
     })
 }
 
+#[derive(Debug)]
 pub struct DiscoveredSkill {
     pub name: String,
     pub path: PathBuf,
@@ -1419,12 +1420,34 @@ pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
 /// spellings are read from the working directory; the source keeps the
 /// harness that owns the skill so the invocation and switch hint stay right.
 pub fn scan_skills_in(cwd: &Path) -> Vec<DiscoveredSkill> {
+    scan_skills_in_at(cwd, &crate::paths::baton_home())
+}
+
+/// Scans the project, the built-in global roots, and Baton's isolated
+/// Antigravity profile. The profile can hold skills that the global scan
+/// never sees, and it is read-only like the other non-Claude roots.
+pub fn scan_skills_in_at(cwd: &Path, baton_home: &Path) -> Vec<DiscoveredSkill> {
+    let mut extras = read_only_skill_roots();
+    extras.extend(
+        antigravity_profile_skill_roots(baton_home)
+            .into_iter()
+            .map(|root| (root, "antigravity-profile")),
+    );
     scan_skills_with(
         cwd,
         &crate::paths::claude_global_settings_dir().join("skills"),
         &crate::paths::codex_global_home().join("skills"),
-        &read_only_skill_roots(),
+        &extras,
     )
+}
+
+/// The two skill folders inside Baton's isolated Antigravity profile.
+pub fn antigravity_profile_skill_roots(baton_home: &Path) -> [PathBuf; 2] {
+    let profile = baton_home.join("antigravity").join("gemini");
+    [
+        profile.join("config").join("skills"),
+        profile.join("antigravity-cli").join("skills"),
+    ]
 }
 
 fn scan_skills_with(
@@ -2383,6 +2406,23 @@ mod tests {
             .expect("the project OpenCode skill is discovered");
         assert_eq!(found.source, "opencode");
         assert!(is_project_skill(cwd.path(), &found.path));
+    }
+
+    #[test]
+    fn the_antigravity_profile_skills_join_the_scan() {
+        let baton_home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let roots = antigravity_profile_skill_roots(baton_home.path());
+        skill(&roots[0], "profile-skill", "SKILL.md");
+        skill(&roots[1], "cli-skill", "SKILL.md");
+
+        let skills = scan_skills_in_at(cwd.path(), baton_home.path());
+
+        for name in ["profile-skill", "cli-skill"] {
+            let found = skills.iter().find(|skill| skill.name == name);
+            assert!(found.is_some(), "{name} missing from {skills:?}");
+            assert_eq!(found.unwrap().source, "antigravity-profile");
+        }
     }
 
     #[test]

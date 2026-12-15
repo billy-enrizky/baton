@@ -3243,12 +3243,16 @@ pub fn run_tui(
         crossterm::event::EnableBracketedPaste,
         crossterm::event::EnableFocusChange
     )?;
-    // Let terminals report Shift+Enter distinctly from Enter. Unsupported
-    // terminals ignore this and keep the Alt+Enter fallback.
+    // Let terminals report Shift+Enter distinctly from Enter and report key
+    // releases. A release ends the view transition guard at once, so a released
+    // Enter followed by a new Enter acts immediately while a held Enter still
+    // cannot confirm the view it opened. Unsupported terminals ignore this and
+    // keep the Alt+Enter fallback.
     let _ = execute!(
         std::io::stdout(),
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         )
     );
     let backend = capability::ColorBackend::new(
@@ -3718,6 +3722,7 @@ fn resume_tui<W: std::io::Write>(
         terminal.backend_mut(),
         crossterm::event::PushKeyboardEnhancementFlags(
             crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         )
     );
     let size = terminal.size()?;
@@ -11985,7 +11990,7 @@ fn dispatch_terminal_event(
                 }
                 return;
             }
-            if key.kind == KeyEventKind::Press {
+            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                 let now = std::time::Instant::now();
                 let guarded = !crate::key_guard::is_interrupt(key)
                     && state
@@ -68736,6 +68741,71 @@ exit 1
         assert!(
             state.focus_repaint,
             "a focus loss does not cancel the pending repaint"
+        );
+    }
+
+    #[test]
+    fn a_key_repeat_reaches_the_composer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('z'),
+            KeyModifiers::empty(),
+            KeyEventKind::Repeat,
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            crossterm::event::Event::Key(repeat),
+        );
+        assert_eq!(
+            state.input, "z",
+            "release reporting must keep a held key typing"
+        );
+    }
+
+    #[test]
+    fn a_held_transition_key_repeat_does_not_confirm_the_view_it_opened() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"}}},"activeProfiles":{"codex":"default"}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.input = "/profile codex".to_string();
+
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(key(KeyCode::Enter)),
+        );
+        assert!(matches!(state.overlay, Overlay::ProfilePicker { .. }));
+
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::empty(), KeyEventKind::Repeat);
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            Event::Key(repeat),
+        );
+
+        assert!(
+            matches!(state.overlay, Overlay::ProfilePicker { .. }),
+            "a held Enter repeat must not apply a profile"
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(
+            notice.contains("enter ignored while the view changes"),
+            "{notice}"
         );
     }
 

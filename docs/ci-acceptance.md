@@ -30,6 +30,53 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.322 persisted ACP pre-tool reply
+
+Release `v0.4.322`, tag `ffb6f4a4c4e8768781823826479409656037705a`, commit
+`a4cc2c38a3d666c746b923a672c59197677d870b`, run
+[49525458077](https://github.com/billy-enrizky/baton/actions/runs/49525458077)
+completed in 7 minutes 22 seconds and is immutable.
+
+The turn forwarder now accumulates redacted text deltas and writes the closed
+text as an assistant row at `ToolStarted`, before the tool records persist at
+turn end and before the final assistant row. The store insert order now matches
+the live block order, so a reload keeps the pre-tool reply above its tool row
+and the final reply below it. The T3 pre-tool row is Equivalent.
+
+Archive SHA-256 values: aarch64 macOS
+`6ae31a61719543ef6ed22de0d33e93ff010acf01adab4b0d1c709fcd1ab4cbd9`, x86_64
+macOS `d1e15136fcf123d35d675b1c6b9638c6281ee004b3e6ff5c6a5ec5c8e38fd89d`,
+aarch64 Linux `281b7c2a903aa6bce9b206745cb56d9e72762daab6d8f3924a7743044b06a934`,
+x86_64 Linux `b0ca324a63230e34bb3e8c374cf5ac0b094e8e6f45ea8177d174d29b83d7ab6d`,
+x86_64 Windows
+`1dfba1b9d1bfd07c48c0159eec6681c36cc197b0d7a8d0cdf9858b215c78b418`.
+Installed binary SHA-256 is
+`e661746e6fcc485c150671efe0b8742c10661b5d05b13c5c1944ccdf0954779a`. Curl and
+Homebrew both report 0.4.322 at `a4cc2c38`, and `brew test baton` passed. The
+tap is at `5eb02c2`.
+
+Proof is 2532 library tests, including
+`a_pre_tool_reply_is_persisted_before_its_tool`, the real TUI
+`acp_pre_tool_probe.py` at `acp-pre-tool-1797332297` with provenance true and
+both the live and reloaded screens ordered PRE, tool, POST, each text once, the
+`acp-block-order-state-machine` gate with `DropPreTool`, `SpliceFinal`, and
+`DuplicateFinal` mutants, the transcript presentation gate, format debt 487,
+clippy debt 41, the Windows target check, and the parity checker at 0 missing
+and 0 broken rows.
+
+CI measurement: the feature PR run 49524343597 passed with Changes 5 seconds,
+Selection guard 22, Check 27, Build 46, library shards 61, 57, 71, and 70,
+integration 64 and 51, and Verify 3. The version bump run 49525049142 passed
+with Check 38, Build 47, library shards 70, 72, 61, and 61, and Verify 3. The
+perf workflow run 49524998997 on the feature merge passed with orchestrate
+`Orchestrating` at 67ms, coordinator row 129ms, first worker row 189ms, all
+workers 250ms, picker 61ms, thread row 122ms, deep-dive live 182ms, tool 121ms,
+and every switch at 7ms or less; all-harness emit-to-screen 121 to 122ms, the
+ACP spinner 185ms and tool row 287ms, dirty checkpoint 311ms to harness start,
+386ms to final, 75ms final emit-to-screen, and a 19ms spinner; typing p50
+9.37ms and p95 9.72ms, slash p50 4.42ms and p95 4.93ms, and RSS 5.30MB idle and
+5.57MB provider peak.
+
 ## 2026-12-15 v0.4.321 ACP pre-tool reply order
 
 Release `v0.4.321`, tag `53b14044a9004141e6321a8ac3bd2bada8be1df1`, commit

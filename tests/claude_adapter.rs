@@ -1473,6 +1473,7 @@ async fn fake_claude_compact(
     read: tokio::io::DuplexStream,
     mut write: tokio::io::DuplexStream,
     prompts: tokio::sync::mpsc::UnboundedSender<String>,
+    stray_task_result: bool,
 ) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();
@@ -1498,6 +1499,19 @@ async fn fake_claude_compact(
         }),
     )
     .await;
+    if stray_task_result {
+        send(
+            &mut write,
+            json!({
+                "type": "result",
+                "subtype": "task_notification",
+                "backgroundTaskId": "bg-1",
+                "result": "inherited task finished",
+                "session_id": "native-source"
+            }),
+        )
+        .await;
+    }
     send(
         &mut write,
         json!({
@@ -1525,6 +1539,42 @@ async fn fake_claude_compact(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_compaction_ignores_an_inherited_task_result() {
+    let (prompt_sender, _prompt_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
+        move |_input: &baton::adapters::TurnStartInput,
+              _session: Option<&baton::types::NativeSessionRef>| {
+            let (halves, server_read, server_write) = duplex_halves(64 * 1024);
+            tokio::spawn(fake_claude_compact(
+                server_read,
+                server_write,
+                prompt_sender.clone(),
+                true,
+            ));
+            Ok(halves)
+        },
+    );
+    let mut adapter = ClaudeAdapter::new(spawner);
+    let compacted = tokio::time::timeout(
+        Duration::from_secs(10),
+        adapter.compact_session(baton::adapters::CompactSessionInput {
+            thread_id: "baton-thread".into(),
+            native_session_id: "native-source".into(),
+            cwd: "/work".into(),
+            model: "claude-sonnet-4-5".into(),
+            effort: None,
+            permission_mode: PermissionMode::Default,
+            auth_env: vec![],
+        }),
+    )
+    .await
+    .expect("compaction completes")
+    .expect("an inherited task result does not fail the compaction");
+    assert!(compacted);
+    adapter.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_adapter_compacts_a_native_thread() {
     let (prompt_sender, mut prompt_receiver) = tokio::sync::mpsc::unbounded_channel();
     let spawner: baton::adapters::claude::ClaudeSpawner = Arc::new(
@@ -1542,6 +1592,7 @@ async fn claude_adapter_compacts_a_native_thread() {
                 server_read,
                 server_write,
                 prompt_sender.clone(),
+                false,
             ));
             Ok(halves)
         },

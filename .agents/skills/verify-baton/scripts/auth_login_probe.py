@@ -222,6 +222,13 @@ def run(
             for _ in range(target):
                 os.write(master, b"\x1b[B")
                 probe.pump(master, 0.08, transcript)
+            # This PTY reports presses only, so the Enter that opened the
+            # picker arms the transition guard until another key ends it.
+            # A down-up pair keeps the same row and clears the guard.
+            os.write(master, b"\x1b[B")
+            probe.pump(master, 0.08, transcript)
+            os.write(master, b"\x1b[A")
+            probe.pump(master, 0.08, transcript)
             os.write(master, b"\r")
             if surface == "picker-api":
                 wait_screen(f"api credentials | {provider}")

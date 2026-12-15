@@ -807,7 +807,7 @@ fn skills_picker_rows(
         .unwrap()
         .disabled_skills(&project_root)
         .map_err(|error| format!("cannot read disabled skills: {error}"))?;
-    let mut skills: Vec<SkillChoice> = sync::scan_skills_in(&cwd)
+    let mut skills: Vec<SkillChoice> = sync::scan_skills_in_at(&cwd, &state.home)
         .into_iter()
         .map(|skill| {
             let project = sync::is_project_skill(&cwd, &skill.path);

@@ -300,6 +300,28 @@ mod tests {
         script
     }
 
+    /// A just-written script can briefly fail exec with ETXTBSY on Linux when
+    /// another test process forks between the write and the exec. Retry only
+    /// that transient error so the test does not report a product failure.
+    fn read_wsl_with_retry(target: &Path, powershell: &str) -> anyhow::Result<Option<PathBuf>> {
+        for attempt in 0..5 {
+            match read_wsl_image_with(target, powershell) {
+                Ok(result) => return Ok(result),
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(26)
+                        && attempt < 4 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        unreachable!()
+    }
+
     fn with_command(command: &Path) -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_ENV_LOCK.lock().unwrap();
         std::env::set_var("BATON_CLIPBOARD_IMAGE_COMMAND", command);
@@ -375,7 +397,7 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(PNG);
         let script = image_script(home.path(), &format!("printf '%s\\n' '{encoded}'"));
         let target = home.path().join("wsl.png");
-        let path = read_wsl_image_with(&target, script.to_str().unwrap())
+        let path = read_wsl_with_retry(&target, script.to_str().unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), PNG);
@@ -386,7 +408,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let script = image_script(home.path(), "exit 3");
         let target = home.path().join("wsl.png");
-        assert!(read_wsl_image_with(&target, script.to_str().unwrap())
+        assert!(read_wsl_with_retry(&target, script.to_str().unwrap())
             .unwrap()
             .is_none());
     }

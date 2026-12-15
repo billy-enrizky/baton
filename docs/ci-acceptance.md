@@ -30,6 +30,50 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.325 long-tail harness skill roots
+
+Release `v0.4.325`, tag `d74917e1ce7c437d623e3845c36b072a3abd95ec`, commit
+`bbc4a0209ec6935406807b2f1e039ca165cca273`, run
+[49543257551](https://github.com/billy-enrizky/baton/actions/runs/49543257551)
+completed in 8 minutes 45 seconds and is immutable.
+
+`/skills` now catalogs the eleven long-tail harness roots: Continue, Trae,
+Augment, ZCode, CodeBuddy, OpenClaude, Qoder, OMP, Prime, Hermes, and DSH.
+Global roots use the harness home and honor `$OPENCLAUDE_CONFIG_DIR`,
+`$HERMES_HOME`, and `$DSH_HOME` when set. Project folders now include
+`.continue`, `.trae`, `.augment`, `.codebuddy`, `.openclaude`, `.qoder`,
+`.omp`, `.prime/agent`, and `.dsh`. The scan and `is_project_skill` share one
+priority table. README section 10.2 lists the new roots. The Orca skills row
+remains Partial only for install destinations beyond Claude and Codex.
+
+Archive SHA-256 values: aarch64 macOS
+`495194210bfcccf5d1053bee21b9d7230059d834e0025f884ec3a6c4d551dab5`, x86_64
+macOS `3b0e5908b9737a31f1f8587e65c0e8b6d9230c5508532855d567276c1f164170`,
+aarch64 Linux `d0dc8128634691966734ca1aa35e15d7c40a227f3224bf77615b25e35c8e03db`,
+x86_64 Linux `e46bc826de15c2d11fe43b1f185af0713a71a78980488c03cc477749116df2ad`,
+x86_64 Windows
+`cc6c8348977a08561ad88756e6d68646ece04442ec9379ef6c54ffe559900585`.
+Installed binary SHA-256 is
+`fc90b48b97d8e615911651d9b95caadeeb6fb46add8469e88e920c29e86360b3`. Curl and
+Homebrew both report 0.4.325 at `bbc4a020`, and `brew test baton` passed. The
+tap is at `9e9f0ed`.
+
+Proof is 2536 library tests, including the extended root and project-folder
+tests and `long_tail_skill_roots_honor_their_home_overrides`, the real TUI
+`skills_sources_probe.py` at 11 of 11 at `skills-sources-1797338308-61884`,
+format debt 487, clippy debt 41, the Windows target check, and the parity
+checker at 0 missing and 0 broken rows.
+
+CI measurement: the feature PR run 49542358498 passed with Check 25 seconds,
+Build 41, library shards 69, 62, 68, and 72, and Verify 4. The version bump run
+49542825919 passed with Check 29, Build 45, library shards 73, 75, 71, and 49,
+and Verify 2. The perf workflow run 49542782353 on the feature merge passed
+with orchestrate `Orchestrating` at 66ms, coordinator row 127ms, first worker
+row 188ms, all workers 248ms, picker 62ms, thread row 122ms, deep-dive live
+182ms, tool 122ms, and every switch at 7ms or less; typing p50 8.81ms and p95
+8.89ms, slash p50 3.61ms and p95 3.79ms, and RSS 5.30MB idle and 5.51MB
+provider peak.
+
 ## 2026-12-15 v0.4.324 composer readline keys
 
 Release `v0.4.324`, tag `d9ebca57f95ad3c35ce0a0359d1ba435549d5989`, commit

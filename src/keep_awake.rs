@@ -97,21 +97,17 @@ impl Drop for KeepAwake {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
     fn fake_inhibitor(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log = dir.join("guard.log");
         let script = dir.join("inhibitor.sh");
-        std::fs::write(
+        crate::test_support::write_executable(
             &script,
-            format!(
+            &format!(
                 "#!/bin/sh\necho start >> '{}'\ntrap 'echo stop >> \"{}\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n",
                 log.display(),
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         (script, log)
     }
 

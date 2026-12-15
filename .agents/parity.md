@@ -862,3 +862,28 @@ R12 through R16 (2026-11-23) reviewed the `/grep` Ctrl+O slice. R12 found a dens
 | Targets | `.agents/skills/verify-baton/features/harness-matrix.md`, `scripts/harness_matrix_probe.py`, the focused Grok/Antigravity/Cursor probes, README provider guidance, and the Broad provider coverage row. |
 | Accepted fixes | Added a normalized per-provider evidence schema, explicit pass/blocked/skipped/capability statuses, Claude live-turn opt-in with ambient provider overrides cleared, Cursor capability-only handling, process-group timeouts, bounded and redacted output, evidence scrubbing, per-provider exception containment, exact flag routing, risks, and alternatives. |
 | Open items | On 0.4.95 the installed matrix `harness-matrix-1796642921-02f8d2b9` passed a real turn for codex with `CODEX_CUSTOM_API_KEY` (`CODEX_OK`), grok (`GROK_OK`, 4.5 s), opencode (`OPENCODE_OK`, 4.3 s), and antigravity (`AGY_OK`, 2.7 s). Installed 0.4.200 repeated the matrix at `harness-matrix-1796986742-8ee79a10`: codex `CODEX_OK` 1.3 s, Claude `CLAUDE_OK` 4.0 s through `apiEnv.ANTHROPIC_BASE_URL`, grok `GROK_OK` 5.5 s, opencode `OPENCODE_OK` 3.0 s, and antigravity `AGY_OK` 2.2 s. Cursor is still blocked with `Not logged in` and cannot use custom. A separate follow-up adds the missing parent watchdog to Claude's tracked spawner; the matrix itself kills its process group on timeout. |
+
+## Review record: upstream sweep 2026-12-15
+
+The reference checkouts were pulled to codex `51be6bfbd5` plus the local agent-message patch, orca `e11de76911`, and T3 Code `05d2bfd73c`. The sweep read every commit that touches a terminal path and gave each a disposition. Adopted slices are in the rows above; this record covers the rest so silence is not a disposition.
+
+| Upstream change | Disposition |
+|---|---|
+| `75771c9c8f` page through long questions | Adopted: Alt+PageUp and Alt+PageDown page five wrapped rows, with a footer page indicator and preserved hard breaks. |
+| `2f32863d27` side chats do not inherit persistent effort | Adopted: the side-chat marker clears a persistent effort in one transaction. |
+| `a1ff1703b3` open and reveal local files from the sidebar | Covered in another form: the preview has `o` for the editor and `f` to reveal the file in the system file manager. Baton has no pointer sidebar. |
+| `2960e0c3c0` preview local files in the sidebar | Covered: `/files` shows a live preview at 80 columns and `/preview` opens the full-screen snapshot. |
+| `3a3b34c74a`, `fc8cd2442b` refresh colors on theme change, focus, and editor return | Partly covered by the `7499f920ca` row: focus regain repaints the full frame, but the palette is not re-detected. The first slice is an OSC 11 query on focus gain, then after an external editor. |
+| `98e240bbf7` modifier layers in the shortcut guide | Same remaining step as `66b32dbf51`: standalone modifier reports need keyboard-enhancement mode, so it is recorded as a candidate rather than a small slice. |
+| `01bc072f45` paste several copied images | Candidate: `/image` accepts four paths, but the clipboard reads one image. The first slice is reading every pasteboard item on macOS and every list item on Windows and Linux. |
+| `6056f59804`, `91819e340c` pasted image paths with quotes and basenames | Candidate: path parsing strips quotes in the composer, but the attachment parser does not keep a basename for a quoted path. Small parser tests would cover it. |
+| `0d17a47212` Unicode keybindings and `7fbe0a8018` Ctrl keys on non-ASCII layouts | Candidate: Baton resolves keys through crossterm `KeyCode`, but the keymap parser and the Ctrl+C path are only tested with ASCII. The first slice is a parser test for a multi-byte character name and a layout test for Ctrl+C. |
+| `ca488c0f0b` coalesce queued frame requests | Covered in form: the event loop draws once per tick and the typing and slash budgets enforce it (`typing` p95 8.69 ms, slash p95 3.32 ms in run 49547332032). |
+| `41d73c61e1` reduce patch preview work | Candidate: diff rows are cached per turn, but a long multi-file diff is not measured after expansion. A controlled before/after on Ctrl+T expansion would decide it. |
+| `1805912776` configurable maximum conversation width | Candidate, not a parity blocker: a max width is a taste setting. Baton wraps at the terminal width. |
+| `4539ec6ad7` Qwen Code skills | Adopted in the Qwen slice: `~/.qwen/skills`, project `.qwen/skills`, and the three Qwen overrides. |
+| `2233acc357`, `40ab6ca47a`, `e95ce11596`, `6fff051959` Cloud, Dot, Enterprise, and approval-review work | Not applicable: Baton has no hosted Cloud backend, Dot rooms, enterprise plans, or server-side approval reviewer. |
+| Codex UI Tree, Sixel pet, voice, and plugin-market work (`ea633dab48`, `57c9212293`, `7f7a1aa16d`, `04f656fd15`) | Not applicable: no UI Tree renderer, pets, voice calls, or plugin marketplace. |
+| Orca mobile, WebGL, Electron, and WSL work (`4874ebae07`, `870e4ba731`, `c972c89d7b`, `e317b0af2a`) | Not applicable: Baton is a terminal client with no Electron renderer, mobile app, or retained browser surface. |
+| Orca external-terminal sync and embedded terminal settings (`1c64374f56`, `916b7eeed2`, `6513eeadfc`) | Not applicable: Baton drives each harness itself and has no embedded terminal emulator to attach to. |
+| T3 Code web, mobile, marketing, and remote work since `c4833bced5` | Not applicable in a terminal; the server and provider rows already tracked above cover the T3 features with a terminal form. |

@@ -4330,6 +4330,68 @@ fn spawn_url_opener_with(
     Ok(())
 }
 
+/// Names the selected file in the operating system's file manager: Finder
+/// reveals it on macOS, Explorer selects it on Windows, and the containing
+/// folder opens on Linux. `BATON_REVEAL_COMMAND` overrides the executable.
+fn file_reveal_command(
+    path: &std::path::Path,
+    override_command: Option<&std::ffi::OsStr>,
+) -> std::process::Command {
+    if let Some(override_command) = override_command {
+        if !override_command.to_string_lossy().trim().is_empty() {
+            let mut command = std::process::Command::new(override_command);
+            command.arg(path);
+            return command;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        command.arg("-R").arg(path);
+        command
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(format!("/select,{}", path.display()));
+        command
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(path);
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(parent);
+        command
+    }
+}
+
+fn spawn_file_reveal(path: &std::path::Path) -> Result<(), String> {
+    let override_command = std::env::var_os("BATON_REVEAL_COMMAND");
+    spawn_file_reveal_with(path, override_command.as_deref())
+}
+
+fn spawn_file_reveal_with(
+    path: &std::path::Path,
+    override_command: Option<&std::ffi::OsStr>,
+) -> Result<(), String> {
+    let mut command = file_reveal_command(path, override_command);
+    let program = command.get_program().to_string_lossy().into_owned();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{program}: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn transcript_open_notice(state: &mut TuiState, notice: String) {
     let stripped = crate::sanitize::strip_terminal_sequences(&notice);
     state.notice = Some(crate::sanitize::sanitize_single_line(&stripped));
@@ -12504,6 +12566,23 @@ fn handle_key(
                 if open_file_preview(state, &target) {
                     return;
                 }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let path = std::path::PathBuf::from(&preview.preview.display);
+                state.notice = Some(match spawn_file_reveal(&path) {
+                    Ok(()) => format!(
+                        "revealed {}",
+                        crate::sanitize::sanitize_single_line(&preview.preview.display)
+                    ),
+                    Err(error) => format!(
+                        "cannot reveal {}: {error}",
+                        crate::sanitize::sanitize_single_line(&preview.preview.display)
+                    ),
+                });
             }
             _ => {}
         }
@@ -38096,10 +38175,15 @@ fn draw_file_preview(frame: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     } else {
         format!("{first}-{last}/{} lines", preview.preview.total_lines)
     };
-    let header = format!(
-        "{} | {range} | ↑↓ scroll | o editor | r reload | esc close{}",
-        preview.preview.display, truncated
-    );
+    // The preview takes the whole screen, so a notice raised here, such as a
+    // reveal confirmation, replaces the key hints until the next action.
+    let header = match state.notice.as_deref() {
+        Some(notice) => crate::sanitize::sanitize_single_line(notice),
+        None => format!(
+            "{} | {range} | ↑↓ scroll | o editor | r reload | f reveal | esc close{}",
+            preview.preview.display, truncated
+        ),
+    };
     frame.render_widget(
         Paragraph::new(Line::styled(
             truncate_chars(&header, width),
@@ -48293,6 +48377,57 @@ mod tests {
         let error = spawn_url_opener_with("https://example.com", Some(missing.as_os_str()))
             .expect_err("a missing opener must fail");
         assert!(error.contains("missing-opener"), "{error}");
+    }
+
+    #[test]
+    fn file_reveal_names_the_platform_command() {
+        let path = std::path::Path::new("/work/README.md");
+        let command = file_reveal_command(path, None);
+        let args = || {
+            command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(command.get_program().to_string_lossy(), "open");
+            assert_eq!(args(), vec!["-R", "/work/README.md"]);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(command.get_program().to_string_lossy(), "explorer.exe");
+            assert_eq!(args(), vec!["/select,\\work\\README.md"]);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            assert_eq!(command.get_program().to_string_lossy(), "xdg-open");
+            assert_eq!(args(), vec!["/work"]);
+        }
+    }
+
+    #[test]
+    fn file_reveal_override_receives_the_selected_path() {
+        let path = std::path::Path::new("/work/README.md");
+        let command = file_reveal_command(path, Some(std::ffi::OsStr::new("/bin/reveal")));
+        assert_eq!(command.get_program().to_string_lossy(), "/bin/reveal");
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(args, vec!["/work/README.md"]);
+    }
+
+    #[test]
+    fn file_reveal_names_a_spawn_error() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing-reveal");
+        let error = spawn_file_reveal_with(
+            std::path::Path::new("/work/README.md"),
+            Some(missing.as_os_str()),
+        )
+        .expect_err("a missing reveal command must fail");
+        assert!(error.contains("missing-reveal"), "{error}");
     }
 
     #[test]

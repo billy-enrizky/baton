@@ -101,23 +101,31 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "goal": goal,
             "paused": paused,
         }),
-        TurnEvent::SubagentStarted { id, name, detail } => json!({
+        TurnEvent::SubagentStarted {
+            id,
+            name,
+            detail,
+            effort,
+        } => json!({
             "type": "subagent_started",
             "id": id,
             "name": name,
             "detail": detail,
+            "effort": effort,
         }),
         TurnEvent::SubagentFinished {
             id,
             name,
             status,
             detail,
+            effort,
         } => json!({
             "type": "subagent_finished",
             "id": id,
             "name": name,
             "status": status,
             "detail": detail,
+            "effort": effort,
         }),
         TurnEvent::ToolStarted { id, tool, detail } => json!({
             "type": "tool_started",

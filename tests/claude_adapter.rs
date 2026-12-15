@@ -1025,9 +1025,9 @@ async fn claude_adapter_reports_task_subagents() {
 
     let events: Vec<baton::adapters::TurnEvent> = event_receiver.iter().collect();
     let started = events.iter().find_map(|event| match event {
-        baton::adapters::TurnEvent::SubagentStarted { id, name, detail } => {
-            Some((id.clone(), name.clone(), detail.clone()))
-        }
+        baton::adapters::TurnEvent::SubagentStarted {
+            id, name, detail, ..
+        } => Some((id.clone(), name.clone(), detail.clone())),
         _ => None,
     });
     let started = started.expect("Task emits a subagent start");

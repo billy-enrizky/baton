@@ -809,6 +809,7 @@ impl CodexAdapter {
                                 .get("prompt")
                                 .and_then(Value::as_str)
                                 .map(|prompt| prompt.chars().take(200).collect::<String>());
+                            let effort = item_reasoning_effort(&item);
                             if completed {
                                 let status = item
                                     .get("status")
@@ -824,12 +825,14 @@ impl CodexAdapter {
                                     name,
                                     status: status.to_string(),
                                     detail,
+                                    effort,
                                 });
                             } else {
                                 let _ = emit.send(TurnEvent::SubagentStarted {
                                     id: call_id,
                                     name,
                                     detail,
+                                    effort,
                                 });
                             }
                         }
@@ -974,12 +977,25 @@ impl CodexAdapter {
                             .filter(|path| !path.is_empty())
                             .unwrap_or("subagent")
                             .to_string();
+                        // The activity names what the child resolved to at
+                        // creation, so the row shows its model and effort the
+                        // same way a completed spawn call does.
+                        let effort = item_reasoning_effort(&item);
+                        let detail = item
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .filter(|model| !model.is_empty())
+                            .map(|model| match effort.as_deref() {
+                                Some(effort) => format!("{model}@{effort}"),
+                                None => model.to_string(),
+                            });
                         match item.get("kind").and_then(Value::as_str).unwrap_or("") {
                             "started" => {
                                 let _ = emit.send(TurnEvent::SubagentStarted {
                                     id,
                                     name,
-                                    detail: None,
+                                    detail,
+                                    effort,
                                 });
                             }
                             "completed" | "interrupted" => {
@@ -994,7 +1010,8 @@ impl CodexAdapter {
                                     id,
                                     name,
                                     status: status.to_string(),
-                                    detail: None,
+                                    detail,
+                                    effort,
                                 });
                             }
                             _ => {}
@@ -1025,6 +1042,17 @@ impl CodexAdapter {
             _ => {}
         }
     }
+}
+
+/// The configured reasoning effort an item reports, when it names one. Newer
+/// app-servers use `reasoningEffort`; older records carried the snake_case key.
+fn item_reasoning_effort(item: &Value) -> Option<String> {
+    item.get("reasoningEffort")
+        .or_else(|| item.get("reasoning_effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(|effort| crate::sanitize::sanitize_terminal_text(effort).into_owned())
 }
 
 fn hook_notices(params: &Value) -> Vec<String> {
@@ -1733,6 +1761,32 @@ mod hook_tests {
                 "preToolUse hook stopped: denied"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn item_effort_reads_the_new_and_legacy_keys() {
+        let camel = serde_json::json!({ "reasoningEffort": "xhigh" });
+        assert_eq!(item_reasoning_effort(&camel).as_deref(), Some("xhigh"));
+        let snake = serde_json::json!({ "reasoning_effort": " persistent " });
+        assert_eq!(item_reasoning_effort(&snake).as_deref(), Some("persistent"));
+        assert!(item_reasoning_effort(&serde_json::json!({})).is_none());
+        assert!(item_reasoning_effort(&serde_json::json!({ "reasoningEffort": "  " })).is_none());
+    }
+
+    #[test]
+    fn item_effort_replaces_terminal_control_characters() {
+        let hostile = serde_json::json!({ "reasoningEffort": "high\u{1b}[2J" });
+        let effort = item_reasoning_effort(&hostile).expect("effort kept");
+        assert!(
+            !effort.contains('\u{1b}'),
+            "raw escape survived: {effort:?}"
+        );
+        assert!(effort.starts_with("high"));
     }
 }
 

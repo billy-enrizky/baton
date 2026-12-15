@@ -1169,6 +1169,7 @@ impl BatonAdapter for ClaudeAdapter {
                                             id: call_id.clone(),
                                             name,
                                             detail: subagent_detail.clone(),
+                                            effort: None,
                                         });
                                     }
                                     let _ = emit.send(TurnEvent::ToolStarted {
@@ -1212,6 +1213,7 @@ impl BatonAdapter for ClaudeAdapter {
                                             status: if is_error { "failed" } else { "done" }
                                                 .to_string(),
                                             detail: tool_result_text(block).or(detail.clone()),
+                                            effort: None,
                                         });
                                     }
                                     let _ = emit.send(TurnEvent::ToolCompleted {

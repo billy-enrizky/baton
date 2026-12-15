@@ -549,6 +549,7 @@ fn settle_children(
             name: child.name,
             status: status.to_string(),
             detail: Some(detail.to_string()),
+            effort: None,
         });
     }
 }
@@ -591,6 +592,7 @@ fn handle_event(
                         id: Some(child_id.to_string()),
                         name,
                         detail,
+                        effort: None,
                     });
                 }
             }
@@ -604,6 +606,7 @@ fn handle_event(
                         name: child.name,
                         status: "stopped".into(),
                         detail: Some("session deleted".into()),
+                        effort: None,
                     });
                 }
             }
@@ -722,6 +725,7 @@ fn handle_event(
                         name: child.name,
                         status: status.into(),
                         detail: child.detail,
+                        effort: None,
                     });
                 }
                 return false;
@@ -757,6 +761,7 @@ fn handle_event(
                             name: child.name,
                             status: "done".into(),
                             detail: child.detail,
+                            effort: None,
                         });
                     }
                 }

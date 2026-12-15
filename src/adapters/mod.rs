@@ -390,18 +390,22 @@ pub enum TurnEvent {
         info: Box<crate::types::RateLimitInfo>,
     },
     /// A child agent started. The id is the provider's tool call or child
-    /// thread id when it exposes one.
+    /// thread id when it exposes one. The effort is the configured reasoning
+    /// effort when the harness reports one, and stays unset when it does not.
     SubagentStarted {
         id: Option<String>,
         name: String,
         detail: Option<String>,
+        effort: Option<String>,
     },
-    /// A child agent finished, failed, or was interrupted.
+    /// A child agent finished, failed, or was interrupted. The effort can
+    /// supersede the value requested at spawn with the effective setting.
     SubagentFinished {
         id: Option<String>,
         name: String,
         status: String,
         detail: Option<String>,
+        effort: Option<String>,
     },
     TurnCompleted {
         final_text: String,

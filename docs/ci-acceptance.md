@@ -4,6 +4,58 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.320 Codex CLI upgrade respawn
+
+Release `v0.4.320`, tag `9d81fe16aa7ae38b1b8879afef82a93d9260fcb4`, commit
+`440e77c98fa0b1883f50fcac6141d94c4a694cfa`, run
+[49507443436](https://github.com/billy-enrizky/baton/actions/runs/49507443436)
+completed in 9 minutes 5 seconds and is immutable.
+
+`CodexAdapter::ensure_runtime` now compares the Codex CLI file identity as well
+as the auth signature. The identity is the canonical path, device, inode, size,
+and modification time resolved through `doctor::find_executable("codex")`. A
+package upgrade retires the old app-server child on the next warm or turn; an
+unreadable identity keeps the live runtime. The Orca app-server respawn row is
+Equivalent.
+
+Archive SHA-256 values: aarch64 macOS
+`01528cab8528e86580557de7e186f1e431b45934bc962e0711e9382d627144ef`, x86_64
+macOS `6b4dbe25d0d672f720a8413b4248258b7abaef335147a19540ff71d3a34585f0`,
+aarch64 Linux `d88be4b3c97d5a39428250f0ccfdedb3b7e6f45c859896e34b3274e353b47230`,
+x86_64 Linux `89f2d4ffdc6d6f4a5ceded7b47b15f1b74d6a041653a00eceba289d4a20ac63d`,
+x86_64 Windows
+`9b12d40c60f3497dcdce3aeffa30937041206b01e835f121f616bf0bea2ff7f5`.
+Installed binary SHA-256 is
+`57343731744214ab79f0be5d287e36b32359017eacf991a2ae23772cea805c73`. Curl and
+Homebrew both report 0.4.320 at `440e77c9`, and `brew test baton` passed. The
+tap is at `7cc55db`.
+
+Proof is 2529 library tests, including
+`an_upgraded_codex_cli_restarts_the_codex_runtime` and
+`a_replaced_cli_file_changes_its_identity`, the real TUI `codex_upgrade_probe.py`
+at `codex-upgrade-1797326345` with one v1 spawn and one v2 spawn and both
+replies rendered, a mutant that removed the identity comparison failed the
+probe with no v2 spawn, the Codex connection and warm runtime TLA+ gates before
+and after, format debt 487, clippy debt 41, the Windows target check, and the
+parity checker at 0 missing and 0 broken rows.
+
+CI measurement for this release: the feature PR run 49506648371 passed with
+Changes 7 seconds, Selection guard 14, Check 23, Build 57, integration shards
+45 and 39, library shards 50, 51, 79, and 78, and Verify 5. The version bump run
+49507101997 passed with Check 45, Build 34, library shards 70, 57, 68, and 46,
+integration 47 and 38, and Verify 3. The 12-run source baseline is 75 to 99
+seconds wall with 57 to 82 second library shards, about 14 seconds of setup, 38
+to 43 seconds compiling the library test binary, and 17 to 23 seconds running a
+shard. A workflow dispatch with GNU gold on the test job, run 49503296102,
+recorded `timing list` 38.5 seconds on lib-1 and 37.8 on lib-3 against the 37.8
+to 43.2 baseline, so the linker is not the lever. With `CARGO_INCREMENTAL=0`,
+the local library test build measured 15.64 seconds at 256 codegen units,
+14.95 at 32, 15.17 at 16, and 15.28 at 8, so codegen-unit tuning is not the
+lever either. The one-minute Test median remains open. The measured no-spend
+floor is the test-binary compile; a larger hosted runner remains the explicit
+spend item and is not enabled, and a crate split remains the structural
+alternative.
+
 ## 2026-12-15 v0.4.319 focus repaint
 
 Release `v0.4.319`, tag `400a740912d57fd0ce7b0c88134d5cbf23936bd7`, commit

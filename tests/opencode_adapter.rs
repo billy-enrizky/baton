@@ -174,6 +174,9 @@ fn respond(
             };
             let session = "ses_test";
             send(&mut stream, &json!({"type": "session.next.text.delta", "data": {"sessionID": session, "delta": "streamed "}}));
+            send(&mut stream, &json!({"type": "session.created", "data": {"sessionID": "ses_child", "parentID": session, "title": "Explore", "agent": "general"}}));
+            send(&mut stream, &json!({"type": "session.execution.succeeded", "data": {"sessionID": "ses_child"}}));
+            send(&mut stream, &json!({"type": "session.created", "data": {"sessionID": "ses_child_2", "parentID": session, "title": "Review"}}));
             send(&mut stream, &json!({"type": "session.next.tool.input.started", "data": {"sessionID": session, "callID": "call-1", "name": "read"}}));
             send(&mut stream, &json!({"type": "session.next.tool.called", "data": {"sessionID": session, "callID": "call-1", "tool": "read", "input": {"path": "/work"}}}));
             // The real 1.19 server omits the tool name on success; only the callID identifies it.
@@ -500,6 +503,38 @@ async fn opencode_adapter_streams_deltas_and_completes_on_next_flow() {
         "the called frame upgrades the tool row with its input"
     );
     assert!(events.iter().any(|event| matches!(event, baton::adapters::TurnEvent::ToolCompleted { tool, .. } if tool == "read")));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::SubagentStarted { id: Some(id), name, .. }
+                if id == "ses_child" && name == "Explore"
+        )),
+        "a child session becomes a subagent row"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::SubagentFinished { id: Some(id), status, .. }
+                if id == "ses_child" && status == "done"
+        )),
+        "a child execution result finishes its row"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::SubagentStarted { id: Some(id), name, .. }
+                if id == "ses_child_2" && name == "Review"
+        )),
+        "the still-running child gets a row"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            baton::adapters::TurnEvent::SubagentFinished { id: Some(id), status, .. }
+                if id == "ses_child_2" && status == "stopped"
+        )),
+        "a child still running when the parent settles is stopped"
+    );
     let completed = events
         .iter()
         .find_map(|event| match event {

@@ -13056,8 +13056,10 @@ fn handle_key(
                     value.pop();
                     state.overlay = stay(value, None);
                 }
-                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    value.clear();
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut value);
                     state.overlay = stay(value, None);
                 }
                 KeyCode::Char(character)
@@ -13710,8 +13712,10 @@ fn handle_key(
                         error,
                     };
                 }
-                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    active.clear();
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, active);
                     error = None;
                     state.overlay = Overlay::ScheduleAdd {
                         thread,
@@ -13916,8 +13920,10 @@ fn handle_key(
                     error: None,
                 };
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                query.clear();
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut query);
                 filtered = crate::acp_registry::search_indices(
                     &agents,
                     &query,
@@ -14182,13 +14188,17 @@ fn handle_key(
                     }
                     next_error = None;
                 }
-                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
                     match step {
-                        AgentAddStep::Name => name.clear(),
-                        AgentAddStep::Command => command.clear(),
-                        AgentAddStep::Args => args.clear(),
-                        AgentAddStep::Model => model.clear(),
-                    }
+                        AgentAddStep::Name => crate::keymap::edit_line(line_action, &mut name),
+                        AgentAddStep::Command => {
+                            crate::keymap::edit_line(line_action, &mut command)
+                        }
+                        AgentAddStep::Args => crate::keymap::edit_line(line_action, &mut args),
+                        AgentAddStep::Model => crate::keymap::edit_line(line_action, &mut model),
+                    };
                     next_error = None;
                 }
                 KeyCode::Char(character) if is_text_input_key(key) => {
@@ -14346,6 +14356,12 @@ fn handle_key(
                 }
                 KeyCode::Backspace => {
                     filter.pop();
+                    selected = 0;
+                }
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut filter);
                     selected = 0;
                 }
                 KeyCode::Char(character) if is_text_input_key(key) => {
@@ -14907,6 +14923,12 @@ fn handle_key(
                 value.pop();
                 state.overlay = Overlay::McpSecretInput { name, value };
             }
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut value);
+                state.overlay = Overlay::McpSecretInput { name, value };
+            }
             KeyCode::Char(character) if is_text_input_key(key) && value.chars().count() < 4096 => {
                 value.push(character);
                 state.overlay = Overlay::McpSecretInput { name, value };
@@ -15386,6 +15408,18 @@ fn handle_key(
                         };
                     }
                 }
+                _ if filter.is_some() && crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    if let Some(text) = filter.as_mut() {
+                        crate::keymap::edit_line(line_action, text);
+                    }
+                    state.overlay = Overlay::SkillsPicker {
+                        selected: 0,
+                        skills,
+                        filter,
+                    };
+                }
                 KeyCode::Char(character)
                     if filter.is_some() && !chord && !character.is_control() =>
                 {
@@ -15584,6 +15618,21 @@ fn handle_key(
                 }
                 KeyCode::Char('r') if filter.is_none() && !chord => {
                     open_skills_registry_picker(state);
+                }
+                _ if filter.is_some() && crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    if let Some(text) = filter.as_mut() {
+                        crate::keymap::edit_line(line_action, text);
+                    }
+                    state.overlay = Overlay::SkillsRegistryPicker {
+                        selected: 0,
+                        filter,
+                        skills,
+                        loading,
+                        request,
+                        error,
+                    };
                 }
                 KeyCode::Char(character) if filter.is_some() && !chord => {
                     if let Some(text) = filter.as_mut() {
@@ -16482,8 +16531,10 @@ fn handle_key(
                     error: None,
                 };
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                name.clear();
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut name);
                 state.overlay = Overlay::ProfileName {
                     provider,
                     template,
@@ -16573,8 +16624,10 @@ fn handle_key(
                     selected,
                 };
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                name.clear();
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut name);
                 state.overlay = Overlay::ProfileRename {
                     provider,
                     from,
@@ -16815,8 +16868,10 @@ fn handle_key(
                     selected,
                 };
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                value.clear();
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut value);
                 state.overlay = Overlay::ProfileEditValue {
                     provider,
                     name,
@@ -17038,8 +17093,10 @@ fn handle_key(
                     error: None,
                 };
             }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                value.clear();
+            _ if crate::keymap::line_edit_action(&key).is_some() => {
+                let line_action =
+                    crate::keymap::composer_action(&key).expect("line edit action resolves");
+                crate::keymap::edit_line(line_action, &mut value);
                 state.overlay = Overlay::AuthValue {
                     provider,
                     target,
@@ -17467,8 +17524,10 @@ fn handle_key(
                         error: None,
                     };
                 }
-                KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                    value.clear();
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut value);
                     state.overlay = Overlay::ThreadRename {
                         selected,
                         threads,
@@ -17735,7 +17794,11 @@ fn handle_key(
                     KeyCode::Char(character) if is_text_input_key(key) => {
                         state.remote_draft.push(character);
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(line_action) = crate::keymap::line_edit_action(&key) {
+                            crate::keymap::edit_line(line_action, &mut state.remote_draft);
+                        }
+                    }
                 }
                 state.overlay = remote_view_overlay(
                     thread_id,
@@ -18115,6 +18178,16 @@ fn handle_key(
                 }
                 KeyCode::Backspace => {
                     query.pop();
+                    state.overlay = Overlay::CommandPalette {
+                        selected: 0,
+                        query,
+                        items,
+                    };
+                }
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut query);
                     state.overlay = Overlay::CommandPalette {
                         selected: 0,
                         query,
@@ -18545,6 +18618,13 @@ fn handle_key(
                     selected = 0;
                     filtered = grep_filter_indices(&matches, &query);
                 }
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut query);
+                    selected = 0;
+                    filtered = grep_filter_indices(&matches, &query);
+                }
                 KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
                     selected = 0;
@@ -18743,6 +18823,15 @@ fn handle_key(
                     } else {
                         state.notice = Some("files: no matches".into());
                     }
+                }
+                _ if crate::keymap::line_edit_action(&key).is_some() => {
+                    let line_action =
+                        crate::keymap::composer_action(&key).expect("line edit action resolves");
+                    crate::keymap::edit_line(line_action, &mut query);
+                    selected = 0;
+                    let (filter, typed_line) = split_line_target(&query);
+                    line = typed_line.or(command_line);
+                    filtered = files_filter_indices(&entries, &filter, &recent);
                 }
                 KeyCode::Char(character) if is_text_input_key(key) => {
                     query.push(character);
@@ -21356,6 +21445,11 @@ fn handle_review_key(
     };
 
     if let Some(input) = review.search_input.as_mut() {
+        if let Some(line_action) = crate::keymap::line_edit_action(&key) {
+            crate::keymap::edit_line(line_action, input);
+            state.review = Some(review);
+            return;
+        }
         match key.code {
             KeyCode::Esc => review.search_input = None,
             KeyCode::Enter => {
@@ -54697,6 +54791,60 @@ JSON
             key(KeyCode::End),
         );
         assert_eq!(state.input_cursor, 3);
+    }
+
+    #[test]
+    fn picker_editors_share_the_composer_line_edits() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::ModelPicker {
+            provider: ProviderId::Codex,
+            models: vec!["model-a".into()],
+            selected: 3,
+            filter: "deep seek flash".into(),
+            switch_mode: false,
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        let Overlay::ModelPicker {
+            filter, selected, ..
+        } = &state.overlay
+        else {
+            panic!("model picker stays open");
+        };
+        assert_eq!(filter, "deep seek ", "ctrl+w deletes the last word");
+        assert_eq!(*selected, 0, "the picker moves back to the first row");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        let Overlay::ModelPicker { filter, .. } = &state.overlay else {
+            panic!("model picker stays open");
+        };
+        assert_eq!(filter, "", "ctrl+u clears the filter");
+
+        state.overlay = Overlay::McpSecretInput {
+            name: "TOKEN".into(),
+            value: "alpha beta".into(),
+        };
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        let Overlay::McpSecretInput { value, .. } = &state.overlay else {
+            panic!("secret input stays open");
+        };
+        assert_eq!(value, "alpha ", "the secret field honors ctrl+w too");
     }
 
     #[test]

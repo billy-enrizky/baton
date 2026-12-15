@@ -187,9 +187,14 @@ pub fn turn_event_json(thread_id: &str, event: &TurnEvent) -> Value {
             "provider": provider.as_str(),
             "plan_id": plan_id,
         }),
-        TurnEvent::RateLimits { provider, info } => json!({
+        TurnEvent::RateLimits {
+            provider,
+            key,
+            info,
+        } => json!({
             "type": "rate_limits",
             "provider": provider.as_str(),
+            "key": key.as_str(),
             "rate_limits": info,
         }),
         TurnEvent::Usage { usage } => json!({
@@ -298,6 +303,7 @@ mod tests {
     fn rate_limit_events_carry_the_snapshot() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Codex,
+            key: ProviderId::Codex.into(),
             info: Box::new(RateLimitInfo {
                 plan_type: Some("plus".into()),
                 primary: Some(RateLimitWindow {
@@ -325,6 +331,7 @@ mod tests {
     fn rate_limit_events_carry_named_windows() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Antigravity,
+            key: ProviderId::Antigravity.into(),
             info: Box::new(RateLimitInfo {
                 plan_type: Some("subscription".into()),
                 primary: None,
@@ -357,6 +364,7 @@ mod tests {
     fn rate_limit_events_carry_gateway_spend() {
         let event = TurnEvent::RateLimits {
             provider: ProviderId::Codex,
+            key: ProviderId::Codex.into(),
             info: Box::new(RateLimitInfo {
                 plan_type: Some("Gateway".into()),
                 primary: None,

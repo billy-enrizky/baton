@@ -3582,7 +3582,7 @@ async fn an_antigravity_quota_notice_reports_a_rate_limit_before_the_failure() {
     let (provider, window) = events
         .iter()
         .find_map(|event| match event {
-            TurnEvent::RateLimits { provider, info } => {
+            TurnEvent::RateLimits { provider, info, .. } => {
                 info.primary.as_ref().map(|window| (*provider, window))
             }
             _ => None,
@@ -3706,7 +3706,7 @@ async fn a_prompt_rate_limit_error_reports_the_provider_before_the_failure() {
     let (provider, window) = events
         .iter()
         .find_map(|event| match event {
-            TurnEvent::RateLimits { provider, info } => {
+            TurnEvent::RateLimits { provider, info, .. } => {
                 info.primary.as_ref().map(|window| (*provider, window))
             }
             _ => None,
@@ -3763,10 +3763,10 @@ async fn a_whole_reply_limit_notice_fails_a_non_antigravity_harness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_configured_agent_limit_does_not_cool_a_builtin_profile() {
+async fn a_configured_agent_limit_names_its_own_key() {
     let key = baton::types::ProviderKey::parse("my-agent").expect("a valid agent key");
     let mut adapter = AcpAdapter::configured(
-        key,
+        key.clone(),
         notice_spawner("429 rate limit exceeded; retry after 2"),
     );
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -3784,12 +3784,26 @@ async fn a_configured_agent_limit_does_not_cool_a_builtin_profile() {
             .any(|event| matches!(event, TurnEvent::TurnFailed { .. })),
         "the notice fails the turn: {events:?}"
     );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, TurnEvent::RateLimits { .. })),
-        "a configured agent must not cool a built-in profile: {events:?}"
+    let (provider, event_key, window) = events
+        .iter()
+        .find_map(|event| match event {
+            TurnEvent::RateLimits {
+                provider,
+                key,
+                info,
+            } => Some((*provider, key.clone(), info.primary.as_ref())),
+            _ => None,
+        })
+        .expect("a configured agent limit reports a window");
+    assert_eq!(
+        provider,
+        ProviderId::Claude,
+        "the built-in field is only a display fallback"
     );
+    assert_eq!(event_key, key);
+    let window = window.expect("a primary window");
+    assert_eq!(window.used_percent, 100);
+    assert!(window.resets_at.is_some(), "the reset is named");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

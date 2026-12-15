@@ -3300,6 +3300,7 @@ fn agents_json_reports_subagent_rows_for_a_thread() {
             Some("toolu_1"),
             "Explore",
             Some("Find the parser"),
+            Some("high"),
             "done",
             "2026-01-01T00:00:00Z",
             Some("2026-01-01T00:01:00Z"),

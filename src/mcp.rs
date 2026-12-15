@@ -959,6 +959,7 @@ impl McpServer {
                         "call_id": row.call_id,
                         "name": row.name,
                         "detail": row.detail,
+                        "effort": row.effort,
                         "status": row.status,
                         "started_at": row.started_at,
                         "finished_at": row.finished_at,
@@ -1725,7 +1726,7 @@ fn tool_descriptors(access: McpAccess) -> Vec<Value> {
         }),
         json!({
             "name": "baton_agents",
-            "description": "List the subagent calls recorded for a thread, with turn, provider, call id, name, detail, and status.",
+            "description": "List the subagent calls recorded for a thread, with turn, provider, call id, name, configured effort when known, detail, and status.",
             "inputSchema": thread_schema(),
             "annotations": { "readOnlyHint": true }
         }),
@@ -5353,6 +5354,7 @@ mod tests {
                 Some("toolu_1"),
                 "Explore",
                 Some("Find the parser"),
+                Some("high"),
                 "done",
                 "2026-01-01T00:00:00Z",
                 Some("2026-01-01T00:01:00Z"),
@@ -5362,6 +5364,7 @@ mod tests {
         assert_eq!(agents["schema_version"], status::SCHEMA_VERSION);
         assert_eq!(agents["count"], 1);
         assert_eq!(agents["subagents"][0]["name"], "Explore");
+        assert_eq!(agents["subagents"][0]["effort"], "high");
         assert_eq!(agents["subagents"][0]["status"], "done");
         assert_eq!(agents["subagents"][0]["call_id"], "toolu_1");
     }

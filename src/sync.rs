@@ -1306,12 +1306,13 @@ pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {
         "hermes" => crate::paths::hermes_home().join("skills"),
         "dsh" => crate::paths::dsh_home().join("skills"),
         "qwen" => crate::paths::qwen_code_skills_dir(),
+        "agents" => home.join(".agents").join("skills"),
         _ => return None,
     })
 }
 
 pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
-    const SOURCES: [&str; 22] = [
+    const SOURCES: [&str; 23] = [
         "opencode",
         "muse",
         "cursor",
@@ -1334,6 +1335,7 @@ pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
         "hermes",
         "dsh",
         "qwen",
+        "agents",
     ];
     SOURCES
         .into_iter()
@@ -2481,6 +2483,8 @@ mod tests {
             ("qoder", ".qoder/skills"),
             ("omp", ".omp/agent/skills"),
             ("prime", ".prime/agent/skills"),
+            ("qwen", ".qwen/skills"),
+            ("agents", ".agents/skills"),
         ] {
             let root = read_only_skill_root(source).expect("known source");
             assert!(root.ends_with(suffix), "{source}: {}", root.display());
@@ -2502,6 +2506,11 @@ mod tests {
             Some(crate::paths::qwen_code_skills_dir()),
             "the Qwen root follows its own overrides"
         );
+        assert_eq!(
+            read_only_skill_root("agents"),
+            Some(crate::paths::user_home().join(".agents").join("skills")),
+            "the shared global root also resolves for publish"
+        );
         let sources: Vec<&str> = read_only_skill_roots()
             .into_iter()
             .map(|(_, source)| source)
@@ -2519,6 +2528,7 @@ mod tests {
             "hermes",
             "dsh",
             "qwen",
+            "agents",
         ] {
             assert!(sources.contains(&source), "{source} missing from the scan");
         }

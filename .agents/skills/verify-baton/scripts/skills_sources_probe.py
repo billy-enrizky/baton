@@ -52,6 +52,7 @@ def main() -> int:
     write_skill(home / ".hermes" / "skills", "hermes-demo")
     write_skill(home / ".openclaude" / "skills", "openclaude-demo")
     write_skill(home / ".qwen" / "skills", "qwen-demo")
+    write_skill(home / ".agents" / "skills", "agents-demo")
     env = os.environ.copy()
     env["XDG_CONFIG_HOME"] = str(xdg)
     env["HOME"] = str(home)
@@ -76,6 +77,7 @@ def main() -> int:
             ("hermes-demo", "hermes"),
             ("openclaude-demo", "openclaude"),
             ("qwen-demo", "qwen"),
+            ("agents-demo", "agents"),
         ):
             output = subprocess.run(
                 [
@@ -121,7 +123,7 @@ def main() -> int:
             "checks": checks,
             "tui_evidence": evidence_paths,
             "binary": binary_identity(binary),
-            "passed": len(checks) == 12 and all(checks.values()),
+            "passed": len(checks) == 13 and all(checks.values()),
             "evidence": str(Path(args.evidence_dir) / f"skills-sources-{int(time.time())}-{os.getpid()}"),
         }
     )

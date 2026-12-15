@@ -362,7 +362,7 @@ pub(crate) fn fake_security(root: &Path) -> PathBuf {
          esac\n",
         store.display()
     );
-    write_executable(&script, &body);
+    crate::test_support::write_executable(&script, &body);
     script
 }
 
@@ -398,40 +398,8 @@ fn fake_secret_tool(root: &Path) -> PathBuf {
          esac\n",
         store.display()
     );
-    write_executable(&script, &body);
+    crate::test_support::write_executable(&script, &body);
     script
-}
-
-/// Writes and makes a fake executable, then renames it into place. A path that
-/// was open for writing cannot be executed on Linux (`ETXTBSY`), so the rename
-/// removes that window. A loaded overlay filesystem can still refuse the first
-/// exec briefly after the rename, so probe the script once and wait out that
-/// error before any test spawns it for real.
-#[cfg(all(test, unix))]
-fn write_executable(script: &Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let staging = script.with_extension("staging");
-    std::fs::write(&staging, body).unwrap();
-    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::rename(&staging, script).unwrap();
-    let mut busy = None;
-    for _ in 0..40 {
-        match std::process::Command::new(script)
-            .arg("baton-readiness-probe")
-            .status()
-        {
-            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                busy = Some(error);
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            _ => return,
-        }
-    }
-    panic!(
-        "fake command never became executable: {}",
-        busy.expect("the loop ran at least once")
-    );
 }
 
 #[cfg(all(test, unix))]

@@ -380,7 +380,7 @@ Pressing Enter shows the sent row and `Thinking` immediately, before the harness
 
 An approval request shows the provider's own choices. Up and Down select a row, Enter sends it, and y, a, and n keep the standard allow once, allow for session, and deny shortcuts. A request from a child thread names that thread in the header. When an ACP request carries only a tool call id, the card names the tool and shows its command or path from the call the agent announced earlier, so it never reads as a bare permission prompt.
 
-Some providers also ask a question before continuing. The same overlay lists the choices, walks multiple questions in order, and allows a custom answer when the provider permits one. A secret answer is masked on screen.
+Some providers also ask a question before continuing. The same overlay lists the choices, walks multiple questions in order, and allows a custom answer when the provider permits one. A long question pages five rows at a time with Alt+PageUp and Alt+PageDown, the footer names the current page, and a hard line break in the question keeps its own row. A secret answer is masked on screen.
 
 Most commands open a picker instead of requiring memorized syntax. Pickers show their keys, the current selection, and the relevant detail. The `/model` suggestion row names the current harness and model, so the user sees what the picker will change before opening it. Remote actions open a preview first and recheck the live state before they run. When the terminal bell is enabled in settings, Baton rings once when a turn finishes, an approval arrives, or a provider asks a question. A two-second limiter mutes repeats.
 

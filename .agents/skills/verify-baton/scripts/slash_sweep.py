@@ -250,10 +250,17 @@ def run_model_harness_checks(
             os.write(master, b"\x1b")
             pump(master, 0.3, transcript)
             os.write(master, b"/model\r")
-            pump(master, 0.8, transcript)
+            # The view-transition guard discards the same key for one second.
+            # Wait it out before the Enter that opens the first harness's list.
+            pump(master, 1.2, transcript)
             for _ in range(position):
                 os.write(master, b"\x1b[B")
                 pump(master, 0.15, transcript)
+        if position == 0:
+            # The main sweep may have pressed Enter less than a second ago;
+            # wait out the view-transition guard before confirming the first
+            # harness row.
+            pump(master, 1.2, transcript)
         os.write(master, b"\r")
         pump(master, 1.2, transcript)
         model_screen = screen_text(transcript, width, height)

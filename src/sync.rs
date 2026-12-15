@@ -1445,6 +1445,19 @@ const PROJECT_SKILL_FOLDERS: [(&str, &str); 18] = [
     (".qwen", "qwen"),
 ];
 
+/// The project skill root for a harness that has one.
+pub fn project_skill_root(cwd: &Path, harness: &str) -> Option<PathBuf> {
+    PROJECT_SKILL_FOLDERS
+        .iter()
+        .find(|(_, source)| *source == harness)
+        .map(|(folder, _)| cwd.join(folder).join("skills"))
+}
+
+/// Every harness Baton can install a project skill into, with its folder.
+pub fn project_skill_harnesses() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PROJECT_SKILL_FOLDERS.into_iter()
+}
+
 pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
     PROJECT_SKILL_FOLDERS
         .into_iter()

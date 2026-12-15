@@ -1,8 +1,54 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-13. Sections dated before this status are historical.
+Status of record: 2026-12-15. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-15 v0.4.327 release
+
+v0.4.327 is released at `cd510d52`, tag `v0.4.327`, release run
+[49593474233](https://github.com/billy-enrizky/baton/actions/runs/49593474233)
+in 9m05, immutable, every target green. The tap is `962e5ea`; curl and brew both
+report `baton 0.4.327 (cd510d52)` with binary SHA-256
+`f8be5da37a068d2f4382e0c26d0b1e6833c09cb8314a5c748f9695e45ac5d207`, and
+`brew test` passed. Asset SHA-256: `fe50dc95` (arm mac), `eb8e9870` (intel
+mac), `0e97ea34` (arm linux), `12c25517` (intel linux), `eb92b819` (Windows).
+
+The release carries four terminal slices and two test fixes:
+
+- Codex child effort in `/agents` as `model@effort`, persisted on the subagent
+  row, with the effort sanitized at the adapter boundary and
+  `subagents.effort` in the schema completeness probe. Orca row Equivalent.
+- Long provider questions page five wrapped rows with Alt+PageUp and
+  Alt+PageDown, with hard line breaks preserved. Codex row Equivalent.
+- Side chats clear a Codex persistent effort in the same transaction as the
+  marker, and a normal fork keeps the pin. Codex row Equivalent.
+- The file preview reveals its file with `open -R`, `explorer /select,`, or
+  `xdg-open`, confirms in the header, and honors `BATON_REVEAL_COMMAND`. Codex
+  row Equivalent in another form.
+- Fake keychain and keep-awake executables wait out the overlay-filesystem
+  `ETXTBSY` race through one shared test helper.
+
+Proof at the release: 2548 library tests, the Claude (19) and OpenCode (7)
+adapter suites, `cargo check --all-targets`, format debt 487, clippy debt 41,
+the Windows cross-target check, the parity checker at 0 missing and 0 broken
+rows, and the Codex connection and warm runtime state-machine gates. The
+installed 0.4.327 binary passed every new real TUI probe:
+`agents-effort-installed-0.4.327-1797353790-58926`,
+`question-paging-installed-0.4.327-1797353789-58952`,
+`side-chat-effort-installed-0.4.327-1797353788-59056`, and
+`file-reveal-installed-0.4.327-1797353789-59149`.
+
+CI measurement for the release: the release PR run 49592979514 passed with
+Changes 6 seconds, Selection guard 16, Check 28, Build 49, library shards 62,
+63, 55, and 73, integration 49 and 51, and Verify 5. The focused-shard change
+(PR 1710) was measured on the TUI-only file-reveal PR, run 49591020730: lib-3
+listed and compiled in 46.5 seconds, sharded in 0.2 seconds, and ran 264 tests
+in 4.2 seconds, against 43.9 seconds for all 1053 `tui::` tests on lib-1 in the
+paging PR run 49581720495. The Test critical path is now setup plus the 46.5
+second compile, so the one-minute median remains open at the documented floor.
+A larger hosted runner is the explicit spend item and is not enabled; a crate
+split remains the structural alternative.
 
 ## 2026-12-15 orchestrate sync probe green
 

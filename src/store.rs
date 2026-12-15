@@ -2043,13 +2043,36 @@ impl BatonStore {
         Ok((thread, audit))
     }
 
-    /// Marks a forked thread as a side chat without changing the source.
+    /// Marks a forked thread as a side chat without changing the source. A
+    /// side chat is a bounded question, so an inherited persistent effort is
+    /// cleared and the harness resolves the model default. The marker and the
+    /// clear commit together.
     pub fn mark_side_chat(&self, thread_id: &str, source_thread_id: &str) -> Result<()> {
-        self.write_execute(
+        let tx = self.write()?;
+        tx.execute(
             "INSERT OR REPLACE INTO side_chats (thread_id, source_thread_id, created_at) VALUES (?, ?, ?)",
             params![thread_id, source_thread_id, now_iso()],
         )?;
+        tx.execute(
+            "UPDATE threads SET reasoning_effort = NULL WHERE id = ? AND reasoning_effort = 'persistent'",
+            params![thread_id],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// A fork marked as a side chat, read after the marker applies so the
+    /// returned row already reflects the cleared persistent effort.
+    pub fn fork_side_chat(
+        &self,
+        source_id: &str,
+        title: &str,
+        through_turn: Option<i64>,
+    ) -> Result<ThreadRow> {
+        let thread = self.fork_thread_through_turn(source_id, title, through_turn)?;
+        self.mark_side_chat(&thread.id, source_id)?;
+        self.get_thread(&thread.id)?
+            .ok_or_else(|| anyhow::anyhow!("side chat disappeared: {}", thread.id))
     }
 
     /// The thread a side chat was forked from, if this thread is one.
@@ -10060,6 +10083,64 @@ CREATE TABLE audit_events (
         assert_eq!(audit.thread_id.as_deref(), Some(forked.id.as_str()));
         assert_eq!(store.list_threads(None).unwrap().len(), 2);
         assert_eq!(store.list_audit_events(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_side_chat_clears_a_persistent_effort_but_a_normal_fork_keeps_it() {
+        let store = BatonStore::memory().unwrap();
+        let source = store
+            .create_thread(NewThread {
+                title: "source".into(),
+                cwd: "/work".into(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        store
+            .set_thread_effort(&source.id, Some("persistent"))
+            .unwrap();
+        store
+            .submit_turn(&source.id, ProviderId::Codex, None, "hello", false)
+            .unwrap();
+        store
+            .finish_turn_record(&source.id, 1, TurnPhase::Completed, None)
+            .unwrap();
+
+        let forked = store
+            .fork_thread_through_turn(&source.id, "fork", None)
+            .unwrap();
+        assert_eq!(
+            forked.reasoning_effort.as_deref(),
+            Some("persistent"),
+            "a normal fork keeps the parent pin"
+        );
+
+        let side = store.fork_side_chat(&source.id, "side", None).unwrap();
+        assert_eq!(
+            side.reasoning_effort, None,
+            "a side chat does not inherit a persistent effort"
+        );
+        assert_eq!(
+            store
+                .get_thread(&side.id)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort,
+            None,
+            "the cleared effort is stored, not only returned"
+        );
+        assert_eq!(
+            store
+                .get_thread(&source.id)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("persistent"),
+            "the source keeps its pin"
+        );
+        assert!(store.side_chat_source(&side.id).unwrap().is_some());
     }
 
     #[cfg(unix)]

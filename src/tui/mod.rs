@@ -1617,6 +1617,9 @@ enum Overlay {
         selected: usize,
         subject: SkillInstallSubject,
         mode: crate::skills::SkillInstallMode,
+        /// Global destinations use the harness roots; project destinations use
+        /// the per-harness project folders.
+        global: bool,
     },
     SkillsRegistryPicker {
         selected: usize,
@@ -14991,8 +14994,15 @@ fn handle_key(
             mut selected,
             subject,
             mode,
+            global,
         } => {
-            let destinations: Vec<(&str, &str)> = crate::sync::project_skill_harnesses().collect();
+            let destinations: Vec<(&str, &str)> = if global {
+                crate::sync::global_skill_sources()
+                    .map(|source| (source, source))
+                    .collect()
+            } else {
+                crate::sync::project_skill_harnesses().collect()
+            };
             let cancelled = format!("install of ${} cancelled", subject.name());
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
@@ -15007,6 +15017,7 @@ fn handle_key(
                         selected,
                         subject,
                         mode,
+                        global,
                     };
                 }
                 KeyCode::Down => {
@@ -15017,12 +15028,16 @@ fn handle_key(
                         selected,
                         subject,
                         mode,
+                        global,
                     };
                 }
                 KeyCode::Enter => {
                     let installed = destinations
                         .get(selected)
                         .map(|(_, harness)| match &subject {
+                            SkillInstallSubject::Local(skill) if global => {
+                                publish_selected_skill_to(state, skill, harness)
+                            }
                             SkillInstallSubject::Local(skill) => {
                                 install_selected_skill(state, skill, mode, harness)
                             }
@@ -15032,8 +15047,8 @@ fn handle_key(
                                     state,
                                     skill,
                                     Some(harness),
-                                    false,
-                                    update,
+                                    global,
+                                    update && !global,
                                 );
                                 true
                             }
@@ -15044,6 +15059,7 @@ fn handle_key(
                             selected,
                             subject,
                             mode,
+                            global,
                         };
                     }
                 }
@@ -15052,6 +15068,7 @@ fn handle_key(
                         selected,
                         subject,
                         mode,
+                        global,
                     };
                 }
             }
@@ -15156,6 +15173,7 @@ fn handle_key(
                                 selected: 0,
                                 subject: SkillInstallSubject::Local(skill),
                                 mode: crate::skills::SkillInstallMode::Install,
+                                global: false,
                             };
                         }
                         None => {
@@ -15174,6 +15192,7 @@ fn handle_key(
                                 selected: 0,
                                 subject: SkillInstallSubject::Local(skill),
                                 mode: crate::skills::SkillInstallMode::Update,
+                                global: false,
                             };
                         }
                         None => {
@@ -15413,6 +15432,7 @@ fn handle_key(
                                 selected: 0,
                                 subject: SkillInstallSubject::Registry(skill),
                                 mode: crate::skills::SkillInstallMode::Install,
+                                global: false,
                             };
                         }
                         None => {
@@ -15438,6 +15458,7 @@ fn handle_key(
                                 selected: 0,
                                 subject: SkillInstallSubject::Registry(skill),
                                 mode: crate::skills::SkillInstallMode::Update,
+                                global: false,
                             };
                         }
                         None => {
@@ -15459,7 +15480,16 @@ fn handle_key(
                         .cloned();
                     match chosen {
                         Some(skill) => {
-                            install_skills_registry_skill(state, &skill, None, true, false)
+                            let current = state.thread.current_provider.as_str();
+                            let selected = crate::sync::global_skill_sources()
+                                .position(|source| source == current)
+                                .unwrap_or(0);
+                            state.overlay = Overlay::SkillDestinationPicker {
+                                selected,
+                                subject: SkillInstallSubject::Registry(skill),
+                                mode: crate::skills::SkillInstallMode::Install,
+                                global: true,
+                            };
                         }
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
@@ -27345,8 +27375,13 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
-            Overlay::SkillDestinationPicker { .. } => {
-                crate::sync::project_skill_harnesses().count().min(10) + 4
+            Overlay::SkillDestinationPicker { global, .. } => {
+                let count = if *global {
+                    crate::sync::global_skill_sources().count()
+                } else {
+                    crate::sync::project_skill_harnesses().count()
+                };
+                count.min(10) + 4
             }
             Overlay::SkillsRegistryPicker {
                 skills,
@@ -27719,7 +27754,10 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                 selected,
                 subject,
                 mode,
-            } => draw_skill_destination_picker(frame, chunks[2], *selected, subject, *mode),
+                global,
+            } => {
+                draw_skill_destination_picker(frame, chunks[2], *selected, subject, *mode, *global)
+            }
             Overlay::SkillsRegistryPicker { .. } => {
                 draw_skills_registry_picker(frame, chunks[2], state)
             }
@@ -30465,6 +30503,43 @@ fn publish_selected_skill(state: &mut TuiState, skill: &SkillChoice) -> bool {
     }
 }
 
+fn publish_selected_skill_to(state: &mut TuiState, skill: &SkillChoice, harness: &str) -> bool {
+    use crate::skills::SkillPublishOutcome;
+
+    let root = match crate::sync::global_skill_root(harness) {
+        Ok(root) => root,
+        Err(error) => {
+            state.notice = Some(format!(
+                "cannot resolve the {harness} global skill root: {error}"
+            ));
+            return false;
+        }
+    };
+    match crate::skills::publish_skill(&skill.path, &root) {
+        Ok(SkillPublishOutcome::Published(destination)) => {
+            state.overlay = Overlay::None;
+            state.notice = Some(format!(
+                "published ${} to {}",
+                skill.name,
+                destination.display()
+            ));
+            true
+        }
+        Ok(SkillPublishOutcome::AlreadyPublished(destination)) => {
+            state.notice = Some(format!(
+                "${} is already published at {}",
+                skill.name,
+                destination.display()
+            ));
+            false
+        }
+        Err(error) => {
+            state.notice = Some(format!("cannot publish ${}: {error}", skill.name));
+            false
+        }
+    }
+}
+
 fn install_selected_skill(
     state: &mut TuiState,
     skill: &SkillChoice,
@@ -30737,16 +30812,18 @@ fn draw_skill_destination_picker(
     selected: usize,
     subject: &SkillInstallSubject,
     mode: crate::skills::SkillInstallMode,
+    global: bool,
 ) {
     let width = area.width.saturating_sub(2) as usize;
     let verb = match mode {
         crate::skills::SkillInstallMode::Install => "install",
         crate::skills::SkillInstallMode::Update => "update",
     };
+    let scope = if global { " globally" } else { "" };
     let mut lines = vec![Line::styled(
         truncate_chars(
             &format!(
-                "{verb} ${} from {} | ↑↓ select | enter {verb}s | esc close",
+                "{verb} ${} from {}{scope} | ↑↓ select | enter {verb}s | esc close",
                 subject.name(),
                 subject.source_label()
             ),
@@ -30754,13 +30831,24 @@ fn draw_skill_destination_picker(
         ),
         Style::default().fg(COLORS.muted),
     )];
-    let destinations: Vec<(&str, &str)> = crate::sync::project_skill_harnesses().collect();
+    let destinations: Vec<(&str, &str)> = if global {
+        crate::sync::global_skill_sources()
+            .map(|source| (source, source))
+            .collect()
+    } else {
+        crate::sync::project_skill_harnesses().collect()
+    };
     let (start, visible) = picker_window(destinations.len(), selected, 10);
     for (index, (folder, harness)) in destinations.iter().enumerate().skip(start).take(visible) {
         let marker = if index == selected { "❯" } else { " " };
         let source = match subject {
             SkillInstallSubject::Local(skill) if *harness == skill.source => " | source",
             _ => "",
+        };
+        let detail = if global {
+            "global".to_string()
+        } else {
+            format!("{folder}/skills")
         };
         let style = if index == selected {
             Style::default()
@@ -30772,7 +30860,7 @@ fn draw_skill_destination_picker(
         lines.push(Line::styled(
             truncate_chars(
                 &format!(
-                    "{marker} {} | {folder}/skills{source}",
+                    "{marker} {} | {detail}{source}",
                     skill_source_label(harness)
                 ),
                 width,
@@ -51587,6 +51675,7 @@ mod tests {
             selected: 0,
             subject: SkillInstallSubject::Local(filter_choice("probe", "claude", None)),
             mode: crate::skills::SkillInstallMode::Install,
+            global: false,
         };
         handle_key(&mut state, &store, &sender, key(KeyCode::Up));
         let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
@@ -53401,6 +53490,7 @@ JSON
                 selected,
                 subject: SkillInstallSubject::Registry(skill),
                 mode: crate::skills::SkillInstallMode::Install,
+                global: false,
             } => {
                 assert_eq!(*selected, 0);
                 assert_eq!(skill.name, "probe");
@@ -53422,6 +53512,25 @@ JSON
             } => assert_eq!(skill.name, "probe"),
             _ => panic!("expected the registry update destination picker"),
         }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.overlay = picker(None);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('g')));
+        match &state.overlay {
+            Overlay::SkillDestinationPicker {
+                subject: SkillInstallSubject::Registry(skill),
+                global: true,
+                ..
+            } => assert_eq!(skill.name, "probe"),
+            _ => panic!("expected the global registry destination picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(
+            text.contains("install $probe from Registry globally"),
+            "{text}"
+        );
+        assert!(text.contains("OpenCode | global"), "{text}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         assert!(matches!(state.overlay, Overlay::None));
     }

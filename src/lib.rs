@@ -1,3 +1,6 @@
+#[cfg(all(test, unix))]
+mod test_support;
+
 pub mod acp_registry;
 pub mod activity;
 pub mod adapters;

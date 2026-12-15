@@ -45,6 +45,12 @@ def main() -> int:
     write_skill(home / ".cursor" / "skills", "cursor-demo")
     write_skill(home / ".grok" / "skills", "grok-demo")
     write_skill(home / ".gemini" / "config" / "skills", "antigravity-demo")
+    write_skill(home / ".continue" / "skills", "continue-demo")
+    write_skill(home / ".omp" / "agent" / "skills", "omp-demo")
+    write_skill(home / ".prime" / "agent" / "skills", "prime-demo")
+    write_skill(home / ".dsh" / "skills", "dsh-demo")
+    write_skill(home / ".hermes" / "skills", "hermes-demo")
+    write_skill(home / ".openclaude" / "skills", "openclaude-demo")
     env = os.environ.copy()
     env["XDG_CONFIG_HOME"] = str(xdg)
     env["HOME"] = str(home)
@@ -58,6 +64,12 @@ def main() -> int:
             ("cursor-demo", "cursor"),
             ("grok-demo", "grok"),
             ("antigravity-demo", "antigravity"),
+            ("continue-demo", "continue"),
+            ("omp-demo", "omp"),
+            ("prime-demo", "prime"),
+            ("dsh-demo", "dsh"),
+            ("hermes-demo", "hermes"),
+            ("openclaude-demo", "openclaude"),
         ):
             output = subprocess.run(
                 [
@@ -103,7 +115,7 @@ def main() -> int:
             "checks": checks,
             "tui_evidence": evidence_paths,
             "binary": binary_identity(binary),
-            "passed": len(checks) == 5 and all(checks.values()),
+            "passed": len(checks) == 11 and all(checks.values()),
             "evidence": str(Path(args.evidence_dir) / f"skills-sources-{int(time.time())}-{os.getpid()}"),
         }
     )

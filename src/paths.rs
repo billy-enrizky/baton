@@ -44,6 +44,42 @@ pub fn codex_global_home() -> PathBuf {
         .join(".codex")
 }
 
+pub fn openclaude_config_dir() -> PathBuf {
+    if let Ok(config_dir) = std::env::var("OPENCLAUDE_CONFIG_DIR") {
+        let trimmed = config_dir.trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".openclaude")
+}
+
+pub fn hermes_home() -> PathBuf {
+    if let Ok(home) = std::env::var("HERMES_HOME") {
+        let trimmed = home.trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".hermes")
+}
+
+pub fn dsh_home() -> PathBuf {
+    if let Ok(home) = std::env::var("DSH_HOME") {
+        let trimmed = home.trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".dsh")
+}
+
 pub fn cursor_global_home() -> PathBuf {
     if let Ok(cursor_home) = std::env::var("CURSOR_HOME") {
         if !cursor_home.trim().is_empty() {

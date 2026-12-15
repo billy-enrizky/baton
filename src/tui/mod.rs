@@ -30656,6 +30656,7 @@ fn skill_source_label(source: &str) -> String {
         "codex" => "Codex".into(),
         "opencode" => "OpenCode".into(),
         "antigravity" => "Antigravity".into(),
+        "agents" => "Shared".into(),
         other => {
             let mut characters = other.chars();
             match characters.next() {
@@ -51528,6 +51529,9 @@ mod tests {
             skill: filter_choice("probe", "claude", None),
             mode: crate::skills::SkillInstallMode::Install,
         };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Up));
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("Shared | .agents/skills"), "{text}");
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         assert!(matches!(state.overlay, Overlay::None));
         assert!(

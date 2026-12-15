@@ -88,7 +88,19 @@ def main() -> int:
         checks["codex copy"] = (
             project_b / ".codex" / "skills" / "probe-install" / "SKILL.md"
         ).is_file()
-        summary["tui_evidence"] = [first.get("evidence"), second.get("evidence")]
+        project_c = root / "project-c"
+        project_c.mkdir()
+        # The shared .agents/skills row is the last of 19 destinations.
+        third = install(binary, home, project_c, args.evidence_dir, downs=18)
+        checks["shared picker passed"] = third.get("passed", False)
+        checks["shared copy"] = (
+            project_c / ".agents" / "skills" / "probe-install" / "SKILL.md"
+        ).is_file()
+        summary["tui_evidence"] = [
+            first.get("evidence"),
+            second.get("evidence"),
+            third.get("evidence"),
+        ]
     except Exception as failure:
         checks = {}
         summary = {"error": str(failure)}
@@ -102,7 +114,7 @@ def main() -> int:
         {
             "label": args.label,
             "checks": checks,
-            "passed": len(checks) == 4 and all(checks.values()),
+            "passed": len(checks) == 6 and all(checks.values()),
             "binary": binary_identity(binary),
             "evidence": str(evidence),
         }

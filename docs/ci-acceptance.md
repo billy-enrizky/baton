@@ -4,6 +4,32 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 orchestrate sync probe green
+
+Merge `16b128e6` repaired the orchestrate worker probe. The probe opened
+`/workers` with Enter and immediately sent a second Enter, which the
+view-transition guard drops, and its first worker-row click landed inside the
+same one-second guard. The probe now ends the guard with Down then Up before the
+confirming Enter and waits 1.1 seconds before the first measured click. No
+product behavior changed.
+
+The perf workflow run
+[49511068595](https://github.com/billy-enrizky/baton/actions/runs/49511068595)
+on that merge passed every job. Single-harness reply was 185ms. Orchestrate
+showed `Orchestrating` at 63ms, the coordinator row at 124ms, the first worker
+row at 185ms, all three worker rows at 245ms, the worker picker at 61ms, the
+thread row at 121ms, the deep dive at 61ms, live worker text at 182ms, the tool
+row at 121ms, and every click, row click, Tab, Shift+Tab, and Alt switch at 4ms
+or less. All-harness emit-to-screen was 105 to 110ms, the spinner 61ms, and the
+tool row 225 to 245ms. All-harness orchestrate measured 64ms, 124ms, 185ms,
+61ms, 122ms, and 61ms with 3 of 3 runs passing. The dirty checkpoint probe
+measured 203ms to harness start, 270ms to the final reply, 66ms final
+emit-to-screen, and a 12ms spinner. Startup took 5.5ms of process time with
+0.93ms of Baton work, typing was p50 9.0ms and p95 9.3ms, slash was p50 3.48ms
+and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
+was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
+119ms.
+
 ## 2026-12-15 v0.4.320 Codex CLI upgrade respawn
 
 Release `v0.4.320`, tag `9d81fe16aa7ae38b1b8879afef82a93d9260fcb4`, commit

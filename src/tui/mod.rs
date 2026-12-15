@@ -2718,6 +2718,9 @@ pub struct TuiState {
     /// thread paints the stored transcript before the refresh returns.
     remote_pages:
         std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
+    /// A prompt submitted while the page was still loading, sent once the
+    /// page for the same pairing and thread arrives.
+    remote_pending_send: Option<(crate::attach::PairingCredential, String, String)>,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -3046,6 +3049,7 @@ pub fn run_tui(
         remote_draft: String::new(),
         remote_live: None,
         remote_pages: std::collections::HashMap::new(),
+        remote_pending_send: None,
         pending_editor_open: None,
         pending_login: None,
         grep_picker_sender,
@@ -17263,11 +17267,36 @@ fn handle_key(
                     KeyCode::Enter => {
                         let text = state.remote_draft.trim().to_string();
                         if !text.is_empty() {
-                            let credential_for_call = credential.clone();
                             state.remote_composing = false;
                             state.remote_draft.clear();
+                            if loading {
+                                state.notice =
+                                    Some("remote: sending when the page is ready".into());
+                                state.remote_pending_send =
+                                    Some((credential.clone(), thread_id.clone(), text));
+                            } else {
+                                let credential_for_call = credential.clone();
+                                state.overlay = remote_view_overlay(
+                                    thread_id.clone(),
+                                    title,
+                                    grant,
+                                    credential,
+                                    messages,
+                                    scroll,
+                                    loading,
+                                    error,
+                                    running_turns,
+                                    follow,
+                                    approvals,
+                                    approvals_note,
+                                    questions,
+                                    questions_note,
+                                );
+                                submit_remote_prompt(state, credential_for_call, thread_id, text);
+                                return;
+                            }
                             state.overlay = remote_view_overlay(
-                                thread_id.clone(),
+                                thread_id,
                                 title,
                                 grant,
                                 credential,
@@ -17282,7 +17311,6 @@ fn handle_key(
                                 questions,
                                 questions_note,
                             );
-                            submit_remote_prompt(state, credential_for_call, thread_id, text);
                             return;
                         }
                     }
@@ -19600,6 +19628,7 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                     (old_messages, Some(error), 0)
                 }
             };
+            let page_ready = error.is_none();
             state.overlay = remote_view_overlay(
                 thread_id.clone(),
                 title,
@@ -19616,6 +19645,18 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
                 questions,
                 questions_note,
             );
+            if page_ready {
+                if let Some((pending_credential, pending_thread, text)) =
+                    state.remote_pending_send.clone()
+                {
+                    if pending_thread == thread_id
+                        && pending_credential.grant_id == credential.grant_id
+                    {
+                        state.remote_pending_send = None;
+                        submit_remote_prompt(state, pending_credential, pending_thread, text);
+                    }
+                }
+            }
             if follow {
                 if running_turns > 0 {
                     schedule_remote_messages(
@@ -42179,6 +42220,7 @@ mod tests {
             remote_draft: String::new(),
             remote_live: None,
             remote_pages: std::collections::HashMap::new(),
+            remote_pending_send: None,
             pending_editor_open: None,
             pending_login: None,
             grep_picker_sender,
@@ -51676,6 +51718,57 @@ mod tests {
             }
             _ => panic!("the thread did not open as a remote view"),
         }
+    }
+
+    #[test]
+    fn a_remote_send_waits_for_the_page() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = "11111111-2222-4333-8444-555555555555";
+        open_remote_view(&mut state, 0, false);
+        if let Overlay::RemoteView { loading, .. } = &mut state.overlay {
+            *loading = true;
+        }
+        state.remote_request = 1;
+        state.remote_composing = true;
+        state.remote_draft = "queued prompt".into();
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert_eq!(
+            state
+                .remote_pending_send
+                .as_ref()
+                .map(|(_, _, text)| text.as_str()),
+            Some("queued prompt")
+        );
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Messages {
+                request: 1,
+                thread_id: thread_id.into(),
+                result: Ok(crate::attach::AttachMessages {
+                    thread_id: thread_id.into(),
+                    cursor: 0,
+                    running_turns: 0,
+                    messages: Vec::new(),
+                    live: None,
+                }),
+            },
+        );
+        assert!(
+            state.remote_pending_send.is_none(),
+            "the queued send is taken"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("sending the prompt"),
+            "{:?}",
+            state.notice
+        );
     }
 
     fn open_remote_view(state: &mut TuiState, running_turns: u64, follow: bool) {

@@ -1326,6 +1326,7 @@ pub fn scan_skill_roots(claude_root: &Path, codex_root: &Path) -> Vec<Discovered
     )
 }
 
+#[cfg(test)]
 fn scan_skill_roots_with_settings(
     claude_root: &Path,
     codex_root: &Path,
@@ -1441,6 +1442,7 @@ fn scan_skills_with(
     )
 }
 
+#[cfg(test)]
 fn scan_skills_with_settings(
     cwd: &Path,
     claude_root: &Path,

@@ -18,6 +18,7 @@ async fn send(write: &mut tokio::io::DuplexStream, value: Value) {
     write.flush().await.unwrap();
 }
 
+#[allow(unused_assignments)]
 async fn fake_acp_agent(read: tokio::io::DuplexStream, mut write: tokio::io::DuplexStream) {
     let mut lines = BufReader::new(read);
     let mut line = String::new();

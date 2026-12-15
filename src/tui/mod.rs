@@ -2511,6 +2511,9 @@ pub struct TuiState {
     /// to the defaults.
     keymap: crate::keymap::Keymap,
     keymap_error: Option<String>,
+    /// Modifier keys held right now, from terminals that report press and
+    /// release events. The keymap guide previews the bindings they reach.
+    held_modifiers: KeyModifiers,
     /// Compact memory and disk pressure for the status bar, sampled on a timer.
     host_pressure: Option<crate::resources::Badge>,
     /// Blocks a held key from acting again right after it changed the view.
@@ -2911,6 +2914,7 @@ pub fn run_tui(
         expand_planner: false,
         keymap,
         keymap_error,
+        held_modifiers: KeyModifiers::empty(),
         host_pressure: None,
         view_transition_guard: None,
         host_pressure_levels: (
@@ -11982,6 +11986,17 @@ fn dispatch_terminal_event(
 ) {
     match event {
         Event::Key(key) => {
+            if let KeyCode::Modifier(_) = key.code {
+                match key.kind {
+                    KeyEventKind::Press | KeyEventKind::Repeat => {
+                        state.held_modifiers.insert(key.modifiers);
+                    }
+                    KeyEventKind::Release => {
+                        state.held_modifiers.remove(key.modifiers);
+                    }
+                }
+                return;
+            }
             if key.kind == KeyEventKind::Release {
                 // A release ends the guard promptly on a terminal that reports
                 // it; the window covers press-only terminals.
@@ -12033,7 +12048,7 @@ fn dispatch_terminal_event(
         }
         Event::Mouse(mouse) => handle_mouse_with_store(state, Some(store), mouse),
         Event::FocusGained => state.focus_repaint = true,
-        Event::FocusLost => {}
+        Event::FocusLost => state.held_modifiers = KeyModifiers::empty(),
         Event::Paste(text) => handle_paste(state, &text),
         _ => {}
     }
@@ -27968,6 +27983,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     *selected,
                     *capturing,
                     locked_by,
+                    state.held_modifiers,
                 )
             }
             Overlay::RolesPicker { selected, roles } => {
@@ -30186,6 +30202,29 @@ fn handle_keymap_capture(
     state.notice = Some(notice);
 }
 
+fn modifier_label(modifiers: KeyModifiers) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        parts.push("ctrl");
+    }
+    if modifiers.contains(KeyModifiers::ALT) {
+        parts.push("alt");
+    }
+    if modifiers.contains(KeyModifiers::SHIFT) {
+        parts.push("shift");
+    }
+    if modifiers.contains(KeyModifiers::SUPER) {
+        parts.push("super");
+    }
+    if modifiers.contains(KeyModifiers::HYPER) {
+        parts.push("hyper");
+    }
+    if modifiers.contains(KeyModifiers::META) {
+        parts.push("meta");
+    }
+    parts.join("+")
+}
+
 fn draw_keymap_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -30194,6 +30233,7 @@ fn draw_keymap_picker(
     selected: usize,
     capturing: bool,
     locked_by: Option<&str>,
+    held: KeyModifiers,
 ) {
     let count = KEYMAP_ACTIONS.len();
     let selected = selected.min(count.saturating_sub(1));
@@ -30223,25 +30263,71 @@ fn draw_keymap_picker(
         )
     };
     let mut lines: Vec<Line> = vec![Line::styled(header, Style::default().fg(COLORS.muted))];
+    let held_label = modifier_label(held);
+    let matching = if held.is_empty() {
+        0
+    } else {
+        KEYMAP_ACTIONS
+            .iter()
+            .filter(|(action, _)| {
+                keymap
+                    .binding(action)
+                    .is_some_and(|binding| binding.uses(held))
+            })
+            .count()
+    };
+    if !held.is_empty() {
+        let summary = if matching == 0 {
+            format!("holding {held_label} | no action bindings use {held_label}")
+        } else {
+            format!(
+                "holding {held_label} | {matching} of {} action bindings",
+                KEYMAP_ACTIONS.len()
+            )
+        };
+        lines.push(Line::styled(summary, Style::default().fg(COLORS.secondary)));
+    }
     for (index, (action, label)) in KEYMAP_ACTIONS.iter().enumerate().skip(start).take(visible) {
+        let matches_held = !held.is_empty()
+            && keymap
+                .binding(action)
+                .is_some_and(|binding| binding.uses(held));
         let style = if index == selected {
             Style::default()
                 .fg(COLORS.accent)
                 .add_modifier(Modifier::BOLD)
+        } else if matches_held {
+            Style::default().fg(COLORS.accent)
         } else {
             Style::default().fg(COLORS.muted)
         };
         let cursor = if index == selected { "❯" } else { " " };
+        let marker = if matches_held { " *" } else { "" };
         let binding = keymap
             .binding(action)
             .map(|binding| binding.label())
             .unwrap_or_else(|| "-".to_string());
-        lines.push(Line::styled(format!("{cursor} {label} | {binding}"), style));
+        lines.push(Line::styled(
+            format!("{cursor} {label} | {binding}{marker}"),
+            style,
+        ));
     }
     lines.push(Line::styled(
         "composer: ctrl+a line start | ctrl+w delete word | ctrl+u clear | alt+b/f word",
         Style::default().fg(COLORS.muted),
     ));
+    if held.contains(KeyModifiers::CONTROL) {
+        lines.push(Line::styled(
+            "also: ctrl+tab cycle tabs | ctrl+c interrupt | ctrl+j newline",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    if held.contains(KeyModifiers::SHIFT) {
+        lines.push(Line::styled(
+            "also: shift+enter newline",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
     if let Some(error) = error {
         lines.push(Line::styled(
             crate::sanitize::sanitize_single_line(error),
@@ -42923,6 +43009,7 @@ mod tests {
             expand_planner: false,
             keymap: Default::default(),
             keymap_error: None,
+            held_modifiers: KeyModifiers::empty(),
             host_pressure: None,
             view_transition_guard: None,
             host_pressure_levels: (
@@ -55252,6 +55339,84 @@ JSON
         assert!(text.contains("7/7"), "{text}");
         assert!(text.contains("start a new thread"), "{text}");
         assert!(text.contains("❯ start a new thread"), "{text}");
+    }
+
+    #[test]
+    fn modifier_presses_preview_the_keymap_bindings() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::KeymapPicker {
+            selected: 0,
+            capturing: false,
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let ctrl = KeyEvent::new_with_kind(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::Key(ctrl),
+        );
+        assert_eq!(state.held_modifiers, KeyModifiers::CONTROL);
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            text.contains("holding ctrl | 7 of 7 action bindings"),
+            "{text}"
+        );
+        assert!(text.contains("start a new thread | ctrl+n *"), "{text}");
+
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftControl),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::Key(release),
+        );
+        assert!(state.held_modifiers.is_empty());
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(!text.contains("holding ctrl"), "{text}");
+
+        let alt = KeyEvent::new_with_kind(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftAlt),
+            KeyModifiers::ALT,
+            KeyEventKind::Press,
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::Key(alt),
+        );
+        let text = buffer_lines(&render_state(&state, 120, 40)).join("\n");
+        assert!(
+            text.contains("holding alt | no action bindings use alt"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn focus_loss_clears_held_modifiers() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.held_modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::FocusLost,
+        );
+        assert!(state.held_modifiers.is_empty());
     }
 
     #[test]

@@ -33171,9 +33171,40 @@ fn profile_key(name: &str) -> &str {
 
 fn first_usable_profile(
     rows: &[String],
-    cooling: &std::collections::HashMap<String, i64>,
+    unusable: &std::collections::HashSet<String>,
 ) -> Option<usize> {
-    crate::profile_cooldown::first_usable(rows, cooling)
+    crate::profile_cooldown::first_usable(rows, unusable)
+}
+
+fn profile_cooling_keys(
+    cooling: &std::collections::HashMap<String, i64>,
+) -> std::collections::HashSet<String> {
+    cooling.keys().cloned().collect()
+}
+
+fn profile_sign_out_keys(
+    state: &TuiState,
+    provider: ProviderId,
+) -> std::collections::HashSet<String> {
+    state
+        .store
+        .lock()
+        .ok()
+        .and_then(|guard| guard.list_profile_sign_outs().ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.provider == provider)
+        .map(|row| row.profile)
+        .collect()
+}
+
+fn profile_unusable_keys(
+    state: &TuiState,
+    provider: ProviderId,
+) -> std::collections::HashSet<String> {
+    let mut unusable = profile_cooling_keys(&profile_cooldowns(state, provider));
+    unusable.extend(profile_sign_out_keys(state, provider));
+    unusable
 }
 
 fn profile_cooldowns(
@@ -33197,15 +33228,15 @@ fn profile_cooldown_until(state: &TuiState, provider: ProviderId, name: &str) ->
 
 fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
     let (rows, active) = profile_rows(state, provider);
-    let cooling = profile_cooldowns(state, provider);
+    let unusable = profile_unusable_keys(state, provider);
     let selected = active
         .as_ref()
         .and_then(|name| rows.iter().position(|row| row == name))
         .unwrap_or(0);
-    let selected = if cooling.contains_key(profile_key(
+    let selected = if unusable.contains(profile_key(
         rows.get(selected).map_or("default", String::as_str),
     )) {
-        first_usable_profile(&rows, &cooling).unwrap_or(selected)
+        first_usable_profile(&rows, &unusable).unwrap_or(selected)
     } else {
         selected
     };
@@ -33213,20 +33244,25 @@ fn open_profile_picker(state: &mut TuiState, provider: ProviderId) {
 }
 
 fn auto_advance_cooling_profile(state: &mut TuiState, provider: ProviderId) {
+    let signed_out = profile_sign_out_keys(state, provider);
     let outcome = match state.store.lock() {
-        Ok(store) => crate::profile_cooldown::advance(&state.home, &store, provider),
+        Ok(store) => crate::profile_cooldown::advance(&state.home, &store, provider, &signed_out),
         Err(_) => return,
     };
     match outcome {
-        Ok(crate::profile_cooldown::Advance::NotCooling) => {}
-        Ok(crate::profile_cooldown::Advance::Moved { from, to }) => {
+        Ok(crate::profile_cooldown::Advance::NotNeeded) => {}
+        Ok(crate::profile_cooldown::Advance::Moved { from, to, reason }) => {
+            let cause = match reason {
+                crate::profile_cooldown::MoveReason::Cooling => "cooling",
+                crate::profile_cooldown::MoveReason::SignedOut => "signed out",
+            };
             state.notice = Some(format!(
-                "{provider} profile {from} cooling; using {to} for new threads"
+                "{provider} profile {from} {cause}; using {to} for new threads"
             ));
         }
-        Ok(crate::profile_cooldown::Advance::AllCooling { active }) => {
+        Ok(crate::profile_cooldown::Advance::AllUnusable { active }) => {
             state.notice = Some(format!(
-                "every {provider} profile is cooling; keeping {active}"
+                "every {provider} profile is cooling or signed out; keeping {active}"
             ));
         }
         Err(error) => state.notice = Some(format!("cannot switch profile: {error}")),
@@ -33234,6 +33270,14 @@ fn auto_advance_cooling_profile(state: &mut TuiState, provider: ProviderId) {
 }
 
 fn apply_profile(state: &mut TuiState, provider: ProviderId, name: &str) -> bool {
+    // Picking a signed-out profile is an explicit "I fixed the sign-in"
+    // signal: clear the marker so the preflight stops moving work away from
+    // it. A later failure with the same profile marks it again.
+    if profile_sign_out_keys(state, provider).contains(profile_key(name)) {
+        if let Ok(store) = state.store.lock() {
+            let _ = store.clear_profile_signed_out(provider, profile_key(name));
+        }
+    }
     if let Some(until) = profile_cooldown_until(state, provider, name) {
         let now = chrono::Utc::now();
         let reset = rate_limit_reset(Some(until), now);
@@ -34511,6 +34555,7 @@ fn draw_profile_picker(
     let file = crate::config::load_config_file(&state.home).unwrap_or_default();
     let (rows, active) = profile_rows(state, provider);
     let cooling = profile_cooldowns(state, provider);
+    let signed_out = profile_sign_out_keys(state, provider);
     let now = chrono::Utc::now();
     let count = rows.len().max(1);
     let selected = selected.min(count - 1);
@@ -34544,6 +34589,11 @@ fn draw_profile_picker(
                 "{detail} | cooling {}",
                 rate_limit_reset(Some(*until), now).trim_start_matches(" | ")
             )
+        } else {
+            detail
+        };
+        let detail = if signed_out.contains(profile_key(row)) {
+            format!("{detail} | signed out, pick to reuse")
         } else {
             detail
         };
@@ -66619,6 +66669,44 @@ exit 1
         let config: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(config.get("activeProfiles").is_none(), "{config}");
+    }
+
+    #[test]
+    fn picking_a_signed_out_profile_clears_the_marker_and_switches() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"profiles":{"codex":{"work":{"mode":"subscription"},"personal":{"mode":"subscription"}}}}"#,
+        )
+        .unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/profile codex work",
+        );
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .list_profile_sign_outs()
+                .unwrap()
+                .is_empty(),
+            "an explicit pick clears the sign-out marker"
+        );
+        let config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(config["activeProfiles"]["codex"], "work", "{config}");
     }
 
     #[test]

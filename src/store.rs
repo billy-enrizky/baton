@@ -596,6 +596,13 @@ pub struct ProfileCooldownRow {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileSignOutRow {
+    pub provider: ProviderId,
+    pub profile: String,
+    pub signed_out_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProviderProcessRow {
     pub pid: u32,
@@ -685,7 +692,7 @@ fn store_home(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 const SCHEMA_UPGRADE_STEP: &str = concat!(
     "Another Baton release upgraded this store. Check `baton --version`. If it is older, ",
     "upgrade with `brew upgrade billy-enrizky/baton/baton` or ",
@@ -788,6 +795,12 @@ CREATE TABLE IF NOT EXISTS profile_cooldowns (
   profile TEXT NOT NULL,
   until TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, profile)
+);
+CREATE TABLE IF NOT EXISTS profile_sign_outs (
+  provider TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  signed_out_at TEXT NOT NULL,
   PRIMARY KEY (provider, profile)
 );
 CREATE TABLE IF NOT EXISTS live_replies (
@@ -1147,11 +1160,14 @@ SELECT
     profile_cooldowns.profile,
     profile_cooldowns.until,
     profile_cooldowns.updated_at,
+    profile_sign_outs.provider,
+    profile_sign_outs.profile,
+    profile_sign_outs.signed_out_at,
     live_replies.thread_id,
     live_replies.text,
     live_replies.updated_at,
     subagents.effort
-FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, live_replies
+FROM threads, turns, provider_sessions, thread_profiles, messages, review_notes, queued_messages, subagents, prompt_history, memories, recent_files, projects, project_trust, project_terminal_trust, side_chats, checkpoints, native_rewinds, usage, provider_processes, orchestration_runs, orchestration_tasks, plans, provider_rate_limits, idempotent_requests, grants, audit_events, schedules, host_claim, slash_history, profile_cooldowns, profile_sign_outs, live_replies
 WHERE 0";
 
 fn schema_is_complete(db: &Connection) -> bool {
@@ -1210,6 +1226,9 @@ const REQUIRED_COLUMNS: &[(&str, &str)] = &[
     ("profile_cooldowns", "profile"),
     ("profile_cooldowns", "until"),
     ("profile_cooldowns", "updated_at"),
+    ("profile_sign_outs", "provider"),
+    ("profile_sign_outs", "profile"),
+    ("profile_sign_outs", "signed_out_at"),
     ("live_replies", "thread_id"),
     ("live_replies", "text"),
     ("live_replies", "updated_at"),
@@ -3691,6 +3710,47 @@ impl BatonStore {
         Ok(())
     }
 
+    /// Marks a named profile signed out. The mark is set only when Baton saw
+    /// the failure or a sign-out, and a successful turn clears it.
+    pub fn mark_profile_signed_out(&self, provider: ProviderId, profile: &str) -> Result<()> {
+        self.write_execute(
+            "INSERT OR REPLACE INTO profile_sign_outs (provider, profile, signed_out_at) VALUES (?, ?, ?)",
+            params![provider.as_str(), profile, now_iso()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_profile_signed_out(&self, provider: ProviderId, profile: &str) -> Result<()> {
+        self.write_execute(
+            "DELETE FROM profile_sign_outs WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_profile_sign_outs(&self) -> Result<Vec<ProfileSignOutRow>> {
+        let mut statement = self.db.prepare(
+            "SELECT provider, profile, signed_out_at FROM profile_sign_outs ORDER BY provider, profile",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let provider: String = row.get(0)?;
+            Ok((provider, row.get(1)?, row.get(2)?))
+        })?;
+        let mut sign_outs = Vec::new();
+        for row in rows {
+            let (provider, profile, signed_out_at) = row?;
+            let Some(provider) = ProviderId::parse(&provider) else {
+                continue;
+            };
+            sign_outs.push(ProfileSignOutRow {
+                provider,
+                profile,
+                signed_out_at,
+            });
+        }
+        Ok(sign_outs)
+    }
+
     pub fn list_profile_cooldowns(&self) -> Result<Vec<ProfileCooldownRow>> {
         let mut statement = self.db.prepare(
             "SELECT provider, profile, until, updated_at FROM profile_cooldowns ORDER BY provider, profile",
@@ -3842,6 +3902,10 @@ impl BatonStore {
             "DELETE FROM profile_cooldowns WHERE provider = ? AND profile = ?",
             params![provider.as_str(), profile],
         )?;
+        write.execute(
+            "DELETE FROM profile_sign_outs WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), profile],
+        )?;
         write.commit()?;
         Ok((pins, sessions))
     }
@@ -3875,7 +3939,12 @@ impl BatonStore {
             params![provider.as_str(), to],
             |row| row.get(0),
         )?;
-        if pins_at_new > 0 || sessions_at_new > 0 || cooldown_at_new > 0 {
+        let sign_out_at_new: i64 = write.query_row(
+            "SELECT COUNT(*) FROM profile_sign_outs WHERE provider = ? AND profile = ?",
+            params![provider.as_str(), to],
+            |row| row.get(0),
+        )?;
+        if pins_at_new > 0 || sessions_at_new > 0 || cooldown_at_new > 0 || sign_out_at_new > 0 {
             anyhow::bail!("profile {to} already has thread references");
         }
         let pins = write.execute(
@@ -3889,6 +3958,10 @@ impl BatonStore {
         write.execute(
             "UPDATE profile_cooldowns SET profile = ?, updated_at = ? WHERE provider = ? AND profile = ?",
             params![to, now_iso(), provider.as_str(), from],
+        )?;
+        write.execute(
+            "UPDATE profile_sign_outs SET profile = ? WHERE provider = ? AND profile = ?",
+            params![to, provider.as_str(), from],
         )?;
         write.commit()?;
         Ok((pins, sessions))
@@ -7227,6 +7300,43 @@ mod tests {
     }
 
     #[test]
+    fn profile_sign_outs_round_trip_and_clear() {
+        let store = BatonStore::memory().unwrap();
+        assert!(store.list_profile_sign_outs().unwrap().is_empty());
+        store
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
+        store
+            .mark_profile_signed_out(ProviderId::Claude, "")
+            .unwrap();
+        let rows = store.list_profile_sign_outs().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].provider, ProviderId::Claude);
+        assert_eq!(rows[0].profile, "");
+        assert_eq!(rows[1].provider, ProviderId::Codex);
+        assert_eq!(rows[1].profile, "work");
+        store
+            .clear_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
+        let rows = store.list_profile_sign_outs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, ProviderId::Claude);
+    }
+
+    #[test]
+    fn a_current_version_store_repairs_a_missing_profile_sign_outs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.sqlite");
+        let store = BatonStore::open(&path).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("DROP TABLE profile_sign_outs;").unwrap();
+        drop(db);
+        let store = BatonStore::open(&path).unwrap();
+        assert!(store.list_profile_sign_outs().unwrap().is_empty());
+    }
+
+    #[test]
     fn profile_cooldowns_extend_move_and_clear() {
         let store = BatonStore::memory().unwrap();
         store
@@ -7248,15 +7358,28 @@ mod tests {
             "an earlier cooldown must not shorten a later one"
         );
         store
+            .mark_profile_signed_out(ProviderId::Codex, "work")
+            .unwrap();
+        assert_eq!(store.list_profile_sign_outs().unwrap().len(), 1);
+        store
             .rename_profile_references(ProviderId::Codex, "work", "office")
             .unwrap();
         let rows = store.list_profile_cooldowns().unwrap();
         assert_eq!(rows[1].profile, "office");
+        assert_eq!(
+            store.list_profile_sign_outs().unwrap()[0].profile,
+            "office",
+            "a rename moves the sign-out with the profile"
+        );
         store
             .clear_profile_references(ProviderId::Codex, "office")
             .unwrap();
         let rows = store.list_profile_cooldowns().unwrap();
         assert_eq!(rows.len(), 1);
+        assert!(
+            store.list_profile_sign_outs().unwrap().is_empty(),
+            "deleting a profile clears its sign-out"
+        );
         store.clear_profile_cooldown(ProviderId::Codex, "").unwrap();
         assert!(store.list_profile_cooldowns().unwrap().is_empty());
     }

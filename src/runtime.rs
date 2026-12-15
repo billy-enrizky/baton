@@ -1765,6 +1765,42 @@ fn claude_builtin_reset(prompt: &str) -> Option<&'static str> {
     None
 }
 
+/// Record a named profile (or the provider entry, keyed as "") as signed out
+/// when the harness rejected its stored credential. The marker feeds the
+/// preflight that moves new work off the profile; the match is narrow so a
+/// timeout or an unrelated failure never marks a healthy profile.
+fn record_turn_profile_sign_out(
+    store: &SharedStore,
+    provider: crate::types::ProviderId,
+    turn_profile: Option<&str>,
+    error: &str,
+) {
+    if !crate::profile_cooldown::is_sign_out_error(error) {
+        return;
+    }
+    if let Ok(store) = store.lock() {
+        let _ = store.mark_profile_signed_out(
+            provider,
+            crate::profile_cooldown::key(turn_profile.unwrap_or("default")),
+        );
+    }
+}
+
+/// A successful turn proves the stored credential works, so a stale sign-out
+/// marker for the same profile is cleared.
+fn clear_turn_profile_sign_out(
+    store: &SharedStore,
+    provider: crate::types::ProviderId,
+    turn_profile: Option<&str>,
+) {
+    if let Ok(store) = store.lock() {
+        let _ = store.clear_profile_signed_out(
+            provider,
+            crate::profile_cooldown::key(turn_profile.unwrap_or("default")),
+        );
+    }
+}
+
 async fn execute_turn(
     store: &SharedStore,
     home: &std::path::PathBuf,
@@ -2347,6 +2383,9 @@ async fn execute_turn(
     }
 
     if let Some(error) = failure_slot.lock().unwrap().take() {
+        if let Some(provider) = builtin {
+            record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &error);
+        }
         turn_ledger.settle(phase_for_error(&error), Some(&error));
         let _ = record_turn_checkpoint(
             store,
@@ -2376,6 +2415,9 @@ async fn execute_turn(
                     format!("provider turn failed: {error}"),
                 ),
             };
+            if let Some(provider) = builtin {
+                record_turn_profile_sign_out(store, provider, turn_profile.as_deref(), &message);
+            }
             turn_ledger.settle(phase, Some(&message));
             let _ = record_turn_checkpoint(
                 store,
@@ -2441,6 +2483,9 @@ async fn execute_turn(
             start_head.as_deref(),
             start_reference.as_deref(),
         )?;
+    }
+    if let Some(provider) = builtin {
+        clear_turn_profile_sign_out(store, provider, turn_profile.as_deref());
     }
     turn_ledger.settle(TurnPhase::Completed, None);
     // Non-TUI consumers (baton exec) read the final text from the engine
@@ -2590,6 +2635,54 @@ pub fn ensure_persisted(store: &BatonStore, thread: &mut ThreadRow) -> Result<()
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sign_out_errors_mark_the_turn_profile_and_success_clears_it() {
+        let store: SharedStore = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::store::BatonStore::memory().unwrap(),
+        ));
+        record_turn_profile_sign_out(
+            &store,
+            crate::types::ProviderId::Codex,
+            Some("work"),
+            "401 Unauthorized",
+        );
+        let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].profile, "work");
+        // A timeout is not a rejected credential and must not mark the profile.
+        record_turn_profile_sign_out(
+            &store,
+            crate::types::ProviderId::Codex,
+            Some("work"),
+            "connection timed out",
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .list_profile_sign_outs()
+                .unwrap()
+                .len(),
+            1
+        );
+        // The provider entry is keyed by the empty profile.
+        record_turn_profile_sign_out(
+            &store,
+            crate::types::ProviderId::Claude,
+            None,
+            "not logged in",
+        );
+        let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
+        assert!(rows
+            .iter()
+            .any(|row| row.provider == crate::types::ProviderId::Claude && row.profile.is_empty()));
+        clear_turn_profile_sign_out(&store, crate::types::ProviderId::Codex, Some("work"));
+        let rows = store.lock().unwrap().list_profile_sign_outs().unwrap();
+        assert!(!rows
+            .iter()
+            .any(|row| row.provider == crate::types::ProviderId::Codex));
+    }
+
     #[tokio::test]
     async fn build_adapters_includes_one_configured_agent_per_name() {
         let home = tempfile::tempdir().unwrap();

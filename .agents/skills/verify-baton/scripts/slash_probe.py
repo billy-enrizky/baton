@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Prove that slash arguments expose choices and complete in the real TUI."""
+"""Historical deep scenario for slash arguments.
+
+`slash_sweep.py` is the maintained command-coverage check (67 commands, fresh
+or shared store). Several expectations here describe earlier picker headers,
+so a failure in this probe is not a product regression by itself; check the
+sweep and the targeted probes for current evidence. Keep this file for the
+scenario detail and update an expectation before relying on it again.
+"""
 
 from __future__ import annotations
 
@@ -350,6 +357,12 @@ def main() -> int:
         ):
             missing.append("model harness picker")
         else:
+            # The one-second view-transition guard drops the Enter that would
+            # confirm the view it just opened. A different key ends it.
+            os.write(master, b"\x1b[B")
+            pump(master, 0.2, transcript)
+            os.write(master, b"\x1b[A")
+            pump(master, 1.1, transcript)
             os.write(master, b"\r")
             pump(master, 1.5, transcript)
         model_picker = screen_text(transcript, args.width, args.height)
@@ -564,6 +577,10 @@ def main() -> int:
         ):
             missing.append("model trailing-space Enter opens the harness picker")
         else:
+            os.write(master, b"\x1b[B")
+            pump(master, 0.2, transcript)
+            os.write(master, b"\x1b[A")
+            pump(master, 1.1, transcript)
             os.write(master, b"\r")
             if not wait_for_screen(
                 master,

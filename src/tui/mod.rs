@@ -2714,6 +2714,10 @@ pub struct TuiState {
     remote_composing: bool,
     remote_draft: String,
     remote_live: Option<crate::attach::RemoteLiveMessage>,
+    /// The last page read for each (grant, thread), so reopening a remote
+    /// thread paints the stored transcript before the refresh returns.
+    remote_pages:
+        std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
     pending_editor_open: Option<PendingEditorOpen>,
     pending_login: Option<PendingLogin>,
     grep_picker_sender: std::sync::mpsc::Sender<GrepPickerEvent>,
@@ -3041,6 +3045,7 @@ pub fn run_tui(
         remote_composing: false,
         remote_draft: String::new(),
         remote_live: None,
+        remote_pages: std::collections::HashMap::new(),
         pending_editor_open: None,
         pending_login: None,
         grep_picker_sender,
@@ -17188,12 +17193,17 @@ fn handle_key(
                 };
                 let follow = thread.running_turns > 0;
                 state.remote_live = None;
+                let cached = state
+                    .remote_pages
+                    .get(&(credential.grant_id.clone(), thread.id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
                 state.overlay = Overlay::RemoteView {
                     thread_id: thread.id.clone(),
                     title: thread.title.clone(),
                     grant: grant.clone(),
                     credential: credential.clone(),
-                    messages: Vec::new(),
+                    messages: cached,
                     scroll: 0,
                     loading: true,
                     error: None,
@@ -19579,6 +19589,10 @@ fn apply_remote_event(state: &mut TuiState, event: RemoteEvent) {
             let (messages, error, running_turns) = match result {
                 Ok(page) => {
                     state.remote_live = page.live;
+                    state.remote_pages.insert(
+                        (credential.grant_id.clone(), thread_id.clone()),
+                        page.messages.clone(),
+                    );
                     (page.messages, None, page.running_turns)
                 }
                 Err(error) => {
@@ -42164,6 +42178,7 @@ mod tests {
             remote_composing: false,
             remote_draft: String::new(),
             remote_live: None,
+            remote_pages: std::collections::HashMap::new(),
             pending_editor_open: None,
             pending_login: None,
             grep_picker_sender,
@@ -51606,10 +51621,61 @@ mod tests {
         assert!(text.contains("streaming turn 1 (codex/m)"), "{text}");
         assert!(text.contains("partial answer"), "{text}");
         assert!(text.contains("esc close"), "{text}");
+        assert_eq!(state.remote_pages.len(), 1, "the page is cached");
 
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
         assert!(matches!(state.overlay, Overlay::None));
+    }
+
+    #[test]
+    fn a_cached_remote_page_opens_before_the_refresh() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let thread_id = "11111111-2222-4333-8444-555555555555";
+        open_remote_view(&mut state, 0, false);
+        state.remote_request = 1;
+        apply_remote_event(
+            &mut state,
+            RemoteEvent::Messages {
+                request: 1,
+                thread_id: thread_id.into(),
+                result: Ok(crate::attach::AttachMessages {
+                    thread_id: thread_id.into(),
+                    cursor: 1,
+                    running_turns: 0,
+                    messages: vec![crate::attach::RemoteMessage {
+                        id: 1,
+                        turn: 1,
+                        role: "user".into(),
+                        provider: Some("codex".into()),
+                        model: None,
+                        text: "cached prompt".into(),
+                        created_at: "2026-12-01T10:00:00.000Z".into(),
+                    }],
+                    live: None,
+                }),
+            },
+        );
+        state.overlay = Overlay::RemoteThreadsPicker {
+            selected: 0,
+            threads: vec![remote_thread(thread_id, "parser work")],
+            credential: pairing_credential(),
+            grant: "00000000".into(),
+        };
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::RemoteView {
+                messages, loading, ..
+            } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].text, "cached prompt");
+                assert!(loading, "the refresh still runs");
+            }
+            _ => panic!("the thread did not open as a remote view"),
+        }
     }
 
     fn open_remote_view(state: &mut TuiState, running_turns: u64, follow: bool) {

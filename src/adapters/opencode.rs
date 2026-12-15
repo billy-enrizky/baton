@@ -524,6 +524,35 @@ fn form_answer(form: &Value, answers: &[QuestionAnswer]) -> Value {
     Value::Object(map)
 }
 
+struct ChildSession {
+    name: String,
+    detail: Option<String>,
+}
+
+#[derive(Default)]
+struct TurnSessions {
+    tool_names: std::collections::HashMap<String, String>,
+    children: std::collections::HashMap<String, ChildSession>,
+}
+
+/// A child still running when the parent turn settles must not stay a running
+/// subagent row. Its own completion event is absent, so stop it here.
+fn settle_children(
+    children: &mut std::collections::HashMap<String, ChildSession>,
+    emit: &TurnEventSender,
+    status: &str,
+    detail: &str,
+) {
+    for (id, child) in children.drain() {
+        let _ = emit.send(TurnEvent::SubagentFinished {
+            id: Some(id),
+            name: child.name,
+            status: status.to_string(),
+            detail: Some(detail.to_string()),
+        });
+    }
+}
+
 fn handle_event(
     event_type: &str,
     data: &Value,
@@ -531,10 +560,55 @@ fn handle_event(
     active_session: &str,
     final_text: &mut String,
     usage: &mut Option<TurnUsage>,
-    tool_names: &mut std::collections::HashMap<String, String>,
+    sessions: &mut TurnSessions,
 ) -> bool {
     let session_matches = data.get("sessionID").and_then(Value::as_str) == Some(active_session);
     match event_type {
+        "session.created" => {
+            let child_id = data.get("sessionID").and_then(Value::as_str);
+            let parent_id = data.get("parentID").and_then(Value::as_str);
+            if let (Some(child_id), Some(parent_id)) = (child_id, parent_id) {
+                if parent_id == active_session && child_id != active_session {
+                    let name = data
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|title| !title.is_empty())
+                        .or_else(|| data.get("agent").and_then(Value::as_str))
+                        .unwrap_or("subagent")
+                        .to_string();
+                    let detail = data
+                        .get("agent")
+                        .and_then(Value::as_str)
+                        .map(|agent| format!("agent {agent}"));
+                    sessions.children.insert(
+                        child_id.to_string(),
+                        ChildSession {
+                            name: name.clone(),
+                            detail: detail.clone(),
+                        },
+                    );
+                    let _ = emit.send(TurnEvent::SubagentStarted {
+                        id: Some(child_id.to_string()),
+                        name,
+                        detail,
+                    });
+                }
+            }
+            false
+        }
+        "session.deleted" => {
+            if let Some(child_id) = data.get("sessionID").and_then(Value::as_str) {
+                if let Some(child) = sessions.children.remove(child_id) {
+                    let _ = emit.send(TurnEvent::SubagentFinished {
+                        id: Some(child_id.to_string()),
+                        name: child.name,
+                        status: "stopped".into(),
+                        detail: Some("session deleted".into()),
+                    });
+                }
+            }
+            false
+        }
         "session.text.delta" | "session.next.text.delta" | "message.part.delta" if session_matches => {
             if event_type == "message.part.delta" && data.get("field").and_then(Value::as_str) != Some("text") {
                 return false;
@@ -555,7 +629,7 @@ fn handle_event(
         "session.tool.input.started" | "session.next.tool.input.started" if session_matches => {
             let name = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
             if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
-                tool_names.insert(call_id.to_string(), name.clone());
+                sessions.tool_names.insert(call_id.to_string(), name.clone());
             }
             let id = data.get("callID").and_then(Value::as_str).map(str::to_string);
             let _ = emit.send(TurnEvent::ToolStarted { id, tool: name, detail: None });
@@ -571,7 +645,7 @@ fn handle_event(
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_string();
-                tool_names.insert(call_id.to_string(), tool.clone());
+                sessions.tool_names.insert(call_id.to_string(), tool.clone());
                 let _ = emit.send(TurnEvent::ToolStarted {
                     id: Some(call_id.to_string()),
                     tool,
@@ -588,7 +662,7 @@ fn handle_event(
             let name = data
                 .get("callID")
                 .and_then(Value::as_str)
-                .and_then(|call_id| tool_names.get(call_id))
+                .and_then(|call_id| sessions.tool_names.get(call_id))
                 .cloned()
                 .unwrap_or(fallback);
             let id = data.get("callID").and_then(Value::as_str).map(str::to_string);
@@ -631,23 +705,63 @@ fn handle_event(
             let _ = emit.send(TurnEvent::TurnFailed { error: message.to_string() });
             true
         }
-        "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted"
-            if session_matches =>
-        {
+        "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
+            let event_session = data
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if event_session != active_session {
+                if let Some(child) = sessions.children.remove(event_session) {
+                    let status = match event_type {
+                        "session.execution.succeeded" => "done",
+                        "session.execution.failed" => "failed",
+                        _ => "stopped",
+                    };
+                    let _ = emit.send(TurnEvent::SubagentFinished {
+                        id: Some(event_session.to_string()),
+                        name: child.name,
+                        status: status.into(),
+                        detail: child.detail,
+                    });
+                }
+                return false;
+            }
             if event_type == "session.execution.failed" {
                 if let Some(error) = data.get("error") {
-                    let message = error.get("message").and_then(Value::as_str).unwrap_or("opencode turn failed");
-                    let _ = emit.send(TurnEvent::TurnFailed { error: message.to_string() });
+                    let message = error
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("opencode turn failed");
+                    let _ = emit.send(TurnEvent::TurnFailed {
+                        error: message.to_string(),
+                    });
                 }
             }
             true
         }
-        "session.idle" | "session.status" if session_matches => {
+        "session.idle" | "session.status" => {
+            let event_session = data
+                .get("sessionID")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let status = data
                 .get("status")
                 .and_then(|status| status.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("idle");
+            if event_session != active_session {
+                if status == "idle" {
+                    if let Some(child) = sessions.children.remove(event_session) {
+                        let _ = emit.send(TurnEvent::SubagentFinished {
+                            id: Some(event_session.to_string()),
+                            name: child.name,
+                            status: "done".into(),
+                            detail: child.detail,
+                        });
+                    }
+                }
+                return false;
+            }
             status == "idle"
         }
         "message.updated" if session_matches => {
@@ -1053,7 +1167,7 @@ impl BatonAdapter for OpenCodeAdapter {
 
         let mut receiver = runtime.events.lock().await;
         let mut final_text = String::new();
-        let mut tool_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut sessions = TurnSessions::default();
         let mut usage: Option<TurnUsage> = None;
         let pending_approvals: Vec<tokio::sync::oneshot::Receiver<ApprovalDecision>> = Vec::new();
         let result: Result<()> = loop {
@@ -1181,7 +1295,15 @@ impl BatonAdapter for OpenCodeAdapter {
                     continue;
                 }
             }
-            let mut finished = handle_event(&event_type, &data, &emit, &session_id, &mut final_text, &mut usage, &mut tool_names);
+            let mut finished = handle_event(
+                &event_type,
+                &data,
+                &emit,
+                &session_id,
+                &mut final_text,
+                &mut usage,
+                &mut sessions,
+            );
             if std::env::var("BATON_DEBUG_EVENTS").is_ok() {
                 eprintln!("[opencode] {event_type} finished={finished} data={}", serde_json::to_string(&data).unwrap_or_default());
             }
@@ -1194,6 +1316,12 @@ impl BatonAdapter for OpenCodeAdapter {
                 break Ok(());
             }
         };
+        settle_children(
+            &mut sessions.children,
+            &emit,
+            "stopped",
+            "parent turn settled before the child reported",
+        );
         drop(receiver);
         *runtime.active_turn.lock().await = None;
         *runtime.current_emit.lock().await = None;

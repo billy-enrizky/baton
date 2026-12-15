@@ -51,9 +51,14 @@ def main() -> int:
     write_skill(home / ".dsh" / "skills", "dsh-demo")
     write_skill(home / ".hermes" / "skills", "hermes-demo")
     write_skill(home / ".openclaude" / "skills", "openclaude-demo")
+    write_skill(home / ".qwen" / "skills", "qwen-demo")
     env = os.environ.copy()
     env["XDG_CONFIG_HOME"] = str(xdg)
     env["HOME"] = str(home)
+    # A caller's Qwen override would point discovery away from the temporary
+    # home, so the fixture owns those variables.
+    for name in ("QWEN_CONFIG_DIR", "QWEN_CLI_HOME", "QWEN_HOME"):
+        env.pop(name, None)
     checks: dict[str, bool] = {}
     summary: dict = {}
     evidence_paths: list[str] = []
@@ -70,6 +75,7 @@ def main() -> int:
             ("dsh-demo", "dsh"),
             ("hermes-demo", "hermes"),
             ("openclaude-demo", "openclaude"),
+            ("qwen-demo", "qwen"),
         ):
             output = subprocess.run(
                 [
@@ -115,7 +121,7 @@ def main() -> int:
             "checks": checks,
             "tui_evidence": evidence_paths,
             "binary": binary_identity(binary),
-            "passed": len(checks) == 11 and all(checks.values()),
+            "passed": len(checks) == 12 and all(checks.values()),
             "evidence": str(Path(args.evidence_dir) / f"skills-sources-{int(time.time())}-{os.getpid()}"),
         }
     )

@@ -401,6 +401,11 @@ def main() -> int:
         (evidence / "screen-dispatched.txt").write_text(
             read_screen()
         )
+        # The dispatch transition arms the view guard for one second and a
+        # click inside that window is dropped. Wait it out before measuring.
+        held = 1.1 - (time.time() - dispatch_sent)
+        if held > 0:
+            pump(master, held, transcript)
         # Click the first worker's row in the live orchestration panel. The
         # row uses the same switch path as a tab and returns through tab 1.
         lines = read_screen().splitlines()
@@ -632,6 +637,13 @@ def main() -> int:
         (evidence / "screen-workers.txt").write_text(
             read_screen()
         )
+        # The view-transition guard drops the same key for one second after a
+        # view opens. End it with a different key before the confirming Enter,
+        # then return to the first row so the selected worker math still holds.
+        os.write(master, b"\x1b[B")
+        pump(master, 0.01, transcript)
+        os.write(master, b"\x1b[A")
+        pump(master, 0.01, transcript)
         if selected_worker is not None:
             for _ in range(selected_worker - 1):
                 os.write(master, b"\x1b[B")

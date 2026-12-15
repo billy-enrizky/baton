@@ -9118,9 +9118,6 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                 let Some(path) = state.file_ref.entries.get(index) else {
                     continue;
                 };
-                if command != "/preview" && path.chars().any(char::is_whitespace) {
-                    continue;
-                }
                 if command == "/image" && !supported_image_path(path) {
                     continue;
                 }
@@ -25082,15 +25079,15 @@ fn handle_command(
                 paste_clipboard_image(state);
                 return;
             }
-            if args.len() > 1 {
-                state.notice = Some("/image <path> | /image paste | /image clear".into());
-                return;
-            }
             if !image_attachments_allowed(state) {
                 state.notice = Some(IMAGE_ATTACHMENT_SUPPORT.into());
                 return;
             }
-            let path = resolve_move_path(&state.thread.cwd, action);
+            let Some(raw) = single_path_arg(&args) else {
+                state.notice = Some("/image <path> | /image paste | /image clear".into());
+                return;
+            };
+            let path = resolve_move_path(&state.thread.cwd, &raw);
             if let Err(error) = crate::attachments::validate_image_path(&path) {
                 state.notice = Some(format!("cannot attach image: {error}"));
                 return;
@@ -25126,15 +25123,15 @@ fn handle_command(
                 state.notice = Some("files cleared".into());
                 return;
             }
-            if args.len() > 1 {
-                state.notice = Some("/file <path> | /file clear".into());
-                return;
-            }
             if !file_attachments_allowed(state) {
                 state.notice = Some(FILE_ATTACHMENT_SUPPORT.into());
                 return;
             }
-            let path = resolve_move_path(&state.thread.cwd, action);
+            let Some(raw) = single_path_arg(&args) else {
+                state.notice = Some("/file <path> | /file clear".into());
+                return;
+            };
+            let path = resolve_move_path(&state.thread.cwd, &raw);
             stage_file(state, path);
         }
         "/model" => match args.first() {
@@ -26181,7 +26178,7 @@ fn handle_command(
                 open_files_picker(state, store, &[], false);
                 state.notice = Some("select a file, then press ctrl+p to preview".into());
             } else {
-                let raw = args.join(" ");
+                let raw = single_path_arg(&args).unwrap_or_default();
                 open_file_preview(state, &raw);
             }
         }
@@ -28530,6 +28527,21 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
 /// Reloads the state that belongs to a working directory. A tab can point at a
 /// different worktree or task checkout, so prompt history, custom commands, and
 /// the cached banner must follow the thread.
+/// Joins whitespace-split arguments back into one path and strips one pair of
+/// matching single or double quotes, so a quoted path with spaces is one path.
+fn single_path_arg(args: &[String]) -> Option<String> {
+    let joined = args.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.len() >= 2 {
+        let first = trimmed.chars().next()?;
+        let last = trimmed.chars().last()?;
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return Some(trimmed[first.len_utf8()..trimmed.len() - last.len_utf8()].to_string());
+        }
+    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 fn resolve_move_path(cwd: &str, raw: &str) -> std::path::PathBuf {
     let raw = raw.trim();
     let expanded = if raw == "~" {
@@ -54246,6 +54258,30 @@ JSON
     }
 
     #[test]
+    fn quoted_image_path_with_spaces_stages() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::Codex;
+        state.thread.session_mode = SessionMode::Single;
+        let image = home.path().join("screen shot.png");
+        std::fs::write(&image, b"png").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/image \"{}\"", image.display()),
+        );
+        assert_eq!(state.pending_images, vec![image]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("image attached"));
+    }
+
+    #[test]
     fn image_command_stages_a_claude_attachment() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -54540,6 +54576,49 @@ JSON
             .as_deref()
             .unwrap_or("")
             .contains("file attached"));
+    }
+
+    #[test]
+    fn bare_file_path_with_spaces_stages() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.current_provider = ProviderId::OpenCode;
+        state.thread.session_mode = SessionMode::Single;
+        let file = home.path().join("notes with spaces.txt");
+        std::fs::write(&file, b"text").unwrap();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &format!("/file {}", file.display()),
+        );
+        assert_eq!(state.pending_files, vec![file]);
+        assert!(state
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("file attached"));
+    }
+
+    #[test]
+    fn quoted_preview_path_with_spaces_opens() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("notes with spaces.txt"), "one\ntwo\n").unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.thread.cwd = project.path().to_string_lossy().to_string();
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_command(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            "/preview \"notes with spaces.txt\"",
+        );
+        let preview = state.file_preview.as_ref().expect("file preview");
+        assert_eq!(preview.preview.display, "notes with spaces.txt");
     }
 
     #[test]
@@ -73383,9 +73462,9 @@ exit 1
         assert!(suggestions
             .iter()
             .any(|suggestion| suggestion.insert == "/file src/main.rs"));
-        assert!(!suggestions
+        assert!(suggestions
             .iter()
-            .any(|suggestion| suggestion.insert.contains("My File")));
+            .any(|suggestion| suggestion.insert == "/file docs/My File.md"));
         state.input = "/image ".to_string();
         let suggestions = argument_suggestions(&state, "/image");
         assert!(suggestions

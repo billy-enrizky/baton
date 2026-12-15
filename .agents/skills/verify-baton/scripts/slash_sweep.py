@@ -48,7 +48,7 @@ COMMANDS = [
     ("/find zzz", ["no matches for"]),
     ("/files", ["files |"]),
     ("/grep zzz", ['grep: no matches for "zzz"']),
-    ("/skills", ["skills ", "claude-demo", "codex-demo", "i install", "u update"]),
+    ("/skills demo", ["skills", "claude-demo", "codex-demo", "type to filter", "esc clear"]),
     # These commands only read the empty store, so they run before any
     # command that can persist the draft row or change the harness.
     ("/btw", ["nothing to side-chat yet; send a message first"]),
@@ -355,6 +355,11 @@ def run_fresh(
                 else:
                     os.write(master, b"\x1b")
                     pump(master, 0.2, transcript)
+                    if command.startswith("/skills"):
+                        # A filtered picker clears its filter on the first Esc
+                        # and stays open, so close it again before the quit.
+                        os.write(master, b"\x1b")
+                        pump(master, 0.2, transcript)
                 os.write(master, b"/quit\r")
                 pump(master, 1.0, transcript)
                 if command.startswith("/term"):

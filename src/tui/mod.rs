@@ -2714,6 +2714,9 @@ pub struct TuiState {
     remote_composing: bool,
     remote_draft: String,
     remote_live: Option<crate::attach::RemoteLiveMessage>,
+    /// A focus event asks the loop to clear the terminal and repaint the
+    /// frame, so content the terminal dropped while unfocused is restored.
+    focus_repaint: bool,
     /// The last page read for each (grant, thread), so reopening a remote
     /// thread paints the stored transcript before the refresh returns.
     remote_pages:
@@ -3048,6 +3051,7 @@ pub fn run_tui(
         remote_composing: false,
         remote_draft: String::new(),
         remote_live: None,
+        focus_repaint: false,
         remote_pages: std::collections::HashMap::new(),
         remote_pending_send: None,
         pending_editor_open: None,
@@ -3191,7 +3195,8 @@ pub fn run_tui(
         terminal::EnterAlternateScreen,
         crossterm::cursor::Hide,
         crossterm::event::EnableMouseCapture,
-        crossterm::event::EnableBracketedPaste
+        crossterm::event::EnableBracketedPaste,
+        crossterm::event::EnableFocusChange
     )?;
     // Let terminals report Shift+Enter distinctly from Enter. Unsupported
     // terminals ignore this and keep the Alt+Enter fallback.
@@ -3572,6 +3577,15 @@ pub fn run_tui(
         if terminal_frame_due(terminal_frame_pending, last_terminal_draw) {
             redraw = true;
         }
+        if state.focus_repaint {
+            state.focus_repaint = false;
+            // `Terminal::clear` reads the cursor position, which can race the
+            // event stream. A same-size resize clears the viewport and resets
+            // the buffers without that read, so the next draw repaints fully.
+            let size = terminal.size()?;
+            terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+            redraw = true;
+        }
         if redraw {
             spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
             terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
@@ -3617,7 +3631,8 @@ pub fn run_tui(
         crossterm::cursor::Show,
         terminal::LeaveAlternateScreen,
         crossterm::event::DisableMouseCapture,
-        crossterm::event::DisableBracketedPaste
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableFocusChange
     )?;
     let _ = engine_command_sender.send(EngineCommand::Quit);
     Ok(())
@@ -3651,7 +3666,8 @@ fn resume_tui<W: std::io::Write>(
         terminal::EnterAlternateScreen,
         crossterm::cursor::Hide,
         crossterm::event::EnableMouseCapture,
-        crossterm::event::EnableBracketedPaste
+        crossterm::event::EnableBracketedPaste,
+        crossterm::event::EnableFocusChange
     )?;
     let _ = execute!(
         terminal.backend_mut(),
@@ -11709,6 +11725,8 @@ fn dispatch_terminal_event(
             }
         }
         Event::Mouse(mouse) => handle_mouse_with_store(state, Some(store), mouse),
+        Event::FocusGained => state.focus_repaint = true,
+        Event::FocusLost => {}
         Event::Paste(text) => handle_paste(state, &text),
         _ => {}
     }
@@ -42219,6 +42237,7 @@ mod tests {
             remote_composing: false,
             remote_draft: String::new(),
             remote_live: None,
+            focus_repaint: false,
             remote_pages: std::collections::HashMap::new(),
             remote_pending_send: None,
             pending_editor_open: None,
@@ -67009,6 +67028,31 @@ exit 1
             _ => "other",
         };
         assert!(opened, "the direct key form did not open: {name}");
+    }
+
+    #[test]
+    fn a_focus_gain_asks_for_a_full_repaint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::FocusGained,
+        );
+        assert!(state.focus_repaint, "a focus gain requests a clear repaint");
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::FocusLost,
+        );
+        assert!(
+            state.focus_repaint,
+            "a focus loss does not cancel the pending repaint"
+        );
     }
 
     #[test]

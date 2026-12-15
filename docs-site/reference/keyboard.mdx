@@ -65,6 +65,17 @@ While a turn runs, a new message is sent as a steer on Codex, Claude, and OpenCo
 
 Approval requests also accept `y` for allow once, `a` for allow for the session, and `n` to deny.
 
+## Editing a filter or field
+
+| Key | Action |
+|---|---|
+| Ctrl+A | Move to the start of the line (composer only) |
+| Ctrl+W | Delete the word before the cursor, or the last word of a picker filter or field |
+| Ctrl+U | Clear the line, or clear a picker filter or field |
+| Alt+B, Alt+F | Move back or forward by word (composer only) |
+
+The composer and every single-line picker editor resolve these keys from one place. Line start and word motion need a cursor, so they apply to the composer; filters and fields apply delete-word and clear-line.
+
 ## Transcript
 
 | Key | Action |

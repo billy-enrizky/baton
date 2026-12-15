@@ -2170,6 +2170,7 @@ async fn execute_turn(
     let model_for_forwarder = model.clone();
     let secrets_for_forwarder = secrets.clone();
     let forwarder = std::thread::spawn(move || {
+        let mut pre_tool_text = String::new();
         for mut event in event_receiver {
             redact_turn_event(&mut event, &secrets_for_forwarder);
             match &event {
@@ -2200,6 +2201,7 @@ async fn execute_turn(
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 TurnEvent::TurnCompleted { final_text, usage, native_session_id, rollout_path } => {
+                    pre_tool_text.clear();
                     *outcome_for_thread.lock().unwrap() = Some(TurnOutcome {
                         final_text: final_text.clone(),
                         usage: *usage,
@@ -2210,18 +2212,41 @@ async fn execute_turn(
                     break;
                 }
                 TurnEvent::TurnInterrupted { reason } => {
+                    pre_tool_text.clear();
                     *interrupted_for_thread.lock().unwrap() =
                         Some(reason.clone().unwrap_or_else(|| "turn interrupted".into()));
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                     break;
                 }
                 TurnEvent::TurnFailed { error } => {
+                    pre_tool_text.clear();
                     *failure_for_thread.lock().unwrap() = Some(error.clone());
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                     break;
                 }
                 TurnEvent::SubagentStarted { .. } | TurnEvent::SubagentFinished { .. } => {
                     record_subagent_event(&mut subagents_for_thread.lock().unwrap(), &event);
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
+                TurnEvent::TextDelta { text } => {
+                    pre_tool_text.push_str(text);
+                    let _ = tui_sender.send((event_thread_id.clone(), event));
+                }
+                TurnEvent::ToolStarted { .. } => {
+                    if !pre_tool_text.is_empty() {
+                        if let Ok(store) = store_for_forwarder.lock() {
+                            let _ = store.add_message(
+                                &event_thread_id,
+                                turn,
+                                "assistant",
+                                Some(key_for_forwarder.as_str()),
+                                Some(&model_for_forwarder),
+                                &pre_tool_text,
+                            );
+                        }
+                        pre_tool_text.clear();
+                    }
+                    record_tool_event(&mut tools_for_thread.lock().unwrap(), &event);
                     let _ = tui_sender.send((event_thread_id.clone(), event));
                 }
                 _ => {
@@ -3123,6 +3148,7 @@ mod tests {
         Slow,
         Panic,
         Subagents,
+        PreTool,
     }
 
     struct ScriptAdapter {
@@ -3210,6 +3236,31 @@ mod tests {
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "delegated".into(),
+                        usage: None,
+                        native_session_id: None,
+                        rollout_path: None,
+                    });
+                }
+                AdapterMode::PreTool => {
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "pre-tool".into(),
+                    });
+                    let _ = emit.send(TurnEvent::ToolStarted {
+                        id: Some("t1".into()),
+                        tool: "shell".into(),
+                        detail: Some("echo hi".into()),
+                    });
+                    let _ = emit.send(TurnEvent::ToolCompleted {
+                        id: Some("t1".into()),
+                        tool: "shell".into(),
+                        detail: Some("echo hi".into()),
+                        exit_code: Some(0),
+                    });
+                    let _ = emit.send(TurnEvent::TextDelta {
+                        text: "post-tool".into(),
+                    });
+                    let _ = emit.send(TurnEvent::TurnCompleted {
+                        final_text: "post-tool".into(),
                         usage: None,
                         native_session_id: None,
                         rollout_path: None,
@@ -6400,6 +6451,35 @@ mod tests {
             "a child still running at turn end is not reported as running forever"
         );
         assert!(rows[1].finished_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_pre_tool_reply_is_persisted_before_its_tool() {
+        let (store, thread_id, result) = run_scripted_turn(AdapterMode::PreTool).await;
+        result.expect("pre-tool turn completes");
+        let messages = store.lock().unwrap().list_messages(&thread_id).unwrap();
+        let pre = messages
+            .iter()
+            .position(|message| message.role == "assistant" && message.text == "pre-tool")
+            .expect("the pre-tool reply is persisted");
+        let tool = messages
+            .iter()
+            .position(|message| message.role == "tool")
+            .expect("the tool row is persisted");
+        let post = messages
+            .iter()
+            .position(|message| message.role == "assistant" && message.text == "post-tool")
+            .expect("the final reply is persisted");
+        assert!(pre < tool, "{messages:?}");
+        assert!(tool < post, "{messages:?}");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.text == "pre-tool")
+                .count(),
+            1,
+            "the pre-tool reply is stored once"
+        );
     }
 
     #[tokio::test]

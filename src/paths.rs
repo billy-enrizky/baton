@@ -68,6 +68,85 @@ pub fn hermes_home() -> PathBuf {
         .join(".hermes")
 }
 
+/// Qwen Code's skills directory. `QWEN_CONFIG_DIR` names a config root,
+/// `QWEN_CLI_HOME` an install root, and `QWEN_HOME` a user home. The first
+/// non-empty override wins; a filesystem root, the user home, or an ancestor
+/// of it is refused so an override cannot widen the scan.
+pub fn qwen_code_skills_dir() -> PathBuf {
+    let config = std::env::var("QWEN_CONFIG_DIR").ok();
+    let cli = std::env::var("QWEN_CLI_HOME").ok();
+    let qwen_home = std::env::var("QWEN_HOME").ok();
+    qwen_code_skills_dir_from(
+        &user_home(),
+        config.as_deref(),
+        cli.as_deref(),
+        qwen_home.as_deref(),
+    )
+}
+
+fn qwen_code_skills_dir_from(
+    home: &std::path::Path,
+    config: Option<&str>,
+    cli: Option<&str>,
+    qwen_home: Option<&str>,
+) -> PathBuf {
+    let fallback = home.join(".qwen").join("skills");
+    for (value, suffix) in [
+        (config, "skills"),
+        (cli, ".qwen/skills"),
+        (qwen_home, "skills"),
+    ] {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        let root = PathBuf::from(value);
+        if root == home || home.starts_with(&root) {
+            return fallback;
+        }
+        return root.join(suffix);
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen_code_skill_homes_follow_each_override_shape() {
+        let home = PathBuf::from("/home/user");
+        let fallback = home.join(".qwen").join("skills");
+        assert_eq!(qwen_code_skills_dir_from(&home, None, None, None), fallback);
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("/opt/qwen"), None, None),
+            PathBuf::from("/opt/qwen/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, Some("/opt/cli"), None),
+            PathBuf::from("/opt/cli/.qwen/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, None, Some("/opt/qwen-home")),
+            PathBuf::from("/opt/qwen-home/skills")
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("  "), Some("/opt/cli"), None),
+            PathBuf::from("/opt/cli/.qwen/skills"),
+            "an empty override falls through to the next one"
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, Some("/"), None, None),
+            fallback,
+            "a filesystem root is refused"
+        );
+        assert_eq!(
+            qwen_code_skills_dir_from(&home, None, None, Some("/home")),
+            fallback,
+            "an ancestor of home is refused"
+        );
+    }
+}
+
 pub fn dsh_home() -> PathBuf {
     if let Ok(home) = std::env::var("DSH_HOME") {
         let trimmed = home.trim().to_string();

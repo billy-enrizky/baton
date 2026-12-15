@@ -30,6 +30,48 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.326 ACP background terminal exit
+
+Release `v0.4.326`, tag `89f2722c940695fd681b1079beeb77e512c41f75`, commit
+`0eef67585281efff552b8c7c3e1632da66dd1f4c`, run
+[49547828342](https://github.com/billy-enrizky/baton/actions/runs/49547828342)
+completed in 8 minutes 25 seconds and is immutable.
+
+An ACP `terminal_update` with a concrete `exitStatus` now drops that terminal
+from the live background roster and emits the new task list immediately,
+before the next `state_update` roster. A later roster without the terminal
+cannot resurrect it. README section 3 describes the immediate drop. The T3
+background-completion row is Equivalent.
+
+Archive SHA-256 values: aarch64 macOS
+`59b6dca304f2a13acf116af212e264a0c2c71980929bf9fc14ff59c4cfb72c58`, x86_64
+macOS `f791c5ed67efd1aa099b28591aeb30e84c245f729dfda8cd10ea573362f994b6`,
+aarch64 Linux `471d721167946525b0fb50cb41597afbebe6548e01a2cd8a0d40bd2c750a31c5`,
+x86_64 Linux `9cdea05f2da6a7888f80d52986450292ac6bb2d223612f9cbe8e9f3d56a7961d`,
+x86_64 Windows
+`13014a853354a9e3f13836b4b510d7eef251bfe8065ba4a559eb7ea075886b91`.
+Installed binary SHA-256 is
+`1ed9fe63f399f7addff183fe314ec2c4e28c6e3a32bacbfda8da778234eb1a1a`. Curl and
+Homebrew both report 0.4.326 at `0eef6758`, and `brew test baton` passed. The
+tap is at `8b5100c`.
+
+Proof is 2537 library tests, including
+`a_background_terminal_exit_drops_its_row_before_the_next_roster`, the real TUI
+`acp_background_exit_probe.py` at `acp-background-exit-1797339801` (the
+`sleep 60` row appears, drops at the exit event before the turn ends, and the
+turn still finishes), format debt 487, clippy debt 41, the Windows target
+check, and the parity checker at 0 missing and 0 broken rows.
+
+CI measurement: the feature PR run 49546886419 passed with Check 34 seconds,
+Build 56, focused library shards 48, 15, 20, and 21, and Verify 4. The version
+bump run 49547377892 passed with Check 37, Build 47, library shards 63, 67, 58,
+and 64, and Verify 2. The perf workflow run 49547332032 on the feature merge
+passed with orchestrate `Orchestrating` at 70ms, coordinator row 131ms, first
+worker row 191ms, all workers 252ms, picker 62ms, thread row 122ms, deep-dive
+live 182ms, tool 122ms, and every switch at 7ms or less; typing p50 8.64ms and
+p95 8.69ms, slash p50 3.25ms and p95 3.32ms, and RSS 5.30MB idle and 5.58MB
+provider peak.
+
 ## 2026-12-15 v0.4.325 long-tail harness skill roots
 
 Release `v0.4.325`, tag `d74917e1ce7c437d623e3845c36b072a3abd95ec`, commit

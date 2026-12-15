@@ -63,12 +63,18 @@ async fn request_on(
 
 pub type HalvesSpawner = Arc<dyn Fn(&[(String, String)]) -> Result<TransportHalves> + Send + Sync>;
 
+/// Identifies the Codex CLI file a runtime was spawned from. A package upgrade
+/// replaces the file, so the next turn retires the old app-server child.
+pub type CliIdentity = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 pub struct CodexAdapter {
     spawner: HalvesSpawner,
+    cli_identity: CliIdentity,
     runtime: Arc<AsyncMutex<Option<Arc<CodexRuntime>>>>,
     notification_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<(String, Value)>>,
     next_id: Arc<AtomicU32>,
     auth_signature: Arc<Mutex<Option<String>>>,
+    spawned_identity: Arc<Mutex<Option<String>>>,
     lifecycle: AdapterLifecycle,
 }
 
@@ -542,12 +548,18 @@ impl CodexUsageAccumulator {
 
 impl CodexAdapter {
     pub fn new(spawner: HalvesSpawner) -> Self {
+        Self::with_identity(spawner, Arc::new(|| None))
+    }
+
+    pub fn with_identity(spawner: HalvesSpawner, cli_identity: CliIdentity) -> Self {
         CodexAdapter {
             spawner,
+            cli_identity,
             runtime: Arc::new(AsyncMutex::new(None)),
             notification_receiver: None,
             next_id: Arc::new(AtomicU32::new(1)),
             auth_signature: Arc::new(Mutex::new(None)),
+            spawned_identity: Arc::new(Mutex::new(None)),
             lifecycle: AdapterLifecycle::new(),
         }
     }
@@ -555,8 +567,17 @@ impl CodexAdapter {
     async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<CodexRuntime>> {
         steer_debug(&format!("ensure adapter={:x} slot={:x}", self as *const Self as usize, Arc::as_ptr(&self.runtime) as usize));
         let signature = auth_signature(auth_env);
-        let need_spawn = self.auth_signature.lock().unwrap().as_deref() != Some(signature.as_str());
-        if need_spawn {
+        let identity = (self.cli_identity)();
+        let signature_changed =
+            self.auth_signature.lock().unwrap().as_deref() != Some(signature.as_str());
+        let identity_changed = {
+            let spawned = self.spawned_identity.lock().unwrap();
+            matches!(
+                (identity.as_deref(), spawned.as_deref()),
+                (Some(current), Some(spawned)) if current != spawned
+            )
+        };
+        if signature_changed || identity_changed {
             let mut slot = self.runtime.lock().await;
             if let Some(runtime) = slot.as_ref() {
                 let mut writer = runtime.writer.lock().await;
@@ -579,6 +600,7 @@ impl CodexAdapter {
             steer_debug(&format!("runtime spawned adapter={:x} slot={:x} runtime={:p}", self as *const Self as usize, Arc::as_ptr(&self.runtime) as usize, Arc::as_ptr(&runtime)));
             self.notification_receiver = Some(notification_receiver);
             *self.auth_signature.lock().unwrap() = Some(signature);
+            *self.spawned_identity.lock().unwrap() = identity;
         }
         Ok(self
             .runtime
@@ -599,6 +621,7 @@ impl CodexAdapter {
         let runtime = self.runtime.lock().await.take();
         self.notification_receiver = None;
         *self.auth_signature.lock().unwrap() = None;
+        *self.spawned_identity.lock().unwrap() = None;
         if let Some(runtime) = runtime {
             *runtime.active_turn.lock().await = None;
             let mut writer = runtime.writer.lock().await;
@@ -1947,6 +1970,61 @@ mod tests {
             spawns.load(Ordering::SeqCst),
             2,
             "the new signature is stable"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_codex_cli_restarts_the_codex_runtime() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let peers: Arc<Mutex<Vec<(tokio::io::DuplexStream, tokio::io::DuplexStream)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let spawns_for = spawns.clone();
+        let peers_for = peers.clone();
+        let spawner: HalvesSpawner = Arc::new(move |_auth_env| {
+            spawns_for.fetch_add(1, Ordering::SeqCst);
+            let (halves, server_read, server_write) = crate::adapters::duplex_halves(64 * 1024);
+            peers_for.lock().unwrap().push((server_read, server_write));
+            Ok(halves)
+        });
+        let identity = Arc::new(Mutex::new(Some("codex-1".to_string())));
+        let identity_for = identity.clone();
+        let mut adapter = CodexAdapter::with_identity(
+            spawner,
+            Arc::new(move || identity_for.lock().unwrap().clone()),
+        );
+        let auth = vec![("OPENAI_API_KEY".to_string(), "key".to_string())];
+
+        adapter.ensure_runtime(&auth).await.unwrap();
+        adapter.ensure_runtime(&auth).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            1,
+            "a stable CLI identity reuses the runtime"
+        );
+
+        *identity.lock().unwrap() = Some("codex-2".to_string());
+        adapter.ensure_runtime(&auth).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "an upgraded CLI respawns the app server"
+        );
+        adapter.ensure_runtime(&auth).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "the new CLI identity is stable"
+        );
+
+        *identity.lock().unwrap() = None;
+        adapter.ensure_runtime(&auth).await.unwrap();
+        assert_eq!(
+            spawns.load(Ordering::SeqCst),
+            2,
+            "an unreadable CLI identity keeps the live runtime"
         );
     }
 

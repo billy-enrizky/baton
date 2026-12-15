@@ -127,9 +127,26 @@ def main() -> int:
         pump(master, 1.0, transcript)
         os.write(master, b"/model\r")
         if not wait_for_screen(
+            master,
+            "model | choose harness",
+            args.timeout,
+            args.width,
+            args.height,
+            transcript,
+        ):
+            raise RuntimeError("/model did not open the harness picker")
+        checks.append(("harness picker opens first", True))
+        # This PTY reports presses only, so the Enter that opened the picker
+        # arms the transition guard until another key or the window expires.
+        os.write(master, b"\x1b[B")
+        pump(master, 0.1, transcript)
+        os.write(master, b"\x1b[A")
+        pump(master, 0.1, transcript)
+        os.write(master, b"\r")
+        if not wait_for_screen(
             master, "codex models", args.timeout, args.width, args.height, transcript
         ):
-            raise RuntimeError("/model did not open the model picker")
+            raise RuntimeError("/model did not open the codex model list")
         typed = screen_text(args.width, args.height, transcript)
         (evidence / "picker-screen.txt").write_text(typed)
         checks.append(("picker names the harness", "codex models" in typed))

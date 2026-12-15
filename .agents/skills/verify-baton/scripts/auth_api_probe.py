@@ -69,6 +69,11 @@ class Drive:
     def select(self, needle: str, steps: int = 10) -> None:
         for _ in range(steps):
             if needle in self.selected_line():
+                # A view transition arms a one-second guard for the key that
+                # caused it. A different key ends the guard, so an already
+                # selected first row still gets one before the caller's Enter.
+                self.write(b"\x1b[B", 0.05)
+                self.write(b"\x1b[A", 0.05)
                 return
             self.write(b"\x1b[B", 0.15)
         raise RuntimeError(f"source row never selected: {needle}")

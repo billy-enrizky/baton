@@ -30,6 +30,57 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.321 ACP pre-tool reply order
+
+Release `v0.4.321`, tag `53b14044a9004141e6321a8ac3bd2bada8be1df1`, commit
+`fd2dc83330a020ee2a7660ffed0098d815779253`, run
+[49519679468](https://github.com/billy-enrizky/baton/actions/runs/49519679468)
+completed in 8 minutes 26 seconds and is immutable.
+
+The ACP adapter now starts a new final block when `messageId` changes, so a
+pre-tool reply is no longer concatenated into the final answer. The TUI closes
+the open streaming text at `ToolStarted` into a block keyed by the tool index
+and renders it above that tool; the post-tool text stays in the streaming
+buffer and the final reply replaces only that buffer. Tab save and restore,
+queued turns, rejections, and orchestration resets carry or clear the blocks
+with the rest of the live turn state. The live screen is verified. The
+persisted transcript still keeps only the final message, so a reload drops the
+pre-tool block; that is the next slice and the T3 row is Partial.
+
+Archive SHA-256 values: aarch64 macOS
+`327d33555777de67dd0b00e179ffbd2acff7302321140f99e706acfe8cc1be92`, x86_64
+macOS `30a5c5ce612ccb8adcac6dab516f011aa3eec52a4fe42c4d809ddcfd1507b229`,
+aarch64 Linux `bba6169dabdd8e50854583db986780e0e6585d109ad047dc12bcbd191cb84d15`,
+x86_64 Linux `ff847ff30e5a8136b6b9287089305c28a3748bae9b9e5499db02726ec885e73a`,
+x86_64 Windows
+`4f2a31bcc821b95a99461b4494db9ba50b99ade6152c0372f10e0bcfbf9f09ec`.
+Installed binary SHA-256 is
+`fd966d044adeec97b1aa63ed9424b5849d18d19cf1a1e97dc3671dd535881f54`. Curl and
+Homebrew both report 0.4.321 at `fd2dc833`, and `brew test baton` passed. The
+tap is at `88751d3`.
+
+Proof is 2531 library tests, including
+`a_pre_tool_reply_stays_above_the_tool_rows` and
+`a_new_acp_message_replaces_the_final_text`, the real TUI
+`acp_pre_tool_probe.py` at `acp-pre-tool-1797330249` with provenance true
+(live PRE above the tool, POST below it, PRE once; the final screen shows only
+POST), a mutant that removed the flush failed the probe, the new
+`acp-block-order-state-machine` gate with `DropPreTool`, `SpliceFinal`, and
+`DuplicateFinal` mutants, the transcript presentation gate, format debt 487,
+clippy debt 41, the Windows target check, and the parity checker at 0 missing
+and 0 broken rows.
+
+CI measurement: the feature PR run 49518344799 passed with Changes 4 seconds,
+Selection guard 16, Check 28, Build 55, library shards 70, 66, 71, and 50,
+integration 39 and 38, and Verify 4. The version bump run 49519381206 passed
+with Check 35, library shards 62, 68, 61, and 54, integration 48 and 52, and
+Verify 3. The perf workflow run 49519292502 on the feature merge passed with
+orchestrate `Orchestrating` at 65ms, coordinator row 125ms, first worker row
+186ms, all workers 247ms, picker 61ms, thread row 122ms, deep-dive live 182ms,
+tool 122ms, and every switch at 7ms or less; typing p50 8.9ms and p95 9.1ms,
+slash p50 3.71ms and p95 3.96ms, and RSS 5.29MB idle and 5.54MB provider peak.
+The Codex CLI upgrade probe also passed in that run.
+
 ## 2026-12-15 v0.4.320 Codex CLI upgrade respawn
 
 Release `v0.4.320`, tag `9d81fe16aa7ae38b1b8879afef82a93d9260fcb4`, commit

@@ -1589,6 +1589,11 @@ enum Overlay {
         /// filtering. While Some, printable keys edit the filter.
         filter: Option<String>,
     },
+    SkillDestinationPicker {
+        selected: usize,
+        skill: SkillChoice,
+        mode: crate::skills::SkillInstallMode,
+    },
     SkillsRegistryPicker {
         selected: usize,
         /// Some while the registry filter is open for typing.
@@ -14954,6 +14959,59 @@ fn handle_key(
                 state.overlay = Overlay::CopyPicker { selected, replies };
             }
         },
+        Overlay::SkillDestinationPicker {
+            mut selected,
+            skill,
+            mode,
+        } => {
+            let destinations: Vec<(&str, &str)> = crate::sync::project_skill_harnesses().collect();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    state.overlay = Overlay::None;
+                    state.notice = Some(format!("install of ${} cancelled", skill.name));
+                }
+                KeyCode::Up => {
+                    if !destinations.is_empty() {
+                        selected = (selected + destinations.len() - 1) % destinations.len();
+                    }
+                    state.overlay = Overlay::SkillDestinationPicker {
+                        selected,
+                        skill,
+                        mode,
+                    };
+                }
+                KeyCode::Down => {
+                    if !destinations.is_empty() {
+                        selected = (selected + 1) % destinations.len();
+                    }
+                    state.overlay = Overlay::SkillDestinationPicker {
+                        selected,
+                        skill,
+                        mode,
+                    };
+                }
+                KeyCode::Enter => {
+                    let installed = destinations
+                        .get(selected)
+                        .map(|(_, harness)| install_selected_skill(state, &skill, mode, harness))
+                        .unwrap_or(false);
+                    if !installed {
+                        state.overlay = Overlay::SkillDestinationPicker {
+                            selected,
+                            skill,
+                            mode,
+                        };
+                    }
+                }
+                _ => {
+                    state.overlay = Overlay::SkillDestinationPicker {
+                        selected,
+                        skill,
+                        mode,
+                    };
+                }
+            }
+        }
         Overlay::SkillsPicker {
             selected,
             mut skills,
@@ -15048,41 +15106,39 @@ fn handle_key(
                     }
                 }
                 KeyCode::Char('i') | KeyCode::Char('I') if filter.is_none() && !chord => {
-                    let installed = visible
-                        .get(selected)
-                        .map(|skill| {
-                            install_selected_skill(
-                                state,
+                    match visible.get(selected).cloned() {
+                        Some(skill) => {
+                            state.overlay = Overlay::SkillDestinationPicker {
+                                selected: 0,
                                 skill,
-                                crate::skills::SkillInstallMode::Install,
-                            )
-                        })
-                        .unwrap_or(false);
-                    if !installed {
-                        state.overlay = Overlay::SkillsPicker {
-                            selected,
-                            skills,
-                            filter,
-                        };
+                                mode: crate::skills::SkillInstallMode::Install,
+                            };
+                        }
+                        None => {
+                            state.overlay = Overlay::SkillsPicker {
+                                selected,
+                                skills,
+                                filter,
+                            };
+                        }
                     }
                 }
                 KeyCode::Char('u') | KeyCode::Char('U') if filter.is_none() && !chord => {
-                    let updated = visible
-                        .get(selected)
-                        .map(|skill| {
-                            install_selected_skill(
-                                state,
+                    match visible.get(selected).cloned() {
+                        Some(skill) => {
+                            state.overlay = Overlay::SkillDestinationPicker {
+                                selected: 0,
                                 skill,
-                                crate::skills::SkillInstallMode::Update,
-                            )
-                        })
-                        .unwrap_or(false);
-                    if !updated {
-                        state.overlay = Overlay::SkillsPicker {
-                            selected,
-                            skills,
-                            filter,
-                        };
+                                mode: crate::skills::SkillInstallMode::Update,
+                            };
+                        }
+                        None => {
+                            state.overlay = Overlay::SkillsPicker {
+                                selected,
+                                skills,
+                                filter,
+                            };
+                        }
                     }
                 }
                 KeyCode::Char('p') | KeyCode::Char('P') if filter.is_none() && !chord => {
@@ -27231,6 +27287,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             Overlay::SkillsPicker { skills, .. } => {
                 skills.len().min(8) + 4 + skill_header_count(skills)
             }
+            Overlay::SkillDestinationPicker { .. } => {
+                crate::sync::project_skill_harnesses().count().min(10) + 4
+            }
             Overlay::SkillsRegistryPicker {
                 skills,
                 loading,
@@ -27598,6 +27657,11 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
                     filtered_skill_choices(skills.clone(), filter.as_deref().unwrap_or(""));
                 draw_skills_picker(frame, chunks[2], &visible, *selected, filter.as_deref())
             }
+            Overlay::SkillDestinationPicker {
+                selected,
+                skill,
+                mode,
+            } => draw_skill_destination_picker(frame, chunks[2], *selected, skill, *mode),
             Overlay::SkillsRegistryPicker { .. } => {
                 draw_skills_registry_picker(frame, chunks[2], state)
             }
@@ -30345,22 +30409,11 @@ fn install_selected_skill(
     state: &mut TuiState,
     skill: &SkillChoice,
     mode: crate::skills::SkillInstallMode,
+    harness: &str,
 ) -> bool {
     use crate::skills::{SkillInstallMode, SkillInstallOutcome};
 
-    if !matches!(skill.source.as_str(), "claude" | "codex") {
-        let label = skill_source_label(&skill.source);
-        state.notice = Some(format!(
-            "{label} skills are read-only in Baton; install ${} with {label}",
-            skill.name
-        ));
-        return false;
-    }
     let cwd = std::path::PathBuf::from(&state.thread.cwd);
-    if mode == SkillInstallMode::Install && skill.project {
-        state.notice = Some(format!("${} is already a project skill", skill.name));
-        return false;
-    }
     let source = if mode == SkillInstallMode::Update && skill.project {
         match sync::scan_global_skills_for(&skill.source)
             .into_iter()
@@ -30378,7 +30431,7 @@ fn install_selected_skill(
     } else {
         skill.path.clone()
     };
-    match crate::skills::install_skill(&cwd, &source, &skill.source, mode) {
+    match crate::skills::install_skill(&cwd, &source, harness, mode) {
         Ok(SkillInstallOutcome::Installed {
             destination,
             updated,
@@ -30615,6 +30668,62 @@ fn skill_source_label(source: &str) -> String {
 
 fn skill_source_count(skills: &[SkillChoice], source: &str) -> usize {
     skills.iter().filter(|skill| skill.source == source).count()
+}
+
+fn draw_skill_destination_picker(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    selected: usize,
+    skill: &SkillChoice,
+    mode: crate::skills::SkillInstallMode,
+) {
+    let width = area.width.saturating_sub(2) as usize;
+    let verb = match mode {
+        crate::skills::SkillInstallMode::Install => "install",
+        crate::skills::SkillInstallMode::Update => "update",
+    };
+    let mut lines = vec![Line::styled(
+        truncate_chars(
+            &format!(
+                "{verb} ${} from {} | ↑↓ select | enter {verb}s | esc close",
+                skill.name,
+                skill_source_label(&skill.source)
+            ),
+            width,
+        ),
+        Style::default().fg(COLORS.muted),
+    )];
+    let destinations: Vec<(&str, &str)> = crate::sync::project_skill_harnesses().collect();
+    let (start, visible) = picker_window(destinations.len(), selected, 10);
+    for (index, (folder, harness)) in destinations.iter().enumerate().skip(start).take(visible) {
+        let marker = if index == selected { "❯" } else { " " };
+        let source = if *harness == skill.source {
+            " | source"
+        } else {
+            ""
+        };
+        let style = if index == selected {
+            Style::default()
+                .fg(COLORS.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(COLORS.muted)
+        };
+        lines.push(Line::styled(
+            truncate_chars(
+                &format!(
+                    "{marker} {} | {folder}/skills{source}",
+                    skill_source_label(harness)
+                ),
+                width,
+            ),
+            style,
+        ));
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(COLORS.border));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_skills_picker(
@@ -51352,6 +51461,83 @@ mod tests {
     }
 
     #[test]
+    fn skill_install_opens_a_destination_picker_and_installs_into_the_chosen_harness() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let project = home.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        state.thread.cwd = project.to_string_lossy().to_string();
+        let source = home.path().join(".claude/skills/probe");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("SKILL.md"),
+            "---\nname: probe\ndescription: probe skill\n---\n",
+        )
+        .unwrap();
+        state.overlay = Overlay::SkillsPicker {
+            selected: 0,
+            skills: vec![SkillChoice {
+                name: "probe".into(),
+                source: "claude".into(),
+                description: Some("probe skill".into()),
+                path: source,
+                project: false,
+                disabled: false,
+                global_root: None,
+            }],
+            filter: None,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('i')));
+        let Overlay::SkillDestinationPicker { selected, .. } = &state.overlay else {
+            panic!("expected the destination picker");
+        };
+        assert_eq!(*selected, 0, "the picker starts on the first destination");
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("install $probe"), "{text}");
+        assert!(text.contains("OpenCode | .opencode/skills"), "{text}");
+        assert!(text.contains("Claude | .claude/skills | source"), "{text}");
+
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Down));
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        assert!(matches!(state.overlay, Overlay::None));
+        let installed =
+            std::path::PathBuf::from(&state.thread.cwd).join(".opencode/skills/probe/SKILL.md");
+        assert!(installed.is_file(), "{}", installed.display());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("installed $probe"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
+    fn skill_install_can_be_cancelled_from_the_destination_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        state.overlay = Overlay::SkillDestinationPicker {
+            selected: 0,
+            skill: filter_choice("probe", "claude", None),
+            mode: crate::skills::SkillInstallMode::Install,
+        };
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(
+            state.notice.as_deref().unwrap_or("").contains("cancelled"),
+            "{:?}",
+            state.notice
+        );
+    }
+
+    #[test]
     fn skills_picker_filter_types_action_letters_and_enter_inserts() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
@@ -51796,6 +51982,22 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
         );
+        assert!(matches!(
+            state.overlay,
+            Overlay::SkillDestinationPicker { .. }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
         assert!(matches!(state.overlay, Overlay::None));
         let destination = home.path().join(".codex").join("skills").join("demo");
         assert_eq!(
@@ -51820,6 +52022,18 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
         );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
         assert!(matches!(state.overlay, Overlay::None));
         assert_eq!(
             std::fs::read_to_string(destination.join("SKILL.md")).unwrap(),
@@ -51833,7 +52047,7 @@ mod tests {
     }
 
     #[test]
-    fn skills_picker_refuses_to_install_a_read_only_source() {
+    fn skills_picker_installs_a_read_only_source_into_a_chosen_harness() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
@@ -51862,12 +52076,27 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
         );
-
-        assert!(matches!(state.overlay, Overlay::SkillsPicker { .. }));
-        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(matches!(
+            state.overlay,
+            Overlay::SkillDestinationPicker { .. }
+        ));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(state.overlay, Overlay::None));
         assert!(
-            notice.contains("OpenCode skills are read-only in Baton"),
-            "{notice}"
+            home.path().join(".codex/skills/demo/SKILL.md").is_file(),
+            "{:?}",
+            state.notice
         );
     }
 
@@ -51977,7 +52206,22 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
         );
-        assert!(matches!(state.overlay, Overlay::SkillsPicker { .. }));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::SkillDestinationPicker { .. }
+        ));
         assert!(state
             .notice
             .as_deref()
@@ -52006,7 +52250,22 @@ mod tests {
             &engine_command_sender,
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
         );
-        assert!(matches!(state.overlay, Overlay::SkillsPicker { .. }));
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        );
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::SkillDestinationPicker { .. }
+        ));
         assert!(state
             .notice
             .as_deref()

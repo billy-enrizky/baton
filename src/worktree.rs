@@ -2458,6 +2458,118 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn cancel_during_a_submodule_clone_removes_every_claimed_checkout() {
+        use std::io::Read;
+        let home = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started, clone_started) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = started.send(());
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let sub = repo();
+        let hanging = repo();
+        let url = format!("http://127.0.0.1:{port}/sub.git");
+        git(
+            hanging.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub.path().to_str().unwrap(),
+                "sub",
+            ],
+        )
+        .unwrap();
+        git(
+            hanging.path(),
+            &["config", "-f", ".gitmodules", "submodule.sub.url", &url],
+        )
+        .unwrap();
+        git(hanging.path(), &["add", ".gitmodules"]).unwrap();
+        git(hanging.path(), &["commit", "-qm", "submodule"]).unwrap();
+        git(hanging.path(), &["submodule", "deinit", "-f", "sub"]).unwrap();
+        let _ = std::fs::remove_dir_all(hanging.path().join(".git/modules/sub"));
+        let hooks = home.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("post-checkout");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ngit submodule update --init --recursive\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(
+            hanging.path(),
+            &["config", "core.hooksPath", hooks.to_str().unwrap()],
+        )
+        .unwrap();
+        let plain = repo();
+        let plan = plan_task_folder(
+            home.path(),
+            "run-cancel-submodule",
+            "Cancel submodule clone",
+            &[plain.path().to_path_buf(), hanging.path().to_path_buf()],
+            None,
+        )
+        .unwrap();
+        let folder = plan.path.clone();
+        let branch = plan.branch.clone();
+        let repositories = plan.repositories.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = create_task_folder_cancel(plan, Some(&worker_cancel))
+                .map_err(|error| error.to_string());
+            let _ = sender.send(result);
+        });
+        clone_started
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the submodule clone should reach the server");
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cancelling should finish within five seconds");
+        let error = result.expect_err("a cancelled task folder is an error");
+        assert!(error.contains("cancelled"), "{error}");
+        assert!(!error.contains("rollback incomplete"), "{error}");
+        worker.join().unwrap();
+        server.join().unwrap();
+        assert!(!folder.exists(), "the task folder should be removed");
+        for repository in &repositories {
+            assert!(
+                !Path::new(&repository.path).exists(),
+                "{} should be rolled back",
+                repository.path
+            );
+            assert!(
+                git(
+                    Path::new(&repository.source),
+                    &["rev-parse", "--verify", &format!("refs/heads/{branch}"),],
+                )
+                .is_err(),
+                "{} should not keep the branch",
+                repository.source
+            );
+        }
+    }
+
     #[test]
     fn task_folder_rollback_keeps_a_branch_made_after_planning() {
         let home = tempfile::tempdir().unwrap();

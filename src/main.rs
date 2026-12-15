@@ -1821,13 +1821,24 @@ fn main_result(started: Instant) -> Result<()> {
                 .as_deref()
                 .and_then(ProviderId::parse)
                 .unwrap_or_else(|| default_provider_from_configs(&home, &cwd));
-            match baton::profile_cooldown::advance(&home, &store, provider) {
-                Ok(baton::profile_cooldown::Advance::NotCooling) => {}
-                Ok(baton::profile_cooldown::Advance::Moved { from, to }) => {
-                    println!("{provider} profile {from} cooling; using {to} for new threads")
+            let signed_out: std::collections::HashSet<String> = store
+                .list_profile_sign_outs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|row| row.provider == provider)
+                .map(|row| row.profile)
+                .collect();
+            match baton::profile_cooldown::advance(&home, &store, provider, &signed_out) {
+                Ok(baton::profile_cooldown::Advance::NotNeeded) => {}
+                Ok(baton::profile_cooldown::Advance::Moved { from, to, reason }) => {
+                    let cause = match reason {
+                        baton::profile_cooldown::MoveReason::Cooling => "cooling",
+                        baton::profile_cooldown::MoveReason::SignedOut => "signed out",
+                    };
+                    println!("{provider} profile {from} {cause}; using {to} for new threads")
                 }
-                Ok(baton::profile_cooldown::Advance::AllCooling { active }) => {
-                    println!("every {provider} profile is cooling; keeping {active}")
+                Ok(baton::profile_cooldown::Advance::AllUnusable { active }) => {
+                    println!("every {provider} profile is cooling or signed out; keeping {active}")
                 }
                 Err(error) => eprintln!("cannot switch profile: {error}"),
             }

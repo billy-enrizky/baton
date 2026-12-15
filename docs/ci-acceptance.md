@@ -4,6 +4,39 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.319 focus repaint
+
+Release `v0.4.319`, tag `400a740912d57fd0ce7b0c88134d5cbf23936bd7`, commit
+`36d44e4e879f6977ccb08835aede3782e1946ceb`, run
+[49500184716](https://github.com/billy-enrizky/baton/actions/runs/49500184716)
+completed in 8 minutes 10 seconds and is immutable.
+
+The TUI enables focus change reporting with the other terminal modes and
+requests a full repaint when the terminal regains focus, so a frame the
+terminal dropped while another window was active is restored. The repaint
+clears the viewport with a same-size `Terminal::resize`; `Terminal::clear`
+reads the cursor position, and that synchronous read can race the event
+stream. The focus row is Partial: the repaint is done, and palette background
+re-detection on focus remains.
+
+Archive SHA-256 values: aarch64 macOS
+`59df43dac706c371378d186e1f87a014c31e865447ef16ce216aed82a1a66da4`, x86_64
+macOS `15c403b9855618719324cd144062c77e432f6417c260f83583e2977a4505a179`,
+aarch64 Linux `41076a8423020e4737ba7addb86436287f839f7ae902edfb406c2d3cf97393b6`,
+x86_64 Linux `7b03404a7f1a63d02c50d67b45b04480ca330d7d375b8372e315c7e3d313c3b0`,
+x86_64 Windows
+`6ad63f8a525b490935c3ae87a36fa8ac501acebc700e5fa41567fd1b1c7009d9`.
+Installed binary SHA-256 is
+`6adc6c78d693b546b15903344bf1b302296997612295aa5d04d70f0560c18394`. Curl and
+Homebrew both report 0.4.319 at `36d44e4e`, and `brew test baton` passed. The
+tap is at `e229bc4`.
+
+Proof is 2527 library tests, including
+`a_focus_gain_asks_for_a_full_repaint`, the real TUI focus repaint probe at
+`focus-repaint-1797323644` with provenance true, format debt 487, clippy debt
+41, the Windows target check, and the parity checker at 0 missing and 0 broken
+rows.
+
 ## 2026-12-15 v0.4.318 Antigravity profile skills
 
 Release `v0.4.318`, tag `4c45d771f544fcb4634d589c5877edfc3583588b`, commit

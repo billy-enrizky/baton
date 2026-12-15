@@ -34,6 +34,11 @@ and 0 broken rows. This slice has no installed PTY probe: the rendered
 suggestion list is covered by the unit test that reads the same suggestion
 rows, and no key handling changed.
 
+CI note: the v0.4.311 and v0.4.313 release pull requests each needed one fresh
+run after the Check job was terminated with exit 143 before the debt step
+completed. The same format and Clippy gates passed locally (487 and 57) and on
+the fresh run, and no gate was weakened or skipped.
+
 ## 2026-12-14 v0.4.312 Antigravity global rules
 
 Release `v0.4.312`, tag `a983364939171bec90e14ff11562a849e13246f7`, commit

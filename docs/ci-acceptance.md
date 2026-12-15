@@ -4,6 +4,40 @@ Status of record: 2026-12-13. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-15 v0.4.314 warning-free cleanup and guard notice
+
+Release `v0.4.314`, tag `0d5b6f9f1ed2d076b38b6a3f6e21c6822c9afdcb`, commit
+`75c9295efd6aa4754c9885d22710442fad532fba`, run
+[49474507624](https://github.com/billy-enrizky/baton/actions/runs/49474507624)
+completed in 10 minutes 36 seconds and is immutable. It carries the
+Antigravity profile inheritance, the auth probe guard fix, the guarded-key
+notice, the parity sync evidence, the clippy parallelism cap, and the
+warning-free cleanup.
+
+`cargo check --all-targets` is warning-free: four test-only helpers are behind
+`#[cfg(test)]`, twelve deprecated `Buffer::get` calls use indexing, one
+unnecessary `mut` is gone, and one loop-state assignment carries a targeted
+allow. Clippy debt fell from 57 to 40 and format debt is 486.
+
+Archive SHA-256 values: aarch64 macOS
+`11852c0499fd4be809ed1b667ddaa4db45e4704b04c7ffc5fa5b52316180eac8`, x86_64
+macOS `65037d98a2f94d08bc3ae606eb2315ab2c920321cc3318dd26e10784d5d87634`,
+aarch64 Linux `8b0f3532153e84984e0718cbd8b37ea69661198ee32751c75763ea0b5b03dc33`,
+x86_64 Linux `fbb41d9639ca1988f8d22296bc53d2400c034361c073b9fba4f061d5d58441e0`,
+x86_64 Windows
+`cf44eb98c2b6b14bd4f525ff0ef6da506d922a55f0471bc9adaaa50d1bb1cea0`.
+Installed binary SHA-256 is
+`af2e0f4b7f6d965cbe14841e757b1c9a71fafffb9883916b7f39588e3e71e927`. Curl and
+Homebrew both report 0.4.314 at `75c9295e`, and `brew test baton` passed. The
+tap is at `1b930cc`.
+
+Proof is 2520 library tests, 47 ACP adapter tests, 15 Codex adapter tests, the
+real TUI `key_guard_probe` 3/3 at `key-guard-1797304511-19597`, the fresh slash
+sweep 67/67 at `slash-sweep-1797302796-2171`, the installed auth API and login
+probes, the installed real Codex custom sync at `real-codex-sync-1797293305` (0 ms
+user, 51 ms spinner, 81 ms tool, 96 ms reply), and the Windows target check.
+The Baton exec review of the cleanup diff found no correctness risk.
+
 ## 2026-12-14 v0.4.313 current model in the /model suggestion
 
 Release `v0.4.313`, tag `7e38e52c3188a55632b85a24e503ec1e65a9d370`, commit

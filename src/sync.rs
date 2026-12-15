@@ -1294,12 +1294,23 @@ pub fn read_only_skill_root(source: &str) -> Option<PathBuf> {
         "droid" => home.join(".factory").join("skills"),
         "pi" => home.join(".pi").join("agent").join("skills"),
         "copilot" => home.join(".copilot").join("skills"),
+        "continue" => home.join(".continue").join("skills"),
+        "trae" => home.join(".trae-cn").join("skills"),
+        "augment" => home.join(".augment").join("skills"),
+        "zcode" => home.join(".zcode").join("skills"),
+        "codebuddy" => home.join(".codebuddy").join("skills"),
+        "openclaude" => crate::paths::openclaude_config_dir().join("skills"),
+        "qoder" => home.join(".qoder").join("skills"),
+        "omp" => home.join(".omp").join("agent").join("skills"),
+        "prime" => home.join(".prime").join("agent").join("skills"),
+        "hermes" => crate::paths::hermes_home().join("skills"),
+        "dsh" => crate::paths::dsh_home().join("skills"),
         _ => return None,
     })
 }
 
 pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
-    const SOURCES: [&str; 10] = [
+    const SOURCES: [&str; 21] = [
         "opencode",
         "muse",
         "cursor",
@@ -1310,6 +1321,17 @@ pub fn read_only_skill_roots() -> Vec<(PathBuf, &'static str)> {
         "droid",
         "pi",
         "copilot",
+        "continue",
+        "trae",
+        "augment",
+        "zcode",
+        "codebuddy",
+        "openclaude",
+        "qoder",
+        "omp",
+        "prime",
+        "hermes",
+        "dsh",
     ];
     SOURCES
         .into_iter()
@@ -1398,22 +1420,32 @@ pub fn scan_global_skills_for(harness: &str) -> Vec<DiscoveredSkill> {
     }
 }
 
+/// Project harness folders in priority order. A skill in an earlier folder
+/// wins a duplicate name, so Claude and Codex keep their established priority.
+const PROJECT_SKILL_FOLDERS: [(&str, &str); 17] = [
+    (".claude", "claude"),
+    (".codex", "codex"),
+    (".opencode", "opencode"),
+    (".cursor", "cursor"),
+    (".grok", "grok"),
+    (".kiro", "kiro"),
+    (".factory", "droid"),
+    (".github", "copilot"),
+    (".continue", "continue"),
+    (".trae", "trae"),
+    (".augment", "augment"),
+    (".codebuddy", "codebuddy"),
+    (".openclaude", "openclaude"),
+    (".qoder", "qoder"),
+    (".omp", "omp"),
+    (".prime/agent", "prime"),
+    (".dsh", "dsh"),
+];
+
 pub fn is_project_skill(cwd: &Path, path: &Path) -> bool {
-    for folder in [
-        ".claude",
-        ".codex",
-        ".opencode",
-        ".cursor",
-        ".grok",
-        ".kiro",
-        ".factory",
-        ".github",
-    ] {
-        if path.starts_with(cwd.join(folder).join("skills")) {
-            return true;
-        }
-    }
-    false
+    PROJECT_SKILL_FOLDERS
+        .into_iter()
+        .any(|(folder, _)| path.starts_with(cwd.join(folder).join("skills")))
 }
 
 /// Project skills shadow global skills with the same name. Both harness
@@ -1482,20 +1514,8 @@ fn scan_skills_with_extras(
     extras: &[(PathBuf, &'static str)],
     settings_dir: &Path,
 ) -> Vec<DiscoveredSkill> {
-    let mut skills = scan_skill_root(&cwd.join(".claude").join("skills"), "claude");
-    for skill in scan_skill_root(&cwd.join(".codex").join("skills"), "codex") {
-        if !skills.iter().any(|existing| existing.name == skill.name) {
-            skills.push(skill);
-        }
-    }
-    for (folder, source) in [
-        (".opencode", "opencode"),
-        (".cursor", "cursor"),
-        (".grok", "grok"),
-        (".kiro", "kiro"),
-        (".factory", "droid"),
-        (".github", "copilot"),
-    ] {
+    let mut skills: Vec<DiscoveredSkill> = Vec::new();
+    for (folder, source) in PROJECT_SKILL_FOLDERS {
         for skill in scan_skill_root(&cwd.join(folder).join("skills"), source) {
             if !skills.iter().any(|existing| existing.name == skill.name) {
                 skills.push(skill);
@@ -2436,11 +2456,80 @@ mod tests {
             ("droid", ".factory/skills"),
             ("pi", ".pi/agent/skills"),
             ("copilot", ".copilot/skills"),
+            ("continue", ".continue/skills"),
+            ("trae", ".trae-cn/skills"),
+            ("augment", ".augment/skills"),
+            ("zcode", ".zcode/skills"),
+            ("codebuddy", ".codebuddy/skills"),
+            ("qoder", ".qoder/skills"),
+            ("omp", ".omp/agent/skills"),
+            ("prime", ".prime/agent/skills"),
         ] {
             let root = read_only_skill_root(source).expect("known source");
             assert!(root.ends_with(suffix), "{source}: {}", root.display());
         }
+        assert_eq!(
+            read_only_skill_root("openclaude"),
+            Some(crate::paths::openclaude_config_dir().join("skills"))
+        );
+        assert_eq!(
+            read_only_skill_root("hermes"),
+            Some(crate::paths::hermes_home().join("skills"))
+        );
+        assert_eq!(
+            read_only_skill_root("dsh"),
+            Some(crate::paths::dsh_home().join("skills"))
+        );
+        let sources: Vec<&str> = read_only_skill_roots()
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect();
+        for source in [
+            "continue",
+            "trae",
+            "augment",
+            "zcode",
+            "codebuddy",
+            "openclaude",
+            "qoder",
+            "omp",
+            "prime",
+            "hermes",
+            "dsh",
+        ] {
+            assert!(sources.contains(&source), "{source} missing from the scan");
+        }
         assert!(read_only_skill_root("unknown-agent").is_none());
+    }
+
+    #[test]
+    fn long_tail_skill_roots_honor_their_home_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = [
+            (
+                "OPENCLAUDE_CONFIG_DIR",
+                std::env::var_os("OPENCLAUDE_CONFIG_DIR"),
+            ),
+            ("HERMES_HOME", std::env::var_os("HERMES_HOME")),
+            ("DSH_HOME", std::env::var_os("DSH_HOME")),
+        ];
+        for (name, _) in &previous {
+            std::env::set_var(name, root.path());
+        }
+        let roots = [
+            read_only_skill_root("openclaude").expect("openclaude root"),
+            read_only_skill_root("hermes").expect("hermes root"),
+            read_only_skill_root("dsh").expect("dsh root"),
+        ];
+        for (name, value) in previous {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        for path in roots {
+            assert_eq!(path, root.path().join("skills"));
+        }
     }
 
     #[test]
@@ -2458,10 +2547,40 @@ mod tests {
             "copilot-project",
             "SKILL.md",
         );
+        skill(
+            &cwd.path().join(".continue").join("skills"),
+            "continue-project",
+            "SKILL.md",
+        );
+        skill(
+            &cwd.path().join(".omp").join("skills"),
+            "omp-project",
+            "SKILL.md",
+        );
+        skill(
+            &cwd.path()
+                .join(".prime")
+                .join("agent")
+                .join("skills"),
+            "prime-project",
+            "SKILL.md",
+        );
+        skill(
+            &cwd.path().join(".dsh").join("skills"),
+            "dsh-project",
+            "SKILL.md",
+        );
 
         let skills = scan_skills_with(cwd.path(), claude.path(), codex.path(), &[]);
 
-        for (name, source) in [("cursor-project", "cursor"), ("copilot-project", "copilot")] {
+        for (name, source) in [
+            ("cursor-project", "cursor"),
+            ("copilot-project", "copilot"),
+            ("continue-project", "continue"),
+            ("omp-project", "omp"),
+            ("prime-project", "prime"),
+            ("dsh-project", "dsh"),
+        ] {
             let found = skills
                 .iter()
                 .find(|skill| skill.name == name)

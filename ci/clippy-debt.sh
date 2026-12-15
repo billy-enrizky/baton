@@ -7,7 +7,10 @@ baseline_file=${2:-$script_dir/clippy-baseline.txt}
 baseline=$(tr -d '[:space:]' < "$baseline_file")
 
 set +e
-output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --all-targets -- -D warnings 2>&1)
+# A cold all-targets clippy build on a four-vCPU runner peaks near the
+# runner memory limit. Two jobs still compile every target and stay inside
+# the 300 second budget without weakening the lint set.
+output=$(cd "$root" && CARGO_TERM_COLOR=never cargo clippy --locked --all-targets -j 2 -- -D warnings 2>&1)
 code=$?
 set -e
 

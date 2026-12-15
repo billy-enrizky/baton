@@ -25049,26 +25049,26 @@ fn handle_command(
                 return;
             }
             let title = format!("{source_title} (side chat)");
-            let result = {
-                let guard = store.lock().unwrap();
-                guard
-                    .fork_thread_through_turn(&source_id, &title, None)
-                    .and_then(|thread| {
-                        guard.mark_side_chat(&thread.id, &source_id)?;
-                        Ok(thread)
-                    })
-            };
+            let source_effort = state.thread.reasoning_effort.clone();
+            let result = store.lock().unwrap().fork_side_chat(&source_id, &title, None);
             match result {
                 Ok(thread) => {
+                    let cleared = source_effort.as_deref() == Some("persistent")
+                        && thread.reasoning_effort.is_none();
+                    let cleared = if cleared {
+                        "; persistent effort cleared for the side chat"
+                    } else {
+                        ""
+                    };
                     load_thread_state(state, store, thread);
                     if prompt.is_empty() {
                         state.notice = Some(format!(
-                            "side chat of {source_title}; the source thread is unchanged"
+                            "side chat of {source_title}; the source thread is unchanged{cleared}"
                         ));
                     } else {
                         state.set_input(prompt);
                         state.notice = Some(format!(
-                            "side chat of {source_title}; review the prompt, then press enter"
+                            "side chat of {source_title}; review the prompt, then press enter{cleared}"
                         ));
                     }
                 }
@@ -73312,6 +73312,50 @@ exit 1
 
         open_thread_by_id(&mut state, &store, &source_id);
         assert!(state.side_chat_of.is_none());
+    }
+
+    #[test]
+    fn btw_does_not_inherit_a_persistent_effort() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let source_id = state.thread.id.clone();
+        store
+            .lock()
+            .unwrap()
+            .set_thread_effort(&source_id, Some("persistent"))
+            .unwrap();
+        state.thread.reasoning_effort = Some("persistent".into());
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        handle_command(&mut state, &store, &engine_command_sender, "/btw hi");
+
+        assert_ne!(state.thread.id, source_id);
+        assert_eq!(
+            state.thread.reasoning_effort, None,
+            "the side chat does not run with persistent effort"
+        );
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("persistent effort cleared"),
+            "{:?}",
+            state.notice
+        );
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .get_thread(&source_id)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort
+                .as_deref(),
+            Some("persistent"),
+            "the source keeps its effort"
+        );
     }
 
     #[test]

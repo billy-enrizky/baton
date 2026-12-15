@@ -1448,6 +1448,16 @@ const PROJECT_SKILL_FOLDERS: [(&str, &str); 19] = [
     (".agents", "agents"),
 ];
 
+/// Every harness whose global skill root Baton can resolve, Claude and Codex
+/// first, then the read-only roots in scan order.
+pub fn global_skill_sources() -> impl Iterator<Item = &'static str> {
+    ["claude", "codex"].into_iter().chain(
+        read_only_skill_roots()
+            .into_iter()
+            .map(|(_, source)| source),
+    )
+}
+
 /// The project skill root for a harness that has one.
 pub fn project_skill_root(cwd: &Path, harness: &str) -> Option<PathBuf> {
     PROJECT_SKILL_FOLDERS
@@ -2533,6 +2543,23 @@ mod tests {
             assert!(sources.contains(&source), "{source} missing from the scan");
         }
         assert!(read_only_skill_root("unknown-agent").is_none());
+    }
+
+    #[test]
+    fn global_skill_sources_cover_every_resolved_root_once() {
+        let sources: Vec<&str> = global_skill_sources().collect();
+        for expected in ["claude", "codex", "opencode", "qwen", "agents"] {
+            assert!(sources.contains(&expected), "{expected} missing");
+        }
+        let mut unique = sources.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), sources.len(), "a source repeats: {sources:?}");
+        assert_eq!(
+            sources.len(),
+            25,
+            "Claude and Codex plus 23 read-only roots"
+        );
     }
 
     #[test]

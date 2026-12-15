@@ -573,6 +573,7 @@ struct SubagentRecord {
     call_id: Option<String>,
     name: String,
     detail: Option<String>,
+    effort: Option<String>,
     status: String,
     started_at: String,
     finished_at: Option<String>,
@@ -584,13 +585,21 @@ fn subagent_stamp() -> String {
 
 fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
     match event {
-        TurnEvent::SubagentStarted { id, name, detail } => {
+        TurnEvent::SubagentStarted {
+            id,
+            name,
+            detail,
+            effort,
+        } => {
             if let Some(id) = id.as_deref() {
                 if let Some(record) = records.iter_mut().rev().find(|record| {
                     record.status == "running" && record.call_id.as_deref() == Some(id)
                 }) {
                     record.name = name.clone();
                     record.detail = detail.clone();
+                    if effort.is_some() {
+                        record.effort = effort.clone();
+                    }
                     return;
                 }
             }
@@ -598,6 +607,7 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                 call_id: id.clone(),
                 name: name.clone(),
                 detail: detail.clone(),
+                effort: effort.clone(),
                 status: "running".to_string(),
                 started_at: subagent_stamp(),
                 finished_at: None,
@@ -608,6 +618,7 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
             name,
             status,
             detail,
+            effort,
         } => {
             let matched = match id.as_deref() {
                 Some(id) => records.iter_mut().rev().find(|record| {
@@ -625,6 +636,9 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                     if detail.is_some() {
                         record.detail = detail.clone();
                     }
+                    if effort.is_some() {
+                        record.effort = effort.clone();
+                    }
                 }
                 None => {
                     let now = subagent_stamp();
@@ -632,6 +646,7 @@ fn record_subagent_event(records: &mut Vec<SubagentRecord>, event: &TurnEvent) {
                         call_id: id.clone(),
                         name: name.clone(),
                         detail: detail.clone(),
+                        effort: effort.clone(),
                         status: status.clone(),
                         started_at: now.clone(),
                         finished_at: Some(now),
@@ -665,6 +680,7 @@ fn persist_subagent_records(
             record.call_id.as_deref(),
             &record.name,
             record.detail.as_deref(),
+            record.effort.as_deref(),
             status,
             &record.started_at,
             record.finished_at.as_deref(),
@@ -2711,12 +2727,14 @@ mod tests {
                 id: None,
                 name: "reviewer sk-live-abcdef123456".into(),
                 detail: None,
+                effort: None,
             },
             TurnEvent::SubagentFinished {
                 id: None,
                 name: "reviewer sk-live-abcdef123456".into(),
                 status: "completed".into(),
                 detail: Some("sk-live-abcdef123456".into()),
+                effort: None,
             },
             TurnEvent::PlanUpdated {
                 provider: ProviderId::Codex.into(),
@@ -3222,17 +3240,20 @@ mod tests {
                         id: Some("s1".into()),
                         name: "Explore".into(),
                         detail: Some("parser".into()),
+                        effort: Some("medium".into()),
                     });
                     let _ = emit.send(TurnEvent::SubagentFinished {
                         id: Some("s1".into()),
                         name: "Explore".into(),
                         status: "done".into(),
                         detail: Some("found the parser".into()),
+                        effort: Some("xhigh".into()),
                     });
                     let _ = emit.send(TurnEvent::SubagentStarted {
                         id: Some("s2".into()),
                         name: "review".into(),
                         detail: None,
+                        effort: None,
                     });
                     let _ = emit.send(TurnEvent::TurnCompleted {
                         final_text: "delegated".into(),
@@ -6444,6 +6465,11 @@ mod tests {
         assert_eq!(rows[0].name, "Explore");
         assert_eq!(rows[0].status, "done");
         assert_eq!(rows[0].detail.as_deref(), Some("found the parser"));
+        assert_eq!(
+            rows[0].effort.as_deref(),
+            Some("xhigh"),
+            "the effective effort at completion supersedes the requested one"
+        );
         assert!(rows[0].finished_at.is_some());
         assert_eq!(rows[1].name, "review");
         assert_eq!(
@@ -6609,6 +6635,7 @@ mod tests {
                 id: Some("s1".into()),
                 name: "Explore".into(),
                 detail: Some("parser".into()),
+                effort: None,
             },
         );
         record_subagent_event(
@@ -6617,10 +6644,12 @@ mod tests {
                 id: Some("s1".into()),
                 name: "Explore".into(),
                 detail: Some("parser".into()),
+                effort: Some("medium".into()),
             },
         );
         assert_eq!(records.len(), 1, "a repeated start updates the same child");
         assert_eq!(records[0].status, "running");
+        assert_eq!(records[0].effort.as_deref(), Some("medium"));
         assert!(records[0].finished_at.is_none());
         record_subagent_event(
             &mut records,
@@ -6629,10 +6658,16 @@ mod tests {
                 name: "Explore".into(),
                 status: "done".into(),
                 detail: Some("found the parser".into()),
+                effort: Some("persistent".into()),
             },
         );
         assert_eq!(records[0].status, "done");
         assert_eq!(records[0].detail.as_deref(), Some("found the parser"));
+        assert_eq!(
+            records[0].effort.as_deref(),
+            Some("persistent"),
+            "a completion effort replaces the start value"
+        );
         assert!(records[0].finished_at.is_some());
 
         record_subagent_event(
@@ -6642,6 +6677,7 @@ mod tests {
                 name: "review".into(),
                 status: "interrupted".into(),
                 detail: None,
+                effort: None,
             },
         );
         assert_eq!(

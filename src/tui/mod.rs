@@ -6663,16 +6663,28 @@ fn track_tool_completed(
     }
 }
 
+/// A subagent row names its harness model and, when the provider reports one,
+/// the configured reasoning effort.
+fn subagent_label(name: &str, detail: Option<&str>, effort: Option<&str>) -> String {
+    let mut label = match effort.filter(|effort| !effort.is_empty()) {
+        Some(effort) => format!("{name}@{effort}"),
+        None => name.to_string(),
+    };
+    if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+        label.push_str(" | ");
+        label.push_str(detail);
+    }
+    label
+}
+
 fn track_subagent_started(
     entries: &mut Vec<AgentEntry>,
     id: Option<String>,
     name: String,
     detail: Option<String>,
+    effort: Option<String>,
 ) {
-    let label = match detail {
-        Some(detail) if !detail.is_empty() => format!("{name} | {detail}"),
-        _ => name,
-    };
+    let label = subagent_label(&name, detail.as_deref(), effort.as_deref());
     if let Some(id) = id.as_deref() {
         if let Some(entry) = entries
             .iter_mut()
@@ -6698,11 +6710,9 @@ fn track_subagent_finished(
     name: String,
     status: String,
     detail: Option<String>,
+    effort: Option<String>,
 ) {
-    let label = match detail {
-        Some(detail) if !detail.is_empty() => format!("{name} | {detail}"),
-        _ => name.clone(),
-    };
+    let label = subagent_label(&name, detail.as_deref(), effort.as_deref());
     let matched = match id.as_deref() {
         Some(id) => entries
             .iter_mut()
@@ -6864,15 +6874,19 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
         TurnEvent::BackgroundTasks { tasks } => state.background_tasks = tasks,
-        TurnEvent::SubagentStarted { id, name, detail } => {
-            track_subagent_started(&mut state.live_subagents, id, name, detail)
-        }
+        TurnEvent::SubagentStarted {
+            id,
+            name,
+            detail,
+            effort,
+        } => track_subagent_started(&mut state.live_subagents, id, name, detail, effort),
         TurnEvent::SubagentFinished {
             id,
             name,
             status,
             detail,
-        } => track_subagent_finished(&mut state.live_subagents, id, name, status, detail),
+            effort,
+        } => track_subagent_finished(&mut state.live_subagents, id, name, status, detail, effort),
         TurnEvent::RateLimits {
             provider,
             key,
@@ -7072,15 +7086,19 @@ fn apply_background_turn_event(state: &mut TuiState, thread_id: &str, event: Tur
             exit_code,
         } => track_tool_completed(&mut run.tool_lines, id, tool, detail, exit_code),
         TurnEvent::BackgroundTasks { tasks } => run.background_tasks = tasks,
-        TurnEvent::SubagentStarted { id, name, detail } => {
-            track_subagent_started(&mut run.live_subagents, id, name, detail)
-        }
+        TurnEvent::SubagentStarted {
+            id,
+            name,
+            detail,
+            effort,
+        } => track_subagent_started(&mut run.live_subagents, id, name, detail, effort),
         TurnEvent::SubagentFinished {
             id,
             name,
             status,
             detail,
-        } => track_subagent_finished(&mut run.live_subagents, id, name, status, detail),
+            effort,
+        } => track_subagent_finished(&mut run.live_subagents, id, name, status, detail, effort),
         TurnEvent::TurnCompleted { final_text, .. } => {
             run.provider_finished = true;
             set_terminal_text(&mut run.streaming_text, final_text);
@@ -23951,12 +23969,7 @@ fn handle_command(
                 .iter()
                 .map(|row| AgentEntry {
                     id: row.call_id.clone(),
-                    label: match row.detail.as_deref() {
-                        Some(detail) if !detail.is_empty() => {
-                            format!("{} | {detail}", row.name)
-                        }
-                        _ => row.name.clone(),
-                    },
+                    label: subagent_label(&row.name, row.detail.as_deref(), row.effort.as_deref()),
                     status: row.status.clone(),
                     turn: row.turn,
                     live: false,
@@ -80135,6 +80148,7 @@ exit 1
                 id: Some("s1".into()),
                 name: "Explore".into(),
                 detail: Some("Find the parser".into()),
+                effort: Some("medium".into()),
             },
         );
         assert_eq!(state.live_subagents.len(), 1);
@@ -80153,7 +80167,10 @@ exit 1
             1,
             "the live subagent returns with its tab"
         );
-        assert_eq!(state.live_subagents[0].label, "Explore | Find the parser");
+        assert_eq!(
+            state.live_subagents[0].label,
+            "Explore@medium | Find the parser"
+        );
     }
 
     #[test]
@@ -82194,6 +82211,7 @@ exit 1
                 Some("toolu_1"),
                 "Explore",
                 Some("Find the parser"),
+                Some("xhigh"),
                 "done",
                 "2026-01-01T00:00:00Z",
                 Some("2026-01-01T00:01:00Z"),
@@ -82204,11 +82222,14 @@ exit 1
             panic!("expected the agents picker");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Explore | Find the parser");
+        assert_eq!(
+            entries[0].label, "Explore@xhigh | Find the parser",
+            "a stored row keeps the configured effort"
+        );
         assert_eq!(entries[0].status, "done");
         assert_eq!(entries[0].turn, 3);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
-        assert!(text.contains("Explore | Find the parser"), "{text}");
+        assert!(text.contains("Explore@xhigh | Find the parser"), "{text}");
         assert!(text.contains("turn 3"), "{text}");
     }
 
@@ -82224,6 +82245,7 @@ exit 1
                 id: Some("s1".into()),
                 name: "Explore".into(),
                 detail: Some("Find the parser".into()),
+                effort: Some("medium".into()),
             },
         );
         handle_command(&mut state, &store, &sender, "/agents");
@@ -82231,7 +82253,10 @@ exit 1
             panic!("expected the agents picker");
         };
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].label, "Explore | Find the parser");
+        assert_eq!(
+            entries[0].label, "Explore@medium | Find the parser",
+            "the row shows the configured effort as soon as the event arrives"
+        );
         assert_eq!(entries[0].status, "running");
         assert!(entries[0].live);
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
@@ -82244,11 +82269,15 @@ exit 1
                 name: "Explore".into(),
                 status: "done".into(),
                 detail: Some("found the parser".into()),
+                effort: Some("xhigh".into()),
             },
         );
         assert_eq!(state.live_subagents.len(), 1);
         assert_eq!(state.live_subagents[0].status, "done");
-        assert_eq!(state.live_subagents[0].label, "Explore | found the parser");
+        assert_eq!(
+            state.live_subagents[0].label, "Explore@xhigh | found the parser",
+            "the effective effort replaces the requested one"
+        );
         handle_command(&mut state, &store, &sender, "/agents");
         let text = buffer_lines(&render_state(&state, 120, 30)).join("\n");
         assert!(text.contains("done | live"), "{text}");

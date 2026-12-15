@@ -3898,6 +3898,7 @@ fn main_result(started: Instant) -> Result<()> {
                             "call_id": row.call_id,
                             "name": row.name,
                             "detail": row.detail,
+                            "effort": row.effort,
                             "status": row.status,
                             "started_at": row.started_at,
                             "finished_at": row.finished_at,
@@ -3916,11 +3917,18 @@ fn main_result(started: Instant) -> Result<()> {
                     &thread.id[..8.min(thread.id.len())]
                 );
                 for row in &rows {
+                    let effort = row
+                        .effort
+                        .as_deref()
+                        .filter(|effort| !effort.is_empty())
+                        .map(|effort| format!("@{effort}"))
+                        .unwrap_or_default();
                     println!(
-                        "  turn {:<3} {:<9} {} | {}{}",
+                        "  turn {:<3} {:<9} {}{} | {}{}",
                         row.turn,
                         row.status,
                         sanitize::sanitize_terminal_text(&row.name),
+                        effort,
                         row.detail
                             .as_deref()
                             .map(|detail| sanitize::sanitize_terminal_text(detail))

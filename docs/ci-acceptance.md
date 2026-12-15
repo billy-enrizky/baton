@@ -30,6 +30,47 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.323 OpenCode child subagent rows
+
+Release `v0.4.323`, tag `19b5f6c0ce9506c4d4dabe6aaad44f1f013988b4`, commit
+`58efe9ecde9046f999095a66667ee71d07689722`, run
+[49531838628](https://github.com/billy-enrizky/baton/actions/runs/49531838628)
+completed in 11 minutes 21 seconds and is immutable.
+
+The OpenCode adapter now maps a `session.created` event whose `parentID` is the
+active session to a subagent row, finishes it from the child's
+`session.execution.*` or idle event, and stops any child still running when the
+parent turn settles. The event handler groups tool names and child sessions in
+`TurnSessions`. The Orca stale-child row is Equivalent.
+
+Archive SHA-256 values: aarch64 macOS
+`dc0f631cd6bd00fa0f7cd2b2f26e9926b575bad6bdda7eaa1b47936731073970`, x86_64
+macOS `6916c051f6f4d1749f91c5a94d11eac078ffb932f0dfa5bbaa7c372d1c1fc918`,
+aarch64 Linux `21ac39f4ddcb20777b71e160f961bc794893e454aadb29f703bfeb8fba130c9e`,
+x86_64 Linux `c14d4f283c474743400176413d76e6b3d78664d0ba795fd5df444ff65e09dfe8`,
+x86_64 Windows
+`79854cf1b79fab65b7de4413a0df85c0020b1487bc4b25241fde2c99a1aa6d35`.
+Installed binary SHA-256 is
+`4090964e508a011e53f06cf5706995a957053c2ba5f785b7c53f94a6464ea966`. Curl and
+Homebrew both report 0.4.323 at `58efe9ec`, and `brew test baton` passed. The
+tap is at `71e3ada`.
+
+Proof is 2533 library tests, all 7 OpenCode adapter tests including the
+`ses_child` done and `ses_child_2` stopped assertions in
+`opencode_adapter_streams_deltas_and_completes_on_next_flow`, format debt 486,
+clippy debt 41, the Windows target check, and the parity checker at 0 missing
+and 0 broken rows.
+
+CI measurement: the feature PR run 49531074400 passed with Check 25 seconds,
+Build 44, library shards 66, 65, 72, and 79, integration 48 and 44, and Verify
+2. The version bump run 49531513501 passed with Check 25, Build 50, library
+shards 68, 70, 75, and 73, and Verify 2. The perf workflow run 49531471809 on
+the feature merge passed with orchestrate `Orchestrating` at 64ms, coordinator
+row 125ms, first worker row 185ms, all workers 246ms, picker 61ms, thread row
+122ms, deep-dive live 182ms, tool 121ms, and every switch at 7ms or less;
+typing p50 9.05ms and p95 9.31ms, slash p50 3.62ms and p95 3.99ms, and RSS
+5.30MB idle and 5.58MB provider peak.
+
 ## 2026-12-15 v0.4.322 persisted ACP pre-tool reply
 
 Release `v0.4.322`, tag `ffb6f4a4c4e8768781823826479409656037705a`, commit

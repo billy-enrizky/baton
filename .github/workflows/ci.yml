@@ -686,11 +686,47 @@ jobs:
             targets='${{ needs.changes.outputs.test_integration_targets }}'
             case '${{ matrix.args }}' in
               *--lib*)
-                if [ '${{ matrix.shard }}' != "lib-1" ] || [ -z "$filter" ]; then
-                  echo "focused lib tests run on lib-1"
+                if [ -z "$filter" ]; then
+                  echo "focused plan has no lib filter"
                   exit 0
                 fi
-                run_tests --lib "$filter"
+                # A focused filter can reach a thousand tests, so shard the
+                # tests it reaches like the full suite. A small plan stays on
+                # lib-1 to keep the listing and skip overhead off every shard.
+                list="$RUNNER_TEMP/focused-lib-tests.txt"
+                "$RUNNER_TEMP/trusted-ci/budget.sh" 240 cargo test --locked --lib "$filter" -- --list >"$list" 2>/dev/null
+                mark list
+                count=$(awk '/: test$/ { n += 1 } END { print n + 0 }' "$list")
+                if [ "$count" -lt 8 ] || [ -z "$partition" ]; then
+                  if [ '${{ matrix.shard }}' != "lib-1" ]; then
+                    echo "focused lib plan has $count tests; lib-1 runs them"
+                    exit 0
+                  fi
+                  run_tests --lib "$filter"
+                  mark run
+                  require_tests
+                  exit 0
+                fi
+                shard=${partition%%/*}
+                of=${partition##*/}
+                timings=()
+                if [ -f "ci/test-timings-lib.tsv" ]; then
+                  timings=(--timings "ci/test-timings-lib.tsv")
+                fi
+                skips="$RUNNER_TEMP/focused-skips.txt"
+                "$RUNNER_TEMP/trusted-ci/budget.sh" 60 python3 "$RUNNER_TEMP/trusted-ci/shard-tests.py" \
+                  --tests "$list" "${timings[@]}" --shard "$shard" --of "$of" >"$skips"
+                mark shard
+                skipped=$(wc -l <"$skips" | tr -d ' ')
+                if [ "$skipped" -ge "$count" ]; then
+                  echo "focused lib plan leaves no tests on ${{ matrix.shard }}"
+                  exit 0
+                fi
+                harness_args=(--)
+                while IFS= read -r name; do
+                  harness_args+=(--skip "$name")
+                done <"$skips"
+                run_tests --lib "$filter" "${harness_args[@]}"
                 mark run
                 require_tests
                 exit 0

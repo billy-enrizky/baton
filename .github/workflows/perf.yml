@@ -244,6 +244,14 @@ jobs:
             --evidence-dir "$RUNNER_TEMP/dirty-checkpoint-sync-evidence" \
             > "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json" 2>&1 || { cat "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json"; exit 1; }
           cat "$RUNNER_TEMP/perf-dirty-checkpoint-sync.json"
+      - name: Codex CLI upgrade respawn
+        run: |
+          set -euo pipefail
+          python3 .agents/skills/verify-baton/scripts/codex_upgrade_probe.py \
+            --binary target/debug/baton \
+            --evidence-dir "$RUNNER_TEMP/codex-upgrade-evidence" \
+            > "$RUNNER_TEMP/perf-codex-upgrade.json" 2>&1 || { cat "$RUNNER_TEMP/perf-codex-upgrade.json"; exit 1; }
+          cat "$RUNNER_TEMP/perf-codex-upgrade.json"
       - name: Upload the sync reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -257,6 +265,8 @@ jobs:
             ${{ runner.temp }}/perf-orchestrate-harness-sync*.json
             ${{ runner.temp }}/perf-orchestrate-harness-sync*.exit
             ${{ runner.temp }}/perf-dirty-checkpoint-sync.json
+            ${{ runner.temp }}/perf-codex-upgrade.json
             ${{ runner.temp }}/orchestrate-harness-sync-evidence
             ${{ runner.temp }}/dirty-checkpoint-sync-evidence
+            ${{ runner.temp }}/codex-upgrade-evidence
           retention-days: 30

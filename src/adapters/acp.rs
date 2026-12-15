@@ -1807,12 +1807,41 @@ fn acp_background_roster(
     )
 }
 
+/// A concrete `exitStatus` marks an ACP terminal as exited. Drop it from the
+/// live roster at that event; waiting for the next `state_update` roster leaves
+/// a finished command listed as running.
+fn acp_terminal_exited(update: &Value) -> Option<&str> {
+    if update.get("sessionUpdate").and_then(Value::as_str) != Some("terminal_update") {
+        return None;
+    }
+    if !update
+        .get("exitStatus")
+        .is_some_and(|status| !status.is_null())
+    {
+        return None;
+    }
+    update.get("terminalId").and_then(Value::as_str)
+}
+
 fn update_acp_background(
     update: &Value,
     terminals: &mut HashMap<String, String>,
     tasks: &mut Vec<BackgroundTask>,
     emit: &TurnEventSender,
 ) {
+    if let Some(id) = acp_terminal_exited(update) {
+        let removed = tasks
+            .iter()
+            .position(|task| task.id == id)
+            .map(|index| tasks.remove(index));
+        terminals.remove(id);
+        if removed.is_some() {
+            let _ = emit.send(TurnEvent::BackgroundTasks {
+                tasks: tasks.clone(),
+            });
+        }
+        return;
+    }
     let command_changed = acp_terminal_command(update, terminals);
     if command_changed {
         let mut changed = false;
@@ -4005,6 +4034,55 @@ mod tests {
             })
             .collect();
         assert_eq!(deltas, vec!["pre-tool ", "reply", "final answer"]);
+    }
+
+    #[test]
+    fn a_background_terminal_exit_drops_its_row_before_the_next_roster() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut terminals = HashMap::new();
+        let mut tasks = Vec::new();
+
+        update_acp_background(
+            &json!({
+                "sessionUpdate": "state_update",
+                "state": "running",
+                "background": [{ "type": "terminal", "terminalId": "term-1" }]
+            }),
+            &mut terminals,
+            &mut tasks,
+            &sender,
+        );
+        assert_eq!(tasks.len(), 1, "the roster starts with term-1");
+
+        update_acp_background(
+            &json!({
+                "sessionUpdate": "terminal_update",
+                "terminalId": "term-1",
+                "command": "sleep 60",
+                "exitStatus": { "code": 0 }
+            }),
+            &mut terminals,
+            &mut tasks,
+            &sender,
+        );
+        assert!(tasks.is_empty(), "the exited terminal is dropped at once");
+        let events: Vec<TurnEvent> = receiver.try_iter().collect();
+        assert!(
+            matches!(events.last(), Some(TurnEvent::BackgroundTasks { tasks }) if tasks.is_empty()),
+            "{events:?}"
+        );
+
+        update_acp_background(
+            &json!({
+                "sessionUpdate": "state_update",
+                "state": "running",
+                "background": []
+            }),
+            &mut terminals,
+            &mut tasks,
+            &sender,
+        );
+        assert!(tasks.is_empty(), "a later empty roster cannot resurrect it");
     }
 
     #[tokio::test]

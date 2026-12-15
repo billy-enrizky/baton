@@ -62,8 +62,53 @@ pub fn build_codex_adapter_with_recorder(
         },
     );
     Arc::new(tokio::sync::Mutex::new(
-        Box::new(CodexAdapter::new(spawner)) as Box<dyn BatonAdapter>,
+        Box::new(CodexAdapter::with_identity(
+            spawner,
+            Arc::new(codex_cli_identity),
+        )) as Box<dyn BatonAdapter>,
     ))
+}
+
+/// The identity of the `codex` file on PATH. A package upgrade replaces the
+/// file, so the adapter can retire a runtime spawned from the old one.
+fn codex_cli_identity() -> Option<String> {
+    let path = crate::doctor::find_executable("codex")?;
+    cli_identity_for(&path)
+}
+
+fn cli_identity_for(path: &Path) -> Option<String> {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let metadata = std::fs::metadata(&canonical).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "{}:{}:{}:{}:{}",
+            canonical.display(),
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            modified
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(format!(
+            "{}:{}:{}",
+            canonical.display(),
+            metadata.len(),
+            modified
+        ))
+    }
 }
 
 pub fn build_claude_adapter_with_recorder(
@@ -601,6 +646,29 @@ mod tests {
                     && *value == Some(std::ffi::OsStr::new("recipe-key"))
             }),
             "{envs:?}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_cli_file_changes_its_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("codex");
+        std::fs::write(&path, b"one").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let first = cli_identity_for(&path).expect("the CLI file has an identity");
+        std::fs::write(&path, b"two-two").unwrap();
+        let second = cli_identity_for(&path).expect("the replaced CLI file has an identity");
+        assert_ne!(
+            first, second,
+            "a rewritten CLI file must change its identity"
+        );
+        assert!(
+            cli_identity_for(&root.path().join("absent")).is_none(),
+            "a missing CLI file has no identity"
         );
     }
 

@@ -30,6 +30,47 @@ and p95 3.79ms, idle CPU was 0.0% with and without a quiet terminal pane, RSS
 was 5.3MB idle and 5.57MB at provider peak, and the first provider chunk was
 119ms.
 
+## 2026-12-15 v0.4.324 composer readline keys
+
+Release `v0.4.324`, tag `d9ebca57f95ad3c35ce0a0359d1ba435549d5989`, commit
+`86e645ea3477ce96e6b6e522b74f1d2d79c43757`, run
+[49537938886](https://github.com/billy-enrizky/baton/actions/runs/49537938886)
+completed in 8 minutes 36 seconds and is immutable.
+
+The composer now resolves Ctrl+A line start, Ctrl+W delete word, Ctrl+U clear,
+and Alt+B/F word motion through one `keymap::composer_action` function, and the
+`/keymap` guide documents the same group. The Codex shared-keymap row is
+Partial in form: the picker editors still hold their own inline editing keys.
+
+Archive SHA-256 values: aarch64 macOS
+`cb33c8f6f4fb9faecdb84daef2d0d5d08ecfb6634bbce7cf19b8719e3a4f6382`, x86_64
+macOS `03d0c681cfe91eb4e5db9e7ddd0d4b45a0b08133b98327a257dc5e75e3e4ffb3`,
+aarch64 Linux `91da67a897f1b37ccf54fa672bdf3a3ce05c7115430322ad2cc2a5b7a98f5f9d`,
+x86_64 Linux `83deae4591b264322ab69febcb5f247c3211cb6418eedec4bdb67657f3c9dada`,
+x86_64 Windows
+`96ee849d926a6f923ef976cdb0a613a01773a133aab94e5493ee87ca4e4f7af0`.
+Installed binary SHA-256 is
+`88b7adb1daf8cc778b9291f5a4dfe36d9dbef86abab1c047db52e9ac6371f8c5`. Curl and
+Homebrew both report 0.4.324 at `86e645ea`, and `brew test baton` passed. The
+tap is at `51ac1c5`.
+
+Proof is 2535 library tests, including
+`composer_actions_use_the_readline_keys` and
+`composer_readline_keys_move_and_delete_by_word`, the real TUI
+`composer_readline_probe.py` with ctrl+a, ctrl+w, ctrl+u, and alt+b checks,
+format debt 486, clippy debt 41, the Windows target check, and the parity
+checker at 0 missing and 0 broken rows.
+
+CI measurement: the feature PR run 49537049214 passed with Check 38 seconds,
+Build 62, library shards 67, 70, 66, and 81, and Verify 2. The version bump run
+49537521662 passed with Check 41, Build 53, library shards 69, 63, 55, and 67,
+and Verify 4. The perf workflow run 49537477861 on the feature merge passed
+with orchestrate `Orchestrating` at 64ms, coordinator row 125ms, first worker
+row 185ms, all workers 246ms, picker 61ms, thread row 122ms, deep-dive live
+182ms, tool 121ms, and every switch at 7ms or less; typing p50 9.05ms and p95
+9.30ms, slash p50 3.55ms and p95 3.80ms, and RSS 5.31MB idle and 5.52MB
+provider peak.
+
 ## 2026-12-15 v0.4.323 OpenCode child subagent rows
 
 Release `v0.4.323`, tag `19b5f6c0ce9506c4d4dabe6aaad44f1f013988b4`, commit

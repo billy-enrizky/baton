@@ -708,6 +708,30 @@ struct SkillChoice {
     global_root: Option<std::path::PathBuf>,
 }
 
+/// What the destination picker installs: an installed skill or a registry
+/// skill that is downloaded on confirmation.
+#[derive(Debug, Clone)]
+enum SkillInstallSubject {
+    Local(SkillChoice),
+    Registry(crate::skills_registry::RegistrySkill),
+}
+
+impl SkillInstallSubject {
+    fn name(&self) -> &str {
+        match self {
+            Self::Local(skill) => &skill.name,
+            Self::Registry(skill) => &skill.name,
+        }
+    }
+
+    fn source_label(&self) -> String {
+        match self {
+            Self::Local(skill) => skill_source_label(&skill.source),
+            Self::Registry(_) => "Registry".into(),
+        }
+    }
+}
+
 /// True when every query character appears in order. A fuzzy hit costs one
 /// rank below a source match so `fd` still reaches `frontend-design`.
 fn is_subsequence(query: &str, value: &str) -> bool {
@@ -1591,7 +1615,7 @@ enum Overlay {
     },
     SkillDestinationPicker {
         selected: usize,
-        skill: SkillChoice,
+        subject: SkillInstallSubject,
         mode: crate::skills::SkillInstallMode,
     },
     SkillsRegistryPicker {
@@ -11968,13 +11992,17 @@ fn open_skills_registry_picker(state: &mut TuiState) {
 fn install_skills_registry_skill(
     state: &mut TuiState,
     skill: &crate::skills_registry::RegistrySkill,
+    harness: Option<&str>,
     global: bool,
     update: bool,
 ) {
-    let harness = match state.thread.current_provider {
-        ProviderId::Claude => "claude",
-        _ => "codex",
-    };
+    let harness = harness.map(str::to_string).unwrap_or_else(|| {
+        match state.thread.current_provider {
+            ProviderId::Claude => "claude",
+            _ => "codex",
+        }
+        .to_string()
+    });
     let target = if global {
         "global"
     } else if update {
@@ -11998,7 +12026,7 @@ fn install_skills_registry_skill(
     let sender = state.skills_registry_sender.clone();
     std::thread::spawn(move || {
         let result =
-            crate::skills_registry::install(&home, &skill, harness, project.as_deref(), update)
+            crate::skills_registry::install(&home, &skill, &harness, project.as_deref(), update)
                 .map(|outcome| {
                     (
                         format!("{} into {}", outcome.version, outcome.path.display()),
@@ -14961,14 +14989,15 @@ fn handle_key(
         },
         Overlay::SkillDestinationPicker {
             mut selected,
-            skill,
+            subject,
             mode,
         } => {
             let destinations: Vec<(&str, &str)> = crate::sync::project_skill_harnesses().collect();
+            let cancelled = format!("install of ${} cancelled", subject.name());
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     state.overlay = Overlay::None;
-                    state.notice = Some(format!("install of ${} cancelled", skill.name));
+                    state.notice = Some(cancelled);
                 }
                 KeyCode::Up => {
                     if !destinations.is_empty() {
@@ -14976,7 +15005,7 @@ fn handle_key(
                     }
                     state.overlay = Overlay::SkillDestinationPicker {
                         selected,
-                        skill,
+                        subject,
                         mode,
                     };
                 }
@@ -14986,19 +15015,34 @@ fn handle_key(
                     }
                     state.overlay = Overlay::SkillDestinationPicker {
                         selected,
-                        skill,
+                        subject,
                         mode,
                     };
                 }
                 KeyCode::Enter => {
                     let installed = destinations
                         .get(selected)
-                        .map(|(_, harness)| install_selected_skill(state, &skill, mode, harness))
+                        .map(|(_, harness)| match &subject {
+                            SkillInstallSubject::Local(skill) => {
+                                install_selected_skill(state, skill, mode, harness)
+                            }
+                            SkillInstallSubject::Registry(skill) => {
+                                let update = mode == crate::skills::SkillInstallMode::Update;
+                                install_skills_registry_skill(
+                                    state,
+                                    skill,
+                                    Some(harness),
+                                    false,
+                                    update,
+                                );
+                                true
+                            }
+                        })
                         .unwrap_or(false);
                     if !installed {
                         state.overlay = Overlay::SkillDestinationPicker {
                             selected,
-                            skill,
+                            subject,
                             mode,
                         };
                     }
@@ -15006,7 +15050,7 @@ fn handle_key(
                 _ => {
                     state.overlay = Overlay::SkillDestinationPicker {
                         selected,
-                        skill,
+                        subject,
                         mode,
                     };
                 }
@@ -15110,7 +15154,7 @@ fn handle_key(
                         Some(skill) => {
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
-                                skill,
+                                subject: SkillInstallSubject::Local(skill),
                                 mode: crate::skills::SkillInstallMode::Install,
                             };
                         }
@@ -15128,7 +15172,7 @@ fn handle_key(
                         Some(skill) => {
                             state.overlay = Overlay::SkillDestinationPicker {
                                 selected: 0,
-                                skill,
+                                subject: SkillInstallSubject::Local(skill),
                                 mode: crate::skills::SkillInstallMode::Update,
                             };
                         }
@@ -15364,7 +15408,13 @@ fn handle_key(
                         .and_then(|index| skills.get(*index))
                         .cloned();
                     match chosen {
-                        Some(skill) => install_skills_registry_skill(state, &skill, false, false),
+                        Some(skill) => {
+                            state.overlay = Overlay::SkillDestinationPicker {
+                                selected: 0,
+                                subject: SkillInstallSubject::Registry(skill),
+                                mode: crate::skills::SkillInstallMode::Install,
+                            };
+                        }
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
                                 selected,
@@ -15383,7 +15433,13 @@ fn handle_key(
                         .and_then(|index| skills.get(*index))
                         .cloned();
                     match chosen {
-                        Some(skill) => install_skills_registry_skill(state, &skill, false, true),
+                        Some(skill) => {
+                            state.overlay = Overlay::SkillDestinationPicker {
+                                selected: 0,
+                                subject: SkillInstallSubject::Registry(skill),
+                                mode: crate::skills::SkillInstallMode::Update,
+                            };
+                        }
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
                                 selected,
@@ -15402,7 +15458,9 @@ fn handle_key(
                         .and_then(|index| skills.get(*index))
                         .cloned();
                     match chosen {
-                        Some(skill) => install_skills_registry_skill(state, &skill, true, false),
+                        Some(skill) => {
+                            install_skills_registry_skill(state, &skill, None, true, false)
+                        }
                         None => {
                             state.overlay = Overlay::SkillsRegistryPicker {
                                 selected,
@@ -27659,9 +27717,9 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SkillDestinationPicker {
                 selected,
-                skill,
+                subject,
                 mode,
-            } => draw_skill_destination_picker(frame, chunks[2], *selected, skill, *mode),
+            } => draw_skill_destination_picker(frame, chunks[2], *selected, subject, *mode),
             Overlay::SkillsRegistryPicker { .. } => {
                 draw_skills_registry_picker(frame, chunks[2], state)
             }
@@ -30675,7 +30733,7 @@ fn draw_skill_destination_picker(
     frame: &mut ratatui::Frame,
     area: Rect,
     selected: usize,
-    skill: &SkillChoice,
+    subject: &SkillInstallSubject,
     mode: crate::skills::SkillInstallMode,
 ) {
     let width = area.width.saturating_sub(2) as usize;
@@ -30687,8 +30745,8 @@ fn draw_skill_destination_picker(
         truncate_chars(
             &format!(
                 "{verb} ${} from {} | ↑↓ select | enter {verb}s | esc close",
-                skill.name,
-                skill_source_label(&skill.source)
+                subject.name(),
+                subject.source_label()
             ),
             width,
         ),
@@ -30698,10 +30756,9 @@ fn draw_skill_destination_picker(
     let (start, visible) = picker_window(destinations.len(), selected, 10);
     for (index, (folder, harness)) in destinations.iter().enumerate().skip(start).take(visible) {
         let marker = if index == selected { "❯" } else { " " };
-        let source = if *harness == skill.source {
-            " | source"
-        } else {
-            ""
+        let source = match subject {
+            SkillInstallSubject::Local(skill) if *harness == skill.source => " | source",
+            _ => "",
         };
         let style = if index == selected {
             Style::default()
@@ -51526,7 +51583,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         state.overlay = Overlay::SkillDestinationPicker {
             selected: 0,
-            skill: filter_choice("probe", "claude", None),
+            subject: SkillInstallSubject::Local(filter_choice("probe", "claude", None)),
             mode: crate::skills::SkillInstallMode::Install,
         };
         handle_key(&mut state, &store, &sender, key(KeyCode::Up));
@@ -53304,6 +53361,52 @@ JSON
             archive: "https://example.test/skill.tar.gz".into(),
             sha256: "0".repeat(64),
         }
+    }
+
+    #[test]
+    fn registry_install_enter_opens_the_destination_picker() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let picker = |filter: Option<String>| Overlay::SkillsRegistryPicker {
+            selected: 0,
+            filter,
+            skills: vec![registry_skill("probe", "probe skill")],
+            loading: false,
+            request: 1,
+            error: None,
+        };
+        state.overlay = picker(None);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Enter));
+        match &state.overlay {
+            Overlay::SkillDestinationPicker {
+                selected,
+                subject: SkillInstallSubject::Registry(skill),
+                mode: crate::skills::SkillInstallMode::Install,
+            } => {
+                assert_eq!(*selected, 0);
+                assert_eq!(skill.name, "probe");
+            }
+            _ => panic!("expected the registry destination picker"),
+        }
+        let text = buffer_lines(&render_state(&state, 100, 30)).join("\n");
+        assert!(text.contains("install $probe from Registry"), "{text}");
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
+
+        state.overlay = picker(None);
+        handle_key(&mut state, &store, &sender, key(KeyCode::Char('u')));
+        match &state.overlay {
+            Overlay::SkillDestinationPicker {
+                subject: SkillInstallSubject::Registry(skill),
+                mode: crate::skills::SkillInstallMode::Update,
+                ..
+            } => assert_eq!(skill.name, "probe"),
+            _ => panic!("expected the registry update destination picker"),
+        }
+        handle_key(&mut state, &store, &sender, key(KeyCode::Esc));
+        assert!(matches!(state.overlay, Overlay::None));
     }
 
     #[test]

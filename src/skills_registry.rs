@@ -187,9 +187,6 @@ pub fn install(
     project: Option<&Path>,
     update: bool,
 ) -> Result<InstallOutcome> {
-    if !matches!(harness, "claude" | "codex") {
-        bail!("skill harness must be claude or codex");
-    }
     if update && project.is_none() {
         bail!("--update requires --project");
     }
@@ -244,11 +241,7 @@ pub fn install(
                 }
             },
             None => {
-                let root = if harness == "claude" {
-                    crate::paths::claude_global_settings_dir().join("skills")
-                } else {
-                    crate::paths::codex_global_home().join("skills")
-                };
+                let root = crate::sync::global_skill_root(harness)?;
                 match crate::skills::publish_skill(&source, &root)? {
                     crate::skills::SkillPublishOutcome::Published(destination) => {
                         (destination, false, false)

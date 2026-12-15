@@ -1390,10 +1390,12 @@ fn unit_seconds(text: &str) -> Option<(f64, usize)> {
     None
 }
 
-fn emit_usage_limit_snapshot(emit: &TurnEventSender, provider: Option<ProviderId>, text: &str) {
-    let Some(provider) = provider else {
-        return;
-    };
+fn emit_usage_limit_snapshot(
+    emit: &TurnEventSender,
+    provider: Option<ProviderId>,
+    key: &crate::types::ProviderKey,
+    text: &str,
+) {
     let now = chrono::Utc::now();
     let Some(reset) = acp_usage_limit_reset(text, now.timestamp()) else {
         return;
@@ -1415,7 +1417,8 @@ fn emit_usage_limit_snapshot(emit: &TurnEventSender, provider: Option<ProviderId
         reported_at: now.to_rfc3339(),
     };
     let _ = emit.send(TurnEvent::RateLimits {
-        provider,
+        provider: provider.unwrap_or(ProviderId::Claude),
+        key: key.clone(),
         info: Box::new(info),
     });
 }
@@ -2811,7 +2814,12 @@ impl BatonAdapter for AcpAdapter {
                             .await;
                         }
                         let error = anyhow::anyhow!(notice.to_string());
-                        emit_usage_limit_snapshot(&emit, Some(ProviderId::Antigravity), notice);
+                        emit_usage_limit_snapshot(
+                            &emit,
+                            Some(ProviderId::Antigravity),
+                            &self.key,
+                            notice,
+                        );
                         let _ = emit.send(TurnEvent::TurnFailed {
                             error: error.to_string(),
                         });
@@ -2819,7 +2827,7 @@ impl BatonAdapter for AcpAdapter {
                     }
                 }
                 if let Some(notice) = acp_reply_limit_notice(&final_text) {
-                    emit_usage_limit_snapshot(&emit, self.builtin, notice);
+                    emit_usage_limit_snapshot(&emit, self.builtin, &self.key, notice);
                     let error = anyhow::anyhow!(notice.to_string());
                     let _ = emit.send(TurnEvent::TurnFailed {
                         error: error.to_string(),
@@ -2836,7 +2844,7 @@ impl BatonAdapter for AcpAdapter {
             }
             Err(error) => {
                 let text = error.to_string();
-                emit_usage_limit_snapshot(&emit, self.builtin, &text);
+                emit_usage_limit_snapshot(&emit, self.builtin, &self.key, &text);
                 let _ = emit.send(TurnEvent::TurnFailed { error: text });
                 Err(error)
             }

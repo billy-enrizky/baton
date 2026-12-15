@@ -640,6 +640,7 @@ impl CodexAdapter {
             if let Some(info) = rate_limit_info(params.get("rateLimits")) {
                 let _ = emit.send(TurnEvent::RateLimits {
                     provider: ProviderId::Codex,
+                    key: ProviderId::Codex.into(),
                     info: Box::new(info),
                 });
             }

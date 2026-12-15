@@ -108,6 +108,20 @@ def main() -> int:
         checks["held enter did not apply"] = held["passed"]
 
         config_path.write_text(json.dumps(CONFIG, indent=2) + "\n")
+        notice = run_tui(
+            binary,
+            home,
+            project,
+            ["enter", "enter"],
+            ["codex profile | 1/2", "ignored while the view changes"],
+            ["profile set to"],
+            Path(args.evidence_dir),
+            escape_after=True,
+        )
+        evidence_paths.append(notice["evidence"])
+        checks["a suppressed enter explains itself"] = notice["passed"]
+
+        config_path.write_text(json.dumps(CONFIG, indent=2) + "\n")
         deliberate = run_tui(
             binary,
             home,
@@ -131,7 +145,7 @@ def main() -> int:
         "error": error,
         "tui_evidence": evidence_paths,
         "binary": binary_identity(binary),
-        "passed": error is None and len(checks) == 2 and all(checks.values()),
+        "passed": error is None and len(checks) == 3 and all(checks.values()),
         "evidence": str(evidence),
     }
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

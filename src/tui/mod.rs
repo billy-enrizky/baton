@@ -11640,6 +11640,10 @@ fn dispatch_terminal_event(
                         .as_mut()
                         .is_some_and(|guard| guard.suppresses(key, key.kind, now));
                 if guarded {
+                    state.notice = Some(format!(
+                        "{} ignored while the view changes; release it and press again",
+                        key_label(key)
+                    ));
                     return;
                 }
                 if std::env::var_os("BATON_DEBUG_KEYS").is_some() {
@@ -12061,6 +12065,21 @@ fn is_text_input_key(key: KeyEvent) -> bool {
         || !key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+fn key_label(key: KeyEvent) -> String {
+    match key.code {
+        KeyCode::Enter => "enter".to_string(),
+        KeyCode::Esc => "esc".to_string(),
+        KeyCode::Tab => "tab".to_string(),
+        KeyCode::BackTab => "shift+tab".to_string(),
+        KeyCode::Char(character) => character.to_string(),
+        KeyCode::Up => "up".to_string(),
+        KeyCode::Down => "down".to_string(),
+        KeyCode::Left => "left".to_string(),
+        KeyCode::Right => "right".to_string(),
+        _ => "key".to_string(),
+    }
 }
 
 fn handle_key(
@@ -66702,6 +66721,28 @@ exit 1
             _ => "other",
         };
         assert!(opened, "the direct key form did not open: {name}");
+    }
+
+    #[test]
+    fn a_guarded_key_explains_that_it_was_ignored() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::empty());
+        state.view_transition_guard = Some(crate::key_guard::KeyGuard::arm(
+            enter,
+            std::time::Instant::now(),
+        ));
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            crossterm::event::Event::Key(enter),
+        );
+        let notice = state.notice.as_deref().unwrap_or("");
+        assert!(notice.contains("enter ignored"), "{notice}");
+        assert!(notice.contains("release it and press again"), "{notice}");
     }
 
     #[test]

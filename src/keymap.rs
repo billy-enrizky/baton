@@ -110,6 +110,43 @@ pub fn composer_action(key: &KeyEvent) -> Option<ComposerAction> {
     }
 }
 
+/// The readline actions a field without a cursor can honor. Line start and
+/// word motion need a cursor, so they stay composer-only.
+pub fn line_edit_action(key: &KeyEvent) -> Option<ComposerAction> {
+    match composer_action(key)? {
+        action @ (ComposerAction::DeleteWord | ComposerAction::ClearLine) => Some(action),
+        ComposerAction::LineStart | ComposerAction::WordLeft | ComposerAction::WordRight => None,
+    }
+}
+
+/// Applies a cursorless line action and reports whether the text changed.
+/// Every single-line editor calls this so the key definitions live only in
+/// [`composer_action`].
+pub fn edit_line(action: ComposerAction, value: &mut String) -> bool {
+    match action {
+        ComposerAction::DeleteWord => {
+            let chars: Vec<char> = value.chars().collect();
+            let mut start = chars.len();
+            while start > 0 && chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            while start > 0 && !chars[start - 1].is_whitespace() {
+                start -= 1;
+            }
+            let keep: String = chars[..start].iter().collect();
+            let changed = keep != *value;
+            *value = keep;
+            changed
+        }
+        ComposerAction::ClearLine => {
+            let changed = !value.is_empty();
+            value.clear();
+            changed
+        }
+        ComposerAction::LineStart | ComposerAction::WordLeft | ComposerAction::WordRight => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Keymap {
     bindings: [Binding; ACTIONS.len()],
@@ -513,6 +550,39 @@ mod tests {
         assert_eq!(spec(&keymap, "command_palette"), "ctrl+v");
         assert_eq!(spec(&keymap, "open_terminal"), "ctrl+b");
         assert!(error.is_none());
+    }
+
+    #[test]
+    fn cursorless_line_edits_delete_a_word_or_clear_the_field() {
+        let key = |code, modifiers| KeyEvent::new(code, modifiers);
+        assert_eq!(
+            line_edit_action(&key(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Some(ComposerAction::DeleteWord)
+        );
+        assert_eq!(
+            line_edit_action(&key(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            Some(ComposerAction::ClearLine)
+        );
+        assert_eq!(
+            line_edit_action(&key(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            None,
+            "line start needs a cursor"
+        );
+        assert_eq!(
+            line_edit_action(&key(KeyCode::Char('b'), KeyModifiers::ALT)),
+            None,
+            "word motion needs a cursor"
+        );
+        let mut value = "alpha beta gamma".to_string();
+        assert!(edit_line(ComposerAction::DeleteWord, &mut value));
+        assert_eq!(value, "alpha beta ");
+        assert!(edit_line(ComposerAction::DeleteWord, &mut value));
+        assert_eq!(value, "alpha ");
+        assert!(!edit_line(ComposerAction::LineStart, &mut value));
+        assert_eq!(value, "alpha ");
+        assert!(edit_line(ComposerAction::ClearLine, &mut value));
+        assert_eq!(value, "");
+        assert!(!edit_line(ComposerAction::ClearLine, &mut value));
     }
 
     #[test]

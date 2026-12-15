@@ -523,7 +523,7 @@ The orchestration view lists the coordinator and every planned worker as soon as
 | Command | What it does |
 |---|---|
 | `/memory` | Open instruction files, Claude `@` imports, rules, auto-memory topics, parent `CLAUDE.md` or `AGENTS.md` files from the repository root down to the working directory, and Codex `project_doc_fallback_filenames` files from the user config and a trusted project `.codex/config.toml` at the working directory and its parents; a project import outside the project gets an `external` prefix and asks once per project before it opens; subagent memory folders from an agent's `memory: user|project|local` frontmatter; existing Claude settings files under Memory settings, including a platform managed settings file; a managed policy can lock auto-memory and make the toggle read-only |
-| `/skills` | Pick a skill, insert its invocation, install, update, publish, or remove its project copy for Claude or Codex, disable it for this project, or browse a versioned skill registry with `s`; skills from other harnesses are listed read-only |
+| `/skills` | Pick a skill, insert its invocation, install, update, publish, or remove its project copy for Claude or Codex, disable it for this project, or browse a versioned skill registry with `s`; skills from other harnesses are listed read-only, including the active Antigravity profile's `config/skills` and `antigravity-cli/skills` folders |
 | `/mcp` | List, add, remove, toggle, log in to, or sync MCP servers; stdio or remote HTTP entries, environment references, OS keychain `${secret:NAME}` references, a manage-secrets picker, and a disabled flag |
 | `/init` | Create a starter `CLAUDE.md` project memory file |
 | `/export` | Export the conversation |

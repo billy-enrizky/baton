@@ -79,6 +79,12 @@ impl Binding {
         None
     }
 
+    /// True when this binding uses the held modifier. Every binding is
+    /// ctrl+<letter>, so only a held Ctrl reaches one.
+    pub fn uses(self, modifiers: KeyModifiers) -> bool {
+        modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT)
+    }
+
     pub fn matches(self, key: &KeyEvent) -> bool {
         key.code == KeyCode::Char(self.letter)
             && key.modifiers.contains(KeyModifiers::CONTROL)

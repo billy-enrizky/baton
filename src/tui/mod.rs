@@ -2150,6 +2150,7 @@ struct HandoffPrompt {
     provider: ProviderId,
     retry: bool,
     drain_queued: bool,
+    loading: bool,
 }
 
 #[derive(Clone, Default)]
@@ -2681,6 +2682,7 @@ pub struct TuiState {
     transcript_total: std::cell::Cell<usize>,
     transcript_viewport: std::cell::Cell<usize>,
     model_request_id: u64,
+    handoff_request: u64,
     banner_cache: std::cell::RefCell<Option<(String, Vec<Line<'static>>)>>,
     orchestration_pending: bool,
     /// The thread that started the current orchestration and the run
@@ -3027,6 +3029,7 @@ pub fn run_tui(
         transcript_total: std::cell::Cell::new(0),
         transcript_viewport: std::cell::Cell::new(0),
         model_request_id: 0,
+        handoff_request: 0,
         banner_cache: std::cell::RefCell::new(None),
         orchestration_pending: false,
         orchestration_source: None,
@@ -5103,6 +5106,37 @@ fn apply_engine_event(
                     format!("loaded {live} live and {cached} cached model(s){age} for {provider}")
                 }
             });
+        }
+        EngineEvent::HandoffLoaded {
+            thread_id,
+            request_id,
+            preview,
+            error,
+        } => {
+            if thread_id != state.thread.id || request_id != state.handoff_request {
+                return;
+            }
+            let Overlay::HandoffPreview { pending } = &mut state.overlay else {
+                return;
+            };
+            pending.loading = false;
+            match (preview, error) {
+                (Some(preview), _) => {
+                    pending.payload = preview.payload;
+                    pending.unseen = preview.unseen;
+                }
+                (None, Some(error)) => {
+                    pending.payload = format!(
+                        "cannot prepare the handoff payload: {error}\n\nenter sends and the engine retries the payload | n sends without a handoff | esc cancels"
+                    );
+                    state.notice = Some("handoff payload failed to build".into());
+                }
+                (None, None) => {
+                    pending.payload =
+                        "nothing left to hand off\n\nenter sends | n sends without a handoff | esc cancels"
+                            .to_string();
+                }
+            }
         }
         EngineEvent::RateLimitsLoaded {
             provider,
@@ -19065,6 +19099,10 @@ fn handle_key(
             _ => {}
         },
         Overlay::HandoffPreview { pending } => match key.code {
+            KeyCode::Enter if pending.loading => {
+                state.notice = Some("the handoff payload is still being prepared".into());
+                state.overlay = Overlay::HandoffPreview { pending };
+            }
             KeyCode::Enter => {
                 state.overlay = Overlay::None;
                 dispatch_submit(
@@ -22427,11 +22465,14 @@ fn submit_with_drain(
     } else {
         text
     };
-    if let Some(mut pending) = handoff_preview(state, store, &text) {
-        pending.drain_queued = drain_queued;
-        state.overlay = Overlay::HandoffPreview {
-            pending: Box::new(pending),
-        };
+    if open_handoff_preview(
+        state,
+        store,
+        engine_command_sender,
+        &text,
+        false,
+        drain_queued,
+    ) {
         state.set_input(String::new());
         return;
     }
@@ -22447,22 +22488,14 @@ fn submit_with_drain(
     );
 }
 
-/// Builds the payload another provider would receive, so the user can see it
-/// before it leaves the thread. Returns `None` when there is nothing to send.
-fn handoff_preview(
-    state: &TuiState,
-    store: &Arc<Mutex<BatonStore>>,
-    text: &str,
-) -> Option<HandoffPrompt> {
+/// The provider a confirmed send would hand off to and how many turns are
+/// unseen, decided from store rows only. The payload itself, including the
+/// `git status` scan, is built off the UI thread so the preview paints first.
+fn handoff_target(state: &TuiState, store: &Arc<Mutex<BatonStore>>) -> Option<(ProviderId, usize)> {
     // A configured agent is a single harness with its own history: there is no
     // other provider to hand off to, and the enum fallback would target one.
     state.thread.provider_key.builtin()?;
-    // A preview asks the user to approve context for another harness or
-    // account. When the last turn already belongs to the current harness and
-    // profile, a lost native session is resumed automatically; do not block the
-    // send on a git status scan just to show a payload the user did not ask to
-    // inspect.
-    let last = {
+    let (last_provider, last_profile, unseen) = {
         let guard = store.lock().unwrap();
         let messages = guard.list_messages(&state.thread.id).ok()?;
         let last_turn = messages.iter().rev().find(|message| message.turn > 0)?.turn;
@@ -22475,7 +22508,17 @@ fn handoff_preview(
             .ok()
             .flatten()
             .and_then(|turn| turn.profile);
-        (provider, profile)
+        let covered = guard
+            .get_provider_session(&state.thread.id, state.thread.current_provider)
+            .ok()
+            .flatten()
+            .map(|session| session.covered_turn)
+            .unwrap_or(0);
+        let unseen = messages
+            .iter()
+            .filter(|message| message.turn > covered)
+            .count();
+        (provider, profile, unseen)
     };
     let target_profile = match thread_profile(state, state.thread.current_provider) {
         Some(name) if name.is_empty() => None,
@@ -22486,29 +22529,54 @@ fn handoff_preview(
                 crate::config::active_profile_name(file, state.thread.current_provider)
             }),
     };
-    if last.0.as_deref() == Some(state.thread.current_provider.as_str()) && last.1 == target_profile
+    // A preview asks the user to approve context for another harness or
+    // account. When the last turn already belongs to the current harness and
+    // profile, a lost native session is resumed automatically; do not block the
+    // send on a git status scan just to show a payload the user did not ask to
+    // inspect.
+    if last_provider.as_deref() == Some(state.thread.current_provider.as_str())
+        && last_profile == target_profile
     {
         return None;
     }
-    let preview = {
-        let guard = store.lock().unwrap();
-        crate::handoff::preview_from_store(
-            &guard,
-            &state.thread,
-            state.thread.current_provider,
-            &state.home,
-            text,
-        )
-        .ok()??
+    (unseen > 0).then_some((state.thread.current_provider, unseen))
+}
+
+/// Opens the preview immediately with a loading payload and asks the engine to
+/// build the exact payload. Returns false when the send needs no preview.
+fn open_handoff_preview(
+    state: &mut TuiState,
+    store: &Arc<Mutex<BatonStore>>,
+    engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+    text: &str,
+    retry: bool,
+    drain_queued: bool,
+) -> bool {
+    let Some((provider, unseen)) = handoff_target(state, store) else {
+        return false;
     };
-    Some(HandoffPrompt {
+    // The engine reads the thread from the store, so a draft must exist before
+    // the preview request; the same rule the model picker follows.
+    let _ = ensure_persisted(&store.lock().unwrap(), &mut state.thread);
+    state.handoff_request = state.handoff_request.wrapping_add(1);
+    let _ = engine_command_sender.send(EngineCommand::PreviewHandoff {
+        thread_id: state.thread.id.clone(),
+        provider,
+        request_id: state.handoff_request,
         prompt: text.to_string(),
-        payload: preview.payload,
-        unseen: preview.unseen,
-        provider: state.thread.current_provider,
-        retry: false,
-        drain_queued: false,
-    })
+    });
+    state.overlay = Overlay::HandoffPreview {
+        pending: Box::new(HandoffPrompt {
+            prompt: text.to_string(),
+            payload: "preparing the handoff payload ...".to_string(),
+            unseen,
+            provider,
+            retry,
+            drain_queued,
+            loading: true,
+        }),
+    };
+    true
 }
 
 fn dispatch_submit(
@@ -23132,15 +23200,11 @@ fn retry_turn(
         // goes through the same redacted preview a normal send uses. When there
         // is nothing unseen there is nothing to preview and the send is direct.
         state.overlay = Overlay::None;
-        if let Some(mut pending) = handoff_preview(state, store, &prompt) {
-            pending.retry = true;
+        if open_handoff_preview(state, store, engine_command_sender, &prompt, true, false) {
             state.notice = Some(format!(
                 "retrying turn {} on {}/{} through the handoff preview",
                 choice.turn, choice.current_provider, choice.effective_model
             ));
-            state.overlay = Overlay::HandoffPreview {
-                pending: Box::new(pending),
-            };
             return;
         }
     }
@@ -40249,8 +40313,14 @@ fn draw_handoff_preview(frame: &mut ratatui::Frame, area: Rect, pending: &Handof
             "the payload below is redacted of configured keys",
             Style::default().fg(COLORS.muted),
         ),
-        Line::from(""),
     ];
+    if pending.loading {
+        lines.push(Line::styled(
+            "preparing the payload off the UI thread ...",
+            Style::default().fg(COLORS.muted),
+        ));
+    }
+    lines.push(Line::from(""));
     for line in pending.payload.lines().take(9) {
         lines.push(Line::styled(
             line.to_string(),
@@ -42970,6 +43040,7 @@ mod tests {
             transcript_total: std::cell::Cell::new(0),
             transcript_viewport: std::cell::Cell::new(0),
             model_request_id: 0,
+            handoff_request: 0,
             banner_cache: std::cell::RefCell::new(None),
             orchestration_pending: false,
             orchestration_source: None,
@@ -44464,6 +44535,49 @@ mod tests {
         assert!(notice.contains("press x to settle it"), "{notice}");
     }
 
+    /// Pops the queued preview request and answers it with the real payload
+    /// the engine would build, so a test walks the same two-step flow.
+    fn deliver_handoff_payload(
+        state: &mut TuiState,
+        store: &Arc<Mutex<BatonStore>>,
+        sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<EngineCommand>,
+        home: &std::path::Path,
+    ) {
+        let EngineCommand::PreviewHandoff {
+            thread_id,
+            provider,
+            request_id,
+            prompt,
+        } = receiver.try_recv().expect("a preview request is queued")
+        else {
+            panic!("expected a preview request");
+        };
+        let preview = {
+            let guard = store.lock().unwrap();
+            let thread = guard
+                .get_thread(&thread_id)
+                .unwrap()
+                .expect("thread is persisted");
+            crate::handoff::preview_from_store(&guard, &thread, provider, home, &prompt).unwrap()
+        };
+        apply_engine_event(
+            state,
+            store,
+            EngineEvent::HandoffLoaded {
+                thread_id,
+                request_id,
+                preview: preview.map(Box::new),
+                error: None,
+            },
+            sender,
+        );
+        let Overlay::HandoffPreview { pending } = &state.overlay else {
+            panic!("the preview stays open");
+        };
+        assert!(!pending.loading, "the payload replaced the placeholder");
+    }
+
     #[test]
     fn retry_on_another_harness_opens_the_handoff_preview() {
         let home = tempfile::tempdir().unwrap();
@@ -44507,9 +44621,19 @@ mod tests {
             &engine_command_sender,
             key(KeyCode::Enter),
         );
+        let Overlay::HandoffPreview { pending } = &state.overlay else {
+            panic!("expected the handoff preview");
+        };
         assert!(
-            engine_command_receiver.try_recv().is_err(),
-            "nothing is sent before the handoff is confirmed"
+            pending.loading,
+            "the preview paints before the payload builds"
+        );
+        deliver_handoff_payload(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &mut engine_command_receiver,
+            home.path(),
         );
         let Overlay::HandoffPreview { pending } = &state.overlay else {
             panic!("expected the handoff preview");
@@ -44573,6 +44697,10 @@ mod tests {
             key(KeyCode::Enter),
         );
         assert!(matches!(state.overlay, Overlay::HandoffPreview { .. }));
+        assert!(matches!(
+            engine_command_receiver.try_recv(),
+            Ok(EngineCommand::PreviewHandoff { .. })
+        ));
 
         handle_key(
             &mut state,
@@ -44818,7 +44946,21 @@ mod tests {
         let Overlay::HandoffPreview { pending } = &state.overlay else {
             panic!("expected a handoff preview");
         };
+        assert!(
+            pending.loading,
+            "the frame paints before the payload builds"
+        );
         assert_eq!(pending.unseen, 2, "both prior messages are unseen");
+        deliver_handoff_payload(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            &mut engine_command_receiver,
+            home.path(),
+        );
+        let Overlay::HandoffPreview { pending } = &state.overlay else {
+            panic!("expected a handoff preview");
+        };
         assert!(
             pending.payload.contains("older question"),
             "{}",
@@ -44841,6 +44983,13 @@ mod tests {
             let (engine_command_sender, mut engine_command_receiver) =
                 tokio::sync::mpsc::unbounded_channel();
             submit(&mut state, &store, &engine_command_sender, "next".into());
+            deliver_handoff_payload(
+                &mut state,
+                &store,
+                &engine_command_sender,
+                &mut engine_command_receiver,
+                home.path(),
+            );
             handle_key(&mut state, &store, &engine_command_sender, key(choice));
             assert!(matches!(state.overlay, Overlay::None));
             match engine_command_receiver
@@ -44867,6 +45016,10 @@ mod tests {
         let (engine_command_sender, mut engine_command_receiver) =
             tokio::sync::mpsc::unbounded_channel();
         submit(&mut state, &store, &engine_command_sender, "next".into());
+        assert!(matches!(
+            engine_command_receiver.try_recv(),
+            Ok(EngineCommand::PreviewHandoff { .. })
+        ));
         handle_key(
             &mut state,
             &store,
@@ -56156,7 +56309,7 @@ JSON
                 .unwrap();
         }
         assert!(
-            handoff_preview(&state, &store, "second").is_none(),
+            handoff_target(&state, &store).is_none(),
             "an agent thread must not offer a handoff to the enum fallback"
         );
     }

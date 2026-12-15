@@ -41,13 +41,22 @@ pub fn parse_handoff_answer(answer: &str) -> HandoffChoice {
 /// Builds the exact redacted payload a different harness would receive for
 /// this thread, without starting a turn. Returns `None` when every prior turn
 /// is already covered by that provider's native session.
-pub fn preview_from_store(
+/// The store-backed inputs of a handoff preview, collected under the caller's
+/// store lock. The slow parts (the `git status` scan and skill dispatch) belong
+/// to [`preview_from_inputs`] and must run after the lock is released, or a
+/// slow `git status` starves every TUI frame that reads the store.
+pub struct PreviewInputs {
+    pub messages: Vec<HandoffMessage>,
+    pub unseen: usize,
+    pub has_session: bool,
+}
+
+pub fn preview_inputs(
     store: &crate::store::BatonStore,
     thread: &crate::store::ThreadRow,
     provider: ProviderId,
     home: &Path,
-    prompt: &str,
-) -> Result<Option<HandoffPreview>> {
+) -> Result<Option<PreviewInputs>> {
     let prior = store.list_messages(&thread.id)?;
     if prior.is_empty() {
         return Ok(None);
@@ -77,8 +86,23 @@ pub fn preview_from_store(
             text: crate::redact::redact(&message.text, &secrets).into_owned(),
         })
         .collect();
+    Ok(Some(PreviewInputs {
+        messages,
+        unseen: unseen.len(),
+        has_session: session.is_some(),
+    }))
+}
+
+/// Builds the exact payload from inputs collected earlier. Runs without the
+/// store lock so a slow `git status` cannot block other store readers.
+pub fn preview_from_inputs(
+    thread: &crate::store::ThreadRow,
+    provider: ProviderId,
+    prompt: &str,
+    inputs: PreviewInputs,
+) -> HandoffPreview {
     let git_status = git_status_summary(Path::new(&thread.cwd), 50);
-    let intro = if session.is_some() {
+    let intro = if inputs.has_session {
         RESUME_INTRO
     } else {
         NEW_HARNESS_INTRO
@@ -86,7 +110,7 @@ pub fn preview_from_store(
     let payload = handoff_prompt_with_intro(
         &thread.cwd,
         &thread.title,
-        &messages,
+        &inputs.messages,
         git_status.as_deref(),
         prompt,
         None,
@@ -98,10 +122,23 @@ pub fn preview_from_store(
         Some(crate::skill_dispatch::current_message(prompt)),
         Path::new(&thread.cwd),
     );
-    Ok(Some(HandoffPreview {
+    HandoffPreview {
         payload,
-        unseen: unseen.len(),
-    }))
+        unseen: inputs.unseen,
+    }
+}
+
+pub fn preview_from_store(
+    store: &crate::store::BatonStore,
+    thread: &crate::store::ThreadRow,
+    provider: ProviderId,
+    home: &Path,
+    prompt: &str,
+) -> Result<Option<HandoffPreview>> {
+    let Some(inputs) = preview_inputs(store, thread, provider, home)? else {
+        return Ok(None);
+    };
+    Ok(Some(preview_from_inputs(thread, provider, prompt, inputs)))
 }
 
 pub fn build_handoff(cwd: &str, thread_title: &str, messages: &[HandoffMessage], git_status: Option<&str>, char_budget: Option<usize>) -> String {

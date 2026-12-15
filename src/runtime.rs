@@ -239,6 +239,14 @@ pub enum EngineCommand {
         provider: ProviderId,
         request_id: u64,
     },
+    /// Builds the exact payload a different provider would receive, off the
+    /// UI thread, so the preview frame paints before `git status` runs.
+    PreviewHandoff {
+        thread_id: String,
+        provider: ProviderId,
+        request_id: u64,
+        prompt: String,
+    },
     ReadRateLimits {
         thread_id: String,
         cwd: String,
@@ -273,6 +281,12 @@ pub enum EngineEvent {
         live: usize,
         cached: usize,
         cached_age: Option<std::time::Duration>,
+        error: Option<String>,
+    },
+    HandoffLoaded {
+        thread_id: String,
+        request_id: u64,
+        preview: Option<Box<crate::handoff::HandoffPreview>>,
         error: Option<String>,
     },
     RateLimitsLoaded {
@@ -1185,6 +1199,53 @@ pub async fn run_engine(
                         live,
                         cached,
                         cached_age,
+                        error,
+                    });
+                });
+            }
+            EngineCommand::PreviewHandoff {
+                thread_id,
+                provider,
+                request_id,
+                prompt,
+            } => {
+                let store = store.clone();
+                let home = home.clone();
+                let sender = engine_event_sender.clone();
+                let event_thread_id = thread_id.clone();
+                tokio::spawn(async move {
+                    let built = tokio::task::spawn_blocking(move || {
+                        let thread = {
+                            let guard = store.lock().unwrap();
+                            match guard.get_thread(&thread_id) {
+                                Ok(Some(thread)) => thread,
+                                Ok(None) => {
+                                    return Err(format!("thread not found: {thread_id}"));
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            }
+                        };
+                        let inputs = {
+                            let guard = store.lock().unwrap();
+                            crate::handoff::preview_inputs(&guard, &thread, provider, &home)
+                                .map_err(|error| error.to_string())?
+                        };
+                        Ok(inputs.map(|inputs| {
+                            Box::new(crate::handoff::preview_from_inputs(
+                                &thread, provider, &prompt, inputs,
+                            ))
+                        }))
+                    })
+                    .await
+                    .unwrap_or_else(|error| Err(error.to_string()));
+                    let (preview, error) = match built {
+                        Ok(preview) => (preview, None),
+                        Err(error) => (None, Some(error)),
+                    };
+                    let _ = sender.send(EngineEvent::HandoffLoaded {
+                        thread_id: event_thread_id,
+                        request_id,
+                        preview,
                         error,
                     });
                 });
@@ -5854,6 +5915,80 @@ mod tests {
             .expect("the engine exits")
             .expect("the engine task joins")
             .expect("the engine loop returns");
+    }
+
+    #[tokio::test]
+    async fn preview_handoff_builds_the_payload_in_the_engine() {
+        let home = tempfile::tempdir().unwrap();
+        let store: SharedStore = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::store::BatonStore::memory().unwrap(),
+        ));
+        let thread = store
+            .lock()
+            .unwrap()
+            .create_thread(NewThread {
+                title: "handoff".into(),
+                cwd: home.path().to_string_lossy().to_string(),
+                provider_key: None,
+                current_provider: ProviderId::Codex,
+                current_model: None,
+            })
+            .unwrap();
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .add_message(&thread.id, 1, "user", Some("codex"), None, "hello")
+                .unwrap();
+            guard
+                .add_message(&thread.id, 1, "assistant", Some("codex"), None, "hi")
+                .unwrap();
+        }
+        let (command_sender, command_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (turn_sender, _turn_receiver) = std::sync::mpsc::channel();
+        let engine = tokio::spawn(run_engine(
+            store,
+            home.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            command_receiver,
+            event_sender,
+            turn_sender,
+        ));
+        command_sender
+            .send(EngineCommand::PreviewHandoff {
+                thread_id: thread.id.clone(),
+                provider: ProviderId::Claude,
+                request_id: 7,
+                prompt: "next".into(),
+            })
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut loaded = None;
+        while std::time::Instant::now() < deadline {
+            if let Ok(event) = event_receiver.try_recv() {
+                if let EngineEvent::HandoffLoaded {
+                    thread_id,
+                    request_id,
+                    preview,
+                    error,
+                } = event
+                {
+                    assert_eq!(thread_id, thread.id);
+                    assert_eq!(request_id, 7);
+                    assert!(error.is_none(), "{error:?}");
+                    loaded = preview;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let payload = loaded.expect("the preview event arrives").payload;
+        assert!(payload.contains("hello"), "{payload}");
+        assert!(payload.contains("next"), "{payload}");
+        command_sender.send(EngineCommand::Quit).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), engine).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

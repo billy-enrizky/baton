@@ -238,7 +238,30 @@ def run_repeat_guard(binary: Path, root: Path, width: int, height: int) -> dict:
         result["repeat_blocked"] = (
             result["picker_still_open"] and "claude models |" not in settled
         )
-        result["screen"] = settled[-1800:]
+        if not result["repeat_blocked"]:
+            result["screen"] = settled[-1800:]
+    finally:
+        driver.close(pid)
+    return result
+
+
+def run_repeat_text(binary: Path, root: Path, width: int, height: int) -> dict:
+    pid, master = spawn(binary, root / "text")
+    probe.set_size(master, width, height)
+    driver = Driver(master, width, height)
+    result: dict[str, object] = {}
+    try:
+        if not driver.wait_for("Ask anything", 20.0):
+            raise RuntimeError("the TUI did not show the composer")
+        os.write(master, b"\x1b[122;1:2u")
+        driver.pump(0.05)
+        os.write(master, b"\x1b[122;1:2u")
+        driver.pump(0.05)
+        os.write(master, b"\x1b[113u")
+        driver.pump(0.2)
+        result["repeat_text"] = "zzq" in driver.text()
+        if not result["repeat_text"]:
+            result["screen"] = driver.text()[-1200:]
     finally:
         driver.close(pid)
     return result
@@ -264,6 +287,7 @@ def main() -> int:
         summary["release"] = run_release_path(binary, root, args.width, args.height)
         summary["press_only"] = run_press_only_path(binary, root, args.width, args.height)
         summary["repeat"] = run_repeat_guard(binary, root, args.width, args.height)
+        summary["repeat_text"] = run_repeat_text(binary, root, args.width, args.height)
         passed = (
             not summary["release"]["release_guard_notice"]
             and summary["press_only"]["held_enter_blocked"]
@@ -271,6 +295,8 @@ def main() -> int:
             and summary["press_only"]["recovered"]
             and summary["repeat"]["repeat_blocked"]
             and summary["repeat"]["picker_still_open"]
+            and summary["repeat"]["repeat_notice"]
+            and summary["repeat_text"]["repeat_text"]
         )
     except Exception as error:  # noqa: BLE001
         summary["error"] = str(error)

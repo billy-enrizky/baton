@@ -21662,6 +21662,25 @@ fn handle_composer_key_inner(
         return;
     }
 
+    if let Some(action) = crate::keymap::composer_action(&key) {
+        match action {
+            crate::keymap::ComposerAction::LineStart => {
+                let (start, _) = state.cursor_line_bounds();
+                state.input_cursor = start;
+            }
+            crate::keymap::ComposerAction::DeleteWord => state.delete_word_before_cursor(),
+            crate::keymap::ComposerAction::ClearLine => state.set_input(String::new()),
+            crate::keymap::ComposerAction::WordLeft => state.move_word_left(),
+            crate::keymap::ComposerAction::WordRight => state.move_word_right(),
+        }
+        state.suggestion_index = 0;
+        state.esc_primed = false;
+        state.prompt_history_index = None;
+        state.selection = None;
+        state.selection_anchor = None;
+        return;
+    }
+
     if !suggestions.is_empty() {
         match key.code {
             KeyCode::Up => {
@@ -27106,7 +27125,7 @@ fn draw(frame: &mut ratatui::Frame, state: &TuiState, spinner_frame: usize) {
             }
             Overlay::SettingsPicker { categories, .. } => categories.len().min(5) + 5,
             Overlay::McpPicker { .. } => MCP_PICKER_ACTIONS.len() + 4,
-            Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 5,
+            Overlay::KeymapPicker { .. } => KEYMAP_ACTIONS.len() + 6,
             Overlay::McpTogglePicker {
                 servers, project, ..
             } => (servers.len() + project.len()).min(8) + 4,
@@ -29680,7 +29699,7 @@ fn draw_keymap_picker(
 ) {
     let count = KEYMAP_ACTIONS.len();
     let selected = selected.min(count.saturating_sub(1));
-    let visible = count.min((area.height as usize).saturating_sub(3)).max(1);
+    let visible = count.min((area.height as usize).saturating_sub(4)).max(1);
     let start = if count <= visible {
         0
     } else {
@@ -29721,6 +29740,10 @@ fn draw_keymap_picker(
             .unwrap_or_else(|| "-".to_string());
         lines.push(Line::styled(format!("{cursor} {label} | {binding}"), style));
     }
+    lines.push(Line::styled(
+        "composer: ctrl+a line start | ctrl+w delete word | ctrl+u clear | alt+b/f word",
+        Style::default().fg(COLORS.muted),
+    ));
     if let Some(error) = error {
         lines.push(Line::styled(
             crate::sanitize::sanitize_single_line(error),
@@ -41691,6 +41714,46 @@ impl TuiState {
         self.input.replace_range(start..end, "");
     }
 
+    fn delete_word_before_cursor(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut start = self.input_cursor.min(chars.len());
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        self.replace_input_range(start, self.input_cursor, "");
+    }
+
+    fn move_word_left(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut cursor = self.input_cursor.min(chars.len());
+        while cursor > 0 && chars[cursor - 1].is_whitespace() {
+            cursor -= 1;
+        }
+        while cursor > 0 && !chars[cursor - 1].is_whitespace() {
+            cursor -= 1;
+        }
+        self.input_cursor = cursor;
+        self.selection = None;
+        self.selection_anchor = None;
+    }
+
+    fn move_word_right(&mut self) {
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut cursor = self.input_cursor.min(chars.len());
+        while cursor < chars.len() && !chars[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        while cursor < chars.len() && chars[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        self.input_cursor = cursor;
+        self.selection = None;
+        self.selection_anchor = None;
+    }
+
     fn cursor_line_bounds(&self) -> (usize, usize) {
         let chars: Vec<char> = self.input.chars().collect();
         let cursor = self.input_cursor.min(chars.len());
@@ -53559,6 +53622,64 @@ JSON
             key(KeyCode::End),
         );
         assert_eq!(state.input_cursor, 3);
+    }
+
+    #[test]
+    fn composer_readline_keys_move_and_delete_by_word() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::empty());
+        state.set_input("alpha beta gamma".into());
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('a'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input_cursor, 0, "ctrl+a goes to the line start");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "alpha beta gamma", "nothing before the start");
+
+        handle_key(&mut state, &store, &sender, plain(KeyCode::End));
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "alpha beta ", "ctrl+w deletes gamma");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('b'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.input_cursor, 6, "alt+b goes to the start of beta");
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('f'), KeyModifiers::ALT),
+        );
+        assert_eq!(state.input_cursor, 11, "alt+f goes past the trailing space");
+
+        handle_key(
+            &mut state,
+            &store,
+            &sender,
+            modified_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(state.input, "", "ctrl+u clears the composer");
     }
 
     #[test]

@@ -1,10 +1,11 @@
-//! User-remappable global keys.
+//! User-remappable global keys and the fixed composer editing actions.
 //!
 //! Seven global actions are rebindable: diff expansion, the command palette,
 //! the terminal pane, the model picker, the harness switch picker, the thread
 //! picker, and a new thread. Bindings are limited to `ctrl+<letter>` so a
 //! rebind cannot steal Enter, Esc, arrows, or the Alt shortcuts that the TUI
-//! already reserves.
+//! already reserves. The composer's readline-style editing keys are resolved by
+//! one function so the guide and the input path agree.
 
 use std::collections::BTreeMap;
 
@@ -82,6 +83,30 @@ impl Binding {
         key.code == KeyCode::Char(self.letter)
             && key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
+    }
+}
+
+/// Fixed composer editing actions. The global keymap only binds ctrl+letters;
+/// these readline-style keys are shared by the composer and the keymap guide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerAction {
+    LineStart,
+    DeleteWord,
+    ClearLine,
+    WordLeft,
+    WordRight,
+}
+
+pub fn composer_action(key: &KeyEvent) -> Option<ComposerAction> {
+    let ctrl = key.modifiers == KeyModifiers::CONTROL;
+    let alt = key.modifiers == KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Char('a') if ctrl => Some(ComposerAction::LineStart),
+        KeyCode::Char('w') if ctrl => Some(ComposerAction::DeleteWord),
+        KeyCode::Char('u') if ctrl => Some(ComposerAction::ClearLine),
+        KeyCode::Char('b') if alt => Some(ComposerAction::WordLeft),
+        KeyCode::Char('f') if alt => Some(ComposerAction::WordRight),
+        _ => None,
     }
 }
 
@@ -256,6 +281,40 @@ mod tests {
 
     fn spec(keymap: &Keymap, action: &str) -> String {
         keymap.binding(action).unwrap().spec()
+    }
+
+    #[test]
+    fn composer_actions_use_the_readline_keys() {
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL)),
+            Some(ComposerAction::LineStart)
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL)),
+            Some(ComposerAction::DeleteWord)
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+            Some(ComposerAction::ClearLine)
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT)),
+            Some(ComposerAction::WordLeft)
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT)),
+            Some(ComposerAction::WordRight)
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::empty())),
+            None,
+            "a plain letter is text, not an editing action"
+        );
+        assert_eq!(
+            composer_action(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL)),
+            None,
+            "ctrl+b remains a global keymap action"
+        );
     }
 
     #[test]

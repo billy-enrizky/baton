@@ -494,6 +494,20 @@ impl ClaudeAdapter {
     }
 }
 
+/// True when a result frame belongs to an inherited background task rather
+/// than the compaction request itself.
+fn claude_background_task_result(value: &Value) -> bool {
+    value.get("subtype").and_then(Value::as_str) == Some("task_notification")
+        || ["backgroundTaskId", "background_task_id"]
+            .iter()
+            .any(|key| value.get(key).and_then(Value::as_str).is_some())
+        || value
+            .get("toolUseResult")
+            .and_then(|result| result.get("backgroundTaskId"))
+            .and_then(Value::as_str)
+            .is_some()
+}
+
 fn is_root_claude_frame(value: &Value) -> bool {
     matches!(value.get("parent_tool_use_id"), None | Some(Value::Null))
 }
@@ -895,6 +909,12 @@ impl BatonAdapter for ClaudeAdapter {
                 }
             }
             if kind == "result" && is_root_claude_frame(&value) {
+                if claude_background_task_result(&value) {
+                    // A resumed session can deliver an inherited background
+                    // task's result before the compact boundary. The compact
+                    // result is the root result that follows the boundary.
+                    continue;
+                }
                 break if compacted {
                     Ok(true)
                 } else if let Some(reason) = failure.take() {

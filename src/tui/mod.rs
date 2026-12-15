@@ -66665,6 +66665,46 @@ exit 1
     }
 
     #[test]
+    fn auth_source_picker_enter_opens_the_direct_key_form() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.json"),
+            r#"{"codex":{"apiKeyEnv":"BATON_TEST_ABSENT_CODEX_KEY"}}"#,
+        )
+        .unwrap();
+        std::env::remove_var("BATON_TEST_ABSENT_CODEX_KEY");
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.overlay = Overlay::AuthSourcePicker {
+            provider: ProviderId::Codex,
+            target: AuthTarget::Provider,
+            selected: 0,
+        };
+        let (engine_command_sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        handle_key(
+            &mut state,
+            &store,
+            &engine_command_sender,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()),
+        );
+        let opened = matches!(
+            state.overlay,
+            Overlay::AuthValue {
+                provider: ProviderId::Codex,
+                source: crate::config::ApiSource::Direct,
+                ..
+            }
+        );
+        let name = match &state.overlay {
+            Overlay::None => "none",
+            Overlay::AuthValue { .. } => "value",
+            Overlay::AuthSourcePicker { .. } => "picker",
+            _ => "other",
+        };
+        assert!(opened, "the direct key form did not open: {name}");
+    }
+
+    #[test]
     fn auth_picker_subscription_queues_the_harness_login() {
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));

@@ -115,12 +115,44 @@ def main() -> int:
         os.write(master, b"\r")
         if not wait_for("model | choose harness", args.max_menu_ms / 1000):
             raise RuntimeError("/model did not open the harness picker")
+        # The picker and the slash suggestions are separate widgets. Wait for
+        # the settled frame: every harness row drawn and the suggestion hint
+        # gone, so a transient frame cannot hide a row behind the other widget.
+        deadline = time.time() + args.max_menu_ms / 1000
+        while time.time() < deadline:
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
+            settled = read_screen()
+            if (
+                all(label in settled for label in PROVIDERS)
+                and "tab/enter complete" not in settled
+            ):
+                break
+            time.sleep(0.005)
         menu_ms = int((time.time() - sent) * 1000)
         menu_screen = read_screen()
         missing = [label for label in PROVIDERS if label not in menu_screen]
         (evidence / "harness-picker.txt").write_text(menu_screen + "\n")
         if missing:
             raise RuntimeError(f"the harness picker is missing: {', '.join(missing)}")
+        if "tab/enter complete" in menu_screen:
+            raise RuntimeError("the slash suggestions still cover the harness picker")
+        # The picker starts on the thread's current harness (claude here).
+        if not any(
+            "❯" in line and "claude" in line for line in read_screen().splitlines()
+        ):
+            raise RuntimeError("the picker did not start on the current harness")
+        # This PTY reports presses only, so the Enter that opened the picker
+        # arms the transition guard until another key or the window expires.
+        # A navigation key ends the guard, as it does for a user.
+        os.write(master, b"\x1b[B")
+        pump = time.time() + 0.3
+        while time.time() < pump:
+            data = read_available(master)
+            if data:
+                transcript.extend(data)
+            time.sleep(0.01)
         os.write(master, b"\x1b[A")
         deadline = time.time() + 2.0
         while time.time() < deadline:

@@ -1,8 +1,9 @@
 //! Holds an operating-system idle-sleep inhibitor while a turn runs.
 //!
 //! A long agent turn should not be suspended because the machine went to
-//! sleep. The guard starts one platform process and stops exactly that child
-//! on drop, so a failed or cancelled turn never leaves it behind.
+//! sleep. macOS and Linux start one platform process; Windows sets a thread
+//! execution state on a dedicated thread. The guard stops exactly what it
+//! started on drop, so a failed or cancelled turn never leaves it behind.
 
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -12,6 +13,8 @@ const STOP_GRACE: Duration = Duration::from_millis(500);
 
 pub struct KeepAwake {
     child: Option<Child>,
+    #[cfg(target_os = "windows")]
+    power: Option<windows_power::Hold>,
 }
 
 impl KeepAwake {
@@ -23,29 +26,53 @@ impl KeepAwake {
     }
 
     fn with_command(override_command: Option<&str>) -> Self {
-        let Some(mut command) = inhibitor_command(override_command) else {
-            return Self { child: None };
+        let mut keep = Self {
+            child: None,
+            #[cfg(target_os = "windows")]
+            power: None,
         };
-        let child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
-        Self { child }
+        match override_command.map(str::trim) {
+            Some("") => return keep,
+            Some(command) => {
+                keep.child = spawn_inhibitor(Command::new(command));
+                return keep;
+            }
+            None => {}
+        }
+        #[cfg(target_os = "windows")]
+        {
+            keep.power = windows_power::Hold::start();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            keep.child = platform_inhibitor().and_then(spawn_inhibitor);
+        }
+        keep
     }
 
     pub fn is_held(&self) -> bool {
-        self.child.is_some()
+        #[cfg(target_os = "windows")]
+        {
+            self.child.is_some() || self.power.is_some()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.child.is_some()
+        }
     }
 }
 
-fn inhibitor_command(override_command: Option<&str>) -> Option<Command> {
-    match override_command.map(str::trim) {
-        Some("") => return None,
-        Some(command) => return Some(Command::new(command)),
-        None => {}
-    }
+fn spawn_inhibitor(mut command: Command) -> Option<Child> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn platform_inhibitor() -> Option<Command> {
     #[cfg(target_os = "macos")]
     {
         let mut command = Command::new("caffeinate");
@@ -72,6 +99,10 @@ fn inhibitor_command(override_command: Option<&str>) -> Option<Command> {
 
 impl Drop for KeepAwake {
     fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(mut power) = self.power.take() {
+            power.stop();
+        }
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -91,6 +122,57 @@ impl Drop for KeepAwake {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_power {
+    use std::sync::mpsc::Sender;
+    use std::thread::JoinHandle;
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+    };
+
+    /// The execution state belongs to one thread, so a dedicated thread sets
+    /// it, waits for the stop signal, and clears it before it exits.
+    pub struct Hold {
+        stop: Sender<()>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Hold {
+        pub fn start() -> Option<Self> {
+            let (stop, wait) = std::sync::mpsc::channel();
+            let (ready, started) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let held =
+                    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) } != 0;
+                let _ = ready.send(held);
+                if held {
+                    let _ = wait.recv();
+                    unsafe {
+                        SetThreadExecutionState(ES_CONTINUOUS);
+                    }
+                }
+            });
+            match started.recv() {
+                Ok(true) => Some(Self {
+                    stop,
+                    thread: Some(thread),
+                }),
+                _ => {
+                    let _ = thread.join();
+                    None
+                }
+            }
+        }
+
+        pub fn stop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 }
 

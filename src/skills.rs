@@ -111,9 +111,9 @@ fn install_skill_with_limits(
     mode: SkillInstallMode,
     limits: CopyLimits,
 ) -> Result<SkillInstallOutcome> {
-    if !matches!(harness, "claude" | "codex") {
-        bail!("skill harness must be claude or codex");
-    }
+    let Some(root) = crate::sync::project_skill_root(cwd, harness) else {
+        bail!("unknown skill harness {harness}");
+    };
     let name = source
         .file_name()
         .and_then(|name| name.to_str())
@@ -142,24 +142,16 @@ fn install_skill_with_limits(
     let cwd_canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let source_canonical = fs::canonicalize(source)
         .with_context(|| format!("cannot resolve skill source {}", source.display()))?;
-    let project_roots = [
-        cwd_canonical.join(".claude").join("skills"),
-        cwd_canonical.join(".codex").join("skills"),
-    ];
-    if project_roots
-        .iter()
-        .any(|root| source_canonical.starts_with(root))
+    if crate::sync::project_skill_harnesses()
+        .any(|(folder, _)| source_canonical.starts_with(cwd_canonical.join(folder).join("skills")))
     {
         return Ok(SkillInstallOutcome::SourceInProject);
     }
 
-    let harness_dir = if harness == "claude" {
-        ".claude"
-    } else {
-        ".codex"
-    };
-    let root = cwd.join(harness_dir).join("skills");
-    reject_symlinked_destination(&cwd.join(harness_dir))?;
+    let harness_dir = root
+        .parent()
+        .expect("a project skill root names its harness folder");
+    reject_symlinked_destination(harness_dir)?;
     reject_symlinked_destination(&root)?;
     reconcile_project_skills(cwd)?;
     let destination = root.join(name);
@@ -569,6 +561,38 @@ mod tests {
             fs::read_to_string(destination.join("notes.txt")).unwrap(),
             "asset\n"
         );
+    }
+
+    #[test]
+    fn install_copies_into_every_project_harness_folder() {
+        for (folder, harness) in crate::sync::project_skill_harnesses() {
+            let root = tempfile::tempdir().unwrap();
+            let cwd = root.path().join("project");
+            let global = root.path().join("global");
+            fs::create_dir_all(&cwd).unwrap();
+            let source = skill(&global, "demo", "harness copy\n");
+            let outcome = install_skill(&cwd, &source, harness, SkillInstallMode::Install).unwrap();
+            let SkillInstallOutcome::Installed { destination, .. } = outcome else {
+                panic!("expected install for {harness}");
+            };
+            assert_eq!(
+                destination,
+                cwd.join(folder).join("skills").join("demo"),
+                "{harness} must install into its own project folder"
+            );
+            assert!(destination.join("SKILL.md").is_file());
+        }
+    }
+
+    #[test]
+    fn install_refuses_an_unknown_harness() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project");
+        fs::create_dir_all(&cwd).unwrap();
+        let source = skill(&root.path().join("global"), "demo", "x\n");
+        let error =
+            install_skill(&cwd, &source, "not-a-harness", SkillInstallMode::Install).unwrap_err();
+        assert!(error.to_string().contains("unknown skill harness"));
     }
 
     #[test]

@@ -4,6 +4,42 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.344 release
+
+v0.4.344 is released at `9e89903a`, tag `v0.4.344`, release run
+[49789529214](https://github.com/billy-enrizky/baton/actions/runs/49789529214),
+every target green. The tap is `1718785`; curl and brew both report
+`baton 0.4.344 (9e89903a)` with binary SHA-256
+`d10ebdc7d9093503132257ee3d668ec1178a74faf793a585d58d9d1c89341f14`. Archive
+SHA-256: `be78627d` (arm mac), `3daf98ca` (intel mac), `e72e41ce` (arm
+linux), `45aa50ae` (intel linux), `dbf8d85c` (Windows).
+
+It carries the `/usage` scope fix, the state-aware completion guard, and the
+mechanical clippy cleanup. Verification on the installed binary:
+`scripts/release_verify.py --tag v0.4.344` passes all 12 checks,
+`usage_scope_completion_probe.py` passes with provenance true and requires
+`/usage all day`, and the fresh slash sweep passes 69 of 69 commands at
+`slash-sweep-1797422355-68151` with none missing and none forbidden.
+Performance on a release build of the same code: startup p50 18.85 ms and
+p95 31.48 ms against a 250 and 500 ms budget, typing p50 10.5 ms and p95
+11.3 ms against 50 ms, and RSS 7.3 MB idle against a 200 MB budget.
+
+## 2026-12-16 the clippy ceiling is the Linux count
+
+The cleanup pass set the clippy ceiling to 28, which is what macOS reports
+for the same tree, toolchain, and command. The Linux runner counts 31 for the
+same code because a few diagnostics sit behind `cfg` gates, so the `Check`
+gate failed on `main` with `clippy debt grew: 31 > 28`, and `main` was red
+for one commit.
+
+The ceiling is now 31, the number the platform that enforces the gate
+reports. Two consequences are worth recording. A baseline can only fall in a
+pull request, so raising one needs the owner override the CI documentation
+describes, with the local results quoted in the pull request. And the commit
+that raises a baseline fails the ratchet guard against its own parent, so its
+push run is red by construction and the next commit is the one that proves
+the raise landed.
+
 ## 2026-12-16 v0.4.343 release
 
 v0.4.343 is released at `b981e95e`, tag `v0.4.343`, release run

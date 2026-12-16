@@ -131,6 +131,9 @@ const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "�
 /// checks for background events four times a second and draws when one arrives.
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(32);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// A focus gain or editor return re-checks the terminal background only after
+/// this much input silence, so the probe cannot swallow an active keystroke.
+const BACKGROUND_RECHECK_DELAY: Duration = Duration::from_millis(250);
 /// Sustained terminal output is coalesced into one frame per interval.
 const TERMINAL_FRAME_INTERVAL: Duration = Duration::from_millis(32);
 /// A burst of input should paint once. Drain events already queued up to this
@@ -2782,6 +2785,10 @@ pub struct TuiState {
     /// A theme change asks the loop to swap the backend palette and clear the
     /// viewport once, so the next frame is built for the new background.
     background_repaint: bool,
+    /// When the next background re-check may run. Set by a focus gain or an
+    /// editor return and cleared by any other input, so only an idle moment
+    /// is probed.
+    background_probe_at: Option<Instant>,
     /// The last page read for each (grant, thread), so reopening a remote
     /// thread paints the stored transcript before the refresh returns.
     remote_pages: std::collections::HashMap<(String, String), Vec<crate::attach::RemoteMessage>>,
@@ -3125,6 +3132,7 @@ pub fn run_tui(
         detected_background: capability::Background::Dark,
         background: capability::Background::Dark,
         background_repaint: false,
+        background_probe_at: None,
         remote_pages: std::collections::HashMap::new(),
         remote_pending_send: None,
         pending_editor_open: None,
@@ -3445,6 +3453,7 @@ pub fn run_tui(
                 Ok(()) => {
                     let run_result = open.command.run(&cwd);
                     resume_tui(&mut terminal)?;
+                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
                     state.notice = Some(match run_result {
                         Ok(()) => format!("opened {}", open.label),
                         Err(error) => crate::sanitize::sanitize_terminal_text(&format!(
@@ -3551,6 +3560,7 @@ pub fn run_tui(
                         }
                     };
                     resume_tui(&mut terminal)?;
+                    state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
                     state.banner_cache.borrow_mut().take();
                     state.notice = Some(notice);
                 }
@@ -3642,6 +3652,21 @@ pub fn run_tui(
             TuiWait::Event(Some(Err(error))) => return Err(error.into()),
             TuiWait::Event(None) => std::thread::sleep(interval),
             TuiWait::Output | TuiWait::Timeout => {}
+        }
+        // The probe reads stdin itself, so it runs here, between waits, while
+        // no event-stream read is in flight. The idle gate makes a swallowed
+        // keystroke vanishingly unlikely.
+        if state
+            .background_probe_at
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            state.background_probe_at = None;
+            if state.theme_choice == crate::config::ThemeChoice::Auto && !state.monochrome {
+                let detected = background::Probe::start().finish();
+                if apply_detected_background(&mut state, detected) {
+                    redraw = true;
+                }
+            }
         }
         let mut terminal_changed = false;
         if let Overlay::Terminal { pane } = &mut state.overlay {
@@ -12167,6 +12192,9 @@ fn dispatch_terminal_event(
     engine_command_sender: &tokio::sync::mpsc::UnboundedSender<EngineCommand>,
     event: Event,
 ) {
+    // Any real input cancels a pending background re-check; only an idle
+    // moment after a focus gain or editor return may run the probe.
+    state.background_probe_at = None;
     match event {
         Event::Key(key) => {
             if let KeyCode::Modifier(_) = key.code {
@@ -12230,7 +12258,10 @@ fn dispatch_terminal_event(
             }
         }
         Event::Mouse(mouse) => handle_mouse_with_store(state, Some(store), mouse),
-        Event::FocusGained => state.focus_repaint = true,
+        Event::FocusGained => {
+            state.focus_repaint = true;
+            state.background_probe_at = Some(Instant::now() + BACKGROUND_RECHECK_DELAY);
+        }
         Event::FocusLost => state.held_modifiers = KeyModifiers::empty(),
         Event::Paste(text) => handle_paste(state, &text),
         _ => {}
@@ -23515,6 +23546,22 @@ fn resolve_background(
         crate::config::ThemeChoice::Light => capability::Background::Light,
         crate::config::ThemeChoice::Dark => capability::Background::Dark,
     }
+}
+
+/// Applies a re-detected background. Only the `auto` choice follows the
+/// terminal, and only a change requests a repaint.
+fn apply_detected_background(state: &mut TuiState, detected: capability::Background) -> bool {
+    state.detected_background = detected;
+    if state.theme_choice != crate::config::ThemeChoice::Auto {
+        return false;
+    }
+    let next = resolve_background(state.theme_choice, detected);
+    if next == state.background {
+        return false;
+    }
+    state.background = next;
+    state.background_repaint = true;
+    true
 }
 
 fn background_theme_label(background: capability::Background) -> &'static str {
@@ -43289,6 +43336,7 @@ mod tests {
             detected_background: capability::Background::Dark,
             background: capability::Background::Dark,
             background_repaint: false,
+            background_probe_at: None,
             expand_diffs: false,
             expand_planner: false,
             keymap: Default::default(),
@@ -69391,6 +69439,65 @@ exit 1
             _ => "other",
         };
         assert!(opened, "the direct key form did not open: {name}");
+    }
+
+    #[test]
+    fn a_focus_gain_schedules_an_idle_background_recheck() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::FocusGained,
+        );
+        assert!(
+            state.background_probe_at.is_some(),
+            "a focus gain schedules the recheck"
+        );
+        dispatch_terminal_event(
+            &mut state,
+            &store,
+            &sender,
+            crossterm::event::Event::Key(key(KeyCode::Char('x'))),
+        );
+        assert!(
+            state.background_probe_at.is_none(),
+            "typing cancels the recheck so no keystroke is read by the probe"
+        );
+    }
+
+    #[test]
+    fn a_detected_background_change_repaints_only_for_auto() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        state.theme_choice = crate::config::ThemeChoice::Auto;
+        state.detected_background = capability::Background::Dark;
+        state.background = capability::Background::Dark;
+        assert!(apply_detected_background(
+            &mut state,
+            capability::Background::Light
+        ));
+        assert_eq!(state.background, capability::Background::Light);
+        assert!(state.background_repaint);
+        state.background_repaint = false;
+        assert!(!apply_detected_background(
+            &mut state,
+            capability::Background::Light
+        ));
+        assert!(!state.background_repaint);
+        state.theme_choice = crate::config::ThemeChoice::Dark;
+        state.background = capability::Background::Dark;
+        assert!(!apply_detected_background(
+            &mut state,
+            capability::Background::Light
+        ));
+        assert_eq!(state.detected_background, capability::Background::Light);
+        assert_eq!(state.background, capability::Background::Dark);
+        assert!(!state.background_repaint);
     }
 
     #[test]

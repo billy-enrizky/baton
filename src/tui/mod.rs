@@ -43349,7 +43349,8 @@ mod tests {
     }
 
     fn finish_worktree_picker_load(state: &mut TuiState) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A loaded runner can take seconds to finish the background scan.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             while let Ok(event) = state.worktree_picker_receiver.try_recv() {
                 apply_worktree_picker_event(state, event);
@@ -43367,7 +43368,9 @@ mod tests {
     }
 
     fn finish_task_folder_creation(state: &mut TuiState, store: &Arc<Mutex<BatonStore>>) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Task folder creation clones real repositories, so a loaded runner
+        // needs the same headroom as the worktree scan.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             while let Ok(event) = state.task_folder_receiver.try_recv() {
                 apply_task_folder_event(state, store, event);

@@ -1,8 +1,29 @@
 # Baton CI acceptance record
 
-Status of record: 2026-12-15. Sections dated before this status are historical.
+Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
+
+## 2026-12-16 v0.4.336 release and PR 1760
+
+v0.4.336 is released at `61675eb8`, tag `v0.4.336`, release run
+[49699880818](https://github.com/billy-enrizky/baton/actions/runs/49699880818)
+in 8m11, every target green. The tap is `6feb0a3`; curl and brew both report
+`baton 0.4.336 (61675eb8)` with binary SHA-256
+`bac9512860570f38eb011232f4bfeadc2a20149d74866ff5cd9592eadc77d983`, and
+`brew test` passed. It carries the keep-awake trap-order repair and the merged
+VS16 repaint.
+
+PR 1760 (startup OSC 11 palette selection) run
+[49706294177](https://github.com/billy-enrizky/baton/actions/runs/49706294177)
+finished the whole workflow in 87 seconds. Per job: Changes 4, Selection guard
+18, Check 32, Build 49, Test lib-1 1m10, lib-2 55, lib-3 50, lib-4 54,
+integration-1 39, integration-2 30, Verify 4. The Test median was 52 seconds
+and the slowest shard 70 seconds, so this run met both the one-minute median
+and two-minute p95 targets. This is one measured run, not a guarantee; the
+structural floor (checkout, cache restore, compile and link, then the test run)
+still leaves little margin, and the recorded spend item for a larger paid
+runner remains open for a user-owned repository.
 
 ## 2026-12-15 v0.4.328 release
 

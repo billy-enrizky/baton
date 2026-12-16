@@ -9,7 +9,7 @@
 - `[` and `]` move between files, `d` deletes the note on the selected line
 - `/` searches the row text and path; Enter jumps to the next match and wraps, a miss clears the query, and Esc cancels the search input
 
-## How to get to it
+## How to get to it (user POV)
 Run one turn that changes a file, wait for the turn to finish, then type `/review`.
 
 ## Driving it with the PTY/CLI harness

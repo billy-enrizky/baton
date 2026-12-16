@@ -10,7 +10,7 @@
 - One command runs at a time; a second `!` line is refused with a notice.
 - A prompt snippet whose body starts with `!` runs through the same shell path after `{{args}}` and `{{cwd}}` expand. The snippet is not submitted to the harness.
 
-## How to get to it
+## How to get to it (user POV)
 Type `!printf 'hello\n'` and press Enter.
 
 ## Proof

@@ -17,7 +17,7 @@
 - `baton import` and `/sessions antigravity` read the user's Gemini home (`GEMINI_HOME` or `~/.gemini`). They scan `antigravity-cli`, `antigravity-ide`, and `antigravity`, each with `history.jsonl` and `brain/<id>/.system_generated/logs/transcript.jsonl` (or `transcript_full.jsonl`). User records unwrap `<USER_REQUEST>`; assistant records are `MODEL` + `PLANNER_RESPONSE`. A duplicate conversation across roots keeps the newest transcript.
 - A stored Antigravity id may not exist in Baton's isolated profile, and an IDE id is a reference rather than a CLI session. A turn with a stored id tries `session/resume`, then `session/load`, then `session/new`; the fresh id replaces the stored one.
 
-## How to get to it
+## How to get to it (user POV)
 ```sh
 baton exec -p antigravity "Reply with exactly AGY_OK"
 ```

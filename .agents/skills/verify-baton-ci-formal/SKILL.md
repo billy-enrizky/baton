@@ -50,6 +50,24 @@ Read every failing trace with the pstack `/statechart` skill. It presents the sh
 - `BatonCiAdmissionCommandDrift.cfg`: sets `CommandDriftAllowed = TRUE` so changed commands pass. Catches `CommandsMatch`.
 - `BatonCiAdmissionReportWithoutStart.cfg`: a gate reports success without starting. Catches `NoFalseGreen`.
 
+## Coverage record
+
+| Covered code | What the model constrains | Invariant |
+|---|---|---|
+| `ci/classify-paths.sh` | which gates are selected for `pull_request`, `push`, `merge_group`, `workflow_dispatch`, and an unknown event | `FullSelection`, `ChangesFailOpen` |
+| `ci/check-ci.sh` | the command identity the workflow guard compares, and the `CommandDriftAllowed` constant | `CommandsMatch` |
+| `.github/workflows/ci.yml` | the `changes`, `selection`, `check`, `build`, `test`, and `verify` gates, their skip causes, and when `verify` may turn green | `NoFalseGreen`, `NoRetryMasking` |
+
+Sync commit: `0d47559d`, confirmed 2026-12-16 by running
+`bash ci/formal/ci-admission/run.sh` with JDK 21 on `PATH`. The real
+configuration passed and all five mutants were caught (`NoRetryMasking`,
+`FullSelection`, `ChangesFailOpen`, `CommandsMatch`, `NoFalseGreen`).
+
+Move the sync commit forward only after you have read the covered files and
+confirmed the model still describes them at the new commit. If a covered file
+changed in a way the model does not capture, update the model and this table
+in the same change, then record the new commit.
+
 ## When to update
 
 Update the model and this skill together when a gate name, selection output, `verify` rule, or command-identity rule changes. A failing invariant is a finding, not a reason to weaken the model.

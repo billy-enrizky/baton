@@ -2,6 +2,17 @@
 
 Use these files with `../SKILL.md`. Each journey is written for an agent that has never seen baton.
 
+## Shape of a feature file
+
+`Sub-features`, `How to get to it (user POV)`, `Driving it with the PTY/CLI
+harness`, and `Gotchas`. Extra sections are fine when a feature needs them: a
+`Proof` list, a state-machine gate, or a table of options. A file that is a
+measurement page rather than a user journey (`performance.md`) uses its own
+structure and is not expected to carry the four headings.
+
+When you add a feature, add its row here in the same change. When a journey
+changes, update the file; never weaken a journey to make it pass.
+
 | Feature | Surface | Proof |
 |---|---|---|
 | Doctor | CLI | `baton doctor` next action, six providers, readiness, active profile, database count, `agent_usage`, the heaviest tracked provider processes by resident memory with CPU percent, and a persisted pressure state that says `memory severe for 12m`, `disk severe for 12m`, or `cpu elevated for 5m` across restarts, proven by `resources::tests::rank_agents_samples_a_live_process_and_describes_it`, `resources::tests::observe_levels_sets_keeps_and_clears_since`, `resources::tests::pressure_state_survives_a_reload_and_malformed_files_start_calm`, `resources::tests::describe_with_pressure_names_how_long_a_severe_level_held`, `agent_usage_probe.py`, and the `pressure-level-state-machine` gate |

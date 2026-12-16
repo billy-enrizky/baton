@@ -264,7 +264,11 @@ Each listed directory that exists and is gitignored becomes a symlink in a new w
 
 ## Terminal behavior
 
-Baton uses RGB colors only when `COLORTERM` is `truecolor` or `24bit`, or when `TERM` contains `direct`. A term that advertises `256color` without `direct` gets the nearest xterm-256 color, and every other term gets a 16-color palette picked by role. Set `NO_COLOR` to any non-empty value, or run with `TERM=dumb`, to draw without palette colors.
+Baton uses RGB colors only when `COLORTERM` is `truecolor` or `24bit`, or when `TERM` contains `direct`. A term that advertises `256color` without `direct` gets the nearest xterm-256 color, and every other term gets a 16-color palette picked by role.
+
+At startup Baton asks the terminal for its background color. On a light background every palette role switches to a dark-ink, tinted-fill equivalent, so text, borders, selections, and diff tints stay readable without a setting. A terminal that does not answer within a short budget gets the dark palette, and the query never delays a terminal that answers.
+
+Set `NO_COLOR` to any non-empty value, or run with `TERM=dumb`, to draw without palette colors. Both also skip the background query.
 
 ## Next
 

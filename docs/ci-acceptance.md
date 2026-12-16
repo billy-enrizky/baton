@@ -4,6 +4,20 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.338 release
+
+v0.4.338 is released at `51a3b34c`, tag `v0.4.338`, release run
+[49714517174](https://github.com/billy-enrizky/baton/actions/runs/49714517174),
+every target green. The tap is `d07876b`; curl and brew both report
+`baton 0.4.338 (51a3b34c)` with binary SHA-256
+`02a6d1f3550a2a71e241b4f4a093ad4c76590bd893396101eb4369ffc93396c6`, and
+`brew test` passed. It carries the idle-gated focus background re-check.
+
+PR 1765 and the release PR 1766 passed every check. Installed startup with the
+background probe enabled measured p50 63.57 ms and p95 100.59 ms, inside the
+250 and 500 ms budgets and about 44 ms over the no-probe baseline, which is
+the probe budget paid only by a terminal that does not answer.
+
 ## 2026-12-16 v0.4.337 release and PR 1762
 
 v0.4.337 is released at `708d5a31`, tag `v0.4.337`, release run

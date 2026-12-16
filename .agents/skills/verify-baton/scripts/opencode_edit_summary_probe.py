@@ -31,8 +31,11 @@ events = Queue()
 
 def note(message):
     if log:
-        with open(log, "a", encoding="utf-8") as handle:
-            handle.write(message + "\n")
+        try:
+            with open(log, "a", encoding="utf-8") as handle:
+                handle.write(message + "\n")
+        except OSError:
+            pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,7 +140,7 @@ def main() -> int:
     fake.write_text(FAKE)
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
 
-    evidence = Path(args.evidence_dir) / f"opencode-edit-summary-{int(time.time())}"
+    evidence = (Path(args.evidence_dir) / f"opencode-edit-summary-{int(time.time())}").resolve()
     evidence.mkdir(parents=True, exist_ok=True)
     pid, master = pty.fork()
     if pid == 0:
@@ -200,6 +203,7 @@ def main() -> int:
         "checks": [{"name": name, "passed": ok} for name, ok in checks],
         "evidence": str(evidence),
     }
+    (evidence / "transcript.raw").write_bytes(bytes(transcript))
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if passed else 1

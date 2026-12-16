@@ -74617,6 +74617,53 @@ exit 1
     }
 
     #[test]
+    fn repository_prose_avoids_the_middot_and_dashes() {
+        fn collect(dir: &std::path::Path, extension: &str, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect(&path, extension, out);
+                } else if path.extension().is_some_and(|value| value == extension) {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![
+            root.join("README.md"),
+            root.join("install.md"),
+            root.join("setup.md"),
+            root.join("docs/ci-acceptance.md"),
+        ];
+        collect(&root.join("docs"), "md", &mut files);
+        collect(&root.join("docs-site"), "mdx", &mut files);
+        collect(&root.join(".agents/skills/verify-baton"), "md", &mut files);
+        let files: Vec<_> = files.into_iter().filter(|path| path.is_file()).collect();
+        assert!(files.len() > 20, "found only {} prose files", files.len());
+
+        let mut offenders = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (number, line) in text.lines().enumerate() {
+                if line.contains('\u{00b7}')
+                    || line.contains('\u{2014}')
+                    || line.contains('\u{2013}')
+                {
+                    offenders.push(format!("{}:{}", path.display(), number + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "prose uses a middot or a dash rule: {offenders:?}"
+        );
+    }
+
+    #[test]
     fn two_test_states_can_share_one_store() {
         // A struct literal keeps its temporaries until the whole value is
         // built, so any store lock evaluated inside it must be the only one.

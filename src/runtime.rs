@@ -903,7 +903,7 @@ pub fn build_adapters(
     let antigravity_gemini = antigravity_home.join("gemini");
     // A command override replaces the built-in agy program for the chat and
     // the usage read. It is read once at runtime start, like the keymap.
-    let (antigravity_program, antigravity_leading) = crate::config::load_config_file(&home)
+    let (antigravity_program, antigravity_leading) = crate::config::load_config_file(home)
         .and_then(|file| crate::config::command_override(&file, ProviderId::Antigravity))
         .unwrap_or_else(|| ("agy".to_string(), Vec::new()));
     let antigravity_spawn_program = antigravity_program.clone();

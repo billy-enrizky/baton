@@ -33,6 +33,45 @@ pub enum ColorMode {
     TrueColor,
 }
 
+/// The terminal background decides which palette a frame targets. A light
+/// background needs dark text on tinted light fills; the dark palette is
+/// unreadable there. Detection happens once at startup from an OSC 11 reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Background {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// One light-background stand-in per dark palette role, matched by exact RGB.
+/// The values keep WCAG contrast above 4.5:1 on a white background while
+/// preserving each role's meaning.
+const LIGHT_ROLES: [(Color, Color); 13] = [
+    (Color::Rgb(240, 198, 116), Color::Rgb(146, 95, 10)),
+    (Color::Rgb(196, 181, 253), Color::Rgb(109, 40, 217)),
+    (Color::Rgb(229, 231, 235), Color::Rgb(31, 41, 55)),
+    (Color::Rgb(148, 163, 184), Color::Rgb(75, 85, 99)),
+    (Color::Rgb(59, 68, 80), Color::Rgb(209, 213, 219)),
+    (Color::Rgb(48, 54, 61), Color::Rgb(243, 244, 246)),
+    (Color::Rgb(30, 36, 46), Color::Rgb(249, 250, 251)),
+    (Color::Rgb(134, 239, 172), Color::Rgb(21, 128, 61)),
+    (Color::Rgb(252, 165, 165), Color::Rgb(185, 28, 28)),
+    (Color::Rgb(251, 191, 36), Color::Rgb(161, 98, 7)),
+    (Color::Rgb(62, 80, 120), Color::Rgb(191, 219, 254)),
+    (Color::Rgb(33, 58, 43), Color::Rgb(220, 252, 231)),
+    (Color::Rgb(74, 34, 29), Color::Rgb(254, 226, 226)),
+];
+
+/// Translates a dark palette role for a light background. Unknown colors pass
+/// through untouched, so user content keeps its own colors.
+pub fn light_role(color: Color) -> Color {
+    LIGHT_ROLES
+        .iter()
+        .find(|(dark, _)| *dark == color)
+        .map(|(_, light)| *light)
+        .unwrap_or(color)
+}
+
 /// `NO_COLOR` disables palette output when it is present and not empty.
 /// A dumb terminal cannot render color either. See https://no-color.org.
 fn monochrome(no_color: Option<&OsStr>, term: Option<&str>) -> bool {
@@ -223,15 +262,22 @@ pub fn require_interactive_terminal() -> Result<()> {
 pub struct ColorBackend<B> {
     inner: B,
     mode: ColorMode,
+    background: Background,
     fallbacks: Vec<(Color, Color)>,
     cache: Vec<(Color, Color)>,
 }
 
 impl<B> ColorBackend<B> {
-    pub fn new(inner: B, mode: ColorMode, fallbacks: &[(Color, Color)]) -> Self {
+    pub fn new(
+        inner: B,
+        mode: ColorMode,
+        background: Background,
+        fallbacks: &[(Color, Color)],
+    ) -> Self {
         Self {
             inner,
             mode,
+            background,
             fallbacks: fallbacks.to_vec(),
             cache: Vec::new(),
         }
@@ -241,7 +287,11 @@ impl<B> ColorBackend<B> {
         if let Some((_, mapped)) = self.cache.iter().find(|(source, _)| *source == color) {
             return *mapped;
         }
-        let mapped = degrade(color, self.mode, &self.fallbacks);
+        let translated = match self.background {
+            Background::Dark => color,
+            Background::Light => light_role(color),
+        };
+        let mapped = degrade(translated, self.mode, &self.fallbacks);
         self.cache.push((color, mapped));
         mapped
     }
@@ -259,7 +309,7 @@ impl<B: Backend> Backend for ColorBackend<B> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        if self.mode == ColorMode::TrueColor {
+        if self.mode == ColorMode::TrueColor && self.background == Background::Dark {
             return self.inner.draw(content);
         }
         let mapped: Vec<(u16, u16, Cell)> = content
@@ -454,7 +504,7 @@ mod tests {
     #[test]
     fn monochrome_backend_strips_palette_colors() {
         let inner = TestBackend::new(8, 1);
-        let mut backend = ColorBackend::new(inner, ColorMode::Monochrome, &[]);
+        let mut backend = ColorBackend::new(inner, ColorMode::Monochrome, Background::Dark, &[]);
         draw_into(
             &mut backend,
             Style::default()
@@ -476,7 +526,7 @@ mod tests {
     #[test]
     fn ansi_backend_rewrites_rgb_and_keeps_modifiers() {
         let inner = TestBackend::new(8, 1);
-        let mut backend = ColorBackend::new(inner, ColorMode::Ansi256, &[]);
+        let mut backend = ColorBackend::new(inner, ColorMode::Ansi256, Background::Dark, &[]);
         draw_into(
             &mut backend,
             Style::default()
@@ -495,8 +545,12 @@ mod tests {
     fn ansi16_backend_emits_named_colors() {
         let accent = Color::Rgb(240, 198, 116);
         let inner = TestBackend::new(8, 1);
-        let mut backend =
-            ColorBackend::new(inner, ColorMode::Ansi16, &[(accent, Color::LightYellow)]);
+        let mut backend = ColorBackend::new(
+            inner,
+            ColorMode::Ansi16,
+            Background::Dark,
+            &[(accent, Color::LightYellow)],
+        );
         draw_into(
             &mut backend,
             Style::default().fg(accent).bg(Color::Rgb(48, 54, 61)),
@@ -510,7 +564,7 @@ mod tests {
     #[test]
     fn ansi16_backend_maps_stray_rgb_to_named_colors() {
         let inner = TestBackend::new(8, 1);
-        let mut backend = ColorBackend::new(inner, ColorMode::Ansi16, &[]);
+        let mut backend = ColorBackend::new(inner, ColorMode::Ansi16, Background::Dark, &[]);
         draw_into(
             &mut backend,
             Style::default()
@@ -529,9 +583,36 @@ mod tests {
     }
 
     #[test]
+    fn a_light_background_translates_roles_even_in_truecolor() {
+        let inner = TestBackend::new(8, 1);
+        let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, Background::Light, &[]);
+        draw_into(&mut backend, Style::default().fg(Color::Rgb(229, 231, 235)));
+        let inner = backend.into_inner();
+        assert_eq!(inner.buffer().content[0].fg, Color::Rgb(31, 41, 55));
+    }
+
+    #[test]
+    fn a_light_background_leaves_unknown_colors_alone() {
+        let inner = TestBackend::new(8, 1);
+        let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, Background::Light, &[]);
+        draw_into(&mut backend, Style::default().fg(Color::Rgb(1, 2, 3)));
+        let inner = backend.into_inner();
+        assert_eq!(inner.buffer().content[0].fg, Color::Rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn a_light_background_keeps_sixteen_color_text_legible() {
+        let inner = TestBackend::new(8, 1);
+        let mut backend = ColorBackend::new(inner, ColorMode::Ansi16, Background::Light, &[]);
+        draw_into(&mut backend, Style::default().fg(Color::Rgb(229, 231, 235)));
+        let inner = backend.into_inner();
+        assert_eq!(inner.buffer().content[0].fg, Color::Black);
+    }
+
+    #[test]
     fn truecolor_backend_keeps_rgb() {
         let inner = TestBackend::new(8, 1);
-        let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, &[]);
+        let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, Background::Dark, &[]);
         draw_into(&mut backend, Style::default().fg(Color::Rgb(240, 198, 116)));
         let inner = backend.into_inner();
         assert_eq!(inner.buffer().content[0].fg, Color::Rgb(240, 198, 116));

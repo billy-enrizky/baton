@@ -4,6 +4,24 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.337 release and PR 1762
+
+v0.4.337 is released at `708d5a31`, tag `v0.4.337`, release run
+[49710473164](https://github.com/billy-enrizky/baton/actions/runs/49710473164),
+every target green. The tap is `4d4d30e`; curl and brew both report
+`baton 0.4.337 (708d5a31)` with binary SHA-256
+`6a5a45d62d811726422870e8ccc721c515bb7b3a3f28364a2fa9866e1b648baa`, and
+`brew test` passed. It carries the startup light palette and the `/settings`
+theme row.
+
+PR 1762 (theme row) checks: Changes 7, Selection guard 17, Check 34, Build 47,
+Test lib-1 1m8, lib-2 1m7, lib-3 1m10, lib-4 1m5, integration-1 46,
+integration-2 45, Verify 3. The Test median was 66 seconds and the slowest
+shard 70 seconds; the p95 target held and the median target was missed by six
+seconds on this run. The one-minute target remains data-dependent: PR 1760
+measured a 52-second median and this larger change measured 66, on the same
+runners and cache keys.
+
 ## 2026-12-16 v0.4.336 release and PR 1760
 
 v0.4.336 is released at `61675eb8`, tag `v0.4.336`, release run

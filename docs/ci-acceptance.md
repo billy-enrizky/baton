@@ -266,6 +266,18 @@ and 36.057 seconds and its run phases 9.295, 6.614, 11.614, and 9.376 seconds,
 so the build stayed the floor and the run phase varied, consistent with
 runner load.
 
+Dispatch run 49930897388 re-recorded the map after the 10 tests from the
+hook status, terminal reset, OpenCode operation, and diff operation slices
+landed: 2638 tests, 10 more than the 2628-row map it replaces, summed to
+98.101 seconds. The 10 added tests total 0.162 seconds; the heaviest row
+remains `orchestrate::tests::a_silent_worker_gets_one_follow_up_and_recovers`
+at 3.098 seconds. `ci/test-timings-lib.tsv` now holds the 2638-row map from
+this run. It plans 24.527, 24.521, 24.527, and 24.526 seconds per library
+shard, a 6 millisecond spread. The same run's list phases were 36.503,
+27.465, 25.715, and 30.664 seconds and its run phases 9.146, 8.267, 5.657,
+and 6.666 seconds, so the build stayed the floor and the run phase stayed
+below the previous run.
+
 The remaining floor is the build plus the fixed setup, and it is not
 reachable by rebalancing. On run 49768455374 the run phases were 6.798,
 8.897, 8.525, and 9.146 seconds: a perfect split would save 0.8 seconds on

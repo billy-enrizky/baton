@@ -36,15 +36,22 @@ Release sections below this point use these terms.
   two picker cursors). "None forbidden" is not a command deny-list. Evidence
   lands in a `slash-sweep-<epoch>-<pid>` directory.
 
-## 2026-12-16 the first 100-run feedback window is complete
+## 2026-12-16 the current-design 100-run feedback window is complete
 
 [The CI plan](ci.md) defines the current-design acceptance window as the first
-100 successful CI pull-request runs after `ba82720`, timed from the run's
-`created_at` to the moment `Verify` completes. This section reads them from the
-GitHub Actions API: workflow `CI`, event `pull_request`, conclusion success,
-created after the `ba82720` merge at 2026-11-24T15:51:12Z, ordered by
-`created_at`, first 100. The window runs from 2026-11-24T16:08:24Z to
-2026-11-25T21:31:51Z (run `45433615003` through `45705188700`).
+100 successful CI pull-request runs after the recorded-time shard design
+landed. The four-shard split is `b2bd1969` on 2026-12-04, and the committed map
+refresh is `df2709b0`, authored 2026-12-07T04:31:59Z and merged as pull request
+826 at 2026-12-07T04:44:25Z. The window starts after the merge, so the design
+pull request's own pre-merge run is not counted. This section reads the runs
+from the GitHub Actions API: workflow `CI`, event `pull_request`, conclusion
+success, created after that instant, ordered by `created_at`, first 100. The
+window runs from 2026-12-07T04:53:49Z to 2026-12-08T09:27:13Z (run
+`47752418903` through `48029544986`).
+
+The first 100 runs after `ba82720` are a different design: they ran a single
+`Test` job, before the four-shard split, and their code p50 of 63.5 seconds is
+a pre-shard number that is not comparable to the sharded design.
 
 Each run is classified by the changed files of the pull request it tested. A
 run's head SHA maps to a closed pull request; when the SHA does not match, its
@@ -57,13 +64,13 @@ are that pull request's file list, classified with the same rules as
 any other path. Precedence is `unknown`, then `code`, then `meta`, then
 `docs`. All 100 runs in both windows matched a pull request.
 
-The first window has 66 code, 13 meta, 20 docs, and 1 unknown run. Across all
-100, the median (p50) is 63.0 seconds, p95 is 75.0 seconds, the maximum is 83,
-and 33 runs finished under 60. The 66 code runs record p50 63.5 seconds, p95
-75.0 seconds, and maximum 83, with 14 under 60. The 20 docs runs record p50
-43.0 seconds, p95 73.0 seconds, and maximum 75, with 13 under 60. The 13 meta
-runs record p50 62.0 seconds, p95 76.0 seconds, and maximum 76, with 5 under
-60. The single unknown run took 55.0 seconds.
+The current-design window has 65 code, 5 meta, 30 docs, and 0 unknown runs.
+Across all 100, the median (p50) is 73.0 seconds, p95 is 91.0 seconds, the
+maximum is 110, and 30 runs finished under 60. The 65 code runs record p50 77.0
+seconds, p95 96.0 seconds, maximum 110, and a minimum of 65, with none under
+60. The 30 docs runs record p50 33.0 seconds, p95 43.0 seconds, and maximum
+45, with all 30 under 60. The 5 meta runs record p50 81.0 seconds, p95 84.0
+seconds, and maximum 84.
 
 The latest 100 successful CI pull-request runs, created from
 2026-12-15T13:37:13Z to 2026-12-16T14:58:14Z, have 68 code, 4 meta, 27 docs,
@@ -72,27 +79,27 @@ the maximum is 145, and 27 finished under 60. The 68 code runs record p50 92.0
 seconds, p95 107.0 seconds, and maximum 145, with none under 60. The 27 docs
 runs record p50 36.0 seconds, p95 44.0 seconds, and maximum 44, with all 27
 under 60. The 4 meta runs record p50 90.0 seconds, p95 95.0 seconds, and
-maximum 95. The single unknown run took 90.0 seconds. The code p50 rose 28.5
-seconds between the windows. That is not a controlled comparison: the period
-contains the RSA dependency rebuild and the timing-map refresh, and queue time
-is included in the definition.
+maximum 95. The single unknown run took 90.0 seconds. The code p50 rose 15.0
+seconds between the windows (77.0 to 92.0). That is not a controlled
+comparison: the period contains the RSA dependency rebuild and a timing-map
+refresh, and queue time is included in the definition.
 
 The medians are the mean of the two middle values for an even count and the
 middle value for an odd count; p95 is the nearest-rank value. The code subsets
-are 66 and 68 runs, which is under the plan's 100-run threshold and less than
-four weeks after `ba82720`, so their percentiles are provisional; the all-PR
-windows of 100 are acceptance-bearing but are not the target metric.
+are 65 and 68 runs, which is under the plan's 100-run threshold and less than
+four weeks after the design landed, so their percentiles are provisional; the
+all-PR windows of 100 are acceptance-bearing but are not the target metric.
 
-The docs-only p50 target under 45 seconds is met in both windows: 43.0 seconds
-first and 36.0 latest. The p95 target under 120 seconds is met across all PRs
-and on the code subsets in both windows, though two latest code runs exceeded
-120 seconds (127 and 145). The code p95 result is provisional for the same
-reason as the code p50; the acceptance-bearing all-PR p95 is not the target
-metric. The code
-p50 target under 60 seconds is missed by 3.5 seconds in the first window and
-32 seconds in the latest, on a provisional sample. The remaining lever is the
-build floor described in the timing-map section below, and the larger runner
-is the spend item whose effect is still unmeasured.
+The docs-only p50 target under 45 seconds is met in both windows: 33.0 seconds
+current design and 36.0 latest. The p95 target under 120 seconds is met across
+all PRs and on the code subsets in both windows, though two latest code runs
+exceeded 120 seconds (127 and 145). The code p95 result is provisional for the
+same reason as the code p50; the acceptance-bearing all-PR p95 is not the
+target metric. The code p50 target under 60 seconds is missed by 17 seconds in
+the current-design window and 32 seconds in the latest, on a provisional
+sample. The remaining lever is the build floor described in the timing-map
+section below, and the larger runner is the spend item whose effect is still
+unmeasured.
 
 ## 2026-12-16 v0.4.344 release
 
@@ -220,9 +227,9 @@ rejected (a 22.15 second warm TUI compile, a projected 78 second p50), and
 removing the TUI test module saves about one second of crate rebuild (13.43
 to 12.44), because the TUI library, not its test module, is the bulk of the
 compile. This run took 88 seconds against the one minute target, which is a
-p50 under 60 seconds, defined in [the CI plan](ci.md). The first 100-run
-window after `ba82720`, recorded in the section above, has a code p50 of 63.5
-seconds, so the median misses too.
+p50 under 60 seconds, defined in [the CI plan](ci.md). The current-design
+100-run window, recorded in the section above, has a code p50 of 77.0 seconds,
+so the median misses too.
 Closing the gap needs a smaller build; the remaining spend option is a larger
 runner, whose effect has not been measured here.
 

@@ -619,6 +619,15 @@ mod tests {
     }
 
     #[test]
+    fn inline_code_stays_distinct_on_a_256_color_terminal() {
+        let text = degrade(Color::Rgb(229, 231, 235), ColorMode::Ansi256, &[]);
+        let code = degrade(Color::Rgb(196, 181, 253), ColorMode::Ansi256, &[]);
+        let code_bg = degrade(Color::Rgb(30, 36, 46), ColorMode::Ansi256, &[]);
+        assert_ne!(text, code, "inline code must not collapse into body text");
+        assert_ne!(code, code_bg, "inline code must not collapse into its band");
+    }
+
+    #[test]
     fn changing_the_background_clears_the_mapped_color_cache() {
         let inner = TestBackend::new(8, 1);
         let mut backend = ColorBackend::new(inner, ColorMode::TrueColor, Background::Dark, &[]);

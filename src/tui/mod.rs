@@ -3,6 +3,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{execute, terminal};
 use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::{Buffer, Cell, CellWidth};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -3294,7 +3295,13 @@ pub fn run_tui(
     // Paint the composer before the loop's first wait. The event loop blocks
     // for a poll interval before its first draw, which delayed a warm start
     // by about 250 ms; the frame is fully built by this point.
-    terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+    let mut previous_vs16_pairs = Vec::new();
+    draw_tui_frame(
+        &mut terminal,
+        &state,
+        spinner_frame,
+        &mut previous_vs16_pairs,
+    )?;
     frames_drawn += 1;
     let mut last_terminal_draw = Instant::now();
     while !state.quit {
@@ -3648,7 +3655,12 @@ pub fn run_tui(
         }
         if redraw {
             spinner_frame = (spinner_frame + 1) % SPINNER_FRAMES.len();
-            terminal.draw(|frame| draw(frame, &state, spinner_frame))?;
+            draw_tui_frame(
+                &mut terminal,
+                &state,
+                spinner_frame,
+                &mut previous_vs16_pairs,
+            )?;
             frames_drawn += 1;
             redraw = false;
             last_terminal_draw = Instant::now();
@@ -3696,6 +3708,96 @@ pub fn run_tui(
     )?;
     let _ = engine_command_sender.send(EngineCommand::Quit);
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Vs16Pair {
+    x: u16,
+    y: u16,
+    glyph: Cell,
+    trailing: Cell,
+}
+
+/// Ratatui can skip the second cell of a variation-selector emoji when only
+/// that cell changes, which leaves an overlay or a cleared overlay behind the
+/// glyph. Snapshot each visible pair and compare it with the next frame.
+fn vs16_pairs(buffer: &Buffer) -> Vec<Vs16Pair> {
+    let mut pairs = Vec::new();
+    let area = buffer.area;
+    if area.width < 2 {
+        return pairs;
+    }
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right().saturating_sub(1) {
+            let glyph = &buffer[(x, y)];
+            if glyph.cell_width() == 2 && glyph.symbol().contains('\u{fe0f}') {
+                pairs.push(Vs16Pair {
+                    x,
+                    y,
+                    glyph: glyph.clone(),
+                    trailing: buffer[(x + 1, y)].clone(),
+                });
+            }
+        }
+    }
+    pairs
+}
+
+fn vs16_pair_changed(previous: &[Vs16Pair], current: &[Vs16Pair]) -> bool {
+    current.iter().any(|pair| {
+        previous
+            .iter()
+            .find(|old| old.x == pair.x && old.y == pair.y)
+            .is_some_and(|old| old != pair)
+    })
+}
+
+/// Render into Ratatui's current buffer first. A pair change on a
+/// variation-selector emoji clears the viewport and renders once more, so the
+/// second cell is applied explicitly instead of being skipped by the diff.
+fn render_tui_frame<B, F>(
+    terminal: &mut Terminal<B>,
+    previous_pairs: &mut Vec<Vs16Pair>,
+    mut render: F,
+) -> Result<()>
+where
+    B: ratatui::backend::Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+    F: FnMut(&mut ratatui::Frame),
+{
+    terminal.autoresize()?;
+    {
+        let mut frame = terminal.get_frame();
+        render(&mut frame);
+    }
+    let current_pairs = vs16_pairs(terminal.current_buffer_mut());
+    let repair = vs16_pair_changed(previous_pairs, &current_pairs);
+    if repair {
+        let size = terminal.size()?;
+        terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+        {
+            let mut frame = terminal.get_frame();
+            render(&mut frame);
+        }
+    }
+    *previous_pairs = if repair {
+        vs16_pairs(terminal.current_buffer_mut())
+    } else {
+        current_pairs
+    };
+    terminal.apply_buffer()?;
+    Ok(())
+}
+
+fn draw_tui_frame<W: std::io::Write>(
+    terminal: &mut Terminal<capability::ColorBackend<CrosstermBackend<W>>>,
+    state: &TuiState,
+    spinner_frame: usize,
+    previous_pairs: &mut Vec<Vs16Pair>,
+) -> Result<()> {
+    render_tui_frame(terminal, previous_pairs, |frame| {
+        draw(frame, state, spinner_frame)
+    })
 }
 
 fn suspend_tui<W: std::io::Write>(
@@ -69096,6 +69198,167 @@ exit 1
             state.focus_repaint,
             "a focus loss does not cancel the pending repaint"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedWriter {
+        fn snapshot(&self) -> Vec<u8> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct TerminalBackend {
+        inner: CrosstermBackend<SharedWriter>,
+        width: u16,
+        height: u16,
+    }
+
+    impl TerminalBackend {
+        fn new(width: u16, height: u16) -> (Self, SharedWriter) {
+            let writer = SharedWriter::default();
+            (
+                Self {
+                    inner: CrosstermBackend::new(writer.clone()),
+                    width,
+                    height,
+                },
+                writer,
+            )
+        }
+    }
+
+    impl ratatui::backend::Backend for TerminalBackend {
+        type Error = std::io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> std::io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content)
+        }
+
+        fn hide_cursor(&mut self) -> std::io::Result<()> {
+            self.inner.hide_cursor()
+        }
+
+        fn show_cursor(&mut self) -> std::io::Result<()> {
+            self.inner.show_cursor()
+        }
+
+        fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+            Ok(ratatui::layout::Position::new(0, 0))
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> std::io::Result<()> {
+            self.inner.set_cursor_position(position)
+        }
+
+        fn clear(&mut self) -> std::io::Result<()> {
+            self.inner.clear()
+        }
+
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> std::io::Result<()> {
+            self.inner.clear_region(clear_type)
+        }
+
+        fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+            Ok(ratatui::layout::Size::new(self.width, self.height))
+        }
+
+        fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+            Ok(ratatui::backend::WindowSize {
+                columns_rows: ratatui::layout::Size::new(self.width, self.height),
+                pixels: ratatui::layout::Size::new(640, 480),
+            })
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            ratatui::backend::Backend::flush(&mut self.inner)
+        }
+    }
+
+    fn terminal_screen(writer: &SharedWriter, width: u16, height: u16) -> String {
+        let mut parser = vt100::Parser::new(
+            std::num::NonZeroU16::new(height).unwrap(),
+            std::num::NonZeroU16::new(width).unwrap(),
+            0,
+        );
+        parser.process(&writer.snapshot());
+        parser.screen().contents()
+    }
+
+    #[test]
+    fn a_vs16_pair_change_detects_an_overlay_on_the_trailing_cell() {
+        let mut first = Buffer::empty(Rect::new(0, 0, 16, 1));
+        first.set_string(0, 0, "☕️☁️ Task…", Style::default());
+        let mut second = first.clone();
+        second[(3, 0)].set_symbol("│");
+        let third = second.clone();
+        assert!(vs16_pair_changed(&vs16_pairs(&first), &vs16_pairs(&second)));
+        assert!(!vs16_pair_changed(
+            &vs16_pairs(&second),
+            &vs16_pairs(&third)
+        ));
+    }
+
+    #[test]
+    fn a_vs16_pair_overlay_move_finishes_at_its_new_column() {
+        let (backend, writer) = TerminalBackend::new(16, 1);
+        let mut terminal = Terminal::new(capability::ColorBackend::new(
+            backend,
+            capability::ColorMode::TrueColor,
+            &[],
+        ))
+        .unwrap();
+        let mut previous = Vec::new();
+        for (title, divider) in [("Research", 11), ("☕️☁️ Task…", 1), ("☕️☁️ Task…", 3)]
+        {
+            render_tui_frame(&mut terminal, &mut previous, |frame| {
+                let buffer = frame.buffer_mut();
+                buffer.set_string(0, 0, title, Style::default());
+                buffer[(divider, 0)].set_symbol("│");
+            })
+            .unwrap();
+        }
+        assert_eq!(terminal_screen(&writer, 16, 1), "☕️☁️│Task…");
+    }
+
+    #[test]
+    fn a_vs16_pair_change_forces_one_extra_render_pass() {
+        use std::cell::Cell as Counter;
+        use std::rc::Rc;
+
+        let mut terminal = Terminal::new(TestBackend::new(16, 1)).unwrap();
+        let calls = Rc::new(Counter::new(0usize));
+        let mut previous = Vec::new();
+        for divider in [11, 3, 3] {
+            let calls = calls.clone();
+            render_tui_frame(&mut terminal, &mut previous, |frame| {
+                calls.set(calls.get() + 1);
+                let buffer = frame.buffer_mut();
+                buffer.set_string(0, 0, "☕️☁️ Task…", Style::default());
+                buffer[(divider, 0)].set_symbol("│");
+            })
+            .unwrap();
+        }
+        assert_eq!(calls.get(), 4, "one extra pass after the pair change");
+        assert_eq!(terminal.backend().buffer()[(3, 0)].symbol(), "│");
     }
 
     #[test]

@@ -4,160 +4,244 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## Conventions used in the release records
+
+Release sections below this point use these terms.
+
+- The tap is the commit in `billy-enrizky/homebrew-baton` whose formula names
+  the tag. `scripts/release_verify.py --tap <checkout path>` reads
+  `Formula/baton.rb` from that local checkout and checks the tag and digests
+  in it.
+- An archive digest is written as the first eight characters of its SHA-256.
+  The full digests are checked against the release `SHA256SUMS`.
+- The release gate is
+  `scripts/release_verify.py --tag <tag> --tap /opt/homebrew/Library/Taps/billy-enrizky/homebrew-baton --binary "$(command -v baton)"`.
+  With only `--tag` it runs 8 checks, `--binary` adds 1, and `--tap` adds 3.
+- Provenance true means the probe summary's `provenance_match`, which compares
+  the commit embedded in the binary with the repository commit at run time.
+- A repository commit is written as its first eight characters. The release
+  records quote the version line with that abbreviation, and the binary's
+  `--version` prints the full hash. Tap commits are quoted as git prints
+  them, which is seven characters here.
+- The slash sweep,
+  `.agents/skills/verify-baton/scripts/slash_sweep.py --fresh`, types each of
+  the 69 commands in its own list against a fresh store. The registry has 77
+  commands, and the unit test `help_shows_common_paths_before_the_full_list`
+  proves every registered command reaches the help text. The sweep fails on a
+  `missing` entry (a required screen value that never appeared, including a
+  command that never answered) or a `forbidden` entry (a screen value it must
+  never show, such as two picker cursors). "None forbidden" is not a command
+  deny-list. Evidence lands in a `slash-sweep-<epoch>-<pid>` directory.
+
 ## 2026-12-16 v0.4.344 release
 
 v0.4.344 is released at `9e89903a`, tag `v0.4.344`, release run
 [49789529214](https://github.com/billy-enrizky/baton/actions/runs/49789529214),
-every target green. The tap is `1718785`; curl and brew both report
+every target green. The tap commit is `1718785`; curl and brew both report
 `baton 0.4.344 (9e89903a)` with binary SHA-256
-`d10ebdc7d9093503132257ee3d668ec1178a74faf793a585d58d9d1c89341f14`. Archive
-SHA-256: `be78627d` (arm mac), `3daf98ca` (intel mac), `e72e41ce` (arm
-linux), `45aa50ae` (intel linux), `dbf8d85c` (Windows).
+`d10ebdc7d9093503132257ee3d668ec1178a74faf793a585d58d9d1c89341f14`, and
+`brew test` passed. Archive digest prefixes: `be78627d` (arm mac), `3daf98ca`
+(intel mac), `e72e41ce` (arm linux), `45aa50ae` (intel linux), `dbf8d85c`
+(Windows).
 
 It carries the `/usage` scope fix, the state-aware completion guard, and the
-mechanical clippy cleanup. Verification on the installed binary:
-`scripts/release_verify.py --tag v0.4.344` passes all 12 checks,
-`usage_scope_completion_probe.py` passes with provenance true and requires
-`/usage all day`, and the fresh slash sweep passes 69 of 69 commands at
-`slash-sweep-1797422355-68151` with none missing and none forbidden.
-Performance on a release build of the same code: startup p50 18.85 ms and
-p95 31.48 ms against a 250 and 500 ms budget, typing p50 10.5 ms and p95
-11.3 ms against 50 ms, and RSS 7.3 MB idle against a 200 MB budget.
+mechanical clippy cleanup. Verification on the installed binary: the release
+gate passes all 12 checks, `usage_scope_completion_probe.py` passes with
+provenance true and requires the offered row and the completed composer line
+to read `/usage all day`, and the fresh slash sweep passes 69 of 69 commands
+at `slash-sweep-1797422355-68151` with none missing and none forbidden.
+
+Performance on a release build of `9e89903a` on this host (Darwin arm64,
+15 samples for startup, 3 runs of 80 samples for typing, one RSS run):
+`startup_frame_probe.py` p50 18.85 ms and p95 31.48 ms against a 250 and
+500 ms budget, `typing_probe.py` p50 10.5 ms and p95 11.3 ms against 50 ms,
+and `rss_probe.py` 7.3 MB idle against a 200 MB budget. These are macOS
+numbers and are not comparable to the Linux baselines in the Performance
+workflow.
 
 ## 2026-12-16 the clippy ceiling is the Linux count
 
 The cleanup pass set the clippy ceiling to 28, which is what macOS reports
 for the same tree, toolchain, and command. The Linux runner counts 31 for the
-same code because a few diagnostics sit behind `cfg` gates, so the `Check`
-gate failed on `main` with `clippy debt grew: 31 > 28`, and `main` was red
-for one commit.
+same code because a few diagnostics sit behind `cfg` gates.
+
+The structural gap is worth naming: on a pull request every job stages the
+trusted tools and the baseline from the base commit into its own copy, so the
+`check` job read the old ceiling of 59 (`clippy debt`, the count of distinct
+clippy diagnostics, `31 <= 59`) and the lowered 28 was first enforced on the
+push to `main`. That push, `f99904f3`,
+failed with `clippy debt grew: 31 > 28`. The next commit, `6d1152f6`, raised
+the ceiling to 31 and failed the `Selection guard` against its parent by
+construction, and `9e89903a` was the first green `main` run, so `main` was
+red for two commits. The ceiling is the number in `ci/clippy-baseline.txt`,
+and the `Selection guard` fails when the head number is larger than the base
+number. A pull request therefore cannot raise it, so this same failure mode
+returns the next time a lowering is measured on the wrong platform.
 
 The ceiling is now 31, the number the platform that enforces the gate
-reports. Two consequences are worth recording. A baseline can only fall in a
-pull request, so raising one needs the owner override the CI documentation
-describes, with the local results quoted in the pull request. And the commit
-that raises a baseline fails the ratchet guard against its own parent, so its
-push run is red by construction and the next commit is the one that proves
-the raise landed.
+reports. Raising it needed the owner-only merge override that
+[the CI plan](ci.md) describes for a change to the CI tooling, with the local
+results quoted in the pull request.
 
 ## 2026-12-16 v0.4.343 release
 
 v0.4.343 is released at `b981e95e`, tag `v0.4.343`, release run
 [49773022863](https://github.com/billy-enrizky/baton/actions/runs/49773022863),
-every target green. The tap is `c8c3133`; curl and brew both report
+every target green. The tap commit is `c8c3133`; curl and brew both report
 `baton 0.4.343 (b981e95e)` with binary SHA-256
 `b81a260d0c7c0a12cbeb656fee0c08c59a2920406ddc13b379f4f0e0d1eecb05`, and
-`brew test` passed. Archive SHA-256: `62b06922` (arm mac), `f488b718`
+`brew test` passed. Archive digest prefixes: `62b06922` (arm mac), `f488b718`
 (intel mac), `25c56531` (arm linux), `853adba7` (intel linux), `80240c55`
 (Windows).
 
-It carries the `/pin` usage line and its registry guard, the follow-up
-fixture repair, and the RSA test-profile optimization. Verification on the
-installed binary: `scripts/release_verify.py --tag v0.4.343` passes all 12
-checks, `pin_usage_hint_probe.py` passes with provenance true and renders
-`/pin [<id>] | pin move <id> up or down`, and the fresh slash sweep passes
-69 of 69 commands at `slash-sweep-1797416825-12796` with no command missing
-and none forbidden.
+It carries the `/pin` usage line and its registry guard, the follow-up fixture
+repair, and the RSA test-profile optimization. Verification on the installed
+binary: the release gate passes all 12 checks, `pin_usage_hint_probe.py`
+passes with provenance true and requires the screen to contain `pin [<id>]`
+and the `move` choice, and the fresh slash sweep passes 69 of 69 commands at
+`slash-sweep-1797416825-12796`.
 
 ## 2026-12-16 where the test step goes, and a serial timing map
 
 The Test step already marks its hidden phases. On run 49752280864 the 62
 second test step of `lib-2` was 40.4 seconds inside `cargo test --lib --
 --list`, which is where the test binary is built, then 0.7 seconds planning
-the shard and 20.6 seconds running the tests. Every library shard pays that
-build, so the build is the floor of a pull request.
+the shard and 20.6 seconds running the tests. Every library shard compiles
+the test binary in its own step, so the build is the floor of a pull request.
 
-The committed map covered 2314 of 2614 tests and summed to 138.9 seconds.
-Recording the same suite under nextest at its default concurrency summed to
-2204 seconds locally against 127 seconds of wall time, so a concurrent
-recording measures contention rather than work. The recorder now runs one
-test at a time and refuses a map whose rows exceed 1.25 times the wall it
-measured. Dispatch run 49763482585 recorded 2615 tests summing to 168.1
-seconds against 168.4 seconds of wall time.
+The committed map is `ci/test-timings-lib.tsv`, read by `ci/shard-tests.py`,
+and the recorder is `ci/record-nextest-timings.sh`. The map has three recorded
+states in this section, and they are not comparable to each other. The old
+committed map was recorded under nextest's default concurrency, had 2315 rows
+(all of which appear in the current library list of 2615 tests), and summed to
+138.9 seconds. A local run of the same suite at default concurrency on this
+macOS host (18 cores) on 2026-12-16 summed to 2204 seconds against 127 seconds
+of wall time, so a concurrent recording on a busy machine measures contention
+rather than work. The recorder now runs one test at a time and refuses, at
+1.25 times the wall, a map whose rows look concurrent. Dispatch run
+49763482585, the first serial recording on the CI runner, covered 2615 tests
+and summed to 168.1 seconds against 168.4 seconds of wall time. Dispatch run
+49767382784, the refresh described below, is the third recorded state. The old
+map predates both dispatches, on another machine and another code state, which
+is why it was replaced rather than adjusted.
 
-The heaviest entries were real, not a measurement defect: seven MCP OAuth
-tests took 3 to 15 seconds each because every fixture generates a 2048-bit
-RSA key in unoptimized number-theory code. Optimizing only `rsa` and
-`num-bigint-dig` in the test profile cut one test from 8.97 to 0.42 seconds
-and the module from 48 seconds to 0.29 seconds of reported test time. Run
-49765662779 measured the effect on the same map and a cold cache: the run
-phase fell from 8.4 to 20.6 seconds to 6.7 to 9.7 seconds, and the spread
-across shards fell from 12.2 to 3.0 seconds. The build phase stayed in its
-band at 30.8 to 43.3 seconds, so the optimized dependencies did not move the
-compile floor.
+The heaviest entries were real, not a measurement defect: eight of the nine
+MCP OAuth tests took 3 seconds or more in the old map, up to 13.8, because
+every signing fixture generates a 2048-bit RSA key in unoptimized
+number-theory code. Optimizing only `rsa` and `num-bigint-dig` in the test
+profile cut the module's nine tests from 64.0 seconds to 2.6 seconds of summed
+recorded time in the new map, and its slowest row from 13.8 to 0.53. A single
+isolated run of `a_token_from_an_unknown_issuer_is_refused` fell from 8.97 to
+0.42 seconds; that pair comes from the pull request that made the change, and
+an isolated run differs from its map row. Run 49765662779 measured the effect
+with the old map and a cold cache: the slowest shard's run phase fell from 20.6
+seconds to 9.7, and the spread across shards from 12.2 seconds (8.4 to 20.6)
+to 3.0 seconds (6.7 to 9.7). The build phase, the `timing list` mark, stayed
+in the same band, 30.4 to 40.4 seconds before and 30.8 to 43.3 after, so the
+optimized dependencies did not move the compile floor.
 
 Dispatch run 49767382784 re-recorded the map after that change: 2615 tests
 summing to 75.3 seconds against 75.5 seconds of wall time, with a heaviest
 test of 3.1 seconds. The refreshed map plans 18.8 seconds of work per
-library shard instead of 34.8. Run 49768455374 with the refreshed map shows
-where a pull request now stands: the build phase ran 31.2 to 41.0 seconds,
-the run phase 6.8 to 9.1 seconds, the slowest job finished at 70 seconds,
-and `Verify` completed 87 seconds after the run was created.
+library shard, against 34.7 from the old map's 138.9 seconds across four
+shards. Run 49768455374 with the refreshed map shows where a pull request now
+stands: the build phase ran 31.2 to 41.0 seconds,
+the run phase 6.8 to 9.1 seconds, the slowest test step was 50.5 seconds, the
+slowest test job ran 70 seconds. `Verify` completed 88 seconds after the run
+was created, because it starts only after every job finishes and waits for a
+runner.
 
-The remaining floor is the build plus the fixed setup, which ran 14 to 30
-seconds across the shards. Going under one minute from here needs a smaller
-build, which means the recorded crate split, or a larger runner, which is the
-recorded spend item. The one minute median target is not met.
+The remaining floor is the build plus the fixed setup, and it is not
+reachable by rebalancing. On run 49768455374 the run phases were 6.798,
+8.897, 8.525, and 9.146 seconds: a perfect split would save 0.8 seconds on
+the slowest shard. The recorded core-only crate split was measured and
+rejected (a 22.15 second warm TUI compile, a projected 78 second p50), and
+removing the TUI test module saves about one second of crate rebuild (13.43
+to 12.44), because the TUI library, not its test module, is the bulk of the
+compile. This run took 88 seconds against the one minute target, which is a
+p50 under 60 seconds, defined in [the CI plan](ci.md). The post-`ba82720`
+window recorded on 2026-11-24 has 21 runs at p50 63.0 seconds, and the plan
+treats a sample under 100 runs as provisional, so the median misses too.
+Closing the gap needs a smaller build; the remaining spend option is a larger
+runner, whose effect has not been measured here.
 
 ## 2026-12-16 the follow-up fixture no longer races the quiet window
 
 `a_silent_worker_gets_one_follow_up_and_recovers` failed once in a full
-library run with `worker produced no activity twice`. The fixture chose
-between its two invocations with a marker file written by the first one, and
-the quiet window starts when the process is spawned, so a machine slow enough
-to spend the window starting processes killed the first invocation before it
-reached the marker. The fixture now reads the follow-up prompt instead, which
-only the second invocation carries, and this test uses a three second window.
-With the old fixture and a two second delay before the marker write the test
-fails with the reported message; with the new fixture and the same delay it
-passes. The fixed test passed 12 times under eight busy cores.
+library run with `worker produced no activity twice`. The quiet window is the
+`quiet_after` limit of `run_command_cancellable_streaming`: the loop kills the
+child's process group when no output line has arrived within that limit, and
+the timer restarts on every line. The product default is 180 seconds; this
+test sets its own window, one second before this change and three seconds
+after. The fixture chose between its two invocations with a marker file
+written by the first one, so on a machine slow enough to
+spend the one second window starting the process, the first invocation was
+killed before it reached the marker and the second took the sleep branch too.
+The fixture now reads the follow-up prompt instead, which only the second
+invocation carries, and this test uses a three second window. The failure
+was reproduced with the old fixture at its one second window and a two
+second delay before the marker write. The prompt-based fixture also passes
+at that same one second window, so the prompt branch, not the wider window,
+removes the race; the three second window is headroom. The fixed test passed
+12 times under eight busy cores.
 
 ## 2026-12-16 v0.4.342 release
 
 v0.4.342 is released at `a1da74d3`, tag `v0.4.342`, release run
 [49752613459](https://github.com/billy-enrizky/baton/actions/runs/49752613459),
-every target green in 8 minutes 50 seconds. The tap is `10064cf`; curl and
+every target green in 8 minutes 50 seconds. The tap commit is `10064cf`; curl and
 brew both report `baton 0.4.342 (a1da74d3)` with binary SHA-256
 `e0ebd6174ffb4725d1042ffa7496e1a2d0731e6c11f886621baf45ce052402a7`, and
-`brew test` passed. Archive SHA-256: `7c8fbb05` (arm mac), `bd160df9`
+`brew test` passed. Archive digest prefixes: `7c8fbb05` (arm mac), `bd160df9`
 (intel mac), `c7e29dac` (arm linux), `dc1e42b6` (intel linux), `d36a6126`
 (Windows).
 
-It carries the shared failure-detail helper and the Claude `is_error` last
-line. `scripts/release_verify.py --tag v0.4.342` passes all 12 checks on the
-installed binary. The installed binary answered a live turn on
-`codex/deepseek-ai/DeepSeek-V4.1-Flash-1017`: the failed command row
-reported `detail: /bin/zsh -lc "sh -c 'echo boom >&2; exit 3'" | boom` with
+It carries the shared failure-detail helper, which appends a failed tool's
+last output line to its row, and the Claude `is_error` path that uses it. The
+release gate passes all 12 checks on the installed binary. That binary
+answered a live turn through the Codex adapter on
+`codex/deepseek-ai/DeepSeek-V4.1-Flash-1017` using the API credential in
+the environment: the failed command row reported
+`detail: /bin/zsh -lc "sh -c 'echo boom >&2; exit 3'" | boom` with
 `exit_code: 3`.
 
 ## 2026-12-16 v0.4.341 release
 
 v0.4.341 is released at `0fb19056`, tag `v0.4.341`, release run
 [49750432039](https://github.com/billy-enrizky/baton/actions/runs/49750432039),
-every target green. The tap is `0ab73ad`; curl and brew both report
+every target green. The tap commit is `0ab73ad`; curl and brew both report
 `baton 0.4.341 (0fb19056)` with binary SHA-256
 `d5c2acbad94cfadb203f3744d696b9f7b1f4965c595d3d7cfc324041c3e11c3d`, and
-`brew test` passed. Archive SHA-256: `74632183` (arm mac), `2e7f691a`
+`brew test` passed. Archive digest prefixes: `74632183` (arm mac), `2e7f691a`
 (intel mac), `b48086ed` (arm linux), `b4bce08b` (intel linux), `3baf6221`
 (Windows). It carries a failed command row naming its last output line for
-the Codex adapter, and `scripts/release_verify.py --tag v0.4.341` passes all
-12 checks.
+the Codex adapter, and the release gate passes all 12 checks.
 
-## 2026-12-16 measured CI critical path
+## 2026-12-16 measured CI critical path before the RSA optimization
 
-Two pull-request runs on this code measured where the time goes. Pull request
-1782 took 88 seconds from the first job start to `Verify`; the release pull
-request 1783 took 99 seconds. Every shard pays 14 to 21 seconds of fixed cost
-before the test step: checkout, the Rust toolchain cache, and the Cargo cache
-restore, which itself ranged from 4 to 9 seconds across shards.
+Pull request feedback is timed from the run's `created_at` to the moment
+`Verify` completes, which is the definition [the CI plan](ci.md) uses. Two
+runs measured it before the test-profile optimization: pull request 1782
+(head `1bc29582` on base `0fb19056`) took 89 seconds and the release pull
+request 1783 (head `a26de99b`) took 100 seconds. (Timing from the first job
+start gives 88 and 99 seconds; the difference is scheduling.) The numbers in
+this section are historical; the timing-map section above is the current
+measurement. Each shard pays a fixed cost outside the test step, which
+includes checkout, the Rust toolchain cache, the Cargo cache restore, and
+teardown: across the twelve test jobs of the two runs it ran 13 to 33
+seconds, and the Cargo cache restore alone ranged from 4 to 9 seconds in run
+49752280864.
 
-The test steps are the critical path and they are uneven: `lib-2` 62 s,
-`lib-3` 47 s, `lib-4` 44 s, `lib-1` 39 s, `integration-1` 36 s,
-`integration-2` 23 s. The four lib shards carry 192 seconds of test work
-between them, so a balanced split would finish each near 48 seconds and put
-the shard total near 62 seconds instead of 83. The one-minute median target
-is therefore not blocked by the runner alone; shard balance is the first
-lever, and the recorded-time fill is not yet converged.
+The test steps of run 49752280864 are the critical path and they are
+uneven: `lib-2` 62 s, `lib-3` 47 s, `lib-4` 44 s, `lib-1` 39 s,
+`integration-1` 36 s, `integration-2` 23 s. Those step times are not test
+work: each contains the build. Before the optimization, the run phases of the
+four library shards were 8.4, 20.6, 15.4, and 12.4 seconds, which sum to 56.8,
+so a perfect split would have put about 14.2 seconds on each shard and saved
+roughly six seconds on the slowest one. The one minute target is therefore
+not blocked by the shard balance; it is blocked by the build, which the
+timing-map section above measures (40.4 seconds of the `lib-2` step) and which
+the rejected core-only split did not shrink enough.
 
 ## 2026-12-16 v0.4.340 release
 

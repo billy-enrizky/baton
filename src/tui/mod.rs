@@ -2067,6 +2067,9 @@ struct SettingsCategory {
     current: usize,
     action: SettingsAction,
     locked: Option<String>,
+    /// Shown after the value, such as the background the terminal reported
+    /// for the theme row.
+    hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -23630,6 +23633,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
                 .unwrap_or(0),
             action: SettingsAction::DefaultMode,
             locked: locked_setting_label(state, SettingsAction::DefaultMode),
+            hint: None,
         },
         SettingsCategory {
             label: "notifications bell".to_string(),
@@ -23637,6 +23641,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             current: usize::from(bell),
             action: SettingsAction::Bell,
             locked: locked_setting_label(state, SettingsAction::Bell),
+            hint: None,
         },
         SettingsCategory {
             label: "schedule missed run".to_string(),
@@ -23649,6 +23654,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             current: usize::from(missed_run == crate::config::MissedRunPolicy::Skip),
             action: SettingsAction::ScheduleMissedRun,
             locked: locked_setting_label(state, SettingsAction::ScheduleMissedRun),
+            hint: None,
         },
         SettingsCategory {
             label: "theme".to_string(),
@@ -23660,6 +23666,10 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
             },
             action: SettingsAction::Theme,
             locked: locked_setting_label(state, SettingsAction::Theme),
+            hint: Some(format!(
+                "terminal background: {}",
+                background_theme_label(state.detected_background)
+            )),
         },
     ];
     categories.extend(
@@ -23671,6 +23681,7 @@ fn settings_categories(state: &TuiState) -> Vec<SettingsCategory> {
                 current: 0,
                 action: SettingsAction::ReadOnly,
                 locked: None,
+                hint: None,
             }),
     );
     categories
@@ -30427,6 +30438,10 @@ fn draw_settings_picker(
                 .map(|value| value.as_str())
                 .unwrap_or("?");
             let mut suffix = String::new();
+            if let Some(hint) = category.hint.as_deref() {
+                suffix.push_str(" | ");
+                suffix.push_str(hint);
+            }
             if index == category_index && shown_index != category.current {
                 if let Some(current) = category.values.get(category.current) {
                     suffix.push_str(&format!(" | current {current}"));
@@ -45711,7 +45726,10 @@ mod tests {
         assert!(text.contains("default session mode: single"), "{text}");
         assert!(text.contains("notifications bell: on"), "{text}");
         assert!(text.contains("schedule missed run: coalesce"), "{text}");
-        assert!(text.contains("theme: auto"), "{text}");
+        assert!(
+            text.contains("theme: auto | terminal background: dark"),
+            "{text}"
+        );
         assert!(text.contains("options: orchestrate | [single]"), "{text}");
         assert!(text.contains("permission mode | read-only"), "{text}");
         assert!(
@@ -63813,6 +63831,7 @@ exit 1
                     current: 0,
                     action: SettingsAction::DefaultMode,
                     locked: None,
+                    hint: None,
                 },
                 SettingsCategory {
                     label: "harness".into(),
@@ -63820,6 +63839,7 @@ exit 1
                     current: 0,
                     action: SettingsAction::ReadOnly,
                     locked: None,
+                    hint: None,
                 },
             ],
             category_index: 1,

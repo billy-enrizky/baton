@@ -4,6 +4,17 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.340 release
+
+v0.4.340 is released at `7ea09613`, tag `v0.4.340`, release run
+[49744317592](https://github.com/billy-enrizky/baton/actions/runs/49744317592),
+every target green. The tap is `5f21493`; curl and brew both report
+`baton 0.4.340 (7ea09613)` with binary SHA-256
+`ce9856b044863f9d2f78aa4871d73da7441cd642c7b9fb82d9104cfff11f357a`, and
+`brew test` passed. It carries the detected-background hint in the settings
+theme row and the `/theme` command. The installed fresh slash sweep passes
+at `slash-sweep-1797406719-83430`, including both theme forms.
+
 ## 2026-12-16 v0.4.339 release
 
 v0.4.339 is released at `8c46e773`, tag `v0.4.339`, release run

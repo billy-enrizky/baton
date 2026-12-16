@@ -370,6 +370,87 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
     Some(format!("{label} +{additions} -{deletions}"))
 }
 
+/// A one-line tail for a shell tool result. The live stream is unavailable on
+/// OpenCode 1.x, but a completed tool part carries its full output.
+fn shell_output_summary(tool: &str, data: &Value) -> Option<String> {
+    let lower = tool.to_ascii_lowercase();
+    if !(lower.contains("bash") || lower.contains("shell")) {
+        return None;
+    }
+    let output = data.pointer("/metadata/output")?.as_str()?;
+    let lines = output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    let last = output
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim()
+        .replace('\r', " ");
+    if last.is_empty() {
+        return None;
+    }
+    let clipped: String = last.chars().take(60).collect();
+    Some(if lines > 1 {
+        format!("{lines} lines | {clipped}")
+    } else {
+        clipped
+    })
+}
+
+/// Find a completed tool part's output by call id. The wrapper shape differs
+/// between the 1.x and 2.x message endpoints, so walk the payload instead of
+/// naming a path.
+fn find_tool_output(value: &Value, call_id: &str) -> Option<String> {
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            Value::Object(map) => {
+                if map.get("callID").and_then(Value::as_str) == Some(call_id) {
+                    if let Some(output) = map
+                        .get("state")
+                        .and_then(|state| state.get("output"))
+                        .and_then(Value::as_str)
+                    {
+                        return Some(output.to_string());
+                    }
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    None
+}
+
+async fn fetch_tool_output(
+    runtime: &OpenCodeRuntime,
+    session_id: &str,
+    call_id: &str,
+    v2: bool,
+) -> Option<String> {
+    let path = if v2 {
+        format!("/api/session/{session_id}/message")
+    } else {
+        format!("/session/{session_id}/message")
+    };
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        runtime
+            .http
+            .get(format!("{}{}", runtime.base_url, path))
+            .header("Authorization", &runtime.auth_header)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let body: Value = response.json().await.ok()?;
+    find_tool_output(&body, call_id)
+}
+
 fn summarize_tool_input(input: &Value) -> Option<String> {
     let input = input.get("input").unwrap_or(input);
     for key in [
@@ -598,6 +679,9 @@ struct ChildSession {
 #[derive(Default)]
 struct TurnSessions {
     tool_names: std::collections::HashMap<String, String>,
+    /// The summarized input shown when a tool started, kept so a completion
+    /// without its own detail does not replace a useful row with a bare name.
+    tool_details: std::collections::HashMap<String, String>,
     children: std::collections::HashMap<String, ChildSession>,
 }
 
@@ -736,10 +820,16 @@ fn handle_event(
                 sessions
                     .tool_names
                     .insert(call_id.to_string(), tool.clone());
+                let detail = summarize_tool_input(data);
+                if let Some(detail) = detail.as_ref() {
+                    sessions
+                        .tool_details
+                        .insert(call_id.to_string(), detail.clone());
+                }
                 let _ = emit.send(TurnEvent::ToolStarted {
                     id: Some(call_id.to_string()),
                     tool,
-                    detail: summarize_tool_input(data),
+                    detail,
                 });
             }
             false
@@ -762,11 +852,19 @@ fn handle_event(
                 .and_then(|call_id| sessions.tool_names.get(call_id))
                 .cloned()
                 .unwrap_or(fallback);
-            let id = data
-                .get("callID")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let detail = edit_summary(&name, data);
+            let call_id = data.get("callID").and_then(Value::as_str);
+            let id = call_id.map(str::to_string);
+            let started_detail = call_id
+                .and_then(|call_id| sessions.tool_details.get(call_id))
+                .cloned();
+            let detail = edit_summary(&name, data)
+                .or_else(|| {
+                    shell_output_summary(&name, data).map(|output| match &started_detail {
+                        Some(command) => format!("{command} | {output}"),
+                        None => format!("| {output}"),
+                    })
+                })
+                .or(started_detail);
             let _ = emit.send(TurnEvent::ToolCompleted {
                 id,
                 tool: name,
@@ -1290,7 +1388,8 @@ impl BatonAdapter for OpenCodeAdapter {
         let mut usage: Option<TurnUsage> = None;
         let pending_approvals: Vec<tokio::sync::oneshot::Receiver<ApprovalDecision>> = Vec::new();
         let result: Result<()> = loop {
-            let (event_type, data) = match wait_for_event(&mut receiver, event_idle_timeout()).await
+            let (event_type, mut data) = match wait_for_event(&mut receiver, event_idle_timeout())
+                .await
             {
                 EventWait::Event(event) => event,
                 EventWait::Closed => break Err(anyhow::anyhow!("opencode event stream closed")),
@@ -1417,6 +1516,48 @@ impl BatonAdapter for OpenCodeAdapter {
                         });
                     }
                     continue;
+                }
+            }
+            if matches!(
+                event_type.as_str(),
+                "session.tool.success" | "session.next.tool.success"
+            ) {
+                if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
+                    let tool = data
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .and_then(|name| {
+                            let lower = name.to_ascii_lowercase();
+                            (lower.contains("bash") || lower.contains("shell")).then_some(())
+                        })
+                        .is_some()
+                        || data
+                            .get("callID")
+                            .and_then(Value::as_str)
+                            .and_then(|id| sessions.tool_names.get(id))
+                            .is_some_and(|name| {
+                                let lower = name.to_ascii_lowercase();
+                                lower.contains("bash") || lower.contains("shell")
+                            });
+                    let has_output = data.pointer("/metadata/output").is_some();
+                    if tool && !has_output {
+                        if let Some(output) = fetch_tool_output(
+                            &runtime,
+                            &session_id,
+                            call_id,
+                            event_type.starts_with("session.next."),
+                        )
+                        .await
+                        {
+                            if let Some(object) = data.as_object_mut() {
+                                let metadata =
+                                    object.entry("metadata").or_insert_with(|| json!({}));
+                                if let Some(metadata) = metadata.as_object_mut() {
+                                    metadata.insert("output".into(), json!(output));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             let mut finished = handle_event(
@@ -1802,6 +1943,119 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("\"two\""));
     }
+    #[test]
+    fn shell_output_summary_reads_the_last_line_and_counts_lines() {
+        let data = json!({"metadata": {"output": "building\nwarning: x\nDONE\n"}});
+        assert_eq!(
+            shell_output_summary("bash", &data).as_deref(),
+            Some("3 lines | DONE")
+        );
+        let single = json!({"metadata": {"output": "only line"}});
+        assert_eq!(
+            shell_output_summary("shell", &single).as_deref(),
+            Some("only line")
+        );
+        assert_eq!(shell_output_summary("edit", &single), None);
+        assert_eq!(shell_output_summary("bash", &json!({})), None);
+    }
+
+    #[test]
+    fn find_tool_output_walks_both_message_wrapper_shapes() {
+        let one = json!([{"info": {"id": "msg"}, "parts": [
+            {"type": "tool", "callID": "call_1", "state": {"status": "completed", "output": "one"}}
+        ]}]);
+        assert_eq!(find_tool_output(&one, "call_1").as_deref(), Some("one"));
+        let two = json!({"data": [{"callID": "call_2", "state": {"output": "two"}}]});
+        assert_eq!(find_tool_output(&two, "call_2").as_deref(), Some("two"));
+        assert_eq!(find_tool_output(&two, "missing"), None);
+    }
+
+    #[test]
+    fn completion_keeps_the_started_detail_and_appends_a_shell_tail() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sessions = TurnSessions::default();
+        let mut final_text = String::new();
+        let mut usage = None;
+        let called = json!({
+            "sessionID": "ses",
+            "callID": "call_1",
+            "tool": "bash",
+            "input": {"command": "echo hi"}
+        });
+        handle_event(
+            "session.next.tool.called",
+            &called,
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let success = json!({
+            "sessionID": "ses",
+            "callID": "call_1",
+            "name": "bash",
+            "metadata": {"output": "line one\nSHELL_TAIL\n"}
+        });
+        handle_event(
+            "session.next.tool.success",
+            &success,
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let details: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::ToolCompleted { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(details, vec![Some("echo hi | 2 lines | SHELL_TAIL".into())]);
+    }
+
+    #[test]
+    fn a_read_completion_keeps_the_started_path() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut sessions = TurnSessions::default();
+        let mut final_text = String::new();
+        let mut usage = None;
+        let called = json!({
+            "sessionID": "ses",
+            "callID": "call_1",
+            "tool": "read",
+            "input": {"filePath": "src/a.rs"}
+        });
+        handle_event(
+            "session.next.tool.called",
+            &called,
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        handle_event(
+            "session.next.tool.success",
+            &json!({"sessionID": "ses", "callID": "call_1", "name": "read"}),
+            &sender,
+            "ses",
+            &mut final_text,
+            &mut usage,
+            &mut sessions,
+        );
+        let details: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                TurnEvent::ToolCompleted { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(details, vec![Some("src/a.rs".into())]);
+    }
+
     #[test]
     fn edit_summary_reads_file_patches_and_line_counts() {
         let data = json!({"metadata": {"files": [

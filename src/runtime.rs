@@ -878,9 +878,14 @@ pub fn build_adapters(
     let claude_recorder = process_recorder.clone();
     let grok_recorder = process_recorder.clone();
     let cwd_for_grok = cwd.to_path_buf();
+    let (grok_program, grok_leading) = crate::config::configured_command_override(ProviderId::Grok)
+        .unwrap_or_else(|| ("grok".to_string(), Vec::new()));
+    let grok_spawn_program = grok_program.clone();
+    let grok_spawn_leading = grok_leading.clone();
     let grok_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
-            let mut command = tokio::process::Command::new("grok");
+            let mut command = tokio::process::Command::new(&grok_spawn_program);
+            command.args(&grok_spawn_leading);
             command.args(["agent", "stdio"]);
             command.current_dir(&cwd_for_grok);
             command.env("GROK_OAUTH2_REFERRER", "baton");
@@ -948,12 +953,18 @@ pub fn build_adapters(
     );
     let cursor_recorder = process_recorder.clone();
     let cwd_for_cursor = cwd.to_path_buf();
+    let (cursor_program, cursor_leading) =
+        crate::config::configured_command_override(ProviderId::Cursor)
+            .unwrap_or_else(|| ("cursor-agent".to_string(), Vec::new()));
+    let cursor_spawn_program = cursor_program.clone();
+    let cursor_spawn_leading = cursor_leading.clone();
     let cursor_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
             // Cursor's ACP authenticate opens a browser login. Fail fast with
             // a clear hint instead of hanging a headless turn.
             if auth_env.is_empty() {
-                let status = std::process::Command::new("cursor-agent")
+                let status = std::process::Command::new(&cursor_spawn_program)
+                    .args(&cursor_spawn_leading)
                     .arg("status")
                     .output()?;
                 let text = format!(
@@ -963,11 +974,14 @@ pub fn build_adapters(
                 );
                 if !status.status.success() || text.to_ascii_lowercase().contains("not logged in") {
                     anyhow::bail!(
-                        "cursor-agent is not logged in; run `cursor-agent login`, then retry"
+                        "{} is not logged in; run `{} login`, then retry",
+                        cursor_spawn_program,
+                        cursor_spawn_program
                     );
                 }
             }
-            let mut command = tokio::process::Command::new("cursor-agent");
+            let mut command = tokio::process::Command::new(&cursor_spawn_program);
+            command.args(&cursor_spawn_leading);
             command.arg("acp");
             command.current_dir(&cwd_for_cursor);
             command.stdin(std::process::Stdio::piped());

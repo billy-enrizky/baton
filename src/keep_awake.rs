@@ -188,10 +188,13 @@ mod tests {
     fn fake_inhibitor(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let log = dir.join("guard.log");
         let script = dir.join("inhibitor.sh");
+        // The trap is armed before `start` is announced: the test may send
+        // SIGTERM the moment it sees `start`, and a shell descheduled between
+        // the echo and the trap would die ungracefully and never log `stop`.
         crate::test_support::write_executable(
             &script,
             &format!(
-                "#!/bin/sh\necho start >> '{}'\ntrap 'echo stop >> \"{}\"; exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+                "#!/bin/sh\ntrap 'echo stop >> \"{}\"; exit 0' TERM\necho start >> '{}'\nwhile :; do sleep 0.05; done\n",
                 log.display(),
                 log.display()
             ),

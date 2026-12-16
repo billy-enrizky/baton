@@ -9,9 +9,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long a stopped inhibitor gets to exit before it is killed. A saturated
-/// CI runner can deschedule the inhibitor's signal handler for several
-/// seconds, so the grace allows ten.
-const STOP_GRACE: Duration = Duration::from_secs(10);
+/// CI runner can deschedule the inhibitor's signal handler for longer than
+/// half a second, so the grace allows two.
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 pub struct KeepAwake {
     child: Option<Child>,
@@ -196,7 +196,7 @@ mod tests {
         crate::test_support::write_executable(
             &script,
             &format!(
-                "#!/bin/sh\ntrap 'echo stop >> \"{}\"; exit 0' TERM\necho start >> '{}'\nwhile :; do sleep 0.05; done\n",
+                "#!/bin/sh\nif [ \"$1\" = baton-readiness-probe ]; then exit 0; fi\ntrap 'echo stop >> \"{}\"; exit 0' TERM\necho start >> '{}'\nwhile :; do sleep 0.05; done\n",
                 log.display(),
                 log.display()
             ),

@@ -292,6 +292,59 @@ pub struct BackgroundTask {
     pub needs_user_action: bool,
 }
 
+/// Appends the last non-empty output line to a failed tool's detail, so the
+/// row explains itself. ANSI sequences are stripped, the text is sanitized,
+/// and the line is capped at 160 characters. A passing tool keeps its detail.
+pub fn detail_with_failure(detail: &str, failed: bool, output: Option<&str>) -> String {
+    if !failed {
+        return detail.to_string();
+    }
+    let Some(line) = output
+        .map(str::lines)
+        .into_iter()
+        .flatten()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    else {
+        return detail.to_string();
+    };
+    let cleaned = strip_ansi(line);
+    let sanitized = crate::sanitize::sanitize_terminal_text(&cleaned);
+    let mut capped: String = sanitized.chars().take(160).collect();
+    if sanitized.chars().count() > 160 {
+        capped.push('…');
+    }
+    if detail.is_empty() {
+        capped
+    } else {
+        format!("{detail} | {capped}")
+    }
+}
+
+/// Drops ESC and any CSI sequence that follows it, so a colored compiler line
+/// reads as plain text in the row.
+fn strip_ansi(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character != '\u{1b}' {
+            output.push(character);
+            continue;
+        }
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        }
+    }
+    output
+}
+
 #[derive(Debug)]
 pub enum TurnEvent {
     ProviderTurnId {
@@ -413,8 +466,12 @@ pub enum TurnEvent {
         native_session_id: Option<String>,
         rollout_path: Option<String>,
     },
-    TurnInterrupted { reason: Option<String> },
-    TurnFailed { error: String },
+    TurnInterrupted {
+        reason: Option<String>,
+    },
+    TurnFailed {
+        error: String,
+    },
 }
 
 pub type TurnEventSender = std::sync::mpsc::Sender<TurnEvent>;
@@ -636,7 +693,9 @@ pub fn child_halves_with_cleanup(
     let stdin = child.stdin.take().expect("child stdin piped");
     let stdout = child.stdout.take().expect("child stdout piped");
     Ok((
-        Box::new(ChildReader { reader: BufReader::new(stdout) }),
+        Box::new(ChildReader {
+            reader: BufReader::new(stdout),
+        }),
         Box::new(ChildWriter {
             stdin: Some(stdin),
             child: Some(child),
@@ -680,13 +739,23 @@ impl LineWriter for DuplexWriter {
     }
 }
 
-pub fn duplex_halves(buffer_size: usize) -> (TransportHalves, tokio::io::DuplexStream, tokio::io::DuplexStream) {
+pub fn duplex_halves(
+    buffer_size: usize,
+) -> (
+    TransportHalves,
+    tokio::io::DuplexStream,
+    tokio::io::DuplexStream,
+) {
     let (client_write, server_read) = tokio::io::duplex(buffer_size);
     let (server_write, client_read) = tokio::io::duplex(buffer_size);
     (
         (
-            Box::new(DuplexReader { reader: BufReader::new(client_read) }),
-            Box::new(DuplexWriter { write: client_write }),
+            Box::new(DuplexReader {
+                reader: BufReader::new(client_read),
+            }),
+            Box::new(DuplexWriter {
+                write: client_write,
+            }),
         ),
         server_read,
         server_write,

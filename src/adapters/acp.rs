@@ -74,7 +74,9 @@ struct EmitScope {
 impl EmitScope {
     async fn set(runtime: &Arc<AcpRuntime>, emit: TurnEventSender) -> Self {
         *runtime.current_emit.lock().await = Some(emit);
-        Self { runtime: runtime.clone() }
+        Self {
+            runtime: runtime.clone(),
+        }
     }
 }
 
@@ -133,13 +135,22 @@ fn spawn_reader(runtime: Arc<AcpRuntime>) {
                 Ok(value) => value,
                 Err(_) => continue,
             };
-            let method = frame.get("method").and_then(Value::as_str).map(str::to_string);
+            let method = frame
+                .get("method")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             acp_debug(&format!("frame method={method:?} id={:?}", frame.get("id")));
             let id = frame.get("id").cloned();
             let response_id = id.clone();
             match (method, id) {
                 (Some(method), Some(id)) => {
-                    handle_server_request(&runtime, id, &method, frame.get("params").cloned().unwrap_or(Value::Null)).await;
+                    handle_server_request(
+                        &runtime,
+                        id,
+                        &method,
+                        frame.get("params").cloned().unwrap_or(Value::Null),
+                    )
+                    .await;
                 }
                 (Some(method), None) => {
                     let params = frame.get("params").cloned().unwrap_or(Value::Null);
@@ -471,7 +482,9 @@ async fn handle_server_request(runtime: &Arc<AcpRuntime>, id: Value, method: &st
             .await
             .and_then(|decision| pick_permission_option(&options, Some(decision)));
         let outcome = match option_id {
-            Some(option_id) => json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+            Some(option_id) => {
+                json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
+            }
             None => json!({ "outcome": { "outcome": "cancelled" } }),
         };
         let response = json!({ "jsonrpc": "2.0", "id": id, "result": outcome });
@@ -1362,8 +1375,14 @@ fn remembered_mode(
 
 fn parse_usage(usage: &Value) -> TurnUsage {
     TurnUsage {
-        input_tokens: usage.get("inputTokens").and_then(Value::as_i64).unwrap_or(0),
-        output_tokens: usage.get("outputTokens").and_then(Value::as_i64).unwrap_or(0),
+        input_tokens: usage
+            .get("inputTokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        output_tokens: usage
+            .get("outputTokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
         cache_read_tokens: usage
             .get("cacheReadInputTokens")
             .or_else(|| usage.get("cacheReadTokens"))
@@ -2093,7 +2112,10 @@ fn handle_session_update(
     final_text: &mut String,
     message_id: &mut Option<String>,
 ) {
-    let variant = update.get("sessionUpdate").and_then(Value::as_str).unwrap_or("");
+    let variant = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     match variant {
         "agent_message_chunk" => {
             begin_agent_message(update, message_id, final_text);
@@ -2104,7 +2126,9 @@ fn handle_session_update(
                 .unwrap_or("");
             if !text.is_empty() {
                 final_text.push_str(text);
-                let _ = emit.send(TurnEvent::TextDelta { text: text.to_string() });
+                let _ = emit.send(TurnEvent::TextDelta {
+                    text: text.to_string(),
+                });
             }
         }
         "agent_message" => {
@@ -2117,7 +2141,9 @@ fn handle_session_update(
                     .join("");
                 if !text.is_empty() {
                     *final_text = text;
-                    let _ = emit.send(TurnEvent::AssistantText { text: final_text.clone() });
+                    let _ = emit.send(TurnEvent::AssistantText {
+                        text: final_text.clone(),
+                    });
                 }
             }
         }
@@ -2135,8 +2161,7 @@ fn handle_session_update(
                     .and_then(Value::as_str)
                     .filter(|objective| !objective.trim().is_empty())
                     .map(|objective| {
-                        let paused =
-                            goal.get("status").and_then(Value::as_str) == Some("paused");
+                        let paused = goal.get("status").and_then(Value::as_str) == Some("paused");
                         (Some(objective.to_string()), paused)
                     })
             };
@@ -2220,7 +2245,11 @@ fn handle_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let tool_call_id = update.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
+            let tool_call_id = update
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let status = update.get("status").and_then(Value::as_str).unwrap_or("");
             match status {
                 "completed" | "failed" => {
@@ -2266,15 +2295,12 @@ impl AcpAdapter {
 
     /// The Antigravity adapter. `agy usage` needs the same isolated profile as
     /// `agy acp`, but it runs in a short-lived process owned by this adapter.
-    pub fn new_antigravity(
-        spawner: HalvesSpawner,
-        command: PathBuf,
-        profile_dir: PathBuf,
-    ) -> Self {
+    pub fn new_antigravity(spawner: HalvesSpawner, command: PathBuf, profile_dir: PathBuf) -> Self {
         let mut adapter = Self::new(ProviderId::Antigravity, spawner);
-        adapter.antigravity_usage = Some(
-            crate::antigravity_usage::AntigravityUsageProbe::new(command, profile_dir.clone()),
-        );
+        adapter.antigravity_usage = Some(crate::antigravity_usage::AntigravityUsageProbe::new(
+            command,
+            profile_dir.clone(),
+        ));
         adapter.antigravity_profile = Some(profile_dir);
         adapter
     }
@@ -2329,7 +2355,8 @@ impl AcpAdapter {
                 let _ = writer.shutdown().await;
             }
             let (reader, writer) = (self.spawner)(auth_env)?;
-            let (notification_sender, notification_receiver) = tokio::sync::mpsc::unbounded_channel();
+            let (notification_sender, notification_receiver) =
+                tokio::sync::mpsc::unbounded_channel();
             let runtime = Arc::new(AcpRuntime {
                 reader: AsyncMutex::new(reader),
                 writer: AsyncMutex::new(writer),
@@ -2592,7 +2619,12 @@ impl AcpAdapter {
         }
     }
 
-    async fn select_model(&self, runtime: &Arc<AcpRuntime>, session_id: &str, model: &str) -> Result<()> {
+    async fn select_model(
+        &self,
+        runtime: &Arc<AcpRuntime>,
+        session_id: &str,
+        model: &str,
+    ) -> Result<()> {
         if self.builtin == Some(ProviderId::Antigravity) {
             // Antigravity models are config families (`gemini-4-neon`), and
             // `session/set_model` silently ignores the `-high`/`-low` ids that
@@ -2602,13 +2634,21 @@ impl AcpAdapter {
                 "configId": "model",
                 "value": antigravity_model_family(model),
             });
-            self.request(runtime, "session/set_config_option", set_option).await?;
+            self.request(runtime, "session/set_config_option", set_option)
+                .await?;
             return Ok(());
         }
         let set_model = json!({ "sessionId": session_id, "modelId": model });
-        if self.request(runtime, "session/set_model", set_model).await.is_err() {
-            let set_config = json!({ "sessionId": session_id, "configId": "model", "value": model });
-            let _ = self.request(runtime, "session/set_config_option", set_config).await;
+        if self
+            .request(runtime, "session/set_model", set_model)
+            .await
+            .is_err()
+        {
+            let set_config =
+                json!({ "sessionId": session_id, "configId": "model", "value": model });
+            let _ = self
+                .request(runtime, "session/set_config_option", set_config)
+                .await;
         }
         Ok(())
     }
@@ -2794,7 +2834,11 @@ impl BatonAdapter for AcpAdapter {
                         let created = self.request(&runtime, "session/new", params).await?;
                         match created.get("sessionId").and_then(Value::as_str) {
                             Some(session_id) => {
-                                remember_mode(&self.session_modes, session_id, reported_mode_id(&created));
+                                remember_mode(
+                                    &self.session_modes,
+                                    session_id,
+                                    reported_mode_id(&created),
+                                );
                                 session_id.to_string()
                             }
                             None => anyhow::bail!("acp agent did not return a session id"),
@@ -4570,10 +4614,22 @@ mod tests {
 
     #[test]
     fn antigravity_model_families_strip_thinking_suffixes() {
-        assert_eq!(antigravity_model_family("gemini-3.8-flash-high"), "gemini-3.8-flash");
-        assert_eq!(antigravity_model_family("gemini-4-hydrogen-xhigh"), "gemini-4-hydrogen");
-        assert_eq!(antigravity_model_family("gemini-3.7-flash"), "gemini-3.7-flash");
-        assert_eq!(antigravity_model_family("gemini-4-neon-high"), "gemini-4-neon");
+        assert_eq!(
+            antigravity_model_family("gemini-3.8-flash-high"),
+            "gemini-3.8-flash"
+        );
+        assert_eq!(
+            antigravity_model_family("gemini-4-hydrogen-xhigh"),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            antigravity_model_family("gemini-3.7-flash"),
+            "gemini-3.7-flash"
+        );
+        assert_eq!(
+            antigravity_model_family("gemini-4-neon-high"),
+            "gemini-4-neon"
+        );
     }
 
     #[test]

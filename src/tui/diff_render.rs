@@ -150,7 +150,9 @@ fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
         } else if line.starts_with("deleted file mode") {
             file.verb = "Deleted";
         } else if let Some(rest) = line.strip_prefix("+++ ") {
-            if file.hunks.is_empty() {
+            // A deleted file names /dev/null on the new side; the path from
+            // the diff header is the one the user needs.
+            if file.hunks.is_empty() && rest.trim_end() != "/dev/null" {
                 file.path = strip_prefix_b(rest.trim_end());
             }
         } else if let Some(rest) = line.strip_prefix("@@") {
@@ -337,6 +339,13 @@ fn header_line(files: &[DiffFile]) -> Line<'static> {
 fn file_header_line(file: &DiffFile) -> Line<'static> {
     let dim = Style::default().add_modifier(Modifier::DIM);
     let mut row: Vec<Span<'static>> = vec![Span::styled("  └ ", dim)];
+    if file.verb != "Edited" {
+        row.push(Span::styled(
+            file.verb,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        row.push(Span::raw(" "));
+    }
     row.push(Span::raw(
         crate::sanitize::sanitize_terminal_text(&file.path).into_owned(),
     ));
@@ -576,6 +585,37 @@ mod tests {
         let diff = "diff --git a/notes.txt b/notes.txt\n--- a/notes.txt\n+++ b/notes.txt\n@@ -1 +1,2 @@\n context\n+\n";
         let text: Vec<String> = render_diff_lines(diff, 80).iter().map(line_text).collect();
         assert!(text.iter().any(|line| line == "2 +"), "{text:?}");
+    }
+
+    #[test]
+    fn a_deleted_file_keeps_its_old_path() {
+        let diff = "diff --git a/old.rs b/old.rs\ndeleted file mode 100644\n--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\n";
+        let text: Vec<String> = render_diff_lines(diff, 80).iter().map(line_text).collect();
+        assert!(
+            text.iter()
+                .any(|line| line.contains("Deleted") && line.contains("old.rs")),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|line| line.contains("/dev/null")),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_multi_file_diff_names_each_files_operation() {
+        let diff = "diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1 @@\n+x\ndiff --git a/old.rs b/old.rs\ndeleted file mode 100644\n--- a/old.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\n";
+        let text: Vec<String> = render_diff_lines(diff, 80).iter().map(line_text).collect();
+        assert!(
+            text.iter()
+                .any(|line| line.contains("Added") && line.contains("new.rs")),
+            "{text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.contains("Deleted") && line.contains("old.rs")),
+            "{text:?}"
+        );
     }
 
     #[test]

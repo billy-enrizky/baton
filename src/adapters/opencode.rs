@@ -336,14 +336,15 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
     }
     let files = data.get("metadata")?.get("files")?.as_array()?;
     let mut paths = Vec::new();
+    let mut operations = Vec::new();
     let mut additions = 0i64;
     let mut deletions = 0i64;
-    let mut counted = false;
+    let mut counted = 0usize;
     for file in files {
         if file.get("patch").and_then(Value::as_str).is_none() {
             continue;
         }
-        counted = true;
+        counted += 1;
         if let Some(path) = file
             .get("movePath")
             .or_else(|| file.get("filePath"))
@@ -352,6 +353,13 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
         {
             paths.push(path.to_string());
         }
+        if let Some(operation) = file
+            .get("type")
+            .or_else(|| file.get("status"))
+            .and_then(Value::as_str)
+        {
+            operations.push(operation);
+        }
         if let Some(count) = file.get("additions").and_then(Value::as_i64) {
             additions += count;
         }
@@ -359,7 +367,7 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
             deletions += count;
         }
     }
-    if !counted {
+    if counted == 0 {
         return None;
     }
     let label = match paths.as_slice() {
@@ -367,7 +375,19 @@ fn edit_summary(tool: &str, data: &Value) -> Option<String> {
         [] => "edit".to_string(),
         many => format!("{} files", many.len()),
     };
-    Some(format!("{label} +{additions} -{deletions}"))
+    // A single-file patch names its own operation, so the row reads as a
+    // creation or a deletion instead of an ambiguous edit. A patch that
+    // covers several files keeps the aggregate form.
+    let verb = match (counted, operations.as_slice()) {
+        (1, ["added"]) => Some("created"),
+        (1, ["modified"]) => Some("updated"),
+        (1, ["deleted"]) => Some("deleted"),
+        _ => None,
+    };
+    Some(match verb {
+        Some(verb) => format!("{verb} {label} +{additions} -{deletions}"),
+        None => format!("{label} +{additions} -{deletions}"),
+    })
 }
 
 /// A one-line tail for a shell tool result. The live stream is unavailable on
@@ -2076,6 +2096,48 @@ mod tests {
         assert_eq!(
             edit_summary("apply_patch", &data).as_deref(),
             Some("src/new.rs +3 -2")
+        );
+    }
+
+    #[test]
+    fn edit_summary_names_a_single_file_operation() {
+        let summary = |key: &str, operation: &str, additions: i64, deletions: i64| {
+            let mut file = json!({
+                "filePath": "src/a.rs",
+                "patch": "@@ -1 +1 @@\n-old\n+new\n",
+                "additions": additions,
+                "deletions": deletions,
+            });
+            file[key] = json!(operation);
+            edit_summary("edit", &json!({"metadata": {"files": [file]}}))
+        };
+        assert_eq!(
+            summary("status", "added", 1, 0).as_deref(),
+            Some("created src/a.rs +1 -0")
+        );
+        assert_eq!(
+            summary("status", "modified", 1, 1).as_deref(),
+            Some("updated src/a.rs +1 -1")
+        );
+        assert_eq!(
+            summary("type", "deleted", 0, 4).as_deref(),
+            Some("deleted src/a.rs +0 -4")
+        );
+        assert_eq!(
+            summary("status", "renamed", 1, 1).as_deref(),
+            Some("src/a.rs +1 -1")
+        );
+    }
+
+    #[test]
+    fn edit_summary_keeps_the_aggregate_form_for_several_files() {
+        let data = json!({"metadata": {"files": [
+            {"filePath": "src/a.rs", "patch": "@@", "additions": 1, "deletions": 1, "status": "added"},
+            {"filePath": "src/b.rs", "patch": "@@", "additions": 1, "deletions": 0, "status": "modified"}
+        ]}});
+        assert_eq!(
+            edit_summary("edit", &data).as_deref(),
+            Some("2 files +2 -1")
         );
     }
 

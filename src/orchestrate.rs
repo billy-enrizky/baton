@@ -463,8 +463,7 @@ fn run_command_cancellable_streaming(
                                     let text = text.trim_end_matches(['\r', '\n']);
                                     if !text.is_empty() {
                                         on_line(text);
-                                        *last_activity.lock().unwrap() =
-                                            std::time::Instant::now();
+                                        *last_activity.lock().unwrap() = std::time::Instant::now();
                                     }
                                 }
                             }
@@ -1172,9 +1171,7 @@ fn available_providers(coordinator: ProviderId) -> Vec<ProviderId> {
     let mut available = ProviderId::all()
         .iter()
         .copied()
-        .filter(|provider| {
-            crate::doctor::find_executable(provider.binary_name()).is_some()
-        })
+        .filter(|provider| crate::doctor::find_executable(provider.binary_name()).is_some())
         .collect::<Vec<_>>();
     if !available.contains(&coordinator) {
         available.push(coordinator);
@@ -1407,12 +1404,7 @@ fn validate_plan_dependencies(plan: &Plan) -> Result<()> {
         Active,
         Done,
     }
-    fn visit(
-        node: usize,
-        edges: &[Vec<usize>],
-        marks: &mut [Mark],
-        ids: &[String],
-    ) -> Result<()> {
+    fn visit(node: usize, edges: &[Vec<usize>], marks: &mut [Mark], ids: &[String]) -> Result<()> {
         match marks[node] {
             Mark::Done => return Ok(()),
             Mark::Active => anyhow::bail!(
@@ -1526,7 +1518,8 @@ fn extract_json(text: &str) -> Option<&str> {
 }
 
 pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
-    let body = extract_json(text).ok_or_else(|| anyhow::anyhow!("planner did not return a JSON object"))?;
+    let body = extract_json(text)
+        .ok_or_else(|| anyhow::anyhow!("planner did not return a JSON object"))?;
     let mut plan: Plan = serde_json::from_str(body)?;
     let reply = plan
         .reply
@@ -1572,14 +1565,13 @@ pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
         };
         let effort = task.effort.take();
         task.effort = match effort {
-            Some(effort)
-                if effort.trim().is_empty() || crate::types::is_effort_clear(&effort) =>
-            {
+            Some(effort) if effort.trim().is_empty() || crate::types::is_effort_clear(&effort) => {
                 None
             }
             Some(effort) => Some(
-                crate::types::normalize_reasoning_effort(&effort)
-                    .ok_or_else(|| anyhow::anyhow!("planner returned an invalid reasoning effort"))?,
+                crate::types::normalize_reasoning_effort(&effort).ok_or_else(|| {
+                    anyhow::anyhow!("planner returned an invalid reasoning effort")
+                })?,
             ),
             None => None,
         };
@@ -1592,7 +1584,10 @@ pub fn parse_plan(text: &str, max_tasks: usize) -> Result<Plan> {
             );
         }
         if crate::types::ProviderKey::parse(task.provider.trim()).is_none() {
-            anyhow::bail!("planner returned an invalid provider name {}", task.provider);
+            anyhow::bail!(
+                "planner returned an invalid provider name {}",
+                task.provider
+            );
         }
         let id = task.id.take();
         task.id = match id {
@@ -2052,8 +2047,7 @@ pub fn is_conversational_greeting(text: &str) -> bool {
         .to_lowercase();
     matches!(
         normalized.as_str(),
-        "hi"
-            | "hello"
+        "hi" | "hello"
             | "hey"
             | "yo"
             | "hi there"
@@ -2281,8 +2275,7 @@ fn load_plan(path: &Path, max_tasks: usize) -> Result<Plan> {
     if bytes.len() > MAX_PLAN_BYTES {
         anyhow::bail!("orchestration plan exceeds {MAX_PLAN_BYTES} bytes");
     }
-    let text = crate::text_input::decode(&bytes)
-        .context("orchestration plan is not valid text")?;
+    let text = crate::text_input::decode(&bytes).context("orchestration plan is not valid text")?;
     parse_plan(&text, max_tasks)
 }
 
@@ -2700,14 +2693,18 @@ fn run_worker_inner(
                 pr_url: None,
                 merged_at: None,
                 created_at: created_at.clone(),
-                finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                finished_at: chrono::Utc::now()
+                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 snapshot: None,
             },
         );
     }
     let effort = task.effort.clone();
     if let Some(effort) = effort.as_deref() {
-        if !builtin.map(|provider| provider.supports_effort()).unwrap_or(false) {
+        if !builtin
+            .map(|provider| provider.supports_effort())
+            .unwrap_or(false)
+        {
             return (
                 index,
                 WorkerResult {
@@ -2731,7 +2728,8 @@ fn run_worker_inner(
                     pr_url: None,
                     merged_at: None,
                     created_at,
-                    finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    finished_at: chrono::Utc::now()
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                     snapshot: None,
                 },
             );
@@ -2740,13 +2738,9 @@ fn run_worker_inner(
     let worktree = match repo_root {
         Some(root) => {
             let created = match repo_snapshot {
-                Some(snapshot) => worktree::create_at(
-                    home,
-                    root,
-                    run_id,
-                    &task.title,
-                    &snapshot.base_ref,
-                ),
+                Some(snapshot) => {
+                    worktree::create_at(home, root, run_id, &task.title, &snapshot.base_ref)
+                }
                 None => worktree::create(home, root, run_id, &task.title),
             };
             match created {
@@ -2773,7 +2767,8 @@ fn run_worker_inner(
                             pr_url: None,
                             merged_at: None,
                             created_at,
-                            finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            finished_at: chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                             snapshot: None,
                         },
                     );
@@ -2783,39 +2778,42 @@ fn run_worker_inner(
         None => None,
     };
     let worker_snapshot = match (worktree.as_ref(), repo_snapshot) {
-        (Some(worktree), Some(snapshot)) => match worktree::apply_snapshot(&worktree.path, snapshot) {
-            Ok(()) => Some(WorkerSnapshot {
-                base_ref: snapshot.base_ref.clone(),
-                tree: snapshot.tree.clone(),
-            }),
-            Err(error) => {
-                return (
-                    index,
-                    WorkerResult {
-                        review_status: None,
-                        review_text: None,
-                        reviewed_at: None,
-                        id: uuid::Uuid::new_v4().to_string(),
-                        title: task.title.clone(),
-                        provider: provider.clone(),
-                        model,
-                        effort: effort.clone(),
-                        prompt: task.prompt.clone(),
-                        worktree: Some(worktree.clone()),
-                        commit: None,
-                        thread_id: None,
-                        status: "failed".to_string(),
-                        text: None,
-                        error: Some(format!("cannot apply source snapshot: {error}")),
-                        pr_url: None,
-                        merged_at: None,
-                        created_at,
-                        finished_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                        snapshot: None,
-                    },
-                );
+        (Some(worktree), Some(snapshot)) => {
+            match worktree::apply_snapshot(&worktree.path, snapshot) {
+                Ok(()) => Some(WorkerSnapshot {
+                    base_ref: snapshot.base_ref.clone(),
+                    tree: snapshot.tree.clone(),
+                }),
+                Err(error) => {
+                    return (
+                        index,
+                        WorkerResult {
+                            review_status: None,
+                            review_text: None,
+                            reviewed_at: None,
+                            id: uuid::Uuid::new_v4().to_string(),
+                            title: task.title.clone(),
+                            provider: provider.clone(),
+                            model,
+                            effort: effort.clone(),
+                            prompt: task.prompt.clone(),
+                            worktree: Some(worktree.clone()),
+                            commit: None,
+                            thread_id: None,
+                            status: "failed".to_string(),
+                            text: None,
+                            error: Some(format!("cannot apply source snapshot: {error}")),
+                            pr_url: None,
+                            merged_at: None,
+                            created_at,
+                            finished_at: chrono::Utc::now()
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            snapshot: None,
+                        },
+                    );
+                }
             }
-        },
+        }
         _ => None,
     };
     if let (Some(worktree), Some(setup)) = (worktree.as_ref(), worker_setup) {
@@ -3851,7 +3849,16 @@ fn merge_snapshot_branch(
         }
         let merge_commit = git_stdout(
             root,
-            &["commit-tree", &tree, "-p", &head, "-p", branch, "-m", message],
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &head,
+                "-p",
+                branch,
+                "-m",
+                message,
+            ],
         )?;
         let fast_forward = Command::new("git")
             .args(["merge", "--ff-only", &merge_commit])
@@ -3882,12 +3889,8 @@ fn merge_branch(
     message: &str,
 ) -> Result<BranchMergeOutcome> {
     if let Some(snapshot) = snapshot {
-        let result_tree = worktree::snapshot_result_tree(
-            root,
-            &snapshot.base_ref,
-            &snapshot.tree,
-            branch,
-        )?;
+        let result_tree =
+            worktree::snapshot_result_tree(root, &snapshot.base_ref, &snapshot.tree, branch)?;
         return merge_snapshot_branch(root, branch, snapshot, &result_tree, message);
     }
     let output = Command::new("git")
@@ -4074,7 +4077,10 @@ pub fn archive(store: &BatonStore, run_id: &str) -> Result<String> {
         .find(|run| run.id == run_id)
         .ok_or_else(|| anyhow::anyhow!("no orchestration run matches {run_id}"))?;
     if run.status == "running" {
-        anyhow::bail!("run {} is still running; archive it after it finishes", &run_id[..8.min(run_id.len())]);
+        anyhow::bail!(
+            "run {} is still running; archive it after it finishes",
+            &run_id[..8.min(run_id.len())]
+        );
     }
     store.archive_orchestration_run(&run_id)?;
     Ok(run_id)
@@ -4522,9 +4528,7 @@ pub fn plan_with_progress(
         anyhow::bail!("max tasks must be at most {MAX_TASKS}");
     }
     if goal.len() > MAX_ORCHESTRATION_GOAL_BYTES {
-        anyhow::bail!(
-            "orchestration goal exceeds {MAX_ORCHESTRATION_GOAL_BYTES} bytes"
-        );
+        anyhow::bail!("orchestration goal exceeds {MAX_ORCHESTRATION_GOAL_BYTES} bytes");
     }
     if is_cancelled(cancel) {
         anyhow::bail!(CANCELLED_ERROR);
@@ -5077,8 +5081,13 @@ fn run_with_worker_bin_and_progress(
             &task.provider,
             &task.model,
             &task.prompt,
-            task.worktree.as_ref().map(|worktree| worktree.path.to_string_lossy().to_string()).as_deref(),
-            task.worktree.as_ref().map(|worktree| worktree.branch.as_str()),
+            task.worktree
+                .as_ref()
+                .map(|worktree| worktree.path.to_string_lossy().to_string())
+                .as_deref(),
+            task.worktree
+                .as_ref()
+                .map(|worktree| worktree.branch.as_str()),
             task.commit.as_deref(),
             task.thread_id.as_deref(),
             &task.status,
@@ -5086,8 +5095,12 @@ fn run_with_worker_bin_and_progress(
             task.error.as_deref(),
             &task.created_at,
             Some(&task.finished_at),
-            task.snapshot.as_ref().map(|snapshot| snapshot.base_ref.as_str()),
-            task.snapshot.as_ref().map(|snapshot| snapshot.tree.as_str()),
+            task.snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.base_ref.as_str()),
+            task.snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.tree.as_str()),
             task.effort.as_deref(),
         )?;
         if task.status == "completed" && task.commit.is_some() {
@@ -5133,7 +5146,10 @@ fn run_with_worker_bin_and_progress(
         }
         tasks.push(task);
     }
-    let completed = tasks.iter().filter(|task| task.status == "completed").count();
+    let completed = tasks
+        .iter()
+        .filter(|task| task.status == "completed")
+        .count();
     let cancelled = tasks.iter().any(|task| task.status == "cancelled") || is_cancelled(cancel);
     let needs_input = tasks.iter().any(|task| task.status == "needs_input");
     let blocked_reviews = review_blocked(&tasks);
@@ -5144,8 +5160,7 @@ fn run_with_worker_bin_and_progress(
         needs_input,
         !blocked_reviews.is_empty(),
     );
-    let environment =
-        crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
+    let environment = crate::claim::installation_id(home).unwrap_or_else(|| "unclaimed".into());
     let audit = crate::audit::event(
         crate::audit::LOCAL_CLI_ACTOR,
         &environment,
@@ -5219,10 +5234,17 @@ pub fn render(report: &RunReport) -> String {
             "run: {}  {}{}",
             &report.run_id[..8.min(report.run_id.len())],
             report.status,
-            if report.archived_at.is_some() { " (archived)" } else { "" }
+            if report.archived_at.is_some() {
+                " (archived)"
+            } else {
+                ""
+            }
         ),
         format!("goal: {}", report.goal),
-        format!("coordinator: {}/{}", report.coordinator_provider, report.coordinator_model),
+        format!(
+            "coordinator: {}/{}",
+            report.coordinator_provider, report.coordinator_model
+        ),
         format!(
             "source: {}{}",
             report
@@ -5230,7 +5252,11 @@ pub fn render(report: &RunReport) -> String {
                 .as_ref()
                 .map(|path| path.display().to_string())
                 .unwrap_or_else(|| "not a git repository".to_string()),
-            if report.dirty_source { " (dirty; workers received a source snapshot)" } else { "" }
+            if report.dirty_source {
+                " (dirty; workers received a source snapshot)"
+            } else {
+                ""
+            }
         ),
     ];
     if let Some(summary) = &report.summary {
@@ -5262,10 +5288,7 @@ pub fn render(report: &RunReport) -> String {
             ));
         }
         if let Some(commit) = &task.commit {
-            lines.push(format!(
-                "      commit: {}",
-                &commit[..8.min(commit.len())]
-            ));
+            lines.push(format!("      commit: {}", &commit[..8.min(commit.len())]));
         }
         if let Some(review) = &task.review_status {
             lines.push(format!("      review: {review}"));
@@ -5399,7 +5422,9 @@ pub fn record_worker_followup(
         store
             .update_orchestration_task_failure(&task.id, status, text.as_deref(), &detail)
             .and_then(|()| store.refresh_orchestration_run_status(&task.run_id))
-            .map_err(|error| anyhow::anyhow!("worker failure recorded but run update failed: {error}"))?;
+            .map_err(|error| {
+                anyhow::anyhow!("worker failure recorded but run update failed: {error}")
+            })?;
         return Ok(Some(WorkerFollowupOutcome {
             run_id: task.run_id,
             task_id: task.id,
@@ -5447,7 +5472,9 @@ pub fn record_worker_followup(
                 commit.as_deref(),
                 clear_markers,
             )
-            .map_err(|error| anyhow::anyhow!("worker question recorded but run update failed: {error}"))?;
+            .map_err(|error| {
+                anyhow::anyhow!("worker question recorded but run update failed: {error}")
+            })?;
     } else {
         store
             .update_orchestration_task_success(
@@ -5456,7 +5483,9 @@ pub fn record_worker_followup(
                 commit.as_deref(),
                 clear_markers,
             )
-            .map_err(|error| anyhow::anyhow!("worker follow-up recorded but run update failed: {error}"))?;
+            .map_err(|error| {
+                anyhow::anyhow!("worker follow-up recorded but run update failed: {error}")
+            })?;
     }
     store.refresh_orchestration_run_status(&task.run_id)?;
     Ok(Some(WorkerFollowupOutcome {
@@ -5570,12 +5599,13 @@ pub fn reconcile_abandoned_runs(store: &BatonStore) -> Result<Vec<ReconciledRun>
         if crate::process::process_identity_alive(owner_pid, run.owner_start.as_deref()) {
             continue;
         }
-        let error = format!(
-            "orchestrator process {owner_pid} exited before the run finished"
-        );
+        let error = format!("orchestrator process {owner_pid} exited before the run finished");
         store.abandon_orchestration_run(&run.id, &error)?;
         let tasks = store.list_orchestration_tasks(&run.id)?;
-        let completed_tasks = tasks.iter().filter(|task| task.status == "completed").count();
+        let completed_tasks = tasks
+            .iter()
+            .filter(|task| task.status == "completed")
+            .count();
         let failed_tasks = tasks.iter().filter(|task| task.status == "failed").count();
         let cancelled_tasks = tasks
             .iter()
@@ -5863,7 +5893,11 @@ esac"#;
         );
         assert_eq!(report.status, "completed");
         assert_eq!(
-            report.tasks.iter().filter(|task| task.status == "completed").count(),
+            report
+                .tasks
+                .iter()
+                .filter(|task| task.status == "completed")
+                .count(),
             2
         );
     }
@@ -6383,15 +6417,21 @@ printf worker > worker.txt"#,
     #[cfg(unix)]
     #[test]
     fn a_silent_worker_gets_one_follow_up_and_recovers() {
+        // The follow-up is identified by the prompt it carries, not by a file
+        // the first attempt writes. A machine that spends the quiet window
+        // starting the first process kills it before it reaches a marker, and
+        // the file-based fixture then reported two silent attempts for a
+        // worker that was never given a chance to run.
         let (home, repo, worker) = hook_fixture(
             r#"{}"#,
-            r#"marker="${BATON_HOME}/worker-follow-up-marker"
-if [ -f "$marker" ]; then
-  printf '%s' '{"thread_id":"t","text":"FOLLOW_UP_OK","error":null,"phase":"completed"}'
-else
-  : > "$marker"
-  sleep 10
-fi"#,
+            r#"case "$*" in
+  *"previous turn produced no tool or text output"*)
+    printf '%s' '{"thread_id":"t","text":"FOLLOW_UP_OK","error":null,"phase":"completed"}'
+    ;;
+  *)
+    sleep 10
+    ;;
+esac"#,
         );
         let events = Mutex::new(Vec::new());
         let progress = |event: OrchestrationProgress| {
@@ -6416,7 +6456,7 @@ fi"#,
             PermissionMode::Default,
             None,
             &Mutex::new(Vec::new()),
-            Some(Duration::from_secs(1)),
+            Some(Duration::from_secs(3)),
         );
         assert_eq!(result.status, "completed", "{:?}", result.error);
         assert_eq!(result.text.as_deref(), Some("FOLLOW_UP_OK"));
@@ -6742,7 +6782,10 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
 {"type":"result","thread_id":"t","phase":"completed","ok":true,"text":"done"}"#;
         let parsed = parse_exec_output(stdout, b"");
         assert_eq!(parsed.thread_id.as_deref(), Some("t"));
-        assert!(parsed.plan.is_none(), "a removed plan must not be forwarded");
+        assert!(
+            parsed.plan.is_none(),
+            "a removed plan must not be forwarded"
+        );
     }
 
     #[test]
@@ -7120,7 +7163,9 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             .any(|pair| pair[0] == "-m" && pair[1] == "planner-model"));
         assert!(command.get_envs().any(|(key, value)| {
             key == "BATON_DISABLE_SKILL_DISPATCH"
-                && value.map(|value| value.to_string_lossy() == "1").unwrap_or(false)
+                && value
+                    .map(|value| value.to_string_lossy() == "1")
+                    .unwrap_or(false)
         }));
     }
 
@@ -7397,12 +7442,27 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         );
         assert!(prompt.contains("You are Baton's orchestrator"), "{prompt}");
         assert!(prompt.contains("You are Baton's planner"), "{prompt}");
-        assert!(prompt.contains("take precedence if they conflict"), "{prompt}");
-        assert!(prompt.contains("Never ask a worker to coordinate"), "{prompt}");
+        assert!(
+            prompt.contains("take precedence if they conflict"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Never ask a worker to coordinate"),
+            "{prompt}"
+        );
         assert!(prompt.contains("explicitly names a model"), "{prompt}");
-        assert!(prompt.contains("role default for the default worker provider"), "{prompt}");
-        assert!(prompt.contains("explicitly names a reasoning effort"), "{prompt}");
-        assert!(prompt.contains("Only codex and claude support effort"), "{prompt}");
+        assert!(
+            prompt.contains("role default for the default worker provider"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("explicitly names a reasoning effort"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Only codex and claude support effort"),
+            "{prompt}"
+        );
         assert!(
             prompt.contains("runs a reviewer after each completed worker"),
             "{prompt}"
@@ -7656,10 +7716,7 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
             None,
         )
         .unwrap_err();
-        assert!(
-            error.to_string().contains("no configured agent"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("no configured agent"), "{error}");
     }
 
     #[test]
@@ -7758,15 +7815,15 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
     fn worker_question_marks_needs_input_and_blocks_integration_until_answered() {
         let plan = r#"{"tasks":[{"title":"question worker","provider":"codex","prompt":"ask before finishing"}]}"#;
         let question = "BATON_QUESTION: approve the worker change?";
-        let (repo, _home, store, report) = run_fixture_with_worker_text(
-            plan,
-            "printf 'worker change\n' > worker.txt",
-            question,
-        );
+        let (repo, _home, store, report) =
+            run_fixture_with_worker_text(plan, "printf 'worker change\n' > worker.txt", question);
         assert_eq!(report.status, "needs_input");
         let task = &report.tasks[0];
         assert_eq!(task.status, "needs_input");
-        assert!(task.commit.is_some(), "needs_input still commits worker changes");
+        assert!(
+            task.commit.is_some(),
+            "needs_input still commits worker changes"
+        );
         assert_eq!(
             worker_question(task.text.as_deref().unwrap()).as_deref(),
             Some("approve the worker change?")
@@ -7782,11 +7839,16 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         let error = open_prs(&store, repo.path(), &report.run_id, &[]).unwrap_err();
         assert!(error.to_string().contains("waiting for input"), "{error}");
 
-        let stored = store.list_orchestration_tasks(&report.run_id).unwrap().remove(0);
+        let stored = store
+            .list_orchestration_tasks(&report.run_id)
+            .unwrap()
+            .remove(0);
         store
             .update_orchestration_task_success(&stored.id, Some("answered"), None, false)
             .unwrap();
-        store.refresh_orchestration_run_status(&report.run_id).unwrap();
+        store
+            .refresh_orchestration_run_status(&report.run_id)
+            .unwrap();
         let run = store
             .find_orchestration_runs(&report.run_id)
             .unwrap()
@@ -7894,14 +7956,18 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
                 .mark_orchestration_task_merged(&format!("task-{run_id}"), "merged")
                 .unwrap();
             store
-                .mark_orchestration_task_pr(
-                    &format!("task-{run_id}"),
-                    "https://example.test/pr/1",
-                )
+                .mark_orchestration_task_pr(&format!("task-{run_id}"), "https://example.test/pr/1")
                 .unwrap();
         }
         store
-            .add_message(&thread.id, 1, "assistant", Some("codex"), None, assistant_text)
+            .add_message(
+                &thread.id,
+                1,
+                "assistant",
+                Some("codex"),
+                None,
+                assistant_text,
+            )
             .unwrap();
         (repo, home, store, thread, worktree)
     }
@@ -8050,7 +8116,10 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
         assert_eq!(task.status, "completed");
         assert_eq!(task.commit_sha.as_deref(), Some(commit.as_str()));
         assert_eq!(task.text.as_deref(), Some("used green"));
-        assert!(task.merged_at.is_none(), "new work invalidates the merge marker");
+        assert!(
+            task.merged_at.is_none(),
+            "new work invalidates the merge marker"
+        );
         assert!(task.pr_url.is_none(), "new work invalidates the PR marker");
         assert_eq!(
             task.review_status.as_deref(),
@@ -8169,12 +8238,8 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
 
     #[test]
     fn followup_failure_without_a_commit_marks_the_task_failed() {
-        let (_repo, home, store, thread, _worktree) = followup_fixture(
-            "run-failed",
-            "running",
-            None,
-            "",
-        );
+        let (_repo, home, store, thread, _worktree) =
+            followup_fixture("run-failed", "running", None, "");
         let outcome = record_worker_followup(
             &store,
             home.path(),
@@ -8196,10 +8261,8 @@ printf '%s' '{"thread_id":"t","text":"BATON_QUESTION: choose one","error":null,"
     #[test]
     fn unsupported_provider_effort_fails_the_task_with_a_clear_error() {
         let plan = r#"{"tasks":[{"title":"worker","provider":"opencode","effort":"high","prompt":"do it"}]}"#;
-        let (_repo, _home, _store, report) = run_fixture(
-            plan,
-            "printf '%s\n' \"$@\" > worker-args.txt",
-        );
+        let (_repo, _home, _store, report) =
+            run_fixture(plan, "printf '%s\n' \"$@\" > worker-args.txt");
         assert_eq!(report.status, "failed");
         assert_eq!(report.tasks[0].status, "failed");
         assert!(report.tasks[0].worktree.is_none());
@@ -8355,7 +8418,10 @@ exit 1
             "error": null,
             "text": text,
         });
-        let json = format!("printf '%s\n' '{}'\n", serde_json::to_string(&result).unwrap());
+        let json = format!(
+            "printf '%s\n' '{}'\n",
+            serde_json::to_string(&result).unwrap()
+        );
         let script = format!("#!/bin/sh\ncd \"$2\" || exit 1\n{body}\n{json}");
         std::fs::write(&path, script).unwrap();
         #[cfg(unix)]
@@ -8460,8 +8526,17 @@ exit 1
     ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let output = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
-            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@test"]);
@@ -8471,7 +8546,8 @@ exit 1
         git(&["commit", "-q", "-m", "init"]);
         let home = tempfile::tempdir().unwrap();
         no_review(home.path());
-        let worker = worker_script_for_text(home.path(), "question-worker", worker_body, worker_text);
+        let worker =
+            worker_script_for_text(home.path(), "question-worker", worker_body, worker_text);
         let plan_path = home.path().join("plan.json");
         std::fs::write(&plan_path, plan).unwrap();
         let store = BatonStore::memory().unwrap();
@@ -8495,7 +8571,10 @@ exit 1
         (repo, home, store, report)
     }
 
-    fn run_fixture(plan: &str, worker_body: &str) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
+    fn run_fixture(
+        plan: &str,
+        worker_body: &str,
+    ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         run_fixture_with_progress(plan, worker_body, None)
     }
 
@@ -8525,8 +8604,17 @@ exit 1
     ) -> (tempfile::TempDir, tempfile::TempDir, BatonStore, RunReport) {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let output = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
-            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@test"]);
@@ -8553,8 +8641,7 @@ exit 1
         let cancel_watcher = cancel.clone().map(|cancel| {
             let home = home.path().to_path_buf();
             std::thread::spawn(move || {
-                let deadline = std::time::Instant::now()
-                    + std::time::Duration::from_secs(20);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 while std::time::Instant::now() < deadline {
                     if let Ok(runs) = std::fs::read_dir(home.join("worktrees")) {
                         for run in runs.flatten() {
@@ -8695,7 +8782,9 @@ exit 1
             .unwrap();
         assert!(
             worktree_status.status.success()
-                && String::from_utf8_lossy(&worktree_status.stdout).trim().is_empty(),
+                && String::from_utf8_lossy(&worktree_status.stdout)
+                    .trim()
+                    .is_empty(),
             "worker worktree is clean after its commit"
         );
         let events = store.list_audit_events(10).unwrap();
@@ -8814,7 +8903,10 @@ printf 'worker\n' > worker.txt",
         );
 
         let integrated = integrate(&store, repo.path(), &report.run_id, &[]).unwrap();
-        assert!(integrated.conflict.is_none(), "snapshot-aware integration must not conflict");
+        assert!(
+            integrated.conflict.is_none(),
+            "snapshot-aware integration must not conflict"
+        );
         assert_eq!(integrated.merged.len(), 1);
         assert_eq!(
             std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
@@ -8932,7 +9024,10 @@ printf 'worker\n' > worker.txt",
         let (index, result) = panicked_worker(&fallback);
         assert_eq!(index, 2, "position survives a panic");
         assert_eq!(result.title, "second task");
-        assert_eq!(result.provider, crate::types::ProviderKey::from(ProviderId::Claude));
+        assert_eq!(
+            result.provider,
+            crate::types::ProviderKey::from(ProviderId::Claude)
+        );
         assert_eq!(result.model, "claude-test");
         assert_eq!(result.effort.as_deref(), Some("high"));
         assert_eq!(result.prompt, "do two");
@@ -9011,7 +9106,10 @@ printf 'worker\n' > worker.txt",
         let first = runs[0].archived_at.clone();
         archive(&store, "abcdef12").unwrap();
         let runs = store.list_orchestration_runs(10).unwrap();
-        assert_eq!(runs[0].archived_at, first, "a second archive keeps the first timestamp");
+        assert_eq!(
+            runs[0].archived_at, first,
+            "a second archive keeps the first timestamp"
+        );
 
         store
             .create_orchestration_run(
@@ -9048,12 +9146,8 @@ printf 'worker\n' > worker.txt",
     fn cancellation_stops_the_worker_group_and_marks_the_run_cancelled() {
         let plan = r#"{"summary":"one worker","tasks":[{"title":"long task","provider":"codex","prompt":"wait"}]}"#;
         let cancel = std::sync::Arc::new(OrchestrationCancel::new());
-        let (_repo, _home, store, report) = run_fixture_with_control(
-            plan,
-            "echo $$ > worker.pid; sleep 30",
-            None,
-            Some(cancel),
-        );
+        let (_repo, _home, store, report) =
+            run_fixture_with_control(plan, "echo $$ > worker.pid; sleep 30", None, Some(cancel));
         assert_eq!(report.status, "cancelled");
         assert_eq!(report.tasks[0].status, "cancelled");
         let worktree = report.tasks[0]
@@ -9086,11 +9180,8 @@ printf 'worker\n' > worker.txt",
             events.lock().unwrap().push(event);
         };
         let body = "printf '%s\\n' '{\"thread_id\":\"fake-thread\",\"ok\":true,\"phase\":\"completed\",\"error\":null,\"text\":\"done\",\"plan\":{\"provider\":\"codex\",\"turn_id\":\"turn-1\",\"explanation\":\"check\",\"entries\":[{\"content\":\"step one\",\"status\":\"in_progress\",\"priority\":\"high\"}]}}'; printf 'edited by worker\\n' > worker-output.txt; exit 0";
-        let (_repo, _home, _store, report) = run_fixture_with_progress(
-            plan,
-            body,
-            Some(&progress as &ProgressFn<'_>),
-        );
+        let (_repo, _home, _store, report) =
+            run_fixture_with_progress(plan, body, Some(&progress as &ProgressFn<'_>));
         assert_eq!(report.tasks.len(), 1);
         let events = events.into_inner().unwrap();
         let reported = events
@@ -9445,8 +9536,17 @@ printf 'worker\n' > worker.txt",
     fn runs_plan_in_isolated_worktrees_and_records_rows() {
         let repo = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
-            let output = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
-            assert!(output.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&output.stderr));
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?}: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
         };
         git(&["init", "-q"]);
         git(&["config", "user.email", "test@test"]);
@@ -9781,17 +9881,14 @@ printf 'worker\n' > worker.txt",
     #[test]
     fn ship_links_an_existing_pr_instead_of_creating_a_duplicate() {
         let plan = r#"{"summary":"one worker","tasks":[{"title":"first task","provider":"codex","prompt":"do one"}]}"#;
-        let (repo, home, store, report) =
-            run_fixture(plan, "printf 'one\n' > one.txt");
+        let (repo, home, store, report) = run_fixture(plan, "printf 'one\n' > one.txt");
         let remote = home.path().join("remote.git");
-        assert!(
-            Command::new("git")
-                .args(["init", "--bare", "-q"])
-                .arg(&remote)
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&remote)
+            .status()
+            .unwrap()
+            .success());
         git_at(
             repo.path(),
             &["remote", "add", "origin", &remote.to_string_lossy()],
@@ -10734,7 +10831,8 @@ printf 'worker\n' > worker.txt",
         let lines = std::sync::Mutex::new(Vec::new());
         let record = |line: &str| lines.lock().unwrap().push(line.to_string());
 
-        let result = run_command_cancellable_streaming(command, Some(&cancel), &record, None).unwrap();
+        let result =
+            run_command_cancellable_streaming(command, Some(&cancel), &record, None).unwrap();
 
         assert!(result.cancelled);
         assert!(lines.lock().unwrap().is_empty());

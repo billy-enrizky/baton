@@ -2624,6 +2624,11 @@ pub struct TuiState {
     tool_lines: Vec<ToolLine>,
     live_subagents: Vec<AgentEntry>,
     background_tasks: Vec<BackgroundTask>,
+    /// Live background tasks by thread, so the inhibitor covers a thread that
+    /// is not currently visible.
+    background_tasks_by_thread: std::collections::HashMap<String, Vec<BackgroundTask>>,
+    /// Held while any tracked thread reports a live background task.
+    background_keep_awake: Option<crate::keep_awake::KeepAwake>,
     overlay: Overlay,
     approvals: Vec<ApprovalState>,
     /// Threads whose current turn the user stopped. A steer rejected after the
@@ -2988,6 +2993,8 @@ pub fn run_tui(
         tool_lines: Vec::new(),
         live_subagents: Vec::new(),
         background_tasks: Vec::new(),
+        background_tasks_by_thread: std::collections::HashMap::new(),
+        background_keep_awake: None,
         overlay: Overlay::None,
         approvals: Vec::new(),
         interrupted_threads: std::collections::HashSet::new(),
@@ -7092,7 +7099,18 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             detail,
             exit_code,
         } => track_tool_completed(&mut state.tool_lines, id, tool, detail, exit_code),
-        TurnEvent::BackgroundTasks { tasks } => state.background_tasks = tasks,
+        TurnEvent::BackgroundTasks { tasks } => {
+            let thread_id = state.thread.id.clone();
+            if tasks.is_empty() {
+                state.background_tasks_by_thread.remove(&thread_id);
+            } else {
+                state
+                    .background_tasks_by_thread
+                    .insert(thread_id, tasks.clone());
+            }
+            state.background_tasks = tasks;
+            sync_background_keep_awake(state);
+        }
         TurnEvent::SubagentStarted {
             id,
             name,
@@ -7156,6 +7174,8 @@ fn apply_turn_event(state: &mut TuiState, event: TurnEvent) {
             stop_running_tools(&mut state.tool_lines);
             state.live_subagents.clear();
             state.background_tasks.clear();
+            state.background_tasks_by_thread.remove(&state.thread.id);
+            sync_background_keep_awake(state);
             state.reasoning_text.clear();
         }
     }
@@ -7348,6 +7368,16 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
             .approvals
             .retain(|approval| approval.thread_id != thread_id);
         cancel_pending_questions(state, &thread_id, "turnEnded");
+        if matches!(
+            &event,
+            TurnEvent::TurnInterrupted { .. } | TurnEvent::TurnFailed { .. }
+        ) {
+            state.background_tasks_by_thread.remove(&thread_id);
+            if thread_id == state.thread.id {
+                state.background_tasks.clear();
+            }
+            sync_background_keep_awake(state);
+        }
     }
     if let Some(child) = state.multi.as_mut().and_then(|multi| {
         multi
@@ -7458,6 +7488,19 @@ fn apply_turn_event_for_thread(state: &mut TuiState, thread_id: String, event: T
                 });
                 state.ring_attention();
             }
+        }
+        TurnEvent::BackgroundTasks { tasks } => {
+            if tasks.is_empty() {
+                state.background_tasks_by_thread.remove(&thread_id);
+            } else {
+                state
+                    .background_tasks_by_thread
+                    .insert(thread_id.clone(), tasks.clone());
+            }
+            if thread_id == state.thread.id {
+                state.background_tasks = tasks;
+            }
+            sync_background_keep_awake(state);
         }
         TurnEvent::ContextWindow { tokens } => {
             state.context_windows.insert(thread_id.clone(), tokens);
@@ -21059,6 +21102,21 @@ fn stored_tool_parts(text: &str) -> (&str, &str, ToolStatus) {
 
 fn background_needs_input(tasks: &[BackgroundTask]) -> bool {
     tasks.iter().any(|task| task.needs_user_action)
+}
+
+fn background_keep_awake_needed(
+    tasks: &std::collections::HashMap<String, Vec<BackgroundTask>>,
+) -> bool {
+    tasks.values().any(|tasks| !tasks.is_empty())
+}
+
+fn sync_background_keep_awake(state: &mut TuiState) {
+    let live = background_keep_awake_needed(&state.background_tasks_by_thread);
+    if live && state.background_keep_awake.is_none() {
+        state.background_keep_awake = Some(crate::keep_awake::KeepAwake::acquire());
+    } else if !live {
+        state.background_keep_awake = None;
+    }
 }
 
 fn background_label(tasks: &[BackgroundTask]) -> Option<String> {
@@ -43099,6 +43157,8 @@ mod tests {
             tool_lines: Vec::new(),
             live_subagents: Vec::new(),
             background_tasks: Vec::new(),
+            background_tasks_by_thread: std::collections::HashMap::new(),
+            background_keep_awake: None,
             overlay: Overlay::None,
             approvals: Vec::new(),
             interrupted_threads: std::collections::HashSet::new(),
@@ -50675,6 +50735,15 @@ mod tests {
             1,
             "a completed turn keeps a live background task"
         );
+        assert_eq!(
+            state.background_tasks_by_thread[&state.thread.id].len(),
+            1,
+            "the thread keeps its live roster for the inhibitor"
+        );
+        assert!(
+            state.background_keep_awake.is_some(),
+            "a live background task holds the inhibitor"
+        );
 
         apply_turn_event(
             &mut state,
@@ -50685,6 +50754,47 @@ mod tests {
         assert!(
             state.background_tasks.is_empty(),
             "a failed turn clears tasks whose process is gone"
+        );
+        assert!(
+            !state
+                .background_tasks_by_thread
+                .contains_key(&state.thread.id),
+            "the failed thread leaves no live roster"
+        );
+        assert!(
+            state.background_keep_awake.is_none(),
+            "the inhibitor drops with the last live roster"
+        );
+    }
+
+    #[test]
+    fn an_inactive_thread_can_hold_the_background_inhibitor() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
+        let mut state = test_state(home.path(), &store, Vec::new());
+        apply_turn_event_for_thread(
+            &mut state,
+            "other-thread".to_string(),
+            TurnEvent::BackgroundTasks {
+                tasks: vec![background_task("bg-1", "Wait for a sign-in", true)],
+            },
+        );
+        assert_eq!(state.background_tasks_by_thread["other-thread"].len(), 1);
+        assert!(
+            state.background_keep_awake.is_some(),
+            "an inactive live roster still holds the inhibitor"
+        );
+        apply_turn_event_for_thread(
+            &mut state,
+            "other-thread".to_string(),
+            TurnEvent::BackgroundTasks { tasks: Vec::new() },
+        );
+        assert!(!state
+            .background_tasks_by_thread
+            .contains_key("other-thread"));
+        assert!(
+            state.background_keep_awake.is_none(),
+            "the last inactive roster releases the inhibitor"
         );
     }
 

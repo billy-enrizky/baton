@@ -126,6 +126,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Codex command override | `scripts/codex_command_override_probe.py` | zero, fake app-server off PATH; `commandOverrides.codex` must launch the wrapper with its leading arg and answer the turn |
 | Claude command override | `scripts/claude_command_override_probe.py` | zero, fake stream-json wrapper off PATH; `commandOverrides.claude` must launch the wrapper with its leading arg and answer the turn |
 | OpenCode command override | `scripts/opencode_command_override_probe.py` | zero, fake server wrapper off PATH; `commandOverrides.opencode` must launch the wrapper with its leading arg before `serve` |
+| Cursor and Grok command override | `scripts/acp_command_override_probe.py --harness cursor|grok` | zero, fake ACP wrapper off PATH; `commandOverrides.cursor` or `.grok` must launch the wrapper with its leading arg and answer the turn |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |

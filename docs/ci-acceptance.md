@@ -199,46 +199,72 @@ the shard and 20.6 seconds running the tests. Every library shard compiles
 the test binary in its own step, so the build is the floor of a pull request.
 
 The committed map is `ci/test-timings-lib.tsv`, read by `ci/shard-tests.py`,
-and the recorder is `ci/record-nextest-timings.sh`. The map has three recorded
-states in this section, and they are not comparable to each other. The old
-committed map was recorded under nextest's default concurrency, had 2315 rows
-(all of which appear in the current library list of 2615 tests), and summed to
-138.9 seconds. A local run of the same suite at default concurrency on this
-macOS host (18 cores) on 2026-12-16 summed to 2204 seconds against 127 seconds
-of wall time, so a concurrent recording on a busy machine measures contention
-rather than work. The recorder now runs one test at a time and refuses, at
-1.25 times the wall, a map whose rows look concurrent. Dispatch run
-49763482585, the first serial recording on the CI runner, covered 2615 tests
-and summed to 168.1 seconds against 168.4 seconds of wall time. Dispatch run
-49767382784, the refresh described below, is the third recorded state. The old
-map predates both dispatches, on another machine and another code state, which
-is why it was replaced rather than adjusted.
+and the recorder is `ci/record-nextest-timings.sh`. This section records five
+maps. The old committed map was recorded under nextest's default concurrency,
+had 2315 rows (all of which appear in the later library list of 2615
+tests), and summed to 138.9 seconds. A local run of the same suite at default
+concurrency on this macOS host (18 cores) on 2026-12-16 summed to 2204 seconds
+against 127 seconds of wall time, so a concurrent recording on a busy machine
+measures contention rather than work. The recorder now runs one test at a time
+and refuses, at 1.25 times the wall, a map whose rows look concurrent. Dispatch
+run 49763482585, the first serial recording on the CI runner, covered 2615
+tests and summed to 168.1 seconds against 168.4 seconds of wall time. Dispatch
+run 49767382784 replaced it with 2615 tests at 75.3 seconds, and that map stayed
+committed until run 49876633659 replaced it with the 2628-row map described
+below. Dispatch run 49869508315 recorded 2627 tests at 76.9 seconds but was
+never committed; it is kept here only as the comparison recording. The old map
+predates the dispatches, on another machine and another code state, which is
+why it was replaced rather than adjusted. The serial dispatches share a method
+but are single samples, so a difference between two of them is descriptive
+until a repeat confirms it.
 
 The heaviest entries were real, not a measurement defect: eight of the nine
 MCP OAuth tests took 3 seconds or more in the old map, up to 13.8, because
 every signing fixture generates a 2048-bit RSA key in unoptimized
 number-theory code. Optimizing only `rsa` and `num-bigint-dig` in the test
 profile cut the module's nine tests from 64.0 seconds to 2.6 seconds of summed
-recorded time in the new map, and its slowest row from 13.8 to 0.53. A single
-isolated run of `a_token_from_an_unknown_issuer_is_refused` fell from 8.97 to
-0.42 seconds; that pair comes from the pull request that made the change, and
-an isolated run differs from its map row. Run 49765662779 measured the effect
-with the old map and a cold cache: the slowest shard's run phase fell from 20.6
-seconds to 9.7, and the spread across shards from 12.2 seconds (8.4 to 20.6)
-to 3.0 seconds (6.7 to 9.7). The build phase, the `timing list` mark, stayed
-in the same band, 30.4 to 40.4 seconds before and 30.8 to 43.3 after, so the
+recorded time in the 49767382784 map, and its slowest row from 13.8 to 0.53.
+A single isolated run of `a_token_from_an_unknown_issuer_is_refused` fell from
+8.97 to 0.42 seconds; that pair comes from the pull request that made the
+change, and an isolated run differs from its map row. Run 49765662779 measured
+the effect with the old map and a cold cache: the slowest shard's run phase
+fell from 20.6 seconds to 9.7, and the spread across shards from 12.2 seconds
+(8.4 to 20.6) down to 3.0 seconds (6.7 to 9.7). The build phase, the
+`timing list` mark, stayed in the same band, 30.4 to 40.4 seconds before and
+30.8 to 43.3 after, so the
 optimized dependencies did not move the compile floor.
 
 Dispatch run 49767382784 re-recorded the map after that change: 2615 tests
 summing to 75.3 seconds against 75.5 seconds of wall time, with a heaviest
-test of 3.1 seconds. The refreshed map plans 18.8 seconds of work per
-library shard, against 34.7 from the old map's 138.9 seconds across four
-shards. Run 49768455374 with the refreshed map shows where a pull request now
-stands: the build phase ran 31.2 to 41.0 seconds,
-the run phase 6.8 to 9.1 seconds, the slowest test step was 50.5 seconds, the
-slowest test job ran 70 seconds. `Verify` completed 88 seconds after the run
+test of 3.1 seconds. That map plans 18.8 seconds of work per library shard,
+against 34.7 from the old map's 138.9 seconds across four shards. Run
+49768455374 with the 2615-row map shows where a pull request stood at that
+point: the build phase ran 31.2 to 41.0 seconds, the run phase 6.8 to 9.1
+seconds, the slowest test step was 50.5 seconds, and the slowest test job ran
+70 seconds. `Verify` completed 88 seconds after the run
 was created, because it starts only after every job finishes and waits for a
 runner.
+
+Dispatch run 49876633659 re-recorded the map after the 13 tests from the
+OpenCode stream and edit-count slices, the command-override slices, and the
+slash-registry guards landed: 2628 tests, 13 more than the 2615-row map it
+replaces, summed to 99.8 seconds against 100.7 seconds of wall time. The serial
+guard makes the rows additive; it does not remove runner load from the absolute
+values. Against the map it replaces, the 2615 common rows rise 32.5 percent in
+summed time with a median per-test ratio of 1.381, while the 13 new tests total
+0.122 seconds. Bucketed by the replaced map's duration, the common rows rise
+57.6 percent under 10 milliseconds, 40.2 percent from 10 to 100 milliseconds,
+31.6 percent from 100 to 500 milliseconds, and 3.6 percent above 500
+milliseconds. The heaviest row stayed
+`orchestrate::tests::a_silent_worker_gets_one_follow_up_and_recovers` at 3.097
+seconds. That is a broad slowdown across all buckets, largest in short tests,
+not new test work. `ci/test-timings-lib.tsv` now holds the 2628-row map from
+this run. It plans 24.955, 24.955, 24.954, and 24.955 seconds per library
+shard, a 1
+millisecond spread. The same run's list phases were 44.022, 34.468, 34.911,
+and 36.057 seconds and its run phases 9.295, 6.614, 11.614, and 9.376 seconds,
+so the build stayed the floor and the run phase varied, consistent with
+runner load.
 
 The remaining floor is the build plus the fixed setup, and it is not
 reachable by rebalancing. On run 49768455374 the run phases were 6.798,
@@ -247,8 +273,8 @@ the slowest shard. The recorded core-only crate split was measured and
 rejected (a 22.15 second warm TUI compile, a projected 78 second p50), and
 removing the TUI test module saves about one second of crate rebuild (13.43
 to 12.44), because the TUI library, not its test module, is the bulk of the
-compile. This run took 88 seconds against the one minute target, which is a
-p50 under 60 seconds, defined in [the CI plan](ci.md). The current-design
+compile. Run 49768455374 took 88 seconds against the one minute target, which
+is a p50 under 60 seconds, defined in [the CI plan](ci.md). The current-design
 100-run window, recorded in the section above, has a code p50 of 77.0 seconds,
 so the median misses too.
 Closing the gap needs a smaller build; the remaining spend option is a larger

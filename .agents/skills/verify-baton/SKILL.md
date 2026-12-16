@@ -120,6 +120,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | Baton installation shadow check | `scripts/doctor_installation_probe.py` | zero, temp PATH and a symlink to the binary |
 | Review overlay, line note, unsent storage | `scripts/review_probe.py` | one small Codex turn |
 | TUI native rewind (`/rewind --native`) | `scripts/rewind_probe.py` | zero, uses the OpenCode 401 fixture |
+| OpenCode stream text split across network chunks | `scripts/opencode_unicode_stream_probe.py` | zero, fake OpenCode server; a Unicode delta is split mid-character across two writes, and the settled transcript must show the text with no replacement glyph |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |

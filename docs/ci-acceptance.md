@@ -4,6 +4,53 @@ Status of record: 2026-12-16. Sections dated before this status are historical.
 Where a historical section conflicts with this status, this status wins. Do not
 infer a current number from a historical table.
 
+## 2026-12-16 v0.4.342 release
+
+v0.4.342 is released at `a1da74d3`, tag `v0.4.342`, release run
+[49752613459](https://github.com/billy-enrizky/baton/actions/runs/49752613459),
+every target green in 8 minutes 50 seconds. The tap is `10064cf`; curl and
+brew both report `baton 0.4.342 (a1da74d3)` with binary SHA-256
+`e0ebd6174ffb4725d1042ffa7496e1a2d0731e6c11f886621baf45ce052402a7`, and
+`brew test` passed. Archive SHA-256: `7c8fbb05` (arm mac), `bd160df9`
+(intel mac), `c7e29dac` (arm linux), `dc1e42b6` (intel linux), `d36a6126`
+(Windows).
+
+It carries the shared failure-detail helper and the Claude `is_error` last
+line. `scripts/release_verify.py --tag v0.4.342` passes all 12 checks on the
+installed binary. The installed binary answered a live turn on
+`codex/sample/deepseek-ai/DeepSeek-V4.1-Flash-1017`: the failed command row
+reported `detail: /bin/zsh -lc "sh -c 'echo boom >&2; exit 3'" | boom` with
+`exit_code: 3`.
+
+## 2026-12-16 v0.4.341 release
+
+v0.4.341 is released at `0fb19056`, tag `v0.4.341`, release run
+[49750432039](https://github.com/billy-enrizky/baton/actions/runs/49750432039),
+every target green. The tap is `0ab73ad`; curl and brew both report
+`baton 0.4.341 (0fb19056)` with binary SHA-256
+`d5c2acbad94cfadb203f3744d696b9f7b1f4965c595d3d7cfc324041c3e11c3d`, and
+`brew test` passed. Archive SHA-256: `74632183` (arm mac), `2e7f691a`
+(intel mac), `b48086ed` (arm linux), `b4bce08b` (intel linux), `3baf6221`
+(Windows). It carries a failed command row naming its last output line for
+the Codex adapter, and `scripts/release_verify.py --tag v0.4.341` passes all
+12 checks.
+
+## 2026-12-16 measured CI critical path
+
+Two pull-request runs on this code measured where the time goes. Pull request
+1782 took 88 seconds from the first job start to `Verify`; the release pull
+request 1783 took 99 seconds. Every shard pays 14 to 21 seconds of fixed cost
+before the test step: checkout, the Rust toolchain cache, and the Cargo cache
+restore, which itself ranged from 4 to 9 seconds across shards.
+
+The test steps are the critical path and they are uneven: `lib-2` 62 s,
+`lib-3` 47 s, `lib-4` 44 s, `lib-1` 39 s, `integration-1` 36 s,
+`integration-2` 23 s. The four lib shards carry 192 seconds of test work
+between them, so a balanced split would finish each near 48 seconds and put
+the shard total near 62 seconds instead of 83. The one-minute median target
+is therefore not blocked by the runner alone; shard balance is the first
+lever, and the recorded-time fill is not yet converged.
+
 ## 2026-12-16 v0.4.340 release
 
 v0.4.340 is released at `7ea09613`, tag `v0.4.340`, release run
@@ -3667,7 +3714,7 @@ option. No check was weakened and no retry was added.
 The orchestration live view printed one row per tool call, so a planning stretch
 read as a wall of shell commands. `PlannerActivity` now carries a kind:
 coordinator messages keep their whole text and render in arrival order,
-consecutive tools fold into one muted `Ran N shell commands · ctrl+t expand`
+consecutive tools fold into one muted `Ran N shell commands, ctrl+t expand`
 row, and Ctrl+T or a click anywhere on the coordinator block expands every
 command with its full text. Tool detail keeps newlines and is capped at 4,000
 characters. A worker tab pins a compact header with one row per field (version,

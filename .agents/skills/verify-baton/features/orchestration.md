@@ -61,7 +61,7 @@ In the TUI:
 
 `/worktree [title]` forks the current conversation into an isolated worktree and binds the new thread to a completed one-task run. The first successful turn commits through the worker follow-up path; the report then exposes integrate, ship, archive, and cleanup. Dirty source checkouts are refused, and the original thread stays in the source checkout.
 
-While the coordinator works, the transcript shows what it is doing in order: its own messages, then the commands it ran. A message keeps its whole text. Consecutive commands collapse into one muted row such as `Ran 2 shell commands · ctrl+t expand`, so the live view stays about the work rather than a wall of commands. Ctrl+T, or a click on that row, expands every command with its full text and changes the hint to `ctrl+t collapse`; Ctrl+T or a click folds it again. Expanding is one gesture for diffs and coordinator detail, so a user learns it once.
+While the coordinator works, the transcript shows what it is doing in order: its own messages, then the commands it ran. A message keeps its whole text. Consecutive commands collapse into one muted row such as `Ran 2 shell commands, ctrl+t expand`, so the live view stays about the work rather than a wall of commands. Ctrl+T, or a click on that row, expands every command with its full text and changes the hint to `ctrl+t collapse`; Ctrl+T or a click folds it again. Expanding is one gesture for diffs and coordinator detail, so a user learns it once.
 
 When the run settles, the live block disappears, and the coordinator's own messages plus one `coordinator | Ran N shell commands` row for each tool run are stored in the thread, in arrival order. Phase notes stay live-only. A cancelled or failed run keeps the same trail, so a failed plan is not a blank screen.
 
@@ -108,7 +108,7 @@ uv run --no-project python .agents/skills/verify-baton/scripts/orchestrate_worke
   --max-tab-ms 100 --max-click-ms 100
 ```
 
-The coordinator feed has its own zero-cost probe. It runs `/orchestrate say ok` against the scripted Codex, asserts the collapsed `Ran 1 shell command · ctrl+t expand` row hides the raw command, asserts the coordinator message appears after the tool summary, expands and collapses with Ctrl+T and with a click, then waits for the settled report, closes it with Esc, and asserts the stored `coordinator | WORKER_DONE` and `coordinator | Ran 1 shell command` rows with no live hint left:
+The coordinator feed has its own zero-cost probe. It runs `/orchestrate say ok` against the scripted Codex, asserts the collapsed `Ran 1 shell command, ctrl+t expand` row hides the raw command, asserts the coordinator message appears after the tool summary, expands and collapses with Ctrl+T and with a click, then waits for the settled report, closes it with Esc, and asserts the stored `coordinator | WORKER_DONE` and `coordinator | Ran 1 shell command` rows with no live hint left:
 
 ```sh
 uv run --no-project python .agents/skills/verify-baton/scripts/planner_feed_probe.py \

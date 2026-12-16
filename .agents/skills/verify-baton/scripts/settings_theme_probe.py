@@ -152,6 +152,12 @@ def main() -> int:
     (evidence / "light-change.raw").write_bytes(fresh)
     checks.append(
         {
+            "name": "theme_row_names_the_detected_background",
+            "pass": b"terminal background: dark" in bytes(transcript),
+        }
+    )
+    checks.append(
+        {
             "name": "choosing_light_repaints_light",
             "pass": changed and LIGHT_TEXT in fresh and DARK_TEXT not in fresh,
         }

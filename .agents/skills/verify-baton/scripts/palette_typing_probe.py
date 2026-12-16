@@ -60,14 +60,19 @@ def sample(master, transcript: bytearray, char: bytes, count: int) -> list[float
         started = time.perf_counter()
         os.write(master, char)
         deadline = started + 1.0
+        echoed = False
         while time.perf_counter() < deadline:
             data = probe.read_available(master)
             if data:
                 transcript.extend(data)
                 if char in bytes(transcript[marker:]):
                     times.append((time.perf_counter() - started) * 1000)
+                    echoed = True
                     break
             time.sleep(0.001)
+        if not echoed:
+            # A missing echo is a real latency failure, not a smaller sample.
+            times.append(1000.0)
     return times
 
 

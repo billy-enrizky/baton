@@ -124,6 +124,7 @@ Use the focused probe for the workflow you changed. Each one prints one JSON sum
 | OpenCode edit tool result line counts | `scripts/opencode_edit_summary_probe.py` | zero, fake OpenCode server; an edit result carries three additions and two deletions, and the tool row must show `src/a.rs +3 -2` |
 | Antigravity command override | `scripts/antigravity_command_override_probe.py` | zero, fake wrapper off PATH; `commandOverrides.antigravity` must launch the wrapper with its leading arg and answer the turn |
 | Codex command override | `scripts/codex_command_override_probe.py` | zero, fake app-server off PATH; `commandOverrides.codex` must launch the wrapper with its leading arg and answer the turn |
+| Claude command override | `scripts/claude_command_override_probe.py` | zero, fake stream-json wrapper off PATH; `commandOverrides.claude` must launch the wrapper with its leading arg and answer the turn |
 | Retry a failed turn (`/retry`) | `scripts/retry_probe.py` | zero, uses a fake Claude harness |
 | Pin a role to an empty thread (`/role`) | `scripts/role_pin_probe.py` | zero, uses a fake Codex app server |
 | Subscription sign-in from `/auth` or `/login` and the bare pickers | `scripts/auth_login_probe.py` (surfaces `auth`, `login`, `picker-auth`, `picker-login`, `picker-api`) | zero, uses a fake harness binary |

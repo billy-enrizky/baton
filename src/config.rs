@@ -985,6 +985,13 @@ pub fn command_override(
     Some((program.to_string(), leading.to_vec()))
 }
 
+/// The validated command override for a provider, read from the active Baton
+/// home. A missing or malformed config file returns None, so the caller keeps
+/// the built-in command.
+pub fn configured_command_override(provider: ProviderId) -> Option<(String, Vec<String>)> {
+    load_config_file(&crate::paths::baton_home()).and_then(|file| command_override(&file, provider))
+}
+
 #[derive(Clone)]
 pub struct EffectiveProviderConfig {
     pub provider: ProviderId,

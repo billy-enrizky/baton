@@ -67,6 +67,8 @@ COMMANDS = [
     ("/login", ["sign in |", "antigravity", "enter"]),
     ("/roles", ["roles (4)", "orchestrator", "reviewer"]),
     ("/settings", ["settings |", "default session mode", "enter"]),
+    ("/theme", ["settings |", "theme: auto", "enter apply"]),
+    ("/theme light", ["theme set to light"]),
     ("/keymap", ["keymap |", "expand or collapse long diffs", "enter rebind"]),
     ("/mcp", ["MCP servers", "add server", "toggle a server", "sync to all harnesses"]),
     ("/memory", ["Memory |", "Auto-memory"]),

@@ -152,7 +152,10 @@ impl OpenCodeAdapter {
         adapter
     }
 
-    async fn ensure_runtime(&mut self, auth_env: &[(String, String)]) -> Result<Arc<OpenCodeRuntime>> {
+    async fn ensure_runtime(
+        &mut self,
+        auth_env: &[(String, String)],
+    ) -> Result<Arc<OpenCodeRuntime>> {
         let signature = auth_signature(auth_env);
         let need_spawn = self.auth_signature.lock().unwrap().as_deref() != Some(signature.as_str());
         if need_spawn {
@@ -209,7 +212,12 @@ impl OpenCodeAdapter {
             *slot = Some(runtime.clone());
             *self.auth_signature.lock().unwrap() = Some(signature);
         }
-        Ok(self.runtime.lock().await.clone().expect("opencode runtime spawned"))
+        Ok(self
+            .runtime
+            .lock()
+            .await
+            .clone()
+            .expect("opencode runtime spawned"))
     }
 
     async fn post(&self, runtime: &Arc<OpenCodeRuntime>, path: &str, body: Value) -> Result<Value> {
@@ -292,7 +300,11 @@ fn spawn_sse_reader(
                     let line = line.trim();
                     if let Some(payload) = line.strip_prefix("data: ") {
                         if let Ok(frame) = serde_json::from_str::<Value>(payload) {
-                            let event_type = frame.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                            let event_type = frame
+                                .get("type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
                             let data = frame.get("data").cloned().unwrap_or(Value::Null);
                             let _ = sender.send((event_type, data));
                         }
@@ -612,12 +624,18 @@ fn handle_event(
             }
             false
         }
-        "session.text.delta" | "session.next.text.delta" | "message.part.delta" if session_matches => {
-            if event_type == "message.part.delta" && data.get("field").and_then(Value::as_str) != Some("text") {
+        "session.text.delta" | "session.next.text.delta" | "message.part.delta"
+            if session_matches =>
+        {
+            if event_type == "message.part.delta"
+                && data.get("field").and_then(Value::as_str) != Some("text")
+            {
                 return false;
             }
             if let Some(delta) = data.get("delta").and_then(Value::as_str) {
-                let _ = emit.send(TurnEvent::TextDelta { text: delta.to_string() });
+                let _ = emit.send(TurnEvent::TextDelta {
+                    text: delta.to_string(),
+                });
             }
             false
         }
@@ -630,12 +648,25 @@ fn handle_event(
             false
         }
         "session.tool.input.started" | "session.next.tool.input.started" if session_matches => {
-            let name = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let name = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
             if let Some(call_id) = data.get("callID").and_then(Value::as_str) {
-                sessions.tool_names.insert(call_id.to_string(), name.clone());
+                sessions
+                    .tool_names
+                    .insert(call_id.to_string(), name.clone());
             }
-            let id = data.get("callID").and_then(Value::as_str).map(str::to_string);
-            let _ = emit.send(TurnEvent::ToolStarted { id, tool: name, detail: None });
+            let id = data
+                .get("callID")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let _ = emit.send(TurnEvent::ToolStarted {
+                id,
+                tool: name,
+                detail: None,
+            });
             false
         }
         // The called frame carries the authoritative tool name and input. The
@@ -648,7 +679,9 @@ fn handle_event(
                     .and_then(Value::as_str)
                     .unwrap_or("tool")
                     .to_string();
-                sessions.tool_names.insert(call_id.to_string(), tool.clone());
+                sessions
+                    .tool_names
+                    .insert(call_id.to_string(), tool.clone());
                 let _ = emit.send(TurnEvent::ToolStarted {
                     id: Some(call_id.to_string()),
                     tool,
@@ -658,17 +691,27 @@ fn handle_event(
             false
         }
         // Success/failure frames carry only the callID, not the name.
-        "session.tool.success" | "session.tool.failed" | "session.next.tool.success" | "session.next.tool.failed"
+        "session.tool.success"
+        | "session.tool.failed"
+        | "session.next.tool.success"
+        | "session.next.tool.failed"
             if session_matches =>
         {
-            let fallback = data.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+            let fallback = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
             let name = data
                 .get("callID")
                 .and_then(Value::as_str)
                 .and_then(|call_id| sessions.tool_names.get(call_id))
                 .cloned()
                 .unwrap_or(fallback);
-            let id = data.get("callID").and_then(Value::as_str).map(str::to_string);
+            let id = data
+                .get("callID")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let _ = emit.send(TurnEvent::ToolCompleted {
                 id,
                 tool: name,
@@ -683,12 +726,28 @@ fn handle_event(
             if let Some(tokens) = data.get("tokens") {
                 let step = TurnUsage {
                     input_tokens: tokens.get("input").and_then(Value::as_i64).unwrap_or(0)
-                        + tokens.get("cache").and_then(|cache| cache.get("read")).and_then(Value::as_i64).unwrap_or(0)
-                        + tokens.get("cache").and_then(|cache| cache.get("write")).and_then(Value::as_i64).unwrap_or(0),
+                        + tokens
+                            .get("cache")
+                            .and_then(|cache| cache.get("read"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                        + tokens
+                            .get("cache")
+                            .and_then(|cache| cache.get("write"))
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
                     output_tokens: tokens.get("output").and_then(Value::as_i64).unwrap_or(0)
                         + tokens.get("reasoning").and_then(Value::as_i64).unwrap_or(0),
-                    cache_read_tokens: tokens.get("cache").and_then(|cache| cache.get("read")).and_then(Value::as_i64).unwrap_or(0),
-                    cache_creation_tokens: tokens.get("cache").and_then(|cache| cache.get("write")).and_then(Value::as_i64).unwrap_or(0),
+                    cache_read_tokens: tokens
+                        .get("cache")
+                        .and_then(|cache| cache.get("read"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                    cache_creation_tokens: tokens
+                        .get("cache")
+                        .and_then(|cache| cache.get("write"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
                     cost_usd: None,
                 };
                 let accumulated = usage.get_or_insert_with(TurnUsage::default);
@@ -705,14 +764,15 @@ fn handle_event(
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("opencode step failed");
-            let _ = emit.send(TurnEvent::TurnFailed { error: message.to_string() });
+            let _ = emit.send(TurnEvent::TurnFailed {
+                error: message.to_string(),
+            });
             true
         }
-        "session.execution.succeeded" | "session.execution.failed" | "session.execution.interrupted" => {
-            let event_session = data
-                .get("sessionID")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+        "session.execution.succeeded"
+        | "session.execution.failed"
+        | "session.execution.interrupted" => {
+            let event_session = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
             if event_session != active_session {
                 if let Some(child) = sessions.children.remove(event_session) {
                     let status = match event_type {
@@ -744,10 +804,7 @@ fn handle_event(
             true
         }
         "session.idle" | "session.status" => {
-            let event_session = data
-                .get("sessionID")
-                .and_then(Value::as_str)
-                .unwrap_or("");
+            let event_session = data.get("sessionID").and_then(Value::as_str).unwrap_or("");
             let status = data
                 .get("status")
                 .and_then(|status| status.get("type"))
@@ -771,7 +828,11 @@ fn handle_event(
         }
         "message.updated" if session_matches => {
             if let Some(info) = data.get("info") {
-                if info.get("time").and_then(|time| time.get("completed")).is_some() {
+                if info
+                    .get("time")
+                    .and_then(|time| time.get("completed"))
+                    .is_some()
+                {
                     if let Some(parts) = info.get("parts").and_then(Value::as_array) {
                         let text: String = parts
                             .iter()
@@ -889,9 +950,7 @@ impl BatonAdapter for OpenCodeAdapter {
         let _turn_guard = AdapterTurnGuard::new(self.lifecycle.clone());
         self.lifecycle.starting("native-fork");
         if input.last_turn_id.is_some() {
-            anyhow::bail!(
-                "opencode native fork supports whole sessions only; omit --turn"
-            );
+            anyhow::bail!("opencode native fork supports whole sessions only; omit --turn");
         }
         let runtime = self.ensure_runtime(&input.auth_env).await?;
         let response = self
@@ -1203,8 +1262,13 @@ impl BatonAdapter for OpenCodeAdapter {
                 }
             };
             if event_type == "permission.asked" {
-                let request_id = data.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                let session_matches = data.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str());
+                let request_id = data
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let session_matches =
+                    data.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str());
                 if session_matches {
                     let (respond, receiver_approval) = oneshot::channel::<ApprovalDecision>();
                     let summary = data
@@ -1310,7 +1374,10 @@ impl BatonAdapter for OpenCodeAdapter {
                 &mut sessions,
             );
             if std::env::var("BATON_DEBUG_EVENTS").is_ok() {
-                eprintln!("[opencode] {event_type} finished={finished} data={}", serde_json::to_string(&data).unwrap_or_default());
+                eprintln!(
+                    "[opencode] {event_type} finished={finished} data={}",
+                    serde_json::to_string(&data).unwrap_or_default()
+                );
             }
             if event_type == "session.execution.failed"
                 && data.get("sessionID").and_then(Value::as_str) == Some(session_id.as_str())
@@ -1343,7 +1410,9 @@ impl BatonAdapter for OpenCodeAdapter {
                 Ok(())
             }
             Err(error) => {
-                let _ = emit.send(TurnEvent::TurnFailed { error: error.to_string() });
+                let _ = emit.send(TurnEvent::TurnFailed {
+                    error: error.to_string(),
+                });
                 Err(error)
             }
         }

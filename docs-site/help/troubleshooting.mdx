@@ -87,6 +87,7 @@ A push is refused when the upstream is behind, when HEAD moved, or when the upda
 - Run with `NO_COLOR=1` to draw without palette colors.
 - Run with `TERM=dumb` for the same result when `NO_COLOR` is not an option.
 - A 16-color terminal gets a smaller palette with the accent, success, error, and warning colors kept distinct.
+- A light terminal gets a light palette automatically from the background color the terminal reports at startup; a terminal that does not report one uses the dark palette.
 
 ## Baton says the terminal is not interactive
 

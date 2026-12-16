@@ -12,6 +12,7 @@
 - An assistant identity row (`• provider | model`) appears once per response, and the response body is inset two columns. The row repeats only after a user prompt or when the identity changes.
 - The stored final assistant message suppresses the identical live stream during the completion handoff, so one reply appears once. The check scans only the last eight history rows, so a long transcript costs a constant amount per frame.
 - Tables keep their columns and alignment. Headings lose their `#` markers and use `▌`, `▎`, `▸`, or `›` by level.
+- A variation-selector emoji pair is compared across frames. When the glyph cell or its trailing cell changes, the viewport is cleared and rendered once more, so an overlay that moved onto or off the trailing cell lands at the new column instead of leaving a stale half-cell. A stable frame keeps one render pass.
 
 ## How to get to it
 Send any prompt. The reply renders in the transcript with the rules above. The PTY proof uses a fake Claude harness and a fixed Markdown reply.
@@ -40,6 +41,10 @@ Send any prompt. The reply renders in the transcript with the rules above. The P
 - `tui::tests::a_persisted_reply_is_not_rendered_twice_after_a_trailing_diff_row`
 - `tui::tests::assistant_messages_render_basic_markdown`
 - `tui::tests::assistant_body_uses_a_two_column_gutter`
+- `tui::tests::a_vs16_pair_change_detects_an_overlay_on_the_trailing_cell`
+- `tui::tests::a_vs16_pair_change_forces_one_extra_render_pass`
+- `tui::tests::a_vs16_pair_overlay_move_finishes_at_its_new_column`
+- PTY: `scripts/vs16_tab_repair_probe.py --binary target/debug/baton`. It renames a tab to a title with two VS16 emoji, opens a second tab, cycles back, and requires the changed tab style to clear the viewport and repaint the title.
 - PTY: `scripts/typography_probe.py --binary target/debug/baton`. It requires the `›` prompt gutter, exactly one assistant identity row, the two-column assistant body gutter, the reflowed paragraph once, no raw heading marker, both heading prefixes, the task checkbox, the file link once, the code language header, the code body once, and exactly one stored assistant message.
 - PTY: `scripts/table_records_probe.py --binary target/debug/baton`. At 36 columns it renders a six-column table as `Owner: alice` and five more labeled records, keeps the following prose, rejects raw pipes, `| ---`, and the grid separator, and checks exactly one stored assistant message.
 - PTY: the transcript probe also renders a wide table with `**alpha**`, `` `1` ``, `浙江`, and a local link. It requires the grid to remain aligned, the bold marker and backticks to disappear, the link label to appear once, and the full-width characters to reach one screen row.
@@ -52,6 +57,12 @@ JAVA_HOME=/opt/homebrew/opt/openjdk@21 PATH=/opt/homebrew/opt/openjdk@21/bin:$PA
 ```
 
 `transcript-presentation-state-machine` covers the label fold, the stored-reply handoff, and the live stream. It checks `LabelsExact`, `PersistedHidesLive`, `StoredReplyVisible`, and `FinalRenderedOnce`. The `Label`, `Live`, and `Stored` mutants fail their named invariants.
+
+```sh
+bash local_docs/verification/vs16-repair-state-machine/run.sh
+```
+
+`vs16-repair-state-machine` covers a changed VS16 pair and a stable frame. It checks `RenderedMatchesCurrent` and `StableOnePass`; the `Never` and `Always` mutants fail their named invariants.
 
 ## Gotchas
 - Truncation counts whole grapheme clusters. A ZWJ family, a flag, or a combining mark is never cut in half; when the cluster does not fit, it is dropped and the ellipsis stays within the char budget. `grapheme_probe.py` renames a tab to `abcdefghijklmno` plus a family emoji plus `xyz` and proves the tab strip shows `abcdefghijklmno…` with no ZWJ and no replacement glyph; the previous binary emitted a dangling ZWJ.

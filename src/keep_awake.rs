@@ -22,6 +22,12 @@ impl KeepAwake {
     /// the executable; an empty value disables the guard.
     pub fn acquire() -> Self {
         let override_command = std::env::var("BATON_KEEP_AWAKE_COMMAND").ok();
+        // Unit tests exercise the state transitions, not a real platform
+        // inhibitor. The probe runs the built binary and uses the override.
+        #[cfg(test)]
+        if override_command.is_none() {
+            return Self::with_command(Some(""));
+        }
         Self::with_command(override_command.as_deref())
     }
 

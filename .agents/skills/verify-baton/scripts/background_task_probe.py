@@ -62,6 +62,13 @@ for _line in sys.stdin:
     }), flush=True)
     time.sleep(2.0)
     print(json.dumps({
+        "type": "system",
+        "subtype": "background_tasks_changed",
+        "session_id": "background-probe",
+        "tasks": [],
+    }), flush=True)
+    time.sleep(0.2)
+    print(json.dumps({
         "type": "result",
         "subtype": "success",
         "result": "__REPLY__",
@@ -76,6 +83,33 @@ def screen_text(transcript: bytearray, width: int, height: int) -> str:
     screen = Screen(width, height)
     screen.feed(bytes(transcript).decode("utf-8", "replace"))
     return "\n".join(screen.lines())
+
+
+def read_pid(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_for_pid(path: Path, previous: int | None, timeout: float) -> int | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pid = read_pid(path)
+        if pid is not None and pid != previous:
+            return pid
+        time.sleep(0.02)
+    return None
 
 
 def wait_for_screen(master, needle, timeout, transcript, width, height):
@@ -107,6 +141,14 @@ def main() -> int:
     fake.write_text(FAKE_CLAUDE.replace("__REPLY__", REPLY))
     fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
     (workdir / "README.md").write_text("background probe\n")
+    pidfile = root / "keep-awake.pid"
+    keep_awake = bin_dir / "keep-awake"
+    keep_awake.write_text(
+        "#!/bin/sh\n"
+        f"echo $$ > {pidfile}\n"
+        "exec sleep 30\n"
+    )
+    keep_awake.chmod(keep_awake.stat().st_mode | stat.S_IXUSR)
 
     evidence = Path(args.evidence_dir) / f"background-task-{int(time.time())}"
     evidence.mkdir(parents=True, exist_ok=True)
@@ -120,6 +162,7 @@ def main() -> int:
         env["TERM"] = "xterm-256color"
         env["VISUAL"] = "/bin/true"
         env["EDITOR"] = "/bin/true"
+        env["BATON_KEEP_AWAKE_COMMAND"] = str(keep_awake)
         os.execvpe(
             str(binary),
             [
@@ -140,16 +183,21 @@ def main() -> int:
     checks: list[tuple[str, bool]] = []
     try:
         assert wait_for_screen(master, "Ask anything", args.timeout, transcript, args.width, args.height), "composer"
+        checks.append(("no inhibitor before the turn", read_pid(pidfile) is None))
         for character in "start the background work":
             os.write(master, character.encode())
             pump(master, 0.01, transcript)
         os.write(master, b"\r")
+        turn_pid = wait_for_pid(pidfile, None, args.timeout)
+        checks.append(("turn inhibitor starts", turn_pid is not None and pid_alive(turn_pid)))
         checks.append(("input row", wait_for_screen(master, "? input needed  Sign in at the provider", args.timeout, transcript, args.width, args.height)))
         checks.append(("command row", wait_for_screen(master, "◌ command  Run the dev server", args.timeout, transcript, args.width, args.height)))
         live = screen_text(transcript, args.width, args.height)
         (evidence / "live-screen.txt").write_text(live)
         checks.append(("status names Input", any("| Input |" in line for line in live.splitlines())))
         checks.append(("composer names the wait", "a background task needs you" in live))
+        background_pid = wait_for_pid(pidfile, turn_pid, 2.0)
+        checks.append(("background inhibitor starts", background_pid is not None and pid_alive(background_pid)))
         checks.append(("turn completes", wait_for_screen(master, REPLY, args.timeout, transcript, args.width, args.height)))
         time.sleep(0.4)
         pump(master, 0.2, transcript)
@@ -157,6 +205,11 @@ def main() -> int:
         (evidence / "screen.txt").write_text(final)
         checks.append(("input row cleared", "input needed" not in final))
         checks.append(("status Input cleared", not any("| Input |" in line for line in final.splitlines())))
+        if background_pid is not None:
+            deadline = time.time() + 2.0
+            while time.time() < deadline and pid_alive(background_pid):
+                time.sleep(0.02)
+        checks.append(("background inhibitor released", background_pid is not None and not pid_alive(background_pid)))
     finally:
         try:
             os.write(master, b"\x03")

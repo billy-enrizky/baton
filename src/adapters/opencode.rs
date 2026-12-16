@@ -263,6 +263,18 @@ fn event_idle_timeout() -> std::time::Duration {
         .unwrap_or(std::time::Duration::from_secs(120))
 }
 
+/// Drain complete newline-terminated lines from a byte buffer, decoding each
+/// line only after it is whole. Decoding each network chunk on its own would
+/// turn a multibyte character split across chunks into replacement glyphs.
+fn drain_sse_lines(buffer: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = buffer.drain(..=newline).collect();
+        lines.push(String::from_utf8_lossy(&line).into_owned());
+    }
+    lines
+}
+
 fn spawn_sse_reader(
     http: reqwest::Client,
     base_url: String,
@@ -288,15 +300,14 @@ fn spawn_sse_reader(
             };
             backoff = std::time::Duration::from_secs(1);
             let mut stream = response.bytes_stream();
-            let mut buffer = String::new();
+            let mut buffer: Vec<u8> = Vec::new();
             while let Some(chunk) = stream.next().await {
                 let chunk = match chunk {
                     Ok(chunk) => chunk,
                     Err(_) => break,
                 };
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(newline) = buffer.find('\n') {
-                    let line: String = buffer.drain(..=newline).collect();
+                buffer.extend_from_slice(&chunk);
+                for line in drain_sse_lines(&mut buffer) {
                     let line = line.trim();
                     if let Some(payload) = line.strip_prefix("data: ") {
                         if let Ok(frame) = serde_json::from_str::<Value>(payload) {
@@ -1716,5 +1727,35 @@ mod tests {
             answer.get("q3").is_none(),
             "a skipped field is never answered"
         );
+    }
+    #[test]
+    fn sse_lines_survive_a_split_multibyte_character() {
+        let frame = "data: {\"type\":\"session.text.delta\",\"data\":{\"delta\":\"你好🪐\"}}\n";
+        let bytes = frame.as_bytes();
+        let first_non_ascii = bytes.iter().position(|byte| *byte >= 0x80).unwrap();
+        let split = first_non_ascii + 1;
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(&bytes[..split]);
+        assert!(drain_sse_lines(&mut buffer).is_empty());
+        buffer.extend_from_slice(&bytes[split..]);
+        let lines = drain_sse_lines(&mut buffer);
+        assert_eq!(lines.len(), 1);
+        let payload = lines[0].trim().strip_prefix("data: ").unwrap();
+        let value: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(value["data"]["delta"], "你好🪐");
+        assert!(!lines[0].contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn sse_lines_hold_a_partial_record_until_its_newline() {
+        let mut buffer = Vec::new();
+        buffer.extend_from_slice(b"data: {\"type\":\"one\"}\ndata: {\"type\":");
+        let lines = drain_sse_lines(&mut buffer);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"one\""));
+        buffer.extend_from_slice(b"\"two\"}\n");
+        let lines = drain_sse_lines(&mut buffer);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("\"two\""));
     }
 }

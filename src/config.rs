@@ -918,6 +918,15 @@ pub struct BatonConfigFile {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub context_windows: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// A direct argv replacement for a built-in harness launch. The key is the
+    /// provider name and the array is the program plus its leading arguments;
+    /// the harness's own arguments follow. Nothing runs through a shell.
+    #[serde(
+        default,
+        rename = "commandOverrides",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub command_overrides: BTreeMap<String, Vec<String>>,
 }
 
 pub const MAX_CONTEXT_WINDOW: i64 = 100_000_000;
@@ -953,6 +962,27 @@ pub fn context_window_override(
         .and_then(|models| models.get(model))
         .and_then(serde_json::Value::as_i64)
         .filter(|value| *value > 0 && *value <= MAX_CONTEXT_WINDOW)
+}
+
+/// The validated command override for a provider. A missing provider, an
+/// empty argv, or an unsafe program name returns None so the caller keeps the
+/// built-in command. Every entry is spawned directly, never through a shell.
+pub fn command_override(
+    file: &BatonConfigFile,
+    provider: ProviderId,
+) -> Option<(String, Vec<String>)> {
+    let argv = file.command_overrides.get(provider.as_str())?;
+    let (program, leading) = argv.split_first()?;
+    let program = program.trim();
+    if !is_safe_agent_command(program)
+        || leading.len() > MAX_AGENT_ARGS
+        || leading
+            .iter()
+            .any(|argument| argument.len() > MAX_AGENT_ARG_BYTES || argument.contains('\0'))
+    {
+        return None;
+    }
+    Some((program.to_string(), leading.to_vec()))
 }
 
 #[derive(Clone)]
@@ -2148,6 +2178,39 @@ mod tests {
     }
 
     #[test]
+    fn command_overrides_replace_a_builtin_program_and_keep_leading_args() {
+        let file: BatonConfigFile = serde_json::from_str(
+            r#"{"commandOverrides":{"antigravity":["/opt/wrap","--profile","work"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            command_override(&file, ProviderId::Antigravity),
+            Some((
+                "/opt/wrap".to_string(),
+                vec!["--profile".to_string(), "work".to_string()]
+            ))
+        );
+        assert_eq!(command_override(&file, ProviderId::Codex), None);
+    }
+
+    #[test]
+    fn command_overrides_ignore_an_empty_or_unsafe_entry() {
+        for json in [
+            r#"{"commandOverrides":{"antigravity":[]}}"#,
+            r#"{"commandOverrides":{"antigravity":[""]}}"#,
+            r#"{"commandOverrides":{"antigravity":["/bin/sh; rm -rf /"]}}"#,
+            r#"{"commandOverrides":{"antigravity":["/opt/wrap","bad\u0000arg"]}}"#,
+        ] {
+            let file: BatonConfigFile = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                command_override(&file, ProviderId::Antigravity),
+                None,
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
     fn context_window_overrides_require_a_positive_bounded_value() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3269,6 +3332,10 @@ mod tests {
             context_windows: BTreeMap::from([(
                 "opencode".to_string(),
                 BTreeMap::from([("qwen".to_string(), json!(131_072))]),
+            )]),
+            command_overrides: BTreeMap::from([(
+                "antigravity".to_string(),
+                vec!["/opt/wrap".to_string(), "--profile".to_string()],
             )]),
         };
         let value = serde_json::to_value(&sample).unwrap();

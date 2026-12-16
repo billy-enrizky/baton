@@ -43,6 +43,9 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
   "contextWindows": {
     "opencode": { "qwen": 131072 }
   },
+  "commandOverrides": {
+    "antigravity": ["/opt/wrappers/agy", "--profile", "work"]
+  },
   "codex": { "apiKeyEnv": "OPENAI_API_KEY" },
   "antigravity": {
     "mode": "api",
@@ -62,6 +65,7 @@ Baton reads configuration from `~/.baton`, from each harness's own settings, and
 | `keymap.<action>` | `ctrl+<letter>` for `expand_diffs`, `command_palette`, `open_terminal`, `open_model`, `open_switch`, `open_threads`, or `new_thread`; fixed shortcuts and duplicates are refused, an unconfigured default moves off a configured collision, and an invalid map falls back to the defaults |
 | `defaultModels` | Model per harness; `<provider>/<profile>` overrides it for one profile |
 | `contextWindows.<provider>.<model>` | Exact context window for a harness that does not report one; shown as configured, and a model report wins. A malformed entry is ignored without rejecting the rest of the file |
+| `commandOverrides.<provider>` | Program and leading arguments that replace a built-in harness launch; the harness's own arguments follow. An empty array, an empty program, a control character, or a shell metacharacter in the program is ignored |
 | `<provider>.mode` | `subscription` or `api` |
 | `linear` | Optional Linear task source: `apiKeyEnv` (default `LINEAR_API_KEY`), `apiKeyCommand`, and an HTTPS `endpoint` (HTTP is allowed on loopback for tests) |
 | `envFile` | A local `KEY=VALUE` file read after the environment variable; an absolute or `~/` path, a regular file, owner-only permissions, and no interpolation |

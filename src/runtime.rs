@@ -901,6 +901,13 @@ pub fn build_adapters(
     let cwd_for_antigravity = cwd.to_path_buf();
     let antigravity_home = home.join("antigravity");
     let antigravity_gemini = antigravity_home.join("gemini");
+    // A command override replaces the built-in agy program for the chat and
+    // the usage read. It is read once at runtime start, like the keymap.
+    let (antigravity_program, antigravity_leading) = crate::config::load_config_file(&home)
+        .and_then(|file| crate::config::command_override(&file, ProviderId::Antigravity))
+        .unwrap_or_else(|| ("agy".to_string(), Vec::new()));
+    let antigravity_spawn_program = antigravity_program.clone();
+    let antigravity_spawn_leading = antigravity_leading.clone();
     let antigravity_spawner = Arc::new(
         move |auth_env: &[(String, String)]| -> anyhow::Result<crate::adapters::TransportHalves> {
             std::fs::create_dir_all(&antigravity_gemini)?;
@@ -911,7 +918,8 @@ pub fn build_adapters(
             }
             // The agy CLI serves ACP itself. The explicit gemini dir and app
             // data dir keep baton's profile isolated from the user's IDE.
-            let mut command = tokio::process::Command::new("agy");
+            let mut command = tokio::process::Command::new(&antigravity_spawn_program);
+            command.args(&antigravity_spawn_leading);
             command.arg("acp");
             command.arg("--gemini-dir").arg(&antigravity_gemini);
             command.arg("--app-data-dir").arg("antigravity-acp");
@@ -992,9 +1000,15 @@ pub fn build_adapters(
         )),
         crate::provider_runtime::build_opencode_adapter(store, cwd),
         Arc::new(tokio::sync::Mutex::new(Box::new(
-            crate::adapters::acp::AcpAdapter::new_antigravity(
+            crate::adapters::acp::AcpAdapter::new_antigravity_with_argv(
                 antigravity_spawner,
-                std::path::PathBuf::from("agy"),
+                std::iter::once(std::ffi::OsString::from(antigravity_program))
+                    .chain(
+                        antigravity_leading
+                            .into_iter()
+                            .map(std::ffi::OsString::from),
+                    )
+                    .collect(),
                 antigravity_home.join("gemini"),
             ),
         )

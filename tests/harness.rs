@@ -12,8 +12,17 @@ use baton::harness_config::{
 use std::process::Command;
 
 fn git(repo: &std::path::Path, args: &[&str]) -> String {
-    let output = Command::new("git").args(args).current_dir(repo).output().unwrap();
-    assert!(output.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&output.stderr));
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
@@ -35,11 +44,17 @@ fn checkpoints_capture_diff_restore() {
     assert_eq!(reference, checkpoint_ref("thread-1", 1));
     assert_eq!(git(repo.path(), &["rev-parse", "HEAD"]), head_before);
     assert_eq!(
-        git(repo.path(), &["cat-file", "-p", "refs/baton/checkpoints/thread-1/1:a.txt"]),
+        git(
+            repo.path(),
+            &["cat-file", "-p", "refs/baton/checkpoints/thread-1/1:a.txt"]
+        ),
         "changed"
     );
     assert_eq!(
-        git(repo.path(), &["cat-file", "-p", "refs/baton/checkpoints/thread-1/1:b.txt"]),
+        git(
+            repo.path(),
+            &["cat-file", "-p", "refs/baton/checkpoints/thread-1/1:b.txt"]
+        ),
         "new file"
     );
 
@@ -49,7 +64,10 @@ fn checkpoints_capture_diff_restore() {
     assert!(diff.contains("+version 2"));
 
     restore_checkpoint(repo.path(), &reference, RestoreConsent::Force).unwrap();
-    assert_eq!(std::fs::read_to_string(repo.path().join("a.txt")).unwrap(), "changed\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("a.txt")).unwrap(),
+        "changed\n"
+    );
 }
 
 #[test]
@@ -73,12 +91,18 @@ fn checkpoint_diff_includes_untracked_files() {
 
     std::fs::write(repo.path().join("c.txt"), "new\n").unwrap();
     let diff = diff_checkpoint_against_worktree(repo.path(), &reference).unwrap();
-    assert!(diff.contains("c.txt"), "a new untracked file is an addition: {diff}");
+    assert!(
+        diff.contains("c.txt"),
+        "a new untracked file is an addition: {diff}"
+    );
     assert!(diff.contains("+new"), "{diff}");
 
     std::fs::remove_file(repo.path().join("b.txt")).unwrap();
     let diff = diff_checkpoint_against_worktree(repo.path(), &reference).unwrap();
-    assert!(diff.contains("b.txt"), "a removed file is a deletion: {diff}");
+    assert!(
+        diff.contains("b.txt"),
+        "a removed file is a deletion: {diff}"
+    );
     assert!(diff.contains("-untracked"), "{diff}");
 }
 
@@ -115,7 +139,10 @@ fn claude_harness_config_layers() {
     .unwrap();
     let config = read_claude_harness_config(&global_dir, Some(&project));
     assert_eq!(config.model.as_deref(), Some("claude-opus-5-5"));
-    assert_eq!(config.permission_mode, Some(baton::types::PermissionMode::Plan));
+    assert_eq!(
+        config.permission_mode,
+        Some(baton::types::PermissionMode::Plan)
+    );
 
     std::fs::write(
         global_dir.join("settings.json"),
@@ -126,7 +153,10 @@ fn claude_harness_config_layers() {
     assert_eq!(config.model.as_deref(), Some("claude-opus-5-5[1m]"));
     assert_eq!(config.auth_mode, Some(AuthMode::Api));
     assert_eq!(config.api_key.as_deref(), Some("sk-ant-from-settings"));
-    assert_eq!(config.permission_mode, Some(baton::types::PermissionMode::AcceptEdits));
+    assert_eq!(
+        config.permission_mode,
+        Some(baton::types::PermissionMode::AcceptEdits)
+    );
 }
 
 #[test]
@@ -214,8 +244,14 @@ fn codex_harness_config_reads_custom_providers() {
     assert_eq!(config.model.as_deref(), Some("gpt-5.6-luna"));
     assert_eq!(config.model_provider.as_deref(), Some("ica"));
     assert_eq!(config.auth_mode, Some(AuthMode::Api));
-    assert_eq!(config.api_key_env_name.as_deref(), Some("CODEX_ICA_API_KEY"));
-    assert_eq!(config.permission_mode, Some(baton::types::PermissionMode::BypassPermissions));
+    assert_eq!(
+        config.api_key_env_name.as_deref(),
+        Some("CODEX_ICA_API_KEY")
+    );
+    assert_eq!(
+        config.permission_mode,
+        Some(baton::types::PermissionMode::BypassPermissions)
+    );
 }
 
 #[test]
@@ -227,14 +263,28 @@ fn codex_project_config_overrides_global() {
     std::fs::create_dir_all(project.join(".codex")).unwrap();
     std::fs::write(
         home.join("config.toml"),
-        ["model = \"gpt-5.6-luna\"", "model_provider = \"ica\"", "approval_policy = \"on-request\"", "", "[model_providers.ica]", "env_key = \"KEY_A\""]
-            .join("\n"),
+        [
+            "model = \"gpt-5.6-luna\"",
+            "model_provider = \"ica\"",
+            "approval_policy = \"on-request\"",
+            "",
+            "[model_providers.ica]",
+            "env_key = \"KEY_A\"",
+        ]
+        .join("\n"),
     )
     .unwrap();
-    std::fs::write(project.join(".codex").join("config.toml"), "model = \"gpt-6.1-sol\"").unwrap();
+    std::fs::write(
+        project.join(".codex").join("config.toml"),
+        "model = \"gpt-6.1-sol\"",
+    )
+    .unwrap();
     let config = read_codex_harness_config(&home, Some(&project));
     assert_eq!(config.model.as_deref(), Some("gpt-6.1-sol"));
-    assert_eq!(config.permission_mode, Some(baton::types::PermissionMode::Default));
+    assert_eq!(
+        config.permission_mode,
+        Some(baton::types::PermissionMode::Default)
+    );
     assert_eq!(config.api_key_env_name.as_deref(), Some("KEY_A"));
 }
 
@@ -267,6 +317,7 @@ fn resolve_config_precedence() {
     save_config_file(
         home.path(),
         &baton::config::BatonConfigFile {
+            theme: None,
             notifications: Default::default(),
             terminal: Default::default(),
             schedule: Default::default(),
@@ -294,17 +345,33 @@ fn resolve_config_precedence() {
         Some(&codex_home),
         None,
     );
-    assert_eq!(resolved.for_provider(baton::types::ProviderId::Claude).model, "claude-opus-5-5");
     assert_eq!(
-        resolved.for_provider(baton::types::ProviderId::Claude).permission_mode,
+        resolved
+            .for_provider(baton::types::ProviderId::Claude)
+            .model,
+        "claude-opus-5-5"
+    );
+    assert_eq!(
+        resolved
+            .for_provider(baton::types::ProviderId::Claude)
+            .permission_mode,
         baton::types::PermissionMode::AcceptEdits
     );
-    assert_eq!(resolved.for_provider(baton::types::ProviderId::Claude).mode, AuthMode::Api);
     assert_eq!(
-        resolved.for_provider(baton::types::ProviderId::Claude).api_key.as_deref(),
+        resolved.for_provider(baton::types::ProviderId::Claude).mode,
+        AuthMode::Api
+    );
+    assert_eq!(
+        resolved
+            .for_provider(baton::types::ProviderId::Claude)
+            .api_key
+            .as_deref(),
         Some("sk-ant-file")
     );
-    assert_eq!(resolved.for_provider(baton::types::ProviderId::Codex).model, "gpt-5.6-luna");
+    assert_eq!(
+        resolved.for_provider(baton::types::ProviderId::Codex).model,
+        "gpt-5.6-luna"
+    );
 }
 
 #[test]
@@ -316,7 +383,12 @@ fn cursor_custom_endpoint_is_rejected_before_a_turn() {
     )
     .unwrap();
     let error = baton::config::validate_provider_overrides(home.path()).unwrap_err();
-    assert!(error.to_string().contains("Cursor does not support a custom endpoint"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("Cursor does not support a custom endpoint"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -368,7 +440,10 @@ fn provider_auth_env_maps_a_neutral_source_to_the_harness_native_names() {
             )
         ]
     );
-    let subscription = baton::config::EffectiveProviderConfig { mode: AuthMode::Subscription, ..config };
+    let subscription = baton::config::EffectiveProviderConfig {
+        mode: AuthMode::Subscription,
+        ..config
+    };
     assert!(provider_auth_env(&subscription).is_empty());
 }
 
@@ -393,7 +468,10 @@ fn opencode_harness_config_reads_model_slug() {
     .unwrap();
 
     let config = baton::harness_config::read_opencode_harness_config(&global, None);
-    assert_eq!(config.model.as_deref(), Some("myprovider/rits/zai-org/glm-5-3"));
+    assert_eq!(
+        config.model.as_deref(),
+        Some("myprovider/rits/zai-org/glm-5-3")
+    );
     assert_eq!(config.auth_mode, None, "opencode manages its own auth");
 
     let resolved = baton::config::resolve_config_in(
@@ -404,7 +482,9 @@ fn opencode_harness_config_reads_model_slug() {
         Some(&global),
     );
     assert_eq!(
-        resolved.for_provider(baton::types::ProviderId::OpenCode).model,
+        resolved
+            .for_provider(baton::types::ProviderId::OpenCode)
+            .model,
         "myprovider/rits/zai-org/glm-5-3"
     );
 }
@@ -482,7 +562,14 @@ fn auth_cli_keeps_a_malformed_config_and_names_every_provider() {
         .unwrap();
     assert!(!unknown.status.success());
     let stderr = String::from_utf8_lossy(&unknown.stderr);
-    for provider in ["claude", "codex", "cursor", "grok", "opencode", "antigravity"] {
+    for provider in [
+        "claude",
+        "codex",
+        "cursor",
+        "grok",
+        "opencode",
+        "antigravity",
+    ] {
         assert!(stderr.contains(provider), "{provider} missing: {stderr}");
     }
 }

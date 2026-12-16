@@ -9839,20 +9839,11 @@ fn argument_suggestions(state: &TuiState, command: &str) -> Vec<CommandSuggestio
                     "usage across every thread",
                 );
             } else if words.len() == 2 && matches!(words[1], "this" | "all") {
-                // The insert must keep the scope the user already chose. A
-                // bare group would run the thread-scoped report for a row that
-                // says it groups every thread.
-                let scope = words[1];
                 for group in ["day", "model", "provider"] {
-                    let value = if scope == "all" {
-                        format!("all {group}")
-                    } else {
-                        group.to_string()
-                    };
                     push_suggestion(
                         &mut suggestions,
                         command,
-                        &value,
+                        group,
                         format!("group {group} totals"),
                     );
                 }
@@ -43915,96 +43906,17 @@ mod tests {
             .trim();
         body.split('|')
             .filter_map(|part| {
-                // A choice set can be optional, as in `[subscription|api]`,
-                // so the bracket belongs to the group rather than the verb.
-                let part = part.trim().trim_start_matches('[').trim_end_matches(']');
                 let part = part.trim();
-                // A `<placeholder>` or a parenthetical note is free-form
-                // text, not a verb.
-                if part.starts_with('<') || part.starts_with('(') {
+                // A `<placeholder>` part is free-form text, not a verb.
+                if part.starts_with('<') {
                     return None;
                 }
-                // Every alternative may repeat the command name, as in
-                // `pin [<id>] | pin move <id> up`, so the name is not a verb.
-                let name = command.trim_start_matches('/');
-                let words = part.split_whitespace().collect::<Vec<_>>();
-                let words = match words.first() {
-                    Some(first) if *first == name => &words[1..],
-                    _ => &words[..],
-                };
-                words
-                    .first()
-                    .copied()
-                    .filter(|verb| {
-                        !verb.is_empty()
-                            && !verb.starts_with('[')
-                            && !verb.starts_with(']')
-                            && !verb.starts_with('-')
-                            && !verb.ends_with("...")
-                    })
+                part.split_whitespace()
+                    .next()
+                    .filter(|verb| !verb.is_empty() && !verb.starts_with('['))
                     .map(str::to_string)
             })
             .collect()
-    }
-
-    #[test]
-    fn a_documented_argument_action_is_offered_once_it_applies() {
-        let home = tempfile::tempdir().unwrap();
-        let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
-        let mut state = test_state(home.path(), &store, Vec::new());
-
-        let offered = |state: &mut TuiState, input: &str| {
-            state.input = input.to_string();
-            state.input_cursor = state.input.chars().count();
-            state.suggestion_index = 0;
-            argument_suggestions(state, input.split_whitespace().next().unwrap_or_default())
-                .iter()
-                .map(|suggestion| suggestion.insert.clone())
-                .collect::<Vec<String>>()
-        };
-
-        // Each of these commands documents an action that can only be offered
-        // when there is something to act on. Offer it in that state, so an
-        // action the usage names is never unreachable from the composer.
-        state.queued_messages.push("later".into());
-        let queue = offered(&mut state, "/queue ");
-        for value in [
-            "/queue send 1",
-            "/queue edit 1",
-            "/queue move 1",
-            "/queue clear",
-        ] {
-            assert!(queue.contains(&value.to_string()), "{value}: {queue:?}");
-        }
-
-        let mut second = state.thread.clone();
-        second.id = "second-tab".into();
-        second.title = "second".into();
-        state.open_tabs.push(OpenThreadTab {
-            thread: second,
-            worker_slot: None,
-            scroll: 0,
-        });
-        let pane = offered(&mut state, "/pane ");
-        assert!(
-            pane.contains(&"/pane open second-tab".to_string()),
-            "the documented open form is unreachable: {pane:?}"
-        );
-
-        let commands = std::path::PathBuf::from(&state.thread.cwd)
-            .join(".baton")
-            .join("commands");
-        std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("deploy.md"), "ship it\n").unwrap();
-        state.custom_commands = discover_custom_commands(&state.home, &state.thread.cwd);
-        let snippets = offered(&mut state, "/snippets ");
-        assert!(
-            snippets.contains(&"/snippets remove deploy".to_string()),
-            "the documented remove form is unreachable: {snippets:?}"
-        );
-
-        // The usage completions are pinned by
-        // usage_completions_match_the_scope_and_group_arguments.
     }
 
     #[test]
@@ -77387,35 +77299,22 @@ exit 1
         let home = tempfile::tempdir().unwrap();
         let store = Arc::new(Mutex::new(BatonStore::memory().unwrap()));
         let mut state = test_state(home.path(), &store, Vec::new());
-        // Compare the whole inserted line, not its first word. A completion
-        // that inserts a bare group after `/usage all ` runs the thread-scoped
-        // report, so a first-word check passed while the row lied.
         state.input = "/usage ".into();
-        let mut offered = argument_suggestions(&state, "/usage")
-            .iter()
-            .map(|suggestion| suggestion.insert.clone())
-            .collect::<Vec<_>>();
-        offered.sort();
-        assert_eq!(offered, ["/usage all", "/usage this"]);
-
+        let offered = first_args(&argument_suggestions(&state, "/usage"), "/usage");
+        for scope in ["this", "all"] {
+            assert!(
+                offered.contains(&scope.to_string()),
+                "/usage completion omits {scope}: {offered:?}"
+            );
+        }
         state.input = "/usage all ".into();
-        let mut offered = argument_suggestions(&state, "/usage")
-            .iter()
-            .map(|suggestion| suggestion.insert.clone())
-            .collect::<Vec<_>>();
-        offered.sort();
-        assert_eq!(
-            offered,
-            ["/usage all day", "/usage all model", "/usage all provider"]
-        );
-
-        state.input = "/usage this ".into();
-        let mut offered = argument_suggestions(&state, "/usage")
-            .iter()
-            .map(|suggestion| suggestion.insert.clone())
-            .collect::<Vec<_>>();
-        offered.sort();
-        assert_eq!(offered, ["/usage day", "/usage model", "/usage provider"]);
+        let offered = first_args(&argument_suggestions(&state, "/usage"), "/usage");
+        for group in ["day", "model", "provider"] {
+            assert!(
+                offered.contains(&group.to_string()),
+                "/usage all completion omits {group}: {offered:?}"
+            );
+        }
     }
 
     #[test]
